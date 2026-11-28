@@ -906,7 +906,7 @@ export function SettingsView({
                         问题反馈与开源源码
                       </h2>
                       <StatusPill tone="neutral">{appVersionLabel}</StatusPill>
-                      <StatusPill tone="neutral">MIT 开源</StatusPill>
+                      <StatusPill tone="neutral">PolyForm 非商许可</StatusPill>
                     </div>
                     <p className="fc-hint" style={{ marginTop: 4 }}>
                       {feedbackEndpoint
@@ -982,6 +982,15 @@ export function SettingsView({
                   >
                     版本发布
                   </a>
+                </div>
+
+                <div className="fc-support-license-notice" role="note">
+                  <strong>版权许可与防倒卖声明：</strong>
+                  <span>
+                    本软件采用 PolyForm Noncommercial 1.0.0 许可协议（源码公开可审计，仅供个人非商业自用）；未经作者书面授权，严禁任何商业售卖、换皮打包或收费代挂。唯一官方免费发布渠道为 GitHub（
+                    <code className="fc-mono">oinzc/flame-contractor</code>
+                    ），如在闲鱼等第三方花钱购得请立即退款。
+                  </span>
                 </div>
               </section>
             </div>

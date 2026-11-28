@@ -23,6 +23,7 @@ import androidx.compose.material.icons.outlined.Code
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.Forum
 import androidx.compose.material.icons.outlined.History
+import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.NewReleases
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.SystemUpdate
@@ -245,7 +246,7 @@ internal fun SettingsUpdatesPage(
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 FlameMiniTag(text = versionLabel, tone = FlameTone.EMBER)
-                                FlameMiniTag(text = "MIT 开源", tone = FlameTone.NEUTRAL)
+                                FlameMiniTag(text = "PolyForm 非商许可", tone = FlameTone.NEUTRAL)
                             }
                         }
                     }
@@ -387,6 +388,36 @@ internal fun SettingsUpdatesPage(
                     )
                     Text(
                         text = "安全更新说明：正式版更新包均强制 HTTPS 下载与 SHA-256 完整性校验；覆盖升级完整保留所有抖音账号、登录态、好友与模板数据，并自动恢复定时续火调度。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.inkSecondary,
+                    )
+                }
+            }
+
+            // 5. 版权许可与防倒卖声明
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(14.dp),
+                color = palette.surfaceSubtle,
+                border = BorderStroke(1.dp, palette.hairline),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 13.dp, vertical = 11.dp),
+                    verticalAlignment = Alignment.Top,
+                    horizontalArrangement = Arrangement.spacedBy(9.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.Info,
+                        contentDescription = null,
+                        tint = palette.inkSecondary,
+                        modifier = Modifier
+                            .padding(top = 1.dp)
+                            .size(17.dp),
+                    )
+                    Text(
+                        text = "版权许可与防倒卖声明：本软件基于 PolyForm Noncommercial 1.0.0 许可发布，源码公开可审计，仅供个人非商业自用；未经作者书面授权，严禁商业售卖、换皮、收费代挂或二改收费。唯一官方免费渠道为 GitHub（oinzc/flame-contractor），若在闲鱼等第三方花钱购得请立即退款。",
                         style = MaterialTheme.typography.bodySmall,
                         color = palette.inkSecondary,
                     )

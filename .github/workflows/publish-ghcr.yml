@@ -79,7 +79,7 @@ jobs:
             --sbom=false \
             --label "org.opencontainers.image.source=https://github.com/${REPO}" \
             --label "org.opencontainers.image.revision=${COMMIT_SHA}" \
-            --label "org.opencontainers.image.licenses=MIT" \
+            --label "org.opencontainers.image.licenses=PolyForm-Noncommercial-1.0.0" \
             --load \
             -t flame-contractor:smoke .
 
@@ -133,7 +133,7 @@ jobs:
             --sbom=false \
             --label "org.opencontainers.image.source=https://github.com/${REPO}" \
             --label "org.opencontainers.image.revision=${COMMIT_SHA}" \
-            --label "org.opencontainers.image.licenses=MIT" \
+            --label "org.opencontainers.image.licenses=PolyForm-Noncommercial-1.0.0" \
             --output "type=image,name=${ARCH_TAG},push=true,oci-mediatypes=true" \
             --metadata-file /tmp/build-meta-amd64.json \
             .
@@ -177,7 +177,7 @@ jobs:
             --sbom=false \
             --label "org.opencontainers.image.source=https://github.com/${REPO}" \
             --label "org.opencontainers.image.revision=${COMMIT_SHA}" \
-            --label "org.opencontainers.image.licenses=MIT" \
+            --label "org.opencontainers.image.licenses=PolyForm-Noncommercial-1.0.0" \
             --load \
             -t flame-contractor:smoke .
 
@@ -231,7 +231,7 @@ jobs:
             --sbom=false \
             --label "org.opencontainers.image.source=https://github.com/${REPO}" \
             --label "org.opencontainers.image.revision=${COMMIT_SHA}" \
-            --label "org.opencontainers.image.licenses=MIT" \
+            --label "org.opencontainers.image.licenses=PolyForm-Noncommercial-1.0.0" \
             --output "type=image,name=${ARCH_TAG},push=true,oci-mediatypes=true" \
             --metadata-file /tmp/build-meta-arm64.json \
             .
@@ -281,7 +281,7 @@ jobs:
           docker buildx imagetools create \
             --annotation "index:org.opencontainers.image.source=https://github.com/${REPO}" \
             --annotation "index:org.opencontainers.image.revision=${COMMIT_SHA}" \
-            --annotation "index:org.opencontainers.image.licenses=MIT" \
+            --annotation "index:org.opencontainers.image.licenses=PolyForm-Noncommercial-1.0.0" \
             "${TAG_ARGS[@]}" \
             "${DIGEST_AMD64}" \
             "${DIGEST_ARM64}"

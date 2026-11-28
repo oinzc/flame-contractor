@@ -11,7 +11,7 @@
     <a href="https://github.com/oinzc/flame-contractor/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/oinzc/flame-contractor/ci.yml?branch=main&style=flat-square&label=CI" alt="CI" /></a>
     <a href="https://github.com/oinzc/flame-contractor/actions/workflows/ci-android.yml"><img src="https://img.shields.io/github/actions/workflow/status/oinzc/flame-contractor/ci-android.yml?branch=main&style=flat-square&label=Android%20CI" alt="Android CI" /></a>
     <a href="https://github.com/oinzc/flame-contractor/pkgs/container/flame-contractor"><img src="https://img.shields.io/github/actions/workflow/status/oinzc/flame-contractor/publish-ghcr.yml?branch=main&style=flat-square&label=GHCR" alt="GHCR" /></a>
-    <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-orange.svg?style=flat-square" alt="License: MIT" /></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/license-PolyForm_Noncommercial_1.0.0-orange.svg?style=flat-square" alt="License: PolyForm Noncommercial 1.0.0" /></a>
   </p>
   <p>
     <img src="https://img.shields.io/badge/Android-8.0%2B_Standalone-3DDC84?style=flat-square&logo=android&logoColor=white" alt="Android 8.0+" />
@@ -358,8 +358,9 @@ docs/       PRD、技术设计、API/Schema、Docker 部署、品牌图标演进
 3. **明确 Bug 与功能需求 → [GitHub Issues](https://github.com/oinzc/flame-contractor/issues/new/choose)**：内置「缺陷反馈 / 功能建议」表单模板；遇到发送识别异常或适配问题时，带上脱敏日志摘要或截图能最快帮你定位。
 4. **代码贡献与自建反馈中转**：欢迎直接提 Pull Request，协作约定见 [CONTRIBUTING.md](CONTRIBUTING.md)；Fork 本仓库后如需独立接收反馈，可按 [docs/feedback-relay/README.md](docs/feedback-relay/README.md) 部署零依赖 Cloudflare Worker。
 
-## 免责声明与开源协议
+## 免责声明与许可协议（禁止商用）
 
 本项目与抖音（字节跳动）无任何关联，未获其授权或认可。它通过浏览器自动化操作真实账号，**可能违反平台服务条款**，存在账号被限制的风险；请仅用于自己的账号与少量真实好友，不要用于骚扰、营销或批量操作。使用风险由你自行承担，作者不对账号损失、数据丢失或任何间接损失负责。
 
-基于 [MIT](LICENSE) 协议开源。
+- **许可协议**：自本版本起，项目代码与发行产物采用 [PolyForm Noncommercial License 1.0.0](LICENSE) 发布——源码公开可审计，允许**个人学习、研究与非商业自用**；**未经作者书面授权，严禁任何形式的商业售卖、二次打包收费、换皮上架、收费代挂/代运营或商业产品集成**（历史已发旧版本除外；如需商业合作或定制授权请通过 GitHub 联系作者）。
+- **官方防倒卖声明**：唯一官方免费发布渠道为 GitHub 仓库 `https://github.com/oinzc/flame-contractor`（及其 [Releases](https://github.com/oinzc/flame-contractor/releases) 与 GHCR 镜像）。如果你是在闲鱼、淘宝、拼多多或第三方群聊中花钱购得安装包或所谓“VIP/代搭版”，请**立即申请退款并核验软件真实来源**，谨防被植入木马或泄露抖音账号登录态。
