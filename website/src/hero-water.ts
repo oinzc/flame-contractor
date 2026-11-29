@@ -307,8 +307,10 @@ export function initHeroWater(): HeroWaterHandle | null {
       wp.y += cos(p.x * 2.4 - t * 0.2) * 0.12 + sin(p.y * 2.1 + t * 0.15) * 0.08;
 
       float emberPool = exp(-dot(wp - vec2(0.30, 0.06), wp - vec2(0.30, 0.06)) * 2.2);
+      float emberCenter = exp(-dot(wp - vec2(-0.04, -0.02), wp - vec2(-0.04, -0.02)) * 2.1);
       float amberRibbon = exp(-pow(wp.y - 0.18 * sin(wp.x * 2.5 + t * 0.24) + 0.08, 2.0) * 14.0);
       float sapphirePool = exp(-dot(wp - vec2(-0.40, 0.20), wp - vec2(-0.40, 0.20)) * 2.4);
+      float rosePool = exp(-dot(wp - vec2(-0.22, -0.28), wp - vec2(-0.22, -0.28)) * 2.4);
       float causticFold = 0.5 + 0.5 * sin(wp.x * 5.2 + sin(wp.y * 4.4 - t * 0.32) * 1.6 + t * 0.26);
       causticFold = pow(causticFold, 3.0);
       float causticFold2 = pow(0.5 + 0.5 * cos(wp.y * 4.6 - sin(wp.x * 3.8 + t * 0.24) * 1.4 - t * 0.21), 3.0);
@@ -319,11 +321,12 @@ export function initHeroWater(): HeroWaterHandle | null {
       darkBase += vec3(0.32, 0.50, 0.76) * (causticFold2 * 0.045);
       darkBase += vec3(1.00, 0.62, 0.30) * (causticFold * emberPool * 0.09);
 
-      vec3 lightBase = mix(vec3(0.992, 0.994, 0.998), vec3(0.950, 0.964, 0.988), clamp(uv.y * 0.65 + (1.0 - uv.x) * 0.35, 0.0, 1.0));
-      lightBase = mix(lightBase, vec3(1.0, 0.938, 0.882), clamp(emberPool * 0.52 + amberRibbon * 0.24, 0.0, 0.68));
-      lightBase = mix(lightBase, vec3(0.905, 0.952, 0.996), clamp(sapphirePool * 0.46, 0.0, 0.55));
-      lightBase += vec3(1.0, 0.88, 0.76) * (causticFold * 0.07);
-      lightBase += vec3(0.95, 0.90, 0.84) * (causticFold2 * 0.06);
+      vec3 lightBase = mix(vec3(0.972, 0.952, 0.930), vec3(0.898, 0.936, 0.982), clamp(uv.y * 0.56 + (1.0 - uv.x) * 0.44, 0.0, 1.0));
+      lightBase = mix(lightBase, vec3(0.996, 0.858, 0.735), clamp(emberPool * 0.52 + emberCenter * 0.46 + amberRibbon * 0.34, 0.0, 0.74));
+      lightBase = mix(lightBase, vec3(0.790, 0.892, 0.992), clamp(sapphirePool * 0.64, 0.0, 0.66));
+      lightBase = mix(lightBase, vec3(0.985, 0.882, 0.848), clamp(rosePool * 0.40, 0.0, 0.40));
+      lightBase = mix(lightBase, vec3(0.998, 0.982, 0.956), causticFold * 0.34);
+      lightBase = mix(lightBase, vec3(0.835, 0.896, 0.966), causticFold2 * 0.24);
 
       return mix(darkBase, lightBase, lightMode);
     }
@@ -383,12 +386,15 @@ export function initHeroWater(): HeroWaterHandle | null {
         col += vec3(1.00, 0.78, 0.54) * (caustic * 0.24 + specPtr * 0.38);
         col += vec3(0.98, 0.52, 0.18) * (ptrGlow * 0.068);
       } else {
-        col += vec3(1.00, 0.98, 0.95) * (specWarm * 0.36 * (0.25 + rippleEnergy * 1.25) + specPtr * 0.26);
-        col += vec3(0.95, 0.52, 0.18) * (caustic * 0.16);
-        col -= vec3(0.05, 0.07, 0.10) * clamp(laplacian * 1.8, 0.0, 0.15);
+        float trough = clamp(laplacian * 2.6, 0.0, 1.0);
+        col = mix(col, vec3(0.72, 0.79, 0.90), trough * 0.38);
+        col = mix(col, vec3(0.99, 0.66, 0.40), caustic * 0.40);
+        col = mix(col, vec3(0.66, 0.84, 1.00), specCool * 0.32 * (0.25 + rippleEnergy * 1.25));
+        col = mix(col, vec3(1.00, 0.996, 0.988), clamp(specWarm * 0.64 * (0.28 + rippleEnergy * 1.45) + specPtr * 0.56, 0.0, 0.80));
+        col = mix(col, vec3(1.00, 0.84, 0.68), ptrGlow * 0.26);
       }
 
-      vec3 canvasBg = mix(vec3(0.0588, 0.0627, 0.0706), vec3(1.0, 1.0, 1.0), u_theme);
+      vec3 canvasBg = mix(vec3(0.0588, 0.0627, 0.0706), vec3(0.9843, 0.9804, 0.9725), u_theme);
       float bottomFade = smoothstep(0.0, 0.22, v_uv.y);
       col = mix(canvasBg, col, bottomFade);
 

@@ -147,7 +147,7 @@ function applyTheme(theme: 'dark' | 'light'): void {
     // ignore storage restriction
   }
   const meta = document.querySelector('meta[name="theme-color"]')
-  if (meta) meta.setAttribute('content', theme === 'dark' ? '#0f1012' : '#ffffff')
+  if (meta) meta.setAttribute('content', theme === 'dark' ? '#0f1012' : '#fbfaf8')
   if (activeStage === 'desktop') {
     renderHeroStage('desktop', true)
   }

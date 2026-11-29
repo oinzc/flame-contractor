@@ -246,8 +246,8 @@ export function initHeroParticles(): HeroParticlesHandle | null {
         glow.addColorStop(0.38, `rgba(214, 224, 240, ${(0.065 * pointerStrength).toFixed(3)})`)
         glow.addColorStop(1, 'rgba(97, 124, 160, 0)')
       } else {
-        glow.addColorStop(0, `rgba(234, 88, 12, ${(0.095 * pointerStrength).toFixed(3)})`)
-        glow.addColorStop(0.42, `rgba(251, 146, 60, ${(0.045 * pointerStrength).toFixed(3)})`)
+        glow.addColorStop(0, `rgba(234, 88, 12, ${(0.14 * pointerStrength).toFixed(3)})`)
+        glow.addColorStop(0.42, `rgba(251, 146, 60, ${(0.065 * pointerStrength).toFixed(3)})`)
         glow.addColorStop(1, 'rgba(234, 88, 12, 0)')
       }
       ctx.fillStyle = glow
@@ -257,7 +257,7 @@ export function initHeroParticles(): HeroParticlesHandle | null {
     }
 
     const darkBaseAlpha = isCompact ? 0.14 : 0.19
-    const lightBaseAlpha = isCompact ? 0.13 : 0.17
+    const lightBaseAlpha = isCompact ? 0.17 : 0.23
     const baseAlpha = mix(darkBaseAlpha, lightBaseAlpha, currentTheme)
     const ringSpeed = silhouetteSize * 0.58
     const ringSigma = Math.max(1, pointStep * 3.6)
@@ -322,9 +322,13 @@ export function initHeroParticles(): HeroParticlesHandle | null {
       const darkG = 222
       const darkB = mix(236, 202, point.coreProximity * 0.22)
 
-      const baseR = mix(darkR, 42, currentTheme)
-      const baseG = mix(darkG, 50, currentTheme)
-      const baseB = mix(darkB, 66, currentTheme)
+      const lightR = mix(56, 218, point.coreProximity * 0.48)
+      const lightG = mix(74, 92, point.coreProximity * 0.48)
+      const lightB = mix(108, 24, point.coreProximity * 0.48)
+
+      const baseR = mix(darkR, lightR, currentTheme)
+      const baseG = mix(darkG, lightG, currentTheme)
+      const baseB = mix(darkB, lightB, currentTheme)
 
       const hotR = mix(251, 234, currentTheme)
       const hotG = mix(168, 88, currentTheme)
@@ -334,8 +338,8 @@ export function initHeroParticles(): HeroParticlesHandle | null {
       const g = Math.round(mix(baseG, hotG, energy))
       const b = Math.round(mix(baseB, hotB, energy))
 
-      const maxAlpha = mix(0.64, 0.54, currentTheme)
-      const alphaBoost = mix(0.42, 0.34, currentTheme)
+      const maxAlpha = mix(0.64, 0.66, currentTheme)
+      const alphaBoost = mix(0.42, 0.40, currentTheme)
       const alpha = Math.min(maxAlpha, baseAlpha + energy * alphaBoost)
 
       ctx.fillStyle = `rgba(${r}, ${g}, ${b}, ${alpha.toFixed(3)})`
