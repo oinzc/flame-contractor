@@ -1,0 +1,976 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#0f1012" />
+    <title>焰之契约者 · Flame Contractor — 本机优先的 Android 抖音续火应用</title>
+    <meta
+      name="description"
+      content="本机优先的抖音续火工具，以 Android 手机与平板独立客户端为核心，默认极简模式、7 步向导、5 款原生桌面小组件与免代理更新；同时支持 Windows 安装/便携版与 Docker 常驻。"
+    />
+    <link rel="canonical" href="https://flame.20190415.cloud/" />
+    <link rel="icon" type="image/png" href="/assets/favicon.png" />
+
+    <meta property="og:type" content="website" />
+    <meta property="og:locale" content="zh_CN" />
+    <meta property="og:site_name" content="焰之契约者 · Flame Contractor" />
+    <meta property="og:title" content="焰之契约者 · Flame Contractor — 本机优先的 Android 抖音续火应用" />
+    <meta
+      property="og:description"
+      content="手机熄屏也能准点续上抖音火花。Android 8.0+ 独立运行、零云端、默认极简模式与 5 款原生桌面小组件；同时支持 Windows 安装/便携版与 Docker 常驻。"
+    />
+    <meta property="og:url" content="https://flame.20190415.cloud/" />
+    <meta property="og:image" content="https://flame.20190415.cloud/assets/og-preview.png" />
+    <meta name="twitter:card" content="summary_large_image" />
+
+    <script>
+      ;(function () {
+        try {
+          var saved = localStorage.getItem('flame_site_theme')
+          var theme = saved === 'light' || saved === 'dark' ? saved : 'dark'
+          document.documentElement.dataset.theme = theme
+          document.documentElement.style.colorScheme = theme
+          var meta = document.querySelector('meta[name="theme-color"]')
+          if (meta) meta.setAttribute('content', theme === 'dark' ? '#0f1012' : '#ffffff')
+        } catch (e) {}
+      })()
+    </script>
+    <link rel="stylesheet" href="/src/styles/main.css" />
+  </head>
+  <body>
+    <header class="site-header">
+      <div class="header-inner">
+        <a class="brand" href="#top" aria-label="焰之契约者 Flame Contractor 首页">
+          <img
+            class="brand-icon"
+            src="/assets/brand-icon.webp"
+            width="30"
+            height="30"
+            alt=""
+          />
+          <span class="brand-text">
+            <strong>焰之契约者</strong>
+            <span class="brand-sub">Flame Contractor</span>
+          </span>
+          <span class="version-pill" id="nav-version">v0.9.4</span>
+        </a>
+
+        <nav class="nav-links" aria-label="主导航">
+          <a href="#android">安卓体验</a>
+          <a href="#widgets">桌面小组件</a>
+          <a href="#safety">安全机制</a>
+          <a href="#download">下载安装</a>
+          <a href="#faq">常见问题</a>
+        </nav>
+
+        <div class="nav-actions">
+          <button
+            class="icon-btn"
+            id="theme-toggle"
+            type="button"
+            aria-label="切换浅色或深色主题"
+            title="切换浅色 / 深色主题"
+          >
+            <svg class="icon-sun" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round">
+              <circle cx="10" cy="10" r="3.5" />
+              <path d="M10 2.5v1.8M10 15.7v1.8M2.5 10h1.8M15.7 10h1.8M4.7 4.7l1.3 1.3M14 14l1.3 1.3M15.3 4.7 14 6M6 14l-1.3 1.3" />
+            </svg>
+            <svg class="icon-moon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M16.5 12.2A6.8 6.8 0 0 1 7.8 3.5a6.8 6.8 0 1 0 8.7 8.7Z" />
+            </svg>
+          </button>
+
+          <a
+            class="nav-github"
+            href="https://github.com/oinzc/flame-contractor"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+              <path
+                d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.58.11.79-.25.79-.55 0-.27-.01-1.18-.02-2.14-3.2.7-3.87-1.36-3.87-1.36-.52-1.33-1.28-1.68-1.28-1.68-1.04-.71.08-.7.08-.7 1.15.08 1.76 1.19 1.76 1.19 1.03 1.76 2.69 1.25 3.35.96.1-.75.4-1.25.73-1.54-2.55-.29-5.23-1.28-5.23-5.68 0-1.26.45-2.28 1.18-3.09-.12-.29-.51-1.46.11-3.05 0 0 .96-.31 3.16 1.18a11 11 0 0 1 2.88-.39c.98 0 1.96.13 2.88.39 2.19-1.49 3.15-1.18 3.15-1.18.63 1.59.23 2.76.12 3.05.74.81 1.18 1.83 1.18 3.09 0 4.41-2.69 5.38-5.25 5.67.41.36.78 1.06.78 2.14 0 1.54-.01 2.78-.01 3.16 0 .31.21.67.8.55A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5Z"
+              />
+            </svg>
+            <span>GitHub</span>
+          </a>
+        </div>
+      </div>
+    </header>
+
+    <main id="top">
+      <!-- HERO: ANDROID-FIRST -->
+      <section class="hero" aria-label="产品首屏介绍">
+        <div class="hero-ambient" aria-hidden="true">
+          <canvas class="hero-water" id="hero-water"></canvas>
+          <canvas class="hero-particles" id="hero-particles"></canvas>
+        </div>
+
+        <div class="hero-inner">
+          <div class="hero-copy">
+            <div class="hero-eyebrow">
+              <span class="status-dot" aria-hidden="true"></span>
+              <span>Android 8.0+ 独立运行 · 零云端 · 开源免费（非商用）</span>
+            </div>
+
+            <h1>
+              手机熄屏也能<br />
+              准点续上抖音火花
+            </h1>
+
+            <p class="hero-lead">
+              你与它立下契约，每日以一言续之，焰不可熄。以
+              <strong>Android 手机与平板独立客户端</strong>为核心，默认极简模式、7 步向导一次配好；所有账号、登录态与记录只留在你自己的设备里。
+            </p>
+
+            <div class="hero-cta-row">
+              <div class="download-split" id="hero-download">
+                <div class="download-split-main">
+                  <button
+                    class="btn btn-primary download-primary-btn"
+                    id="hero-primary-download"
+                    type="button"
+                    data-platform="android"
+                  >
+                    <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M10 3v9.5M6.2 9.2 10 13l3.8-3.8M3.5 15.8h13" />
+                    </svg>
+                    <span id="hero-download-label">下载 Android 独立版 APK</span>
+                  </button>
+                  <button
+                    class="btn btn-primary download-caret-btn"
+                    id="hero-download-toggle"
+                    type="button"
+                    aria-haspopup="true"
+                    aria-expanded="false"
+                    aria-controls="hero-download-menu"
+                    aria-label="选择其他平台下载"
+                  >
+                    <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="m4.2 6.2 3.8 3.8 3.8-3.8" />
+                    </svg>
+                  </button>
+                </div>
+
+                <div class="download-menu" id="hero-download-menu" role="menu" aria-label="选择分发版本">
+                  <button class="download-option" type="button" role="menuitem" data-download-trigger="android">
+                    <span class="download-option-copy">
+                      <span class="download-option-head">
+                        <strong>Android 独立客户端</strong>
+                        <span class="device-tag is-current">主力推荐</span>
+                      </span>
+                      <small>Android 8.0+ · 正式签名 APK <span class="meta-size" data-asset-size="android" hidden></span></small>
+                    </span>
+                    <span class="download-option-arrow" aria-hidden="true">↓</span>
+                  </button>
+
+                  <button class="download-option" type="button" role="menuitem" data-download-trigger="windows">
+                    <span class="download-option-copy">
+                      <span class="download-option-head">
+                        <strong>Windows 桌面安装版</strong>
+                        <span class="device-tag" data-device-badge="windows">当前电脑</span>
+                      </span>
+                      <small>x64 Setup · 免 Docker 双击即装 <span class="meta-size" data-asset-size="windows" hidden></span></small>
+                    </span>
+                    <span class="download-option-arrow" aria-hidden="true">↓</span>
+                  </button>
+
+                  <button class="download-option" type="button" role="menuitem" data-download-trigger="windows-portable">
+                    <span class="download-option-copy">
+                      <span class="download-option-head">
+                        <strong>Windows 绿色便携版</strong>
+                      </span>
+                      <small>x64 Portable ZIP · 解压即用 <span class="meta-size" data-asset-size="windows-portable" hidden></span></small>
+                    </span>
+                    <span class="download-option-arrow" aria-hidden="true">↓</span>
+                  </button>
+
+                  <a class="download-option" href="#download-docker" role="menuitem" id="menu-docker-link">
+                    <span class="download-option-copy">
+                      <span class="download-option-head">
+                        <strong>Docker 多架构容器</strong>
+                      </span>
+                      <small>amd64 / arm64 · NAS / 服务器 24h 常驻</small>
+                    </span>
+                    <span class="download-option-arrow" aria-hidden="true">→</span>
+                  </a>
+                </div>
+              </div>
+
+              <a
+                class="btn btn-ghost"
+                href="https://github.com/oinzc/flame-contractor"
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                  <path
+                    d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.58.11.79-.25.79-.55 0-.27-.01-1.18-.02-2.14-3.2.7-3.87-1.36-3.87-1.36-.52-1.33-1.28-1.68-1.28-1.68-1.04-.71.08-.7.08-.7 1.15.08 1.76 1.19 1.76 1.19 1.03 1.76 2.69 1.25 3.35.96.1-.75.4-1.25.73-1.54-2.55-.29-5.23-1.28-5.23-5.68 0-1.26.45-2.28 1.18-3.09-.12-.29-.51-1.46.11-3.05 0 0 .96-.31 3.16 1.18a11 11 0 0 1 2.88-.39c.98 0 1.96.13 2.88.39 2.19-1.49 3.15-1.18 3.15-1.18.63 1.59.23 2.76.12 3.05.74.81 1.18 1.83 1.18 3.09 0 4.41-2.69 5.38-5.25 5.67.41.36.78 1.06.78 2.14 0 1.54-.01 2.78-.01 3.16 0 .31.21.67.8.55A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5Z"
+                  />
+                </svg>
+                <span>查看 GitHub</span>
+                <span class="meta-chip" id="hero-version-tag">v0.9.4</span>
+                <span class="meta-chip" id="hero-stars" hidden></span>
+              </a>
+            </div>
+
+            <p class="hero-companion-note">
+              同时提供 <a href="#download-windows">Windows 安装 / 便携版</a> 与
+              <a href="#download-docker">Docker 容器</a>，三端支持含图 <code>.zip</code> 无损互迁。
+            </p>
+
+            <div class="hero-facts" aria-label="核心特性摘要">
+              <div class="fact-item">
+                <strong>极简 / 标准双模式</strong>
+                <span>顶栏弹簧胶囊 0px 零跳变切换</span>
+              </div>
+              <div class="fact-item">
+                <strong>熄屏独立保活</strong>
+                <span>7 步向导配权限，无需常亮前台</span>
+              </div>
+              <div class="fact-item">
+                <strong>宁可不发不错发</strong>
+                <span>终态气泡确认，未知态停发留图</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="hero-stage-col">
+            <div class="hero-stage-frame" id="hero-stage-frame">
+              <button
+                class="stage-zoom-btn"
+                id="hero-stage-button"
+                type="button"
+                aria-label="放大查看当前实机截图"
+              >
+                <img
+                  id="hero-stage-img"
+                  src="/assets/android-app.webp"
+                  width="1920"
+                  height="1155"
+                  alt="焰之契约者 Android 独立客户端 v0.9.4 四屏实拍"
+                  fetchpriority="high"
+                />
+                <span class="zoom-hint" aria-hidden="true">点击放大查看原图</span>
+              </button>
+            </div>
+
+            <div class="stage-bar" role="tablist" aria-label="切换展示实拍画面">
+              <button
+                class="stage-tab is-active"
+                type="button"
+                role="tab"
+                aria-selected="true"
+                data-stage="android-phone"
+              >
+                <span>Android 手机四屏</span>
+              </button>
+              <button
+                class="stage-tab"
+                type="button"
+                role="tab"
+                aria-selected="false"
+                data-stage="android-tablet"
+              >
+                <span>平板横屏双栏</span>
+              </button>
+              <button
+                class="stage-tab"
+                type="button"
+                role="tab"
+                aria-selected="false"
+                data-stage="android-widgets"
+              >
+                <span>5 款桌面小组件</span>
+              </button>
+              <button
+                class="stage-tab"
+                type="button"
+                role="tab"
+                aria-selected="false"
+                data-stage="desktop"
+              >
+                <span>Windows 控制台</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- SECTION 2: ANDROID CORE EXPERIENCE -->
+      <section class="section section-alt" id="android">
+        <div class="wrap">
+          <div class="android-spotlight">
+            <div class="android-spotlight-copy">
+              <div class="section-eyebrow">ANDROID 独立客户端 · 手机 &amp; 平板</div>
+              <h2>打开默认极简模式，横竖屏与平板一体适配</h2>
+              <p class="section-desc">
+                日常续火不需要满屏复杂按钮。打开即见今日待续计数与点亮圆点，单手一点即可续火；需要细调模板、对账或 30 日审计时，点顶栏 <code>极简 | 标准</code> 弹簧胶囊 0px 零跳变切入完整四栏工作台。
+              </p>
+
+              <ul class="android-highlights">
+                <li>
+                  <strong>24 小时闹钟式选时</strong>：告别手输冒号出错，「时间段内自动发 / 每天固定时刻发」二选一并实时给出人话生效说明。
+                </li>
+                <li>
+                  <strong>手机与平板双形态布局</strong>：横屏与平板自动切为黄金双栏与主从分栏工作台（支持 Xiaomi Pad 等大屏设备），单手、横屏都顺手。
+                </li>
+                <li>
+                  <strong>可选「跳过今日抖音已亮火花」</strong>：识别全部 6 类官方火花图标与亮/灰态，已聊过的好友可按需自动跳过。
+                </li>
+              </ul>
+            </div>
+
+            <figure class="tablet-showcase">
+              <button
+                type="button"
+                class="tablet-zoom-btn"
+                data-zoom-src="/assets/android-tablet.webp"
+                data-zoom-caption="Android 平板横屏双栏自适应实拍（Xiaomi Pad 5 Pro · v0.9.4）：左侧极简黄金双栏，右侧标准主从分栏工作台"
+              >
+                <img
+                  src="/assets/android-tablet.webp"
+                  width="1920"
+                  height="855"
+                  alt="Android 平板横屏双栏自适应实拍：极简模式黄金双栏与标准模式主从分栏工作台"
+                  loading="lazy"
+                />
+                <span class="zoom-hint" aria-hidden="true">点击放大查看平板双栏实拍</span>
+              </button>
+              <figcaption>Xiaomi Pad 5 Pro (2560×1600) 实拍：平板极简黄金双栏 &amp; 标准主从分栏工作台</figcaption>
+            </figure>
+          </div>
+
+          <div class="craft-grid">
+            <article class="craft-item">
+              <span class="craft-tag">01 · 开箱引导</span>
+              <h3>7 步向导 &amp; 熄屏定时唤醒</h3>
+              <p>
+                逐项引导并实时检测通知、精确闹钟、电池优化与小米 / HyperOS 自启动及后台弹出界面；一次配好即可放一边熄屏运行，由
+                <code>AlarmManager</code> + <code>WorkManager</code> 静默兜底。
+              </p>
+            </article>
+
+            <article class="craft-item">
+              <span class="craft-tag">02 · 扫码登录</span>
+              <h3>一键跳抖音确认 · 极速回跳</h3>
+              <p>
+                原生扫码页自动提取授权码一键跳转本机抖音确认，确认后最快 <strong>35ms</strong> 自动回跳同步登录态与真实昵称；多账号按独立 WebView Profile 完全隔离。
+              </p>
+            </article>
+
+            <article class="craft-item">
+              <span class="craft-tag">03 · 免代理更新</span>
+              <h3>应用内自动更新 &amp; 历史日志</h3>
+              <p>
+                国内免代理静默检查新版本，原地展开跨版本完整变更日志；下载流式校验 SHA-256 后调起系统覆盖安装，完整保留原有账号、好友与模板数据。
+              </p>
+            </article>
+
+            <article class="craft-item">
+              <span class="craft-tag">04 · 免登录反馈</span>
+              <h3>顶栏 1 步直连带图反馈</h3>
+              <p>
+                任意主页面顶栏右上角一键提交 Bug 或建议，支持附带最多 3 张自动剥离 EXIF 的截图与脱敏型号/ROM 摘要，无需代理也无需登录 GitHub。
+              </p>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <!-- SECTION 3: ANDROID 5 REAL WIDGETS INTERACTIVE STAGE -->
+      <section class="section" id="widgets">
+        <div class="wrap">
+          <div class="widgets-layout">
+            <div class="widgets-copy">
+              <div class="section-eyebrow">5 款多尺寸原生桌面小组件</div>
+              <h2>不用打开 App，桌面一眼看清今日进度</h2>
+              <p class="section-desc">
+                涵盖 <code>2×2</code> 进度圆环、<code>4×1</code> 极简状态条与 <code>4×2</code> 圆环全景 / 7 日连胜 / 好友火花榜，零新增依赖原生绘制。支持手点 60fps 旋转刷新回执与好友首字隐私脱敏。
+              </p>
+
+              <div class="surface-switcher" role="tablist" aria-label="切换桌面小组件外观预览">
+                <button
+                  class="surface-btn is-active"
+                  type="button"
+                  role="tab"
+                  aria-selected="true"
+                  data-widget-surface="glass"
+                >
+                  <strong>半透明深色玻璃</strong>
+                  <span>真实壁纸透底，贴合任意暗色桌面</span>
+                </button>
+                <button
+                  class="surface-btn"
+                  type="button"
+                  role="tab"
+                  aria-selected="false"
+                  data-widget-surface="dark"
+                >
+                  <strong>深色碳黑 · 隐私脱敏与告警态</strong>
+                  <span>7 日连胜打卡、好友首字脱敏与待复核红框</span>
+                </button>
+                <button
+                  class="surface-btn"
+                  type="button"
+                  role="tab"
+                  aria-selected="false"
+                  data-widget-surface="light"
+                >
+                  <strong>浅色纯白</strong>
+                  <span>高对比亮色卡片，与清爽浅色壁纸融为一体</span>
+                </button>
+              </div>
+
+              <div class="widget-proof-row">
+                <p class="widget-proof-note">
+                  右侧为真机 <code>RemoteViews</code> 实时导出的透明原图，点击任意小组件可放大细看。
+                </p>
+                <button
+                  type="button"
+                  class="text-action-btn"
+                  data-zoom-src="/assets/android-widgets.webp"
+                  data-zoom-caption="Android 5 款多尺寸原生桌面小组件 v0.9.4 全景实机渲染"
+                >
+                  查看三套壁纸全景图 ↗
+                </button>
+              </div>
+            </div>
+
+            <div class="widgets-stage-wrap">
+              <div class="phone-desktop-canvas" id="widgets-canvas" data-surface="glass">
+                <div class="phone-status-bar" aria-hidden="true">
+                  <span>21:32</span>
+                  <span>5G · 94%</span>
+                </div>
+
+                <!-- Surface: Glass Dark -->
+                <div class="widget-panel is-active" data-widget-panel="glass">
+                  <div class="widget-row-2">
+                    <figure class="widget-tile">
+                      <button type="button" class="widget-zoom" data-zoom-src="/assets/widget-glass-ring-progress.webp" data-zoom-caption="2×2 进度圆环（半透明深色玻璃 · 进行中 6/8）">
+                        <img src="/assets/widget-glass-ring-progress.webp" width="574" height="574" alt="2x2 进度圆环进行中实机渲染图" loading="lazy" />
+                      </button>
+                      <figcaption>2×2 进度圆环 · 进行中</figcaption>
+                    </figure>
+                    <figure class="widget-tile">
+                      <button type="button" class="widget-zoom" data-zoom-src="/assets/widget-glass-ring-done.webp" data-zoom-caption="2×2 进度圆环（半透明深色玻璃 · 今日已全部续完 8/8）">
+                        <img src="/assets/widget-glass-ring-done.webp" width="574" height="574" alt="2x2 进度圆环满环完成态实机渲染图" loading="lazy" />
+                      </button>
+                      <figcaption>2×2 进度圆环 · 满环完成</figcaption>
+                    </figure>
+                  </div>
+                  <figure class="widget-tile">
+                    <button type="button" class="widget-zoom" data-zoom-src="/assets/widget-glass-strip.webp" data-zoom-caption="4×1 极简状态条（半透明深色玻璃 · 仅占 1 行高度）">
+                      <img src="/assets/widget-glass-strip.webp" width="1190" height="266" alt="4x1 极简状态条实机渲染图" loading="lazy" />
+                    </button>
+                    <figcaption>4×1 极简状态条 · 仅占 1 行高度</figcaption>
+                  </figure>
+                  <figure class="widget-tile">
+                    <button type="button" class="widget-zoom" data-zoom-src="/assets/widget-glass-panorama.webp" data-zoom-caption="4×2 圆环全景卡（半透明深色玻璃 · 最高火花与下次排程）">
+                      <img src="/assets/widget-glass-panorama.webp" width="1190" height="574" alt="4x2 圆环全景卡半透明玻璃实机渲染图" loading="lazy" />
+                    </button>
+                    <figcaption>4×2 圆环全景卡 · 透明玻璃透底</figcaption>
+                  </figure>
+                </div>
+
+                <!-- Surface: Dark Carbon -->
+                <div class="widget-panel" data-widget-panel="dark">
+                  <figure class="widget-tile">
+                    <button type="button" class="widget-zoom" data-zoom-src="/assets/widget-dark-streak.webp" data-zoom-caption="4×2 7 日连胜卡（深色碳黑 · 含实时刷新回执与近 7 日打卡）">
+                      <img src="/assets/widget-dark-streak.webp" width="1190" height="574" alt="4x2 7日连胜卡深色碳黑实机渲染图" loading="lazy" />
+                    </button>
+                    <figcaption>4×2 7 日连胜卡 · 含刷新回执</figcaption>
+                  </figure>
+                  <figure class="widget-tile">
+                    <button type="button" class="widget-zoom" data-zoom-src="/assets/widget-dark-friends-masked.webp" data-zoom-caption="4×2 好友火花榜（深色碳黑 · 开启首字隐私脱敏）">
+                      <img src="/assets/widget-dark-friends-masked.webp" width="1190" height="574" alt="4x2 好友火花榜隐私脱敏实机渲染图" loading="lazy" />
+                    </button>
+                    <figcaption>4×2 好友火花榜 · 首字隐私脱敏</figcaption>
+                  </figure>
+                  <figure class="widget-tile">
+                    <button type="button" class="widget-zoom" data-zoom-src="/assets/widget-dark-alert.webp" data-zoom-caption="4×2 圆环全景卡（待人工复核红框强提醒态 · 绝不自动重发）">
+                      <img src="/assets/widget-dark-alert.webp" width="1190" height="574" alt="4x2 待人工复核红框强提醒态实机渲染图" loading="lazy" />
+                    </button>
+                    <figcaption>4×2 待人工复核 · 红框强提醒直达终裁</figcaption>
+                  </figure>
+                </div>
+
+                <!-- Surface: Light -->
+                <div class="widget-panel" data-widget-panel="light">
+                  <figure class="widget-tile">
+                    <button type="button" class="widget-zoom" data-zoom-src="/assets/widget-light-panorama.webp" data-zoom-caption="4×2 圆环全景卡（浅色纯白）">
+                      <img src="/assets/widget-light-panorama.webp" width="1190" height="574" alt="4x2 圆环全景卡浅色纯白实机渲染图" loading="lazy" />
+                    </button>
+                    <figcaption>4×2 圆环全景卡 · 浅色纯白</figcaption>
+                  </figure>
+                  <figure class="widget-tile">
+                    <button type="button" class="widget-zoom" data-zoom-src="/assets/widget-light-friends.webp" data-zoom-caption="4×2 好友火花榜（浅色纯白 · 完整昵称展示）">
+                      <img src="/assets/widget-light-friends.webp" width="1190" height="574" alt="4x2 好友火花榜浅色纯白实机渲染图" loading="lazy" />
+                    </button>
+                    <figcaption>4×2 好友火花榜 · 完整昵称</figcaption>
+                  </figure>
+                  <figure class="widget-tile">
+                    <button type="button" class="widget-zoom" data-zoom-src="/assets/widget-light-strip.webp" data-zoom-caption="4×1 极简状态条（浅色纯白）">
+                      <img src="/assets/widget-light-strip.webp" width="1190" height="266" alt="4x1 极简状态条浅色纯白实机渲染图" loading="lazy" />
+                    </button>
+                    <figcaption>4×1 极简状态条 · 浅色纯白</figcaption>
+                  </figure>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- SECTION 4: SAFETY PIPELINE & BOUNDARIES -->
+      <section class="section section-alt" id="safety">
+        <div class="wrap">
+          <div class="section-head">
+            <div class="section-eyebrow">安全边界与发送状态机</div>
+            <h2>宁可不发，不可错发</h2>
+            <p class="section-desc">
+              每个环节拿不到确定信号就会停下，而不是猜测后继续。结果无法确认时自动留存 7 天现场截图等你人工终裁，当天全路径硬禁止自动重发。
+            </p>
+          </div>
+
+          <div class="pipeline-card" aria-label="一次续火发送的安全确认流程">
+            <ol class="pipeline-steps">
+              <li class="pipe-node">
+                <span class="pipe-index">01</span>
+                <strong>到点抢租约</strong>
+                <p>按账号自然日防重复，多账号自动串行错峰执行。</p>
+              </li>
+              <li class="pipe-arrow" aria-hidden="true">→</li>
+              <li class="pipe-node">
+                <span class="pipe-index">02</span>
+                <strong>唯一 ID 核对</strong>
+                <p>好友按 UID、群聊按会话 ID 精确定位，身份存疑立刻停发。</p>
+              </li>
+              <li class="pipe-arrow" aria-hidden="true">→</li>
+              <li class="pipe-node">
+                <span class="pipe-index">03</span>
+                <strong>真实发送</strong>
+                <p>固定文案、星期文案池、去 EXIF 图片与抖音原生表情。</p>
+              </li>
+              <li class="pipe-arrow" aria-hidden="true">→</li>
+              <li class="pipe-node pipe-node-ok">
+                <span class="pipe-index">04</span>
+                <strong>终态气泡确认</strong>
+                <p>确认输入框清空且新气泡出现，才记录今日成功 · 火花 +1。</p>
+              </li>
+            </ol>
+
+            <div class="pipeline-guard">
+              <span class="guard-pill">安全兜底 · UNKNOWN_REQUIRES_REVIEW</span>
+              <p>
+                若遇到网络超时或无法确认消息是否发出，系统自动停发、留存脱敏现场截图并通过本机通知 / Bark 推送提醒——<strong>人工终裁前绝不自动重发</strong>。
+              </p>
+            </div>
+          </div>
+
+          <div class="pillars-grid">
+            <article class="pillar">
+              <h3>100% 本机私有，零云端服务器</h3>
+              <p>
+                Room / SQLite 记录、独立 WebView / 浏览器 Profile 与现场截图全部留在你自己的设备里；桌面与 Docker 版仅监听
+                <code>127.0.0.1</code>，源码公开可审计。
+              </p>
+            </article>
+            <article class="pillar">
+              <h3>三端 <code>.zip</code> 含图无损互迁</h3>
+              <p>
+                Android、Windows 与 Docker 间随时导出或导入完整备份包（含去 EXIF 图片模板与规则），严格剥离登录 Cookie 与 Bark 密钥，换机切换毫无负担。
+              </p>
+            </article>
+            <article class="pillar">
+              <h3>克制边界与官方免费防倒卖</h3>
+              <p>
+                仅面向单人、少量真实好友低频续火；不做群发、养号或绕过验证码。全端开源免费（非商用），警惕闲鱼 / 淘宝等第三方收费倒卖包。
+              </p>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <!-- SECTION 5: DOWNLOAD — ANDROID FEATURED + WINDOWS/DOCKER COMPANIONS -->
+      <section class="section" id="download">
+        <div class="wrap">
+          <div class="section-head">
+            <div class="section-eyebrow">下载与获取</div>
+            <h2>立即安装 焰之契约者</h2>
+            <p class="section-desc">
+              始终指向最新发布版本（当前 <code id="dl-version-text">v0.9.4</code>），支持国内直连流式下载，所有安装包均附带官方 SHA-256 校验清单。
+            </p>
+          </div>
+
+          <!-- Featured Hero Download Card: Android -->
+          <article class="android-dl-card" id="download-android">
+            <div class="android-dl-main">
+              <div class="android-dl-brand">
+                <img src="/assets/brand-icon.webp" width="52" height="52" alt="" />
+                <div>
+                  <div class="android-dl-title-row">
+                    <h3>Android 独立客户端</h3>
+                    <span class="featured-badge">主力推荐 · 手机 &amp; 平板</span>
+                  </div>
+                  <p class="dl-arch">Android 8.0+（minSdk 26）· 正式签名通用 APK · 免电脑独立运行</p>
+                </div>
+              </div>
+
+              <div class="dl-file-row">
+                <p class="dl-file" data-asset-name="android">FlameContractor-0.9.4-android-universal-release.apk</p>
+                <span class="meta-size" data-asset-size="android" hidden></span>
+              </div>
+
+              <div class="android-dl-actions">
+                <button class="btn btn-primary android-dl-primary" type="button" data-download-trigger="android">
+                  <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M10 3v9.5M6.2 9.2 10 13l3.8-3.8M3.5 15.8h13" />
+                  </svg>
+                  <span id="dl-android-btn-label">国内直连下载 APK（v0.9.4）</span>
+                </button>
+                <a
+                  class="btn btn-secondary"
+                  data-release-link
+                  href="https://github.com/oinzc/flame-contractor/releases/latest"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  GitHub Releases 原链 ↗
+                </a>
+                <a
+                  class="dl-alt-link"
+                  id="sha-android-link"
+                  href="/download/sha256-android"
+                >
+                  SHA256SUMS-android.txt ↓
+                </a>
+              </div>
+            </div>
+
+            <div class="android-dl-guide">
+              <h4>3 步完成首次上手</h4>
+              <ol class="dl-steps">
+                <li>下载安装后跟随 <strong>7 步新手向导</strong>，一次性放行通知、精确闹钟与品牌后台保活权限；</li>
+                <li>点击<strong>一键跳转本机抖音确认登录</strong>，自动回跳同步账号昵称（支持多账号隔离）；</li>
+                <li>扫描对账导入好友即可默认极简模式运行，或在设置中一键添加 <strong>5 款原生桌面小组件</strong>。</li>
+              </ol>
+              <p class="android-dl-footnote">
+                建议保持系统 <code>Android System WebView</code> 为较新版本；后续版本可直接在 App 内免代理检查并校验 SHA-256 更新。
+              </p>
+            </div>
+          </article>
+
+          <!-- Companion Platforms: Windows & Docker -->
+          <div class="companion-head">
+            <span>电脑与服务器协同端 · 同样支持 <code>.zip</code> 含图无损互迁</span>
+          </div>
+
+          <div class="companion-grid">
+            <article class="companion-col" id="download-windows">
+              <div class="dl-col-top">
+                <div class="dl-os-row">
+                  <h3>Windows 桌面端</h3>
+                  <span class="dl-badge">安装版 &amp; 绿色便携版</span>
+                </div>
+                <p class="dl-arch">Windows 10 / 11 x64 · 免 Docker，自动复用本机 Edge / Chrome</p>
+                <p class="dl-file">
+                  <span data-asset-name="windows">Flame.Contractor_0.9.4_x64-setup.exe</span>
+                  <span class="meta-size" data-asset-size="windows" hidden></span><br />
+                  <span data-asset-name="windows-portable">FlameContractor-0.9.4-windows-x64-portable.zip</span>
+                  <span class="meta-size" data-asset-size="windows-portable" hidden></span>
+                </p>
+              </div>
+
+              <div class="win-btn-row">
+                <button class="btn btn-primary" type="button" data-download-trigger="windows">
+                  <span>下载安装版 (.exe)</span>
+                  <span aria-hidden="true">↓</span>
+                </button>
+                <button class="btn btn-secondary" type="button" data-download-trigger="windows-portable">
+                  <span>下载绿色便携版 (.zip)</span>
+                  <span aria-hidden="true">↓</span>
+                </button>
+              </div>
+
+              <div class="dl-links-row">
+                <a
+                  class="dl-alt-link"
+                  data-release-link
+                  href="https://github.com/oinzc/flame-contractor/releases/latest"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  GitHub Releases 原链 ↗
+                </a>
+                <a
+                  class="dl-alt-link"
+                  id="sha-windows-link"
+                  href="/download/sha256-windows"
+                >
+                  SHA256SUMS-windows.txt ↓
+                </a>
+              </div>
+
+              <ol class="dl-steps">
+                <li>标准版免管理员权限双击安装；便携版解压即用，删目录即卸载；</li>
+                <li>关闭窗口自动缩入右下角系统托盘准点保活，支持开机自启与 Bark；</li>
+                <li>数据默认留在同目录 <code>data/</code> 下，覆盖升级不丢配置与登录态。</li>
+              </ol>
+            </article>
+
+            <article class="companion-col" id="download-docker">
+              <div class="dl-col-top">
+                <div class="dl-os-row">
+                  <h3>Docker 多架构容器</h3>
+                  <span class="dl-badge">NAS / 24h 常驻</span>
+                </div>
+                <p class="dl-arch">linux/amd64 · linux/arm64 · 内置 Chromium，关电脑照常续火</p>
+                <p class="dl-file">ghcr.io/oinzc/flame-contractor:latest</p>
+              </div>
+
+              <div class="docker-box">
+                <div class="docker-box-head">
+                  <span>GHCR · Docker Compose</span>
+                  <button class="copy-btn" id="copy-docker-btn" type="button">复制命令</button>
+                </div>
+                <pre id="docker-cmd"><code>docker pull ghcr.io/oinzc/flame-contractor:latest
+docker compose up -d</code></pre>
+              </div>
+
+              <div class="dl-links-row">
+                <a
+                  class="dl-alt-link"
+                  href="https://github.com/oinzc/flame-contractor#3-docker服务器--nas--24-小时常驻"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  查看完整 compose.yaml 与部署指南 ↗
+                </a>
+              </div>
+
+              <ol class="dl-steps">
+                <li>适合群晖、飞牛、Unraid 或国内家庭主机 24 小时常驻运行；</li>
+                <li>默认仅绑定 <code>127.0.0.1:8000</code>，支持容器内截图扫码登录；</li>
+                <li>与 Android / Windows 端双向 <code>.zip</code> 无损互迁配置与图片模板。</li>
+              </ol>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <!-- SECTION 6: FAQ -->
+      <section class="section section-alt" id="faq">
+        <div class="wrap wrap-narrow">
+          <div class="section-head">
+            <div class="section-eyebrow">常见问题</div>
+            <h2>你可能最关心的 5 件事</h2>
+          </div>
+
+          <div class="faq-list">
+            <details class="faq-item" open>
+              <summary>账号登录态、Cookie 和好友信息会上传到服务器吗？</summary>
+              <div class="faq-body">
+                <p>
+                  不会。焰之契约者没有任何业务云端服务器或云账号系统：所有好友名单、发送记录、WebView / 浏览器登录态与 7 天现场截图都保存在你的手机、电脑或个人容器卷中，全部源码在 GitHub 公开可审计。
+                </p>
+              </div>
+            </details>
+
+            <details class="faq-item">
+              <summary>Android 手机熄屏或划掉后台后，到点还能准点续火吗？</summary>
+              <div class="faq-body">
+                <p>
+                  可以。首次打开 App 会进入 7 步新手向导，逐项引导并实时核查通知、精确闹钟、电池优化、全品牌自启动与后台弹出界面（含小米 / HyperOS 权限检测）。放行后由 <code>AlarmManager</code> + 30 分钟 <code>WorkManager</code> 兜底静默唤醒执行，日常无需常亮屏幕或一直挂在前台。
+                </p>
+              </div>
+            </details>
+
+            <details class="faq-item">
+              <summary>网络卡顿或页面抖动时，会不会给好友连续乱发好几条消息？</summary>
+              <div class="faq-body">
+                <p>
+                  不会。同一天同一好友按账号自然日最多执行一次成功发送；若发送后因网络超时无法确认新气泡出现，任务会立即转入「待人工复核（<code>UNKNOWN_REQUIRES_REVIEW</code>）」并保存现场截图，在你手动终裁前全路径硬禁止自动重发。
+                </p>
+              </div>
+            </details>
+
+            <details class="faq-item">
+              <summary>Windows 选安装版还是便携版？首次打开遇到蓝色拦截提示怎么办？</summary>
+              <div class="faq-body">
+                <p>
+                  日常长期自用选 <strong>标准安装版（.exe）</strong>，想装在 U 盘或随时删文件夹卸载选 <strong>绿色便携版（.zip）</strong>，两版功能完全一致且都附带 <code>SHA256SUMS-windows.txt</code>。由于个人开源项目暂无商业 EV 签名，Windows 首次运行如遇 SmartScreen 提示，点击「更多信息 → 仍要运行」即可。
+                </p>
+              </div>
+            </details>
+
+            <details class="faq-item">
+              <summary>遇到 Bug、抖音页面改版或有新想法怎么反馈？</summary>
+              <div class="faq-body">
+                <p>
+                  最推荐直接在 Android App 顶栏右上角、桌面端侧边栏，或点下方按钮打开免代理网页反馈表单，无需注册/登录 GitHub 即可附带最多 3 张自动去 EXIF 截图提交。长期想法与使用技巧交流也可以前往
+                  <a class="inline-link" href="https://github.com/oinzc/flame-contractor/discussions" target="_blank" rel="noopener noreferrer">GitHub Discussions ↗</a>。
+                </p>
+                <button class="btn btn-secondary faq-feedback-btn" type="button" data-open-feedback>
+                  打开免代理问题反馈表单 →
+                </button>
+              </div>
+            </details>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- FOOTER -->
+    <footer class="site-footer">
+      <div class="wrap">
+        <div class="footer-top">
+          <div class="footer-brand">
+            <div class="footer-brand-row">
+              <img class="brand-icon brand-icon-sm" src="/assets/brand-icon.webp" width="26" height="26" alt="" />
+              <strong>焰之契约者 · Flame Contractor</strong>
+            </div>
+            <p class="footer-disclaimer">
+              本项目为独立开源工具，与抖音（字节跳动）无任何关联，未获其授权或认可；仅用于个人账号与少量真实好友低频自用，使用风险由用户自行承担。代码与发行产物采用
+              <a class="inline-link" href="https://github.com/oinzc/flame-contractor/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">PolyForm Noncommercial 1.0.0</a>
+              许可，严禁未经授权商业售卖、二次打包收费或代挂。唯一官方免费来源为本官网与 GitHub 仓库——如在闲鱼、淘宝等渠道花钱购得，请立即退款并核验 SHA-256。
+            </p>
+          </div>
+
+          <div class="footer-links">
+            <div class="footer-col">
+              <h4>项目与文档</h4>
+              <a href="https://github.com/oinzc/flame-contractor" target="_blank" rel="noopener noreferrer">GitHub 源码</a>
+              <a href="https://github.com/oinzc/flame-contractor/releases" target="_blank" rel="noopener noreferrer">版本发布与下载</a>
+              <a href="https://github.com/oinzc/flame-contractor/blob/main/CHANGELOG.md" target="_blank" rel="noopener noreferrer">更新日志</a>
+              <a href="https://github.com/oinzc/flame-contractor/blob/main/docs/BRAND_ICON_DESIGN_LOG.md" target="_blank" rel="noopener noreferrer">品牌图标演进</a>
+            </div>
+            <div class="footer-col">
+              <h4>支持与社区</h4>
+              <button class="footer-link-btn" type="button" data-open-feedback>免代理问题反馈</button>
+              <a href="https://github.com/oinzc/flame-contractor/discussions" target="_blank" rel="noopener noreferrer">GitHub Discussions</a>
+              <a href="https://github.com/oinzc/flame-contractor/issues" target="_blank" rel="noopener noreferrer">GitHub Issues</a>
+              <a href="https://github.com/oinzc/flame-contractor/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">PolyForm 1.0.0 许可</a>
+            </div>
+          </div>
+        </div>
+
+        <div class="footer-bottom">
+          <span>flame.20190415.cloud · 本机优先 · 开源免费（非商用）</span>
+          <span>独立发布页 · 实时同步 GitHub Release 与国内流式下载</span>
+        </div>
+      </div>
+    </footer>
+
+    <!-- LIGHTBOX MODAL -->
+    <div class="modal-backdrop" id="lightbox-modal" role="dialog" aria-modal="true" aria-labelledby="lightbox-caption" hidden>
+      <div class="lightbox-dialog">
+        <div class="lightbox-bar">
+          <span id="lightbox-caption">实机预览</span>
+          <button class="modal-close" type="button" data-close-modal aria-label="关闭大图">✕</button>
+        </div>
+        <div class="lightbox-body">
+          <img id="lightbox-img" src="" alt="" />
+        </div>
+      </div>
+    </div>
+
+    <!-- DOWNLOAD TIP MODAL (NON-BLOCKING) -->
+    <div class="modal-backdrop" id="download-modal" role="dialog" aria-modal="true" aria-labelledby="download-modal-title" hidden>
+      <div class="dialog-card">
+        <div class="dialog-head">
+          <h3 id="download-modal-title">已开始下载</h3>
+          <button class="modal-close" type="button" data-close-modal aria-label="关闭提示">✕</button>
+        </div>
+        <p class="dialog-lead" id="download-modal-desc"></p>
+        <div class="dialog-file-box">
+          <code id="download-modal-filename"></code>
+          <div class="dialog-file-links">
+            <a id="download-modal-direct" href="/download/android">若未自动开始，点此重试 ↓</a>
+            <a id="download-modal-checksum" href="/download/sha256-android">SHA-256 校验 ↓</a>
+            <a id="download-modal-github" href="https://github.com/oinzc/flame-contractor/releases/latest" target="_blank" rel="noopener noreferrer">GitHub 原链 ↗</a>
+          </div>
+        </div>
+        <div class="dialog-tip-box" id="download-modal-tip"></div>
+        <div class="dialog-actions">
+          <a
+            class="btn btn-primary"
+            href="https://github.com/oinzc/flame-contractor"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            去 GitHub 点个 Star 支持
+          </a>
+          <button class="btn btn-secondary" type="button" data-close-modal>知道了</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- FEEDBACK MODAL -->
+    <div class="modal-backdrop" id="feedback-modal" role="dialog" aria-modal="true" aria-labelledby="feedback-modal-title" hidden>
+      <div class="dialog-card dialog-card-wide">
+        <div class="dialog-head">
+          <div>
+            <h3 id="feedback-modal-title">问题反馈与建议</h3>
+            <p class="dialog-sub">直连 <code>feedback.20190415.cloud</code> · 国内免代理、无需登录 GitHub</p>
+          </div>
+          <button class="modal-close" type="button" data-close-modal aria-label="关闭反馈窗口">✕</button>
+        </div>
+
+        <form class="feedback-form" id="feedback-form" novalidate>
+          <input type="text" id="fb-website" name="website" tabindex="-1" autocomplete="off" hidden />
+
+          <div class="kind-row" role="radiogroup" aria-label="反馈类型">
+            <button class="kind-pill is-active" type="button" data-kind="bug">Bug 反馈</button>
+            <button class="kind-pill" type="button" data-kind="feature">功能建议</button>
+            <button class="kind-pill" type="button" data-kind="question">使用疑问</button>
+          </div>
+
+          <label class="field">
+            <span>简短标题（可选）</span>
+            <input type="text" id="fb-title" maxlength="100" placeholder="例如：Android 息屏定时权限核查 / 小组件刷新建议" />
+          </label>
+
+          <label class="field">
+            <span class="field-label-row">
+              <span>详细描述（必填，至少 5 字）</span>
+              <span class="char-hint" id="fb-char-hint">还差 5 字</span>
+            </span>
+            <textarea
+              id="fb-content"
+              rows="4"
+              maxlength="2000"
+              placeholder="描述遇到的问题、手机品牌/系统版本或希望优化的场景（请勿填写好友隐私、手机号、Cookie 或密钥）…"
+            ></textarea>
+          </label>
+
+          <div class="field">
+            <span class="field-label-row">
+              <span>问题截图（可选，最多 3 张，自动去 EXIF 压缩）</span>
+              <span class="char-hint" id="fb-img-count">0 / 3</span>
+            </span>
+            <div class="fb-upload-zone" id="fb-dropzone" tabindex="0" role="button" aria-label="选择、拖拽或粘贴问题截图">
+              <input id="fb-file-input" type="file" accept="image/jpeg,image/png,image/webp" multiple hidden />
+              <span>点击选择图片、拖拽到此处，或直接 <code>Ctrl+V</code> 粘贴截图</span>
+            </div>
+            <div class="fb-thumbs" id="fb-thumbs" hidden></div>
+          </div>
+
+          <p class="fb-privacy-note">
+            提交后将在 GitHub 公开仓库自动生成匿名 Issue；为保护你的隐私，本表单刻意不收集邮箱、微信号或手机号等联系方式。
+          </p>
+
+          <div class="fb-notice" id="fb-result" hidden></div>
+
+          <div class="dialog-actions dialog-actions-row">
+            <a class="fb-proto-hint inline-link" href="https://github.com/oinzc/flame-contractor/issues" target="_blank" rel="noopener noreferrer">查看已有公开 Issue ↗</a>
+            <button class="btn btn-primary" id="fb-submit-btn" type="submit">提交反馈</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#0f1012" />
+    <title>页面未找到 · 焰之契约者 Flame Contractor</title>
+    <link rel="icon" type="image/png" href="/assets/favicon.png" />
+    <script>
+      ;(function () {
+        try {
+          var saved = localStorage.getItem('flame_site_theme')
+          var theme = saved === 'light' || saved === 'dark' ? saved : 'dark'
+          document.documentElement.dataset.theme = theme
+          document.documentElement.style.colorScheme = theme
+          var meta = document.querySelector('meta[name="theme-color"]')
+          if (meta) meta.setAttribute('content', theme === 'dark' ? '#0f1012' : '#ffffff')
+        } catch (e) {}
+      })()
+    </script>
+    <style>
+      :root, :root[data-theme='dark'] {
+        --canvas: #0f1012;
+        --card: #1b1e24;
+        --ink: #f4f4f5;
+        --muted: #8a909e;
+        --line: rgba(255, 255, 255, 0.12);
+        --cta-bg: #f4f4f5;
+        --cta-ink: #0f1012;
+        --ember: #fb923c;
+      }
+      :root[data-theme='light'] {
+        --canvas: #ffffff;
+        --card: #f3f4f7;
+        --ink: #111215;
+        --muted: #6b7280;
+        --line: #e5e7eb;
+        --cta-bg: #111215;
+        --cta-ink: #ffffff;
+        --ember: #ea580c;
+      }
+      * { box-sizing: border-box; margin: 0; padding: 0; }
+      body {
+        min-height: 100svh;
+        display: grid;
+        place-items: center;
+        padding: 24px;
+        background: var(--canvas);
+        color: var(--ink);
+        font-family: "Inter", -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei UI", sans-serif;
+      }
+      .card {
+        width: min(460px, 100%);
+        padding: 32px;
+        border-radius: 18px;
+        background: var(--card);
+        border: 1px solid var(--line);
+        text-align: center;
+      }
+      .code {
+        font-family: "JetBrains Mono", ui-monospace, monospace;
+        font-size: 13px;
+        color: var(--ember);
+        margin-bottom: 10px;
+      }
+      h1 { font-size: 22px; margin-bottom: 10px; letter-spacing: -0.02em; }
+      p { font-size: 14px; color: var(--muted); line-height: 1.7; margin-bottom: 22px; }
+      a {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        height: 40px;
+        padding: 0 20px;
+        border-radius: 10px;
+        background: var(--cta-bg);
+        color: var(--cta-ink);
+        font-size: 14px;
+        font-weight: 560;
+        text-decoration: none;
+      }
+    </style>
+  </head>
+  <body>
+    <main class="card">
+      <div class="code">HTTP 404</div>
+      <h1>没有找到这个页面</h1>
+      <p>访问的地址不存在或已被移除。请返回焰之契约者首页获取最新 Android 与桌面客户端。</p>
+      <a href="/">返回官网首页</a>
+    </main>
+  </body>
+</html>
