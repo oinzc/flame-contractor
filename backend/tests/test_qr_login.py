@@ -329,3 +329,277 @@ def test_notify_login_failed_message_covers_timeout(engine, settings):
     assert "超时" in title
     assert "300" in content
     assert level == "timeSensitive"
+
+
+# ---------------------------------------------------------------- 身份验证两步自动短信接管
+
+
+class _SmsVerificationPage(FakePage):
+    """模拟抖音「身份验证」两步短信弹窗：选方式 -> 点获取验证码 -> 填码提交（拒点取消）。"""
+
+    def __init__(
+        self,
+        *,
+        stage: str = "choose",
+        captcha: bool = False,
+        resend_after: int = 0,
+        error_message: str | None = None,
+        submit_disabled: bool = False,
+    ):
+        super().__init__(logged_in=False)
+        self.stage = stage
+        self.captcha = captcha
+        self.resend_after = resend_after
+        self.error_message = error_message
+        self.submit_disabled = submit_disabled
+        self.option_clicks: list[str] = []
+        self.send_clicks: int = 0
+        self.filled_codes: list[str] = []
+        self.submitted_via_button: bool = False
+        self.cancel_clicked: bool = False
+        self.masked_phone: str | None = "138****5678"
+
+    async def evaluate(self, script, arg=None, *args, **kwargs):
+        s = str(script)
+        if "data:image" in s:
+            return self.qr_data_url
+        if "captchaTexts" in s and "smsOptions" in s:
+            if self.captcha:
+                return {
+                    "verification_required": True,
+                    "captcha_required": True,
+                    "stage": "captcha",
+                    "options": ["手机验证码验证"],
+                    "sms_option": "手机验证码验证",
+                    "has_code_input": False,
+                    "has_send_button": False,
+                    "sms_sent": False,
+                    "resend_after_seconds": 0,
+                    "masked_phone": None,
+                    "error_message": None,
+                }
+            if self.stage == "choose":
+                return {
+                    "verification_required": True,
+                    "captcha_required": False,
+                    "stage": "choose",
+                    "options": ["手机验证码验证", "人脸识别验证"],
+                    "sms_option": "手机验证码验证",
+                    "has_code_input": False,
+                    "has_send_button": False,
+                    "sms_sent": False,
+                    "resend_after_seconds": 0,
+                    "masked_phone": None,
+                    "error_message": None,
+                }
+            if self.stage == "code":
+                return {
+                    "verification_required": True,
+                    "captcha_required": False,
+                    "stage": "code",
+                    "options": [],
+                    "sms_option": "手机验证码验证",
+                    "has_code_input": True,
+                    "has_send_button": self.resend_after == 0,
+                    "sms_sent": self.send_clicks > 0 or self.resend_after > 0,
+                    "resend_after_seconds": self.resend_after,
+                    "masked_phone": self.masked_phone,
+                    "error_message": self.error_message,
+                }
+            return {
+                "verification_required": False,
+                "captcha_required": False,
+                "stage": "none",
+                "options": [],
+                "sms_option": None,
+                "has_code_input": False,
+                "has_send_button": False,
+                "sms_sent": False,
+                "resend_after_seconds": 0,
+                "masked_phone": None,
+                "error_message": None,
+            }
+        if "targetText" in s and arg:
+            self.option_clicks.append(str(arg))
+            self.stage = "code"
+            return True
+        if "targetLabels" in s:
+            if self.resend_after > 0:
+                return False
+            self.send_clicks += 1
+            self.resend_after = 60
+            return True
+        if "codeVal" in s and arg:
+            self.filled_codes.append(str(arg))
+            return True
+        if "uc-ui-verify_sms-verify_button" in s:
+            if self.submit_disabled:
+                return {"status": "disabled"}
+            self.submitted_via_button = True
+            self.logged_in = True
+            self.stage = "none"
+            return {"status": "clicked"}
+        return await super().evaluate(script, arg, *args, **kwargs)
+
+
+def test_qr_verification_two_step_auto_sms_and_submit(settings):
+    """出现身份验证时：自动选手机验证码 -> 自动点获取验证码 -> 提交 6 位码后登录成功且不点取消。"""
+    notifier = RecordingNotifier()
+    page = _SmsVerificationPage(stage="choose")
+    app = make_app(settings, [page], notifier=notifier)
+    with TestClient(app) as client:
+        account = create_account(client)
+        client.post(f"/api/accounts/{account['id']}/login/qr")
+
+        deadline = time.monotonic() + 5
+        opts = None
+        while time.monotonic() < deadline:
+            st = client.get(f"/api/accounts/{account['id']}/login/qr").json()
+            if st["state"] == "verification_required":
+                resp = client.get(f"/api/accounts/{account['id']}/login/verify/options")
+                if resp.status_code == 200 and resp.json().get("smsSent"):
+                    opts = resp.json()
+                    break
+            time.sleep(0.02)
+
+        assert opts is not None
+        assert opts["autoOption"] == "手机验证码验证"
+        assert opts["smsSent"] is True
+        assert opts["maskedPhone"] == "138****5678"
+        assert opts["resendAfterSeconds"] == 60
+        assert opts["captchaRequired"] is False
+        assert page.option_clicks == ["手机验证码验证"]
+        assert page.send_clicks == 1
+
+        # 冷却期内重发必须返回 400
+        cooldown_resp = client.post(f"/api/accounts/{account['id']}/login/verify/resend")
+        assert cooldown_resp.status_code == 400
+        assert "秒" in cooldown_resp.json()["detail"]
+
+        # 冷却结束后允许重发
+        page.resend_after = 0
+        resend_resp = client.post(f"/api/accounts/{account['id']}/login/verify/resend")
+        assert resend_resp.status_code == 200
+        assert resend_resp.json()["ok"] is True
+        assert page.send_clicks == 2
+
+        # 提交验证码并验证登录最终成功
+        submit_resp = client.post(
+            f"/api/accounts/{account['id']}/login/verify/code",
+            json={"code": "654321"},
+        )
+        assert submit_resp.status_code == 200
+        assert submit_resp.json()["ok"] is True
+        assert page.filled_codes == ["654321"]
+        assert page.submitted_via_button is True
+        assert page.cancel_clicked is False
+
+        final_state = _wait_for_final_state(client, account["id"], "/login/qr")
+        assert final_state["state"] == "succeeded"
+
+    assert notifier.sent
+    assert "身份验证" in notifier.sent[-1][0]
+    assert "138****5678" in notifier.sent[-1][1]
+
+
+def test_qr_verification_captcha_blocks_auto_sms_and_flags_user(settings):
+    """出现滑块/图形人机验证时：不自动点击任何按钮，透出 captchaRequired=True 提醒人工接管。"""
+    notifier = RecordingNotifier()
+    page = _SmsVerificationPage(stage="choose", captcha=True)
+    app = make_app(settings, [page], notifier=notifier)
+    with TestClient(app) as client:
+        account = create_account(client)
+        client.post(f"/api/accounts/{account['id']}/login/qr")
+
+        deadline = time.monotonic() + 5
+        opts = None
+        while time.monotonic() < deadline:
+            st = client.get(f"/api/accounts/{account['id']}/login/qr").json()
+            if st["state"] == "verification_required":
+                resp = client.get(f"/api/accounts/{account['id']}/login/verify/options")
+                if resp.status_code == 200 and resp.json().get("captchaRequired"):
+                    opts = resp.json()
+                    break
+            time.sleep(0.02)
+
+        assert opts is not None
+        assert opts["captchaRequired"] is True
+        assert opts["stage"] == "captcha"
+        assert page.option_clicks == []
+        assert page.send_clicks == 0
+
+        # 滑块期间禁止提交验证码或重发短信
+        assert (
+            client.post(
+                f"/api/accounts/{account['id']}/login/verify/code",
+                json={"code": "123456"},
+            ).status_code
+            == 400
+        )
+        assert client.post(f"/api/accounts/{account['id']}/login/verify/resend").status_code == 400
+        client.post(f"/api/accounts/{account['id']}/login/qr/cancel")
+
+    assert notifier.sent
+    assert "人机验证" in notifier.sent[-1][0]
+
+
+class _NonSmsOnlyVerificationPage(_SmsVerificationPage):
+    """仅提供「手机刷脸验证 / 发送短信验证（上行短信）」，没有接收短信验证码选项。"""
+
+    async def evaluate(self, script, arg=None, *args, **kwargs):
+        s = str(script)
+        if "captchaTexts" in s and "smsOptions" in s:
+            return {
+                "verification_required": True,
+                "captcha_required": False,
+                "stage": "choose",
+                "options": ["手机刷脸验证", "发送短信验证"],
+                "sms_option": None,
+                "has_code_input": False,
+                "has_send_button": False,
+                "sms_sent": False,
+                "resend_after_seconds": 0,
+                "masked_phone": None,
+                "error_message": None,
+            }
+        return await super().evaluate(script, arg, *args, **kwargs)
+
+
+def test_qr_verification_skips_auto_click_when_only_face_or_outbound_sms(settings):
+    """严格区分上行「发送短信验证」与接收短信：无接收短信选项时不误点并立即提醒手动处理。"""
+    from app.execution.douyin_chat import (
+        LOGIN_VERIFICATION_NON_SMS_OPTION_TEXTS,
+        LOGIN_VERIFICATION_SMS_OPTION_TEXTS,
+    )
+
+    assert "发送短信验证" not in LOGIN_VERIFICATION_SMS_OPTION_TEXTS
+    assert "发送短信验证" in LOGIN_VERIFICATION_NON_SMS_OPTION_TEXTS
+    assert "手机刷脸验证" in LOGIN_VERIFICATION_NON_SMS_OPTION_TEXTS
+
+    notifier = RecordingNotifier()
+    page = _NonSmsOnlyVerificationPage(stage="choose")
+    app = make_app(settings, [page], notifier=notifier)
+    with TestClient(app) as client:
+        account = create_account(client)
+        client.post(f"/api/accounts/{account['id']}/login/qr")
+
+        deadline = time.monotonic() + 5
+        opts = None
+        while time.monotonic() < deadline:
+            st = client.get(f"/api/accounts/{account['id']}/login/qr").json()
+            if st["state"] == "verification_required":
+                resp = client.get(f"/api/accounts/{account['id']}/login/verify/options")
+                if resp.status_code == 200 and resp.json().get("options"):
+                    opts = resp.json()
+                    break
+            time.sleep(0.02)
+
+        assert opts is not None
+        assert opts["options"] == ["手机刷脸验证", "发送短信验证"]
+        assert opts["autoOption"] is None
+        assert page.option_clicks == []
+        assert page.send_clicks == 0
+        client.post(f"/api/accounts/{account['id']}/login/qr/cancel")
+
+    assert notifier.sent
+    assert "手动选择" in notifier.sent[-1][1]

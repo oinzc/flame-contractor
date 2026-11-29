@@ -49,6 +49,7 @@ from ..services import create_targets_batch
 from ..streak import should_increment_streak_for_confirmation
 from .browser_runtime import detect_browser_runtime
 from .douyin_chat import (
+    LOGIN_VERIFICATION_SMS_OPTION_TEXTS,
     SCAN_MAX_ROUNDS,
     DomChangedError,
     DouyinChat,
@@ -115,6 +116,10 @@ LOGIN_VERIFICATION_SMS_PENDING = (
     "已自动选择「手机验证码验证」，验证码已发送到该账号绑定的手机。"
     "请向账号本人索取验证码并在下方输入提交；收不到可改选其他方式。"
 )
+LOGIN_VERIFICATION_CAPTCHA_GUIDANCE = (
+    "检测到滑块或图形人机验证，无法自动发送短信验证码。"
+    "请改用「本机浏览器窗口登录」亲自完成验证。"
+)
 
 
 def headed_login_available() -> bool:
@@ -144,6 +149,13 @@ class LoginFlow:
     chat: DouyinChat | None = None
     # 已自动点选的验证方式（None = 尚未自动选择，仍展示手动按钮）
     auto_option: str | None = None
+    # 验证弹窗细分状态（供前端聚焦反馈、屏蔽重复点击并及时暴露滑块风控）
+    stage: str = "unknown"
+    sms_sent: bool = False
+    masked_phone: str | None = None
+    resend_after_seconds: int = 0
+    captcha_required: bool = False
+    verification_error: str | None = None
 
 
 @dataclass
@@ -1436,7 +1448,13 @@ class BrowserManager:
         except Exception:  # noqa: BLE001 - 通知失败不影响登录流程本身
             logger.warning("登录结果通知发送失败", exc_info=True)
 
-    async def _notify_login_verification(self, flow: LoginFlow, *, auto_sms: bool) -> None:
+    async def _notify_login_verification(
+        self,
+        flow: LoginFlow,
+        *,
+        auto_sms: bool,
+        captcha_required: bool = False,
+    ) -> None:
         """扫码后出现「身份验证」风控时尽早推送。
 
         这类验证要在我们浏览器的页面里选方式/输验证码，验证码又发到账号绑定
@@ -1446,11 +1464,20 @@ class BrowserManager:
         if not self._notifier.enabled:
             return
         name = self._account_name(flow.account_id)
-        if auto_sms:
-            title = "扫码登录需要身份验证"
+        if captcha_required:
+            title = "扫码登录遇到人机验证"
             content = (
-                f"账号「{name}」扫码后抖音要求身份验证，已自动选择"
-                "「手机发送验证码」。请向账号本人索取验证码，到控制台「账号」页"
+                f"账号「{name}」扫码后遇到滑块/图形人机验证，已停止自动操作。"
+                "请到控制台改用「本机浏览器窗口登录」亲自完成验证"
+                f"（还会等待约 {int(self._qr_login_timeout)} 秒）。"
+            )
+        elif auto_sms:
+            title = "扫码登录需要身份验证"
+            phone_hint = f"（{flow.masked_phone}）" if flow.masked_phone else ""
+            content = (
+                f"账号「{name}」扫码后抖音要求身份验证，已自动触发"
+                f"「{flow.auto_option or LOGIN_VERIFICATION_AUTO_OPTION}」{phone_hint}。"
+                "请向账号本人索取验证码，到控制台「账号」页"
                 f"登录面板输入提交（还会等待约 {int(self._qr_login_timeout)} 秒）。"
             )
         else:
@@ -1527,16 +1554,31 @@ class BrowserManager:
         return str(existing) if existing.exists() else None
 
     async def verification_options(self, account_id: str) -> dict:
-        """读取「身份验证」弹窗当前可见的验证方式（仅验证等待中的流程可用）。"""
+        """读取「身份验证」弹窗当前可见的验证方式与阶段状态（仅验证等待中的流程可用）。"""
         flow = self._active_flow(account_id)
         if flow is None or flow.chat is None or flow.state != "verification_required":
             raise LookupError("当前没有等待身份验证的登录流程")
-        options = await flow.chat.verification_options()
+        snapshot = await flow.chat.inspect_verification_state()
+        options = list(snapshot.get("options") or [])
+        flow.stage = str(snapshot.get("stage") or flow.stage)
+        flow.captcha_required = bool(snapshot.get("captcha_required"))
+        if snapshot.get("sms_sent"):
+            flow.sms_sent = True
+        if snapshot.get("masked_phone"):
+            flow.masked_phone = str(snapshot["masked_phone"])
+        flow.resend_after_seconds = max(0, int(snapshot.get("resend_after_seconds") or 0))
+        flow.verification_error = snapshot.get("error_message")
         return {
             "state": flow.state,
             "detail": flow.detail,
             "options": options,
             "auto_option": flow.auto_option,
+            "stage": flow.stage,
+            "sms_sent": flow.sms_sent,
+            "masked_phone": flow.masked_phone,
+            "resend_after_seconds": flow.resend_after_seconds,
+            "captcha_required": flow.captcha_required,
+            "error_message": flow.verification_error,
         }
 
     async def click_verification_option(self, account_id: str, option: str) -> dict:
@@ -1547,6 +1589,7 @@ class BrowserManager:
         clicked = await flow.chat.click_verification_option(option)
         if not clicked:
             raise ValueError(f"页面上没有「{option}」这个验证方式，请对照截图确认")
+        flow.auto_option = option
         flow.detail = f"已选择「{option}」；验证码发出后请在下方输入并提交。"
         return {"ok": True, "state": flow.state, "detail": flow.detail}
 
@@ -1555,10 +1598,28 @@ class BrowserManager:
         flow = self._active_flow(account_id)
         if flow is None or flow.chat is None or flow.state != "verification_required":
             raise LookupError("当前没有等待身份验证的登录流程")
+        if flow.captcha_required:
+            raise ValueError("当前出现滑块/图形人机验证，请改用本机浏览器窗口亲自完成")
         submitted = await flow.chat.submit_verification_code(code)
         if not submitted:
             raise ValueError("未能在页面上找到验证码输入框或提交按钮，请对照截图确认")
+        flow.verification_error = None
         flow.detail = "验证码已提交，等待登录完成…"
+        return {"ok": True, "state": flow.state, "detail": flow.detail}
+
+    async def resend_verification_code(self, account_id: str) -> dict:
+        """重新触发「获取验证码 / 重新发送」。"""
+        flow = self._active_flow(account_id)
+        if flow is None or flow.chat is None or flow.state != "verification_required":
+            raise LookupError("当前没有等待身份验证的登录流程")
+        if flow.captcha_required:
+            raise ValueError("当前出现滑块/图形人机验证，无法自动重发短信，请改用本机浏览器窗口完成")
+        ok, err = await flow.chat.click_verification_send_code(allow_resend=True)
+        if not ok:
+            raise ValueError(err or "暂时无法重新发送验证码")
+        flow.sms_sent = True
+        flow.verification_error = None
+        flow.detail = "已重新发送短信验证码，请留意手机短信。"
         return {"ok": True, "state": flow.state, "detail": flow.detail}
 
     async def _wait_for_qr_or_session(self, page, chat) -> str:
@@ -1646,22 +1707,26 @@ class BrowserManager:
             verification_seen = False
 
             async def watch_verification() -> None:
-                """并行盯「身份验证」风控弹窗：出现就自动选短信验证并推送提醒。
+                """并行盯「身份验证」风控弹窗：出现就自动完成两步短信准备并推送提醒。
 
-                扫码人手机上点完登录就没有后续了，验证全部由维护者在控制台
-                完成：这里默认自动点选「手机发送验证码」（点选失败会在后续
-                轮询里重试，最多 3 次），维护者只需索取验证码并输入。
+                1) 检出滑块/图形人机验证时立即停手并暴露 `captcha_required=True`；
+                2) 第一步自动点选短信验证方式（最多 3 次）；
+                3) 第二步出现验证码输入框且尚未触发倒计时时自动点「获取验证码」（最多 2 次）；
                 不改主等待循环的判据（登录与否仍只看会话列表）。
                 """
                 nonlocal verification_seen
-                click_attempts = 0
+                option_attempts = 0
+                send_attempts = 0
+                notified = False
                 while True:
-                    await self._sleep(5.0)
+                    await self._sleep(2.0)
                     try:
-                        if not await chat.is_verification_required():
-                            continue
+                        snapshot = await chat.inspect_verification_state()
                     except Exception:  # noqa: BLE001 - 检测失败按未出现处理
                         continue
+                    if not snapshot.get("verification_required"):
+                        continue
+
                     if not verification_seen:
                         verification_seen = True
                         flow.state = "verification_required"
@@ -1670,25 +1735,107 @@ class BrowserManager:
                             "截图扫码出现「身份验证」风控（账号 %s），延长等待并提醒",
                             flow.account_id,
                         )
-                    if flow.auto_option is None and click_attempts < 3:
-                        click_attempts += 1
-                        picked = await chat.click_verification_option(
-                            LOGIN_VERIFICATION_AUTO_OPTION
-                        )
-                        if picked:
-                            flow.auto_option = LOGIN_VERIFICATION_AUTO_OPTION
-                            flow.detail = LOGIN_VERIFICATION_SMS_PENDING
+
+                    flow.stage = str(snapshot.get("stage") or flow.stage)
+                    if snapshot.get("masked_phone"):
+                        flow.masked_phone = str(snapshot["masked_phone"])
+                    flow.resend_after_seconds = max(0, int(snapshot.get("resend_after_seconds") or 0))
+                    if snapshot.get("sms_sent"):
+                        flow.sms_sent = True
+                    flow.verification_error = snapshot.get("error_message")
+
+                    if snapshot.get("captcha_required"):
+                        if not flow.captcha_required:
+                            flow.captcha_required = True
+                            flow.detail = LOGIN_VERIFICATION_CAPTCHA_GUIDANCE
                             logger.warning(
-                                "已自动选择「%s」（账号 %s），等待维护者输入验证码",
-                                LOGIN_VERIFICATION_AUTO_OPTION,
+                                "身份验证出现人机滑块/图形校验，停止自动操作（账号 %s）",
                                 flow.account_id,
                             )
-                            await self._notify_login_verification(flow, auto_sms=True)
-                        elif click_attempts >= 3:
+                            await self._notify_login_verification(
+                                flow,
+                                auto_sms=False,
+                                captcha_required=True,
+                            )
+                        continue
+                    flow.captcha_required = False
+
+                    has_code_input = bool(snapshot.get("has_code_input"))
+                    options_list = list(snapshot.get("options") or [])
+                    sms_option = snapshot.get("sms_option") or next(
+                        (o for o in LOGIN_VERIFICATION_SMS_OPTION_TEXTS if o in options_list),
+                        None,
+                    )
+                    if (
+                        flow.auto_option is None
+                        and not has_code_input
+                        and options_list
+                        and sms_option is None
+                    ):
+                        option_attempts = 3
+                        flow.detail = "当前账号未提供接收短信验证码方式，请在下方手动选择其他方式或改用窗口登录。"
+                        if not notified:
+                            notified = True
+                            await self._notify_login_verification(flow, auto_sms=False)
+                        continue
+
+                    if flow.auto_option is None and not has_code_input and option_attempts < 3:
+                        option_attempts += 1
+                        target_option = sms_option or LOGIN_VERIFICATION_AUTO_OPTION
+                        picked = await chat.click_verification_option(target_option)
+                        if picked:
+                            flow.auto_option = target_option
+                            flow.detail = f"已自动选择「{target_option}」，正在准备发送短信验证码…"
+                            logger.warning(
+                                "已自动选择「%s」（账号 %s），准备触发发送短信",
+                                target_option,
+                                flow.account_id,
+                            )
+                            continue
+                        if option_attempts >= 3 and not notified:
+                            notified = True
                             logger.warning(
                                 "自动选择验证方式失败，转手动（账号 %s）", flow.account_id
                             )
                             await self._notify_login_verification(flow, auto_sms=False)
+
+                    if has_code_input:
+                        if flow.auto_option is None:
+                            flow.auto_option = (
+                                snapshot.get("sms_option") or LOGIN_VERIFICATION_AUTO_OPTION
+                            )
+                        if (
+                            not flow.sms_sent
+                            and flow.resend_after_seconds <= 0
+                            and snapshot.get("has_send_button")
+                            and send_attempts < 2
+                        ):
+                            send_attempts += 1
+                            sent_ok, _ = await chat.click_verification_send_code(
+                                allow_resend=False
+                            )
+                            if sent_ok:
+                                flow.sms_sent = True
+                                flow.detail = (
+                                    f"已自动发送验证码至 {flow.masked_phone}，请在下方输入提交。"
+                                    if flow.masked_phone
+                                    else LOGIN_VERIFICATION_SMS_PENDING
+                                )
+                                logger.warning(
+                                    "已自动点击获取验证码（账号 %s），等待维护者输入",
+                                    flow.account_id,
+                                )
+                                if not notified:
+                                    notified = True
+                                    await self._notify_login_verification(flow, auto_sms=True)
+                        elif (flow.sms_sent or not snapshot.get("has_send_button")) and not notified:
+                            notified = True
+                            flow.detail = (
+                                f"已自动发送验证码至 {flow.masked_phone}，请在下方输入提交。"
+                                if flow.masked_phone
+                                else LOGIN_VERIFICATION_SMS_PENDING
+                            )
+                            await self._notify_login_verification(flow, auto_sms=True)
 
             shooter = asyncio.create_task(shoot())
             verifier = asyncio.create_task(watch_verification())

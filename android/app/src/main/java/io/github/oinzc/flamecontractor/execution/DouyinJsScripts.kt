@@ -92,6 +92,11 @@ object DouyinJsScripts {
           var rect = el.getBoundingClientRect ? el.getBoundingClientRect() : { left: 0, top: 0, width: 0, height: 0 };
           var cx = rect.left + rect.width / 2;
           var cy = rect.top + rect.height / 2;
+          var overOpts = {
+            bubbles: true, cancelable: false, composed: true, view: window,
+            button: 0, buttons: 0, clientX: cx, clientY: cy,
+            pointerId: 1, pointerType: 'mouse', isPrimary: true
+          };
           var downOpts = {
             bubbles: true, cancelable: true, composed: true, view: window,
             button: 0, buttons: 1, detail: 1, clientX: cx, clientY: cy,
@@ -102,6 +107,9 @@ object DouyinJsScripts {
             button: 0, buttons: 0, detail: 1, clientX: cx, clientY: cy,
             pointerId: 1, pointerType: 'mouse', isPrimary: true
           };
+          try { if (typeof el.focus === 'function') el.focus(); } catch (_) {}
+          try { el.dispatchEvent(new PointerEvent('pointerover', overOpts)); } catch (_) {}
+          try { el.dispatchEvent(new PointerEvent('pointerenter', overOpts)); } catch (_) {}
           try { el.dispatchEvent(new PointerEvent('pointerdown', downOpts)); } catch (_) {}
           try { el.dispatchEvent(new MouseEvent('mousedown', downOpts)); } catch (_) {}
           try { el.dispatchEvent(new PointerEvent('pointerup', upOpts)); } catch (_) {}
@@ -1190,60 +1198,77 @@ object DouyinJsScripts {
                 conversationCount = document.querySelectorAll($convItemLit).length;
               } catch (_) {}
 
-              var verifyIframeSelectors = [
-                'iframe[src*="verify"]',
+              var captchaIframeSelectors = [
                 'iframe[src*="captcha"]',
                 'iframe[src*="bdturing"]',
                 'iframe[src*="rmc.bytedance"]'
               ];
+              var verifyIframeSelectors = [
+                'iframe[src*="verify"]'
+              ];
               var verifyDomSelectors = [
+                '#captcha-verify-image',
                 '[id*="captcha"]',
                 '[class*="captcha_verify"]',
                 '[class*="secsdk-captcha"]',
                 '[class*="bdturing"]'
               ];
-              var hasVisibleVerifyIframe = false;
-              for (var vi = 0; vi < verifyIframeSelectors.length; vi++) {
-                try {
-                  var iframes = document.querySelectorAll(verifyIframeSelectors[vi]);
-                  for (var vj = 0; vj < iframes.length; vj++) {
-                    var ifr = iframes[vj];
-                    if (!__flameIsVisible(ifr)) continue;
-                    var ir = ifr.getBoundingClientRect ? ifr.getBoundingClientRect() : null;
-                    if (ir && ir.width >= 40 && ir.height >= 40) {
-                      hasVisibleVerifyIframe = true;
-                      break;
-                    }
-                  }
-                  if (hasVisibleVerifyIframe) break;
-                } catch (_) {}
-              }
-              var hasVisibleVerifyDom = false;
-              if (!hasVisibleVerifyIframe) {
-                for (var vd = 0; vd < verifyDomSelectors.length; vd++) {
+              function __flameHasVisibleRect(selectors, minW, minH) {
+                for (var si = 0; si < selectors.length; si++) {
                   try {
-                    var nodes = document.querySelectorAll(verifyDomSelectors[vd]);
-                    for (var vn = 0; vn < nodes.length; vn++) {
-                      var node = nodes[vn];
+                    var list = document.querySelectorAll(selectors[si]);
+                    for (var sj = 0; sj < list.length; sj++) {
+                      var node = list[sj];
                       if (!__flameIsVisible(node)) continue;
-                      var nr = node.getBoundingClientRect ? node.getBoundingClientRect() : null;
-                      if (nr && nr.width >= 80 && nr.height >= 80) {
-                        hasVisibleVerifyDom = true;
-                        break;
+                      var rect = node.getBoundingClientRect ? node.getBoundingClientRect() : null;
+                      if (rect && rect.width >= minW && rect.height >= minH) {
+                        return true;
                       }
                     }
-                    if (hasVisibleVerifyDom) break;
                   } catch (_) {}
                 }
+                return false;
               }
-              var hasVerifyText = bodyText.indexOf('身份验证') !== -1 ||
-                bodyText.indexOf('安全验证') !== -1 ||
+              var hasVisibleCaptchaIframe = __flameHasVisibleRect(captchaIframeSelectors, 40, 40);
+              var hasVisibleVerifyIframe = hasVisibleCaptchaIframe || __flameHasVisibleRect(verifyIframeSelectors, 40, 40);
+              var hasVisibleVerifyDom = !hasVisibleVerifyIframe && __flameHasVisibleRect(verifyDomSelectors, 80, 80);
+              var pageTitle = String(document.title || '');
+              var hasCaptchaText = pageTitle.indexOf('验证码中间页') !== -1 ||
                 bodyText.indexOf('请完成下列验证') !== -1 ||
                 bodyText.indexOf('向右滑动') !== -1 ||
                 bodyText.indexOf('拖动滑块') !== -1 ||
-                bodyText.indexOf('请先完成验证') !== -1 ||
                 bodyText.indexOf('滑动拼图') !== -1 ||
-                bodyText.indexOf('按顺序点击') !== -1;
+                bodyText.indexOf('按顺序点击') !== -1 ||
+                bodyText.indexOf('请点击图中') !== -1 ||
+                bodyText.indexOf('旋转图片') !== -1 ||
+                bodyText.indexOf('验证码中间页') !== -1 ||
+                bodyText.indexOf('访问验证') !== -1;
+              var captchaRequired = hasVisibleCaptchaIframe || hasVisibleVerifyDom || hasCaptchaText;
+
+              var hasUcVerifyDom = false;
+              try {
+                var ucEls = document.querySelectorAll('.uc-ui-verify_sms-verify_button, .uc-ui-input_textbox, [class*="uc-ui-verify"]');
+                for (var ui = 0; ui < ucEls.length; ui++) {
+                  if (__flameIsVisible(ucEls[ui])) {
+                    hasUcVerifyDom = true;
+                    break;
+                  }
+                }
+              } catch (_) {}
+              var hasNormalLoginTab = bodyText.indexOf('扫码登录') !== -1 && bodyText.indexOf('验证码登录') !== -1;
+              var hasSecondaryVerifyText = bodyText.indexOf('身份验证') !== -1 ||
+                bodyText.indexOf('安全验证') !== -1 ||
+                bodyText.indexOf('为了你的账号安全') !== -1 ||
+                bodyText.indexOf('请选择验证方式') !== -1 ||
+                bodyText.indexOf('接收短信验证码') !== -1 ||
+                bodyText.indexOf('接收短信验证') !== -1 ||
+                bodyText.indexOf('手机验证码验证') !== -1 ||
+                bodyText.indexOf('手机刷脸验证') !== -1 ||
+                bodyText.indexOf('手机刷脸认证') !== -1 ||
+                bodyText.indexOf('发送短信验证') !== -1 ||
+                bodyText.indexOf('发送短信验证码') !== -1 ||
+                bodyText.indexOf('请先完成验证') !== -1;
+              var hasVerifyText = captchaRequired || hasUcVerifyDom || (hasSecondaryVerifyText && (!hasNormalLoginTab || bodyText.indexOf('身份验证') !== -1 || bodyText.indexOf('安全验证') !== -1 || bodyText.indexOf('为了你的账号安全') !== -1));
 
               var verificationSignal = hasVisibleVerifyIframe
                 ? 'iframe_verify'
@@ -1324,6 +1349,7 @@ object DouyinJsScripts {
                 readyState: String(document.readyState || ''),
                 loggedIn: loggedIn,
                 verificationRequired: verificationRequired,
+                captchaRequired: captchaRequired,
                 verificationSignal: verificationSignal,
                 hasQrOrLoginSignal: hasQrOrLoginSignal,
                 qrImageDataUrl: qrImageDataUrl,
@@ -1394,6 +1420,589 @@ object DouyinJsScripts {
             }
           }
           return { clicked: false };
+        })();
+    """.trimIndent()
+
+    private const val VERIFICATION_DOM_HELPERS_JS = """
+        function __flameCollectVerifyDocs() {
+          var docs = [document];
+          var hasCrossOriginVerifyIframe = false;
+          try {
+            var iframes = document.querySelectorAll('iframe');
+            for (var i = 0; i < iframes.length; i++) {
+              var ifr = iframes[i];
+              var src = String(ifr.getAttribute('src') || ifr.src || '').toLowerCase();
+              var isVerifyIfr = src.indexOf('verify') !== -1 || src.indexOf('captcha') !== -1 ||
+                src.indexOf('bdturing') !== -1 || src.indexOf('rmc.bytedance') !== -1 ||
+                src.indexOf('ucenter') !== -1;
+              try {
+                var childDoc = ifr.contentDocument || (ifr.contentWindow ? ifr.contentWindow.document : null);
+                if (childDoc && childDoc.body) {
+                  docs.push(childDoc);
+                } else if (isVerifyIfr && __flameIsVisible(ifr)) {
+                  hasCrossOriginVerifyIframe = true;
+                }
+              } catch (_) {
+                if (isVerifyIfr && __flameIsVisible(ifr)) {
+                  hasCrossOriginVerifyIframe = true;
+                }
+              }
+            }
+          } catch (_) {}
+          return { docs: docs, hasCrossOriginVerifyIframe: hasCrossOriginVerifyIframe };
+        }
+        function __flameIsDisabledControl(el) {
+          if (!el) return true;
+          if (el.disabled === true) return true;
+          try {
+            if (el.getAttribute && el.getAttribute('aria-disabled') === 'true') return true;
+            var cls = typeof el.className === 'string' ? el.className : '';
+            if (cls.indexOf('disabled') !== -1) return true;
+            var st = window.getComputedStyle ? window.getComputedStyle(el) : null;
+            if (st && (st.cursor === 'not-allowed' || st.pointerEvents === 'none')) return true;
+          } catch (_) {}
+          return false;
+        }
+        function __flameFindVerifyRoot(doc) {
+          if (!doc) return null;
+          var rootSelectors = [
+            '[class*="uc-ui-verify"]',
+            '.uc_verification_component',
+            '[class*="uc_verification"]',
+            '[role="dialog"]',
+            '[class*="verify-modal"]',
+            '[class*="verifyDialog"]'
+          ];
+          for (var s = 0; s < rootSelectors.length; s++) {
+            try {
+              var nodes = doc.querySelectorAll(rootSelectors[s]);
+              for (var i = 0; i < nodes.length; i++) {
+                if (__flameIsVisible(nodes[i])) return nodes[i];
+              }
+            } catch (_) {}
+          }
+          return doc.body || null;
+        }
+        function __flameIsCodeInputCandidate(inp) {
+          if (!inp || !__flameIsVisible(inp) || inp.disabled || inp.readOnly) return false;
+          var tp = String(inp.type || '').toLowerCase();
+          if (tp === 'hidden' || tp === 'password' || tp === 'checkbox' || tp === 'radio' || tp === 'file' || tp === 'submit' || tp === 'button') {
+            return false;
+          }
+          var ph = String(inp.getAttribute('placeholder') || '');
+          var aria = String(inp.getAttribute('aria-label') || '');
+          var name = String(inp.getAttribute('name') || '').toLowerCase();
+          var cls = typeof inp.className === 'string' ? inp.className.toLowerCase() : '';
+          var combined = (ph + ' ' + aria + ' ' + name + ' ' + cls).toLowerCase();
+          if (combined.indexOf('搜索') !== -1 || combined.indexOf('search') !== -1 ||
+              combined.indexOf('手机号') !== -1 || combined.indexOf('phone') !== -1 ||
+              combined.indexOf('mobile') !== -1 || combined.indexOf('邮箱') !== -1) {
+            return false;
+          }
+          var ac = String(inp.getAttribute('autocomplete') || '').toLowerCase();
+          var maxLen = String(inp.getAttribute('maxlength') || '');
+          if (inp.closest && inp.closest('.uc-ui-input_textbox, [class*="uc-ui-verify"]')) {
+            return true;
+          }
+          if (ac === 'one-time-code' || ph.indexOf('验证码') !== -1 || aria.indexOf('验证码') !== -1 ||
+              name.indexOf('code') !== -1 || name.indexOf('sms') !== -1) {
+            return true;
+          }
+          if (tp === 'number' && (maxLen === '4' || maxLen === '6' || maxLen === '8')) {
+            return true;
+          }
+          return false;
+        }
+        function __flameFindCodeInputs(docs) {
+          var singleCandidates = [];
+          var splitCandidates = [];
+          for (var d = 0; d < docs.length; d++) {
+            var root = __flameFindVerifyRoot(docs[d]);
+            if (!root) continue;
+            var isVerifyScoped = root !== docs[d].body ||
+              String((docs[d].body && docs[d].body.innerText) || '').indexOf('身份验证') !== -1 ||
+              String((docs[d].body && docs[d].body.innerText) || '').indexOf('安全验证') !== -1 ||
+              String((docs[d].body && docs[d].body.innerText) || '').indexOf('接收短信') !== -1 ||
+              !!docs[d].querySelector('[class*="uc-ui-verify"], .uc-ui-input_textbox');
+            if (!isVerifyScoped) continue;
+            try {
+              var inputs = root.querySelectorAll('input');
+              for (var i = 0; i < inputs.length; i++) {
+                var inp = inputs[i];
+                if (!__flameIsVisible(inp) || inp.disabled || inp.readOnly) continue;
+                var maxLen = String(inp.getAttribute('maxlength') || '');
+                if (maxLen === '1') {
+                  splitCandidates.push(inp);
+                } else if (__flameIsCodeInputCandidate(inp)) {
+                  singleCandidates.push(inp);
+                }
+              }
+            } catch (_) {}
+          }
+          if (singleCandidates.length > 0) {
+            return { mode: 'single', inputs: [singleCandidates[0]] };
+          }
+          if (splitCandidates.length >= 4 && splitCandidates.length <= 8) {
+            return { mode: 'split', inputs: splitCandidates };
+          }
+          return { mode: 'none', inputs: [] };
+        }
+        function __flameFindSendCodeControl(docs, allowResend) {
+          var strictLabels = ['获取验证码', '发送验证码', '获取短信验证码', '免费获取验证码'];
+          var resendLabels = ['重新发送验证码', '重新发送', '重新获取'];
+          var targetLabels = allowResend ? strictLabels.concat(resendLabels) : strictLabels;
+          for (var d = 0; d < docs.length; d++) {
+            var root = __flameFindVerifyRoot(docs[d]);
+            if (!root) continue;
+            var scopes = [];
+            try {
+              var rightBoxes = root.querySelectorAll('.uc-ui-input_right, [class*="input_right"]');
+              for (var r = 0; r < rightBoxes.length; r++) scopes.push(rightBoxes[r]);
+            } catch (_) {}
+            scopes.push(root);
+            for (var s = 0; s < scopes.length; s++) {
+              var nodes = scopes[s].querySelectorAll('p, span, div, button, a');
+              for (var i = 0; i < nodes.length; i++) {
+                var el = nodes[i];
+                if (!__flameIsVisible(el) || __flameIsDisabledControl(el)) continue;
+                var txt = String(el.innerText || el.textContent || '').replace(/\s+/g, '').trim();
+                if (!txt || txt.length > 14) continue;
+                var matched = false;
+                for (var l = 0; l < targetLabels.length; l++) {
+                  if (txt === targetLabels[l]) {
+                    matched = true;
+                    break;
+                  }
+                }
+                if (!matched) continue;
+                var hasMatchingChild = false;
+                var children = el.children || [];
+                for (var c = 0; c < children.length; c++) {
+                  var ct = String(children[c].innerText || children[c].textContent || '').replace(/\s+/g, '').trim();
+                  if (ct === txt) { hasMatchingChild = true; break; }
+                }
+                if (hasMatchingChild) continue;
+                return { el: el, text: txt };
+              }
+            }
+          }
+          return null;
+        }
+        function __flameExtractCountdownSeconds(text) {
+          var s = String(text || '');
+          var m1 = /(\d{1,3})\s*(?:s|秒)(?:后(?:可)?重新(?:发送|获取))?/i.exec(s);
+          if (m1 && m1[1]) {
+            var v1 = parseInt(m1[1], 10);
+            if (!isNaN(v1) && v1 > 0 && v1 <= 300) return v1;
+          }
+          var m2 = /重新(?:发送|获取)\s*[（(]?\s*(\d{1,3})\s*(?:s|秒)?[)）]?/i.exec(s);
+          if (m2 && m2[1]) {
+            var v2 = parseInt(m2[1], 10);
+            if (!isNaN(v2) && v2 > 0 && v2 <= 300) return v2;
+          }
+          return 0;
+        }
+        function __flameExtractMaskedPhone(text) {
+          var m = /(?:\+?86[\s-]?)?(1\d{2}[*•·]{2,6}\d{2,4})/.exec(String(text || ''));
+          return m && m[1] ? m[1] : null;
+        }
+        function __flameExtractVerifyError(docs, rootText) {
+          var errRegex = /(验证码.*(?:错误|不正确|有误|无效|过期|失效)|验证失败|发送.*频繁|操作.*频繁|请稍后再试|次数.*过多|已达上限)/;
+          for (var d = 0; d < docs.length; d++) {
+            var root = __flameFindVerifyRoot(docs[d]);
+            if (!root) continue;
+            try {
+              var errEls = root.querySelectorAll('[class*="error"], [class*="err-tip"], [role="alert"]');
+              for (var i = 0; i < errEls.length; i++) {
+                if (!__flameIsVisible(errEls[i])) continue;
+                var txt = String(errEls[i].innerText || errEls[i].textContent || '').trim();
+                if (txt && txt.length <= 80 && errRegex.test(txt)) {
+                  return txt;
+                }
+              }
+            } catch (_) {}
+          }
+          var lines = String(rootText || '').split(/\r?\n/);
+          for (var l = 0; l < lines.length; l++) {
+            var line = lines[l].trim();
+            if (line && line.length <= 80 && errRegex.test(line)) {
+              return line;
+            }
+          }
+          return null;
+        }
+    """
+
+    fun buildInspectLoginVerificationJs(): String {
+        val smsOptionsLit = jsStringArrayLiteral(
+            io.github.oinzc.flamecontractor.execution.login.LoginVerificationReducer.SMS_OPTION_TEXTS,
+        )
+        val nonSmsOptionsLit = jsStringArrayLiteral(
+            io.github.oinzc.flamecontractor.execution.login.LoginVerificationReducer.NON_SMS_OPTION_TEXTS,
+        )
+        return """
+            (function () {
+              $DOM_HELPERS_JS
+              $VERIFICATION_DOM_HELPERS_JS
+              var smsOptions = $smsOptionsLit;
+              var nonSmsOptions = $nonSmsOptionsLit;
+              var collected = __flameCollectVerifyDocs();
+              var docs = collected.docs;
+              var hasCrossOriginVerifyIframe = collected.hasCrossOriginVerifyIframe;
+
+              var combinedText = '';
+              var hasVisibleCaptcha = false;
+              var hasVisibleVerifyIframe = false;
+              var hasUcVerifyDom = false;
+              var availableOptions = [];
+              var seenOptions = {};
+              var smsOptionText = null;
+
+              for (var d = 0; d < docs.length; d++) {
+                var doc = docs[d];
+                var bodyTxt = '';
+                try { bodyTxt = String(doc.body ? (doc.body.innerText || '') : ''); } catch (_) {}
+                combinedText += '\n' + bodyTxt;
+
+                try {
+                  var capIfrs = doc.querySelectorAll('iframe[src*="captcha"], iframe[src*="bdturing"], iframe[src*="rmc.bytedance"]');
+                  for (var ci = 0; ci < capIfrs.length; ci++) {
+                    var cr = capIfrs[ci].getBoundingClientRect ? capIfrs[ci].getBoundingClientRect() : null;
+                    if (__flameIsVisible(capIfrs[ci]) && cr && cr.width >= 40 && cr.height >= 40) {
+                      hasVisibleCaptcha = true;
+                      break;
+                    }
+                  }
+                } catch (_) {}
+                try {
+                  var capDoms = doc.querySelectorAll('#captcha-verify-image, [id*="captcha"], [class*="captcha_verify"], [class*="secsdk-captcha"], [class*="bdturing"]');
+                  for (var cd = 0; cd < capDoms.length; cd++) {
+                    var dr = capDoms[cd].getBoundingClientRect ? capDoms[cd].getBoundingClientRect() : null;
+                    if (__flameIsVisible(capDoms[cd]) && dr && dr.width >= 80 && dr.height >= 80) {
+                      hasVisibleCaptcha = true;
+                      break;
+                    }
+                  }
+                } catch (_) {}
+                try {
+                  var verIfrs = doc.querySelectorAll('iframe[src*="verify"]');
+                  for (var vi = 0; vi < verIfrs.length; vi++) {
+                    var vr = verIfrs[vi].getBoundingClientRect ? verIfrs[vi].getBoundingClientRect() : null;
+                    if (__flameIsVisible(verIfrs[vi]) && vr && vr.width >= 40 && vr.height >= 40) {
+                      hasVisibleVerifyIframe = true;
+                      break;
+                    }
+                  }
+                } catch (_) {}
+                try {
+                  var ucNodes = doc.querySelectorAll('.uc-ui-verify_sms-verify_button, .uc-ui-input_textbox, [class*="uc-ui-verify"]');
+                  for (var ui = 0; ui < ucNodes.length; ui++) {
+                    if (__flameIsVisible(ucNodes[ui])) {
+                      hasUcVerifyDom = true;
+                      break;
+                    }
+                  }
+                } catch (_) {}
+
+                var root = __flameFindVerifyRoot(doc);
+                if (root) {
+                  var allKnown = smsOptions.concat(nonSmsOptions);
+                  var els = root.querySelectorAll('div, p, span, button, a, li');
+                  for (var k = 0; k < els.length; k++) {
+                    var el = els[k];
+                    if (!__flameIsVisible(el)) continue;
+                    var t = String(el.innerText || el.textContent || '').replace(/\s+/g, '').trim();
+                    if (!t || t.length > 24) continue;
+                    for (var o = 0; o < allKnown.length; o++) {
+                      if (t === allKnown[o] && !seenOptions[t]) {
+                        seenOptions[t] = true;
+                        availableOptions.push(t);
+                      }
+                    }
+                  }
+                }
+              }
+
+              for (var s = 0; s < smsOptions.length; s++) {
+                if (seenOptions[smsOptions[s]]) {
+                  smsOptionText = smsOptions[s];
+                  break;
+                }
+              }
+
+              var docTitle = String(document.title || '');
+              var hasCaptchaText = docTitle.indexOf('验证码中间页') !== -1 ||
+                combinedText.indexOf('请完成下列验证') !== -1 ||
+                combinedText.indexOf('向右滑动') !== -1 ||
+                combinedText.indexOf('拖动滑块') !== -1 ||
+                combinedText.indexOf('滑动拼图') !== -1 ||
+                combinedText.indexOf('按顺序点击') !== -1 ||
+                combinedText.indexOf('请点击图中') !== -1 ||
+                combinedText.indexOf('旋转图片') !== -1 ||
+                combinedText.indexOf('验证码中间页') !== -1 ||
+                combinedText.indexOf('访问验证') !== -1;
+              var captchaRequired = hasVisibleCaptcha || hasCaptchaText;
+
+              var codeInfo = __flameFindCodeInputs(docs);
+              var hasCodeInput = codeInfo.inputs.length > 0;
+              var sendCtrl = __flameFindSendCodeControl(docs, false);
+              var resendCtrl = sendCtrl || __flameFindSendCodeControl(docs, true);
+              var resendAfterSeconds = __flameExtractCountdownSeconds(combinedText);
+              var smsAlreadySent = resendAfterSeconds > 0 ||
+                combinedText.indexOf('短信已发送') !== -1 ||
+                combinedText.indexOf('验证码已发送') !== -1 ||
+                combinedText.indexOf('已发送至') !== -1;
+              var maskedPhone = __flameExtractMaskedPhone(combinedText);
+              var errorMessage = __flameExtractVerifyError(docs, combinedText);
+
+              var hasSecondaryText = combinedText.indexOf('身份验证') !== -1 ||
+                combinedText.indexOf('安全验证') !== -1 ||
+                combinedText.indexOf('为了你的账号安全') !== -1 ||
+                combinedText.indexOf('请选择验证方式') !== -1 ||
+                combinedText.indexOf('接收短信验证码') !== -1 ||
+                combinedText.indexOf('接收短信验证') !== -1 ||
+                combinedText.indexOf('手机验证码验证') !== -1 ||
+                combinedText.indexOf('手机刷脸验证') !== -1 ||
+                combinedText.indexOf('手机刷脸认证') !== -1 ||
+                combinedText.indexOf('发送短信验证') !== -1 ||
+                combinedText.indexOf('发送短信验证码') !== -1 ||
+                combinedText.indexOf('请先完成验证') !== -1;
+              var verificationRequired = captchaRequired || hasVisibleVerifyIframe || hasUcVerifyDom ||
+                hasSecondaryText || hasCodeInput || availableOptions.length > 0;
+
+              var verifyIframeOnly = (hasCrossOriginVerifyIframe || hasVisibleVerifyIframe) &&
+                !hasCodeInput && !smsOptionText && availableOptions.length === 0;
+
+              var verificationSignal = (hasVisibleCaptcha || hasVisibleVerifyIframe)
+                ? 'iframe_verify'
+                : (captchaRequired ? 'dom_captcha' : (verificationRequired ? 'text_verify' : 'none'));
+
+              var stage = 'none';
+              if (captchaRequired) stage = 'captcha';
+              else if (hasCodeInput) stage = 'code';
+              else if (availableOptions.length > 0 || smsOptionText) stage = 'choose';
+              else if (verificationRequired) stage = 'unknown';
+
+              return {
+                verificationRequired: verificationRequired,
+                captchaRequired: captchaRequired,
+                verifyIframeOnly: verifyIframeOnly,
+                verificationSignal: verificationSignal,
+                stage: stage,
+                availableOptions: availableOptions,
+                smsOptionText: smsOptionText,
+                hasCodeInput: hasCodeInput,
+                hasSendCodeButton: !!sendCtrl,
+                sendCodeButtonText: resendCtrl ? resendCtrl.text : null,
+                smsAlreadySent: smsAlreadySent,
+                resendAfterSeconds: resendAfterSeconds,
+                maskedPhone: maskedPhone,
+                errorMessage: errorMessage
+              };
+            })();
+        """.trimIndent()
+    }
+
+    fun buildClickVerificationOptionJs(optionTexts: List<String>): String {
+        val optionsLit = jsStringArrayLiteral(optionTexts)
+        return """
+            (function () {
+              $DOM_HELPERS_JS
+              $VERIFICATION_DOM_HELPERS_JS
+              var targetTexts = $optionsLit;
+              var docs = __flameCollectVerifyDocs().docs;
+              for (var tIdx = 0; tIdx < targetTexts.length; tIdx++) {
+                var targetText = targetTexts[tIdx];
+                for (var d = 0; d < docs.length; d++) {
+                  var root = __flameFindVerifyRoot(docs[d]);
+                  if (!root) continue;
+                  var nodes = root.querySelectorAll('button, [role="button"], li, a, div, p, span');
+                  for (var i = 0; i < nodes.length; i++) {
+                    var el = nodes[i];
+                    if (!__flameIsVisible(el) || __flameIsDisabledControl(el)) continue;
+                    var txt = String(el.innerText || el.textContent || '').replace(/\s+/g, '').trim();
+                    if (txt !== targetText) continue;
+                    var hasSameChild = false;
+                    var children = el.children || [];
+                    for (var c = 0; c < children.length; c++) {
+                      var ct = String(children[c].innerText || children[c].textContent || '').replace(/\s+/g, '').trim();
+                      if (ct === txt) { hasSameChild = true; break; }
+                    }
+                    if (hasSameChild) continue;
+                    var clickTarget = __flameResolveClickTarget(el, false);
+                    if (__flameDispatchClick(clickTarget)) {
+                      return { clicked: true, matchedText: targetText, reason: 'ok' };
+                    }
+                  }
+                }
+              }
+              return { clicked: false, matchedText: null, reason: 'option_not_found' };
+            })();
+        """.trimIndent()
+    }
+
+    fun buildClickVerificationSendCodeJs(allowResend: Boolean): String {
+        val allowLit = if (allowResend) "true" else "false"
+        return """
+            (function () {
+              $DOM_HELPERS_JS
+              $VERIFICATION_DOM_HELPERS_JS
+              var allowResend = $allowLit;
+              var docs = __flameCollectVerifyDocs().docs;
+              var combinedText = '';
+              for (var d = 0; d < docs.length; d++) {
+                try { combinedText += '\n' + String(docs[d].body ? (docs[d].body.innerText || '') : ''); } catch (_) {}
+              }
+              var cooldown = __flameExtractCountdownSeconds(combinedText);
+              if (cooldown > 0) {
+                return { clicked: false, matchedText: null, reason: 'cooldown', resendAfterSeconds: cooldown };
+              }
+              var ctrl = __flameFindSendCodeControl(docs, allowResend);
+              if (!ctrl || !ctrl.el) {
+                return { clicked: false, matchedText: null, reason: 'send_button_not_found', resendAfterSeconds: 0 };
+              }
+              var clickTarget = __flameResolveClickTarget(ctrl.el, false);
+              if (__flameDispatchClick(clickTarget)) {
+                return { clicked: true, matchedText: ctrl.text, reason: 'ok', resendAfterSeconds: 0 };
+              }
+              return { clicked: false, matchedText: ctrl.text, reason: 'dispatch_failed', resendAfterSeconds: 0 };
+            })();
+        """.trimIndent()
+    }
+
+    fun buildFillVerificationCodeJs(code: String): String {
+        val codeLit = jsStringLiteral(code)
+        return """
+            (function () {
+              $DOM_HELPERS_JS
+              $VERIFICATION_DOM_HELPERS_JS
+              var code = $codeLit;
+              var docs = __flameCollectVerifyDocs().docs;
+              var found = __flameFindCodeInputs(docs);
+              if (!found.inputs.length) {
+                return { filled: false, mode: 'none', valueLength: 0, reason: 'input_not_found' };
+              }
+              var setterDesc = null;
+              try {
+                setterDesc = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value');
+              } catch (_) {}
+              function __flameSetReactInputValue(el, val) {
+                try { el.focus(); } catch (_) {}
+                try {
+                  if (setterDesc && typeof setterDesc.set === 'function') {
+                    setterDesc.set.call(el, val);
+                  } else {
+                    el.value = val;
+                  }
+                } catch (_) {
+                  el.value = val;
+                }
+                try {
+                  el.dispatchEvent(new InputEvent('input', { bubbles: true, cancelable: true, data: val, inputType: 'insertText' }));
+                } catch (_) {
+                  try { el.dispatchEvent(new Event('input', { bubbles: true, cancelable: true })); } catch (_) {}
+                }
+                try { el.dispatchEvent(new Event('change', { bubbles: true })); } catch (_) {}
+              }
+              if (found.mode === 'split') {
+                var chars = code.split('');
+                var count = Math.min(chars.length, found.inputs.length);
+                var readBack = '';
+                for (var i = 0; i < count; i++) {
+                  __flameSetReactInputValue(found.inputs[i], chars[i]);
+                  readBack += String(found.inputs[i].value || '');
+                }
+                return {
+                  filled: readBack === code.slice(0, count),
+                  mode: 'split',
+                  valueLength: readBack.length,
+                  reason: 'ok'
+                };
+              }
+              var inp = found.inputs[0];
+              __flameSetReactInputValue(inp, code);
+              var actual = String(inp.value || '').trim();
+              return {
+                filled: actual === code,
+                mode: 'single',
+                valueLength: actual.length,
+                reason: actual === code ? 'ok' : 'value_mismatch'
+              };
+            })();
+        """.trimIndent()
+    }
+
+    fun buildClickVerificationSubmitJs(): String = """
+        (function () {
+          $DOM_HELPERS_JS
+          $VERIFICATION_DOM_HELPERS_JS
+          var docs = __flameCollectVerifyDocs().docs;
+          function __flameIsCancelControl(el, txt) {
+            if (!el) return true;
+            var cls = typeof el.className === 'string' ? el.className : '';
+            if (cls.indexOf('second') !== -1) return true;
+            if (txt === '取消' || txt === '返回' || txt === '关闭') return true;
+            return false;
+          }
+          for (var d = 0; d < docs.length; d++) {
+            var doc = docs[d];
+            try {
+              var ucBtns = doc.querySelectorAll('.uc-ui-verify_sms-verify_button.primary:not(.second)');
+              for (var i = 0; i < ucBtns.length; i++) {
+                var btn = ucBtns[i];
+                if (!__flameIsVisible(btn)) continue;
+                var txt = String(btn.innerText || btn.textContent || '').replace(/\s+/g, '').trim();
+                if (__flameIsCancelControl(btn, txt)) continue;
+                if (__flameIsDisabledControl(btn)) {
+                  return { clicked: false, disabled: true, matchedText: txt, reason: 'button_disabled', via: 'uc_primary' };
+                }
+                var clickTarget = __flameResolveClickTarget(btn, false);
+                if (__flameDispatchClick(clickTarget)) {
+                  return { clicked: true, disabled: false, matchedText: txt, reason: 'ok', via: 'uc_primary' };
+                }
+              }
+            } catch (_) {}
+          }
+          var submitLabels = ['验证', '验证并登录', '确定', '提交', '下一步', '确认'];
+          for (var l = 0; l < submitLabels.length; l++) {
+            var label = submitLabels[l];
+            for (var d2 = 0; d2 < docs.length; d2++) {
+              var root = __flameFindVerifyRoot(docs[d2]);
+              if (!root) continue;
+              var nodes = root.querySelectorAll('button, [role="button"], div, span, a');
+              for (var j = 0; j < nodes.length; j++) {
+                var el = nodes[j];
+                if (!__flameIsVisible(el)) continue;
+                var elTxt = String(el.innerText || el.textContent || '').replace(/\s+/g, '').trim();
+                if (elTxt !== label || __flameIsCancelControl(el, elTxt)) continue;
+                var hasSameChild = false;
+                var children = el.children || [];
+                for (var c = 0; c < children.length; c++) {
+                  var ct = String(children[c].innerText || children[c].textContent || '').replace(/\s+/g, '').trim();
+                  if (ct === elTxt) { hasSameChild = true; break; }
+                }
+                if (hasSameChild) continue;
+                if (__flameIsDisabledControl(el)) {
+                  return { clicked: false, disabled: true, matchedText: elTxt, reason: 'button_disabled', via: 'label' };
+                }
+                var target = __flameResolveClickTarget(el, false);
+                if (__flameDispatchClick(target)) {
+                  return { clicked: true, disabled: false, matchedText: elTxt, reason: 'ok', via: 'label' };
+                }
+              }
+            }
+          }
+          var codeInfo = __flameFindCodeInputs(docs);
+          if (codeInfo.inputs.length > 0) {
+            var lastInput = codeInfo.inputs[codeInfo.inputs.length - 1];
+            try { lastInput.focus(); } catch (_) {}
+            var keyOpts = { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true };
+            try { lastInput.dispatchEvent(new KeyboardEvent('keydown', keyOpts)); } catch (_) {}
+            try { lastInput.dispatchEvent(new KeyboardEvent('keypress', keyOpts)); } catch (_) {}
+            try { lastInput.dispatchEvent(new KeyboardEvent('keyup', keyOpts)); } catch (_) {}
+            return { clicked: true, disabled: false, matchedText: 'Enter', reason: 'ok', via: 'enter_fallback' };
+          }
+          return { clicked: false, disabled: false, matchedText: null, reason: 'submit_not_found', via: 'none' };
         })();
     """.trimIndent()
 

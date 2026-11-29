@@ -160,46 +160,77 @@ export function AccountManageDrawer({
 
             {qr.qrStatus.state === 'verification_required' && (
               <div style={{ width: '100%', display: 'flex', flexDirection: 'column', gap: 8, textAlign: 'left', marginTop: 4 }}>
-                {qr.verifyAutoOption ? (
-                  <div className="fc-hint">已自动触发「{qr.verifyAutoOption}」，请填写收到的验证码：</div>
+                {qr.verifyCaptchaRequired ? (
+                  <div className="fc-alert is-warn">
+                    检测到滑块或图形人机验证，无法自动获取短信验证码；请点击下方「改用本机浏览器窗口登录」亲自完成验证。
+                  </div>
                 ) : (
-                  qr.verifyOptions.length > 0 && (
-                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
-                      {qr.verifyOptions.map((opt) => (
-                        <button
-                          key={opt}
-                          type="button"
-                          className="fc-btn fc-btn-secondary fc-btn-sm"
-                          disabled={qr.verifyBusy}
-                          onClick={() => void qr.selectVerifyOption(opt)}
-                        >
-                          {opt}
-                        </button>
-                      ))}
-                    </div>
-                  )
+                  <>
+                    {qr.verifyAutoOption ? (
+                      <div className="fc-hint">
+                        {qr.verifyMaskedPhone
+                          ? `已自动触发「${qr.verifyAutoOption}」，短信已发至 ${qr.verifyMaskedPhone}：`
+                          : qr.verifySmsSent
+                            ? `已自动触发「${qr.verifyAutoOption}」并获取验证码，请填写：`
+                            : `已自动选择「${qr.verifyAutoOption}」，请填写收到的验证码：`}
+                      </div>
+                    ) : (
+                      qr.verifyOptions.length > 0 && (
+                        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                          {qr.verifyOptions.map((opt) => (
+                            <button
+                              key={opt}
+                              type="button"
+                              className="fc-btn fc-btn-secondary fc-btn-sm"
+                              disabled={qr.verifyBusy}
+                              onClick={() => void qr.selectVerifyOption(opt)}
+                            >
+                              {opt}
+                            </button>
+                          ))}
+                        </div>
+                      )
+                    )}
+
+                    <form
+                      style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}
+                      onSubmit={async (e) => {
+                        e.preventDefault()
+                        if (qr.verifyBusy || !smsCode.trim()) return
+                        const ok = await qr.submitVerifyCode(smsCode)
+                        if (ok) setSmsCode('')
+                      }}
+                    >
+                      <input
+                        className="fc-input fc-mono"
+                        style={{ flex: '1 1 140px' }}
+                        inputMode="numeric"
+                        autoComplete="one-time-code"
+                        maxLength={8}
+                        placeholder="输入 4–8 位短信验证码"
+                        value={smsCode}
+                        onChange={(e) => setSmsCode(e.target.value.replace(/\D/g, '').slice(0, 8))}
+                      />
+                      <button
+                        type="button"
+                        className="fc-btn fc-btn-secondary"
+                        disabled={qr.verifyBusy || qr.verifyResendAfter > 0}
+                        onClick={() => void qr.resendVerifyCode()}
+                      >
+                        {qr.verifyResendAfter > 0 ? `${qr.verifyResendAfter}s 后重发` : '重新发送'}
+                      </button>
+                      <button
+                        type="submit"
+                        className="fc-btn fc-btn-primary"
+                        disabled={qr.verifyBusy || smsCode.trim().length < 4}
+                      >
+                        提交
+                      </button>
+                    </form>
+                  </>
                 )}
 
-                <div style={{ display: 'flex', gap: 6 }}>
-                  <input
-                    className="fc-input fc-mono"
-                    placeholder="输入短信验证码"
-                    value={smsCode}
-                    onChange={(e) => setSmsCode(e.target.value)}
-                  />
-                  <button
-                    type="button"
-                    className="fc-btn fc-btn-primary"
-                    disabled={qr.verifyBusy || !smsCode.trim()}
-                    onClick={async () => {
-                      const ok = await qr.submitVerifyCode(smsCode)
-                      if (ok) setSmsCode('')
-                    }}
-                  >
-                    提交
-                  </button>
-                </div>
-
+                {qr.verifyPageError && <div className="fc-alert is-error">{qr.verifyPageError}</div>}
                 {qr.verifyFeedback && <div className="fc-hint">{qr.verifyFeedback}</div>}
               </div>
             )}

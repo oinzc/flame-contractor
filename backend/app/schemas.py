@@ -600,6 +600,18 @@ class LoginVerificationOptionsRead(APIBase):
     options: list[str]
     # 已自动点选的验证方式；非空时前端隐藏手动方式按钮，聚焦验证码输入
     auto_option: str | None = None
+    # 当前验证阶段：choose / code / captcha / unknown / none
+    stage: str = "unknown"
+    # 是否已实际触发短信发送（进入倒计时或提示已发送）
+    sms_sent: bool = False
+    # 页面识别到的脱敏手机号（如 138****1234）
+    masked_phone: str | None = None
+    # 距下次可重新发送的剩余秒数（0 表示可立即发送/重发）
+    resend_after_seconds: int = 0
+    # 是否出现滑块/图形人机验证（出现时前端提示用户切网页/窗口处理，不自动绕过）
+    captcha_required: bool = False
+    # 验证弹窗内可见错误文案（如验证码错误/已过期）
+    error_message: str | None = None
 
 
 class LoginVerificationActionRead(APIBase):

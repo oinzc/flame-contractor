@@ -13,6 +13,46 @@ enum class LoginDisplayMode {
     WEB_FALLBACK,
 }
 
+enum class NativeVerificationPhase {
+    NONE,
+    AUTO_SELECTING,
+    WAITING_CODE,
+    SUBMITTING,
+    FALLBACK_WEB,
+}
+
+enum class VerificationStepAction {
+    CLEAR_VERIFICATION,
+    CLICK_SMS_OPTION,
+    CLICK_SEND_CODE,
+    SHOW_SMS_INPUT,
+    WAIT_TRANSITION,
+    FALLBACK_TO_WEB,
+}
+
+data class VerificationProbeSnapshot(
+    val verificationRequired: Boolean = false,
+    val captchaRequired: Boolean = false,
+    val verifyIframeOnly: Boolean = false,
+    val verificationSignal: String = "none",
+    val stage: String = "none",
+    val availableOptions: List<String> = emptyList(),
+    val smsOptionText: String? = null,
+    val hasCodeInput: Boolean = false,
+    val hasSendCodeButton: Boolean = false,
+    val sendCodeButtonText: String? = null,
+    val smsAlreadySent: Boolean = false,
+    val resendAfterSeconds: Int = 0,
+    val maskedPhone: String? = null,
+    val errorMessage: String? = null,
+)
+
+data class VerificationDecision(
+    val action: VerificationStepAction,
+    val nextPhase: NativeVerificationPhase,
+    val fallbackReason: String? = null,
+)
+
 enum class QrVisualStage {
     CONNECTING,
     GENERATING_QR,
@@ -284,6 +324,165 @@ object LoginSessionReducer {
      */
     fun safeReturnLoginMode(mode: LoginMode): LoginMode =
         if (mode == LoginMode.CLEAR_AND_RELOGIN) LoginMode.PRESERVE_SESSION else mode
+}
+
+object LoginVerificationReducer {
+
+    const val AUTO_TAKEOVER_TIMEOUT_MS: Long = 10_000L
+    const val MAX_AUTO_OPTION_CLICKS: Int = 2
+    const val MAX_AUTO_SEND_CLICKS: Int = 1
+
+    val SMS_OPTION_TEXTS: List<String> = listOf(
+        "接收短信验证码",
+        "接收短信验证",
+        "手机验证码验证",
+        "手机短信验证",
+        "短信验证码验证",
+        "短信验证",
+    )
+
+    val NON_SMS_OPTION_TEXTS: List<String> = listOf(
+        "手机刷脸验证",
+        "手机刷脸认证",
+        "人脸识别验证",
+        "刷脸验证",
+        "扫脸验证",
+        "发送短信验证",
+        "发送短信验证码",
+        "授权历史记录验证",
+        "扫码验证",
+        "邮箱智能验证",
+        "客服协助验证",
+    )
+
+    fun normalizeSmsCode(raw: String): String =
+        raw.filter { it in '0'..'9' }.take(8)
+
+    fun isValidSmsCode(code: String): Boolean =
+        code.length in 4..8 && code.all { it in '0'..'9' }
+
+    fun parseVerificationProbe(map: Map<String, Any?>?): VerificationProbeSnapshot {
+        if (map == null) return VerificationProbeSnapshot()
+        fun boolVal(key: String): Boolean = map[key] as? Boolean ?: false
+        fun strVal(key: String): String? = (map[key] as? String)?.trim()?.takeIf { it.isNotEmpty() }
+        fun intVal(key: String): Int = (map[key] as? Number)?.toInt() ?: 0
+        @Suppress("UNCHECKED_CAST")
+        val options = (map["availableOptions"] as? List<Any?>)
+            ?.mapNotNull { (it as? String)?.trim()?.takeIf { s -> s.isNotEmpty() } }
+            ?: emptyList()
+        return VerificationProbeSnapshot(
+            verificationRequired = boolVal("verificationRequired"),
+            captchaRequired = boolVal("captchaRequired"),
+            verifyIframeOnly = boolVal("verifyIframeOnly"),
+            verificationSignal = strVal("verificationSignal") ?: "none",
+            stage = strVal("stage") ?: "none",
+            availableOptions = options,
+            smsOptionText = strVal("smsOptionText"),
+            hasCodeInput = boolVal("hasCodeInput"),
+            hasSendCodeButton = boolVal("hasSendCodeButton"),
+            sendCodeButtonText = strVal("sendCodeButtonText"),
+            smsAlreadySent = boolVal("smsAlreadySent"),
+            resendAfterSeconds = intVal("resendAfterSeconds").coerceAtLeast(0),
+            maskedPhone = strVal("maskedPhone"),
+            errorMessage = strVal("errorMessage"),
+        )
+    }
+
+    fun resolveNextAction(
+        probe: VerificationProbeSnapshot,
+        currentPhase: NativeVerificationPhase,
+        userForcedWebFallback: Boolean,
+        autoOptionClicks: Int,
+        autoSendClicks: Int,
+        startedAtEpochMs: Long,
+        nowEpochMs: Long,
+    ): VerificationDecision {
+        if (probe.captchaRequired) {
+            return VerificationDecision(
+                action = VerificationStepAction.FALLBACK_TO_WEB,
+                nextPhase = NativeVerificationPhase.FALLBACK_WEB,
+                fallbackReason = "检测到图形/滑块人机验证，请在下方网页亲自完成验证",
+            )
+        }
+        if (userForcedWebFallback) {
+            return VerificationDecision(
+                action = VerificationStepAction.WAIT_TRANSITION,
+                nextPhase = NativeVerificationPhase.FALLBACK_WEB,
+            )
+        }
+        if (!probe.verificationRequired) {
+            return VerificationDecision(
+                action = VerificationStepAction.CLEAR_VERIFICATION,
+                nextPhase = NativeVerificationPhase.NONE,
+            )
+        }
+        if (probe.hasCodeInput) {
+            if (!probe.smsAlreadySent &&
+                probe.resendAfterSeconds <= 0 &&
+                probe.hasSendCodeButton &&
+                autoSendClicks < MAX_AUTO_SEND_CLICKS
+            ) {
+                return VerificationDecision(
+                    action = VerificationStepAction.CLICK_SEND_CODE,
+                    nextPhase = NativeVerificationPhase.AUTO_SELECTING,
+                )
+            }
+            if (currentPhase == NativeVerificationPhase.SUBMITTING && probe.errorMessage.isNullOrBlank()) {
+                return VerificationDecision(
+                    action = VerificationStepAction.WAIT_TRANSITION,
+                    nextPhase = NativeVerificationPhase.SUBMITTING,
+                )
+            }
+            return VerificationDecision(
+                action = VerificationStepAction.SHOW_SMS_INPUT,
+                nextPhase = NativeVerificationPhase.WAITING_CODE,
+            )
+        }
+        if (!probe.smsOptionText.isNullOrBlank()) {
+            if (autoOptionClicks < MAX_AUTO_OPTION_CLICKS) {
+                return VerificationDecision(
+                    action = VerificationStepAction.CLICK_SMS_OPTION,
+                    nextPhase = NativeVerificationPhase.AUTO_SELECTING,
+                )
+            }
+            if (startedAtEpochMs > 0L && nowEpochMs - startedAtEpochMs >= AUTO_TAKEOVER_TIMEOUT_MS) {
+                return VerificationDecision(
+                    action = VerificationStepAction.FALLBACK_TO_WEB,
+                    nextPhase = NativeVerificationPhase.FALLBACK_WEB,
+                    fallbackReason = "未能自动进入短信验证码输入框，请在下方网页完成验证",
+                )
+            }
+            return VerificationDecision(
+                action = VerificationStepAction.WAIT_TRANSITION,
+                nextPhase = NativeVerificationPhase.AUTO_SELECTING,
+            )
+        }
+        if (probe.verifyIframeOnly) {
+            return VerificationDecision(
+                action = VerificationStepAction.FALLBACK_TO_WEB,
+                nextPhase = NativeVerificationPhase.FALLBACK_WEB,
+                fallbackReason = "安全验证位于受限网页框架中，请在下方网页完成验证",
+            )
+        }
+        if (probe.availableOptions.isNotEmpty()) {
+            return VerificationDecision(
+                action = VerificationStepAction.FALLBACK_TO_WEB,
+                nextPhase = NativeVerificationPhase.FALLBACK_WEB,
+                fallbackReason = "当前账号未提供手机短信验证方式，请在下方网页完成验证",
+            )
+        }
+        if (startedAtEpochMs > 0L && nowEpochMs - startedAtEpochMs >= AUTO_TAKEOVER_TIMEOUT_MS) {
+            return VerificationDecision(
+                action = VerificationStepAction.FALLBACK_TO_WEB,
+                nextPhase = NativeVerificationPhase.FALLBACK_WEB,
+                fallbackReason = "未能识别到短信验证入口，请在下方网页完成验证",
+            )
+        }
+        return VerificationDecision(
+            action = VerificationStepAction.WAIT_TRANSITION,
+            nextPhase = NativeVerificationPhase.AUTO_SELECTING,
+        )
+    }
 }
 
 enum class LoginSubresourceAction {

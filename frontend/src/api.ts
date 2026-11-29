@@ -392,6 +392,11 @@ export const api = {
       `/api/accounts/${id}/login/verify/code`,
       { method: 'POST', body: JSON.stringify({ code }) },
     ),
+  resendVerificationCode: (id: string) =>
+    request<import('./types').LoginVerificationAction>(
+      `/api/accounts/${id}/login/verify/resend`,
+      { method: 'POST' },
+    ),
   /** 二维码截图端点需要 Authorization 头，`<img src>` 无法携带，必须走 fetch + blob */
   qrImage: async (id: string): Promise<Blob> => {
     const response = await fetch(apiUrl(`/api/accounts/${id}/login/qr/image`), {

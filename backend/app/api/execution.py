@@ -391,6 +391,24 @@ async def submit_login_verification_code(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+@router.post("/login/verify/resend", response_model=LoginVerificationActionRead)
+async def resend_login_verification_code(
+    account_id: str,
+    request: Request,
+    session: SessionDep,
+    user: CurrentUser,
+) -> dict:
+    """在「身份验证」短信输入框状态下触发获取/重新发送验证码。"""
+    _require_account(session, account_id, user.id)
+    manager = request.app.state.browser_manager
+    try:
+        return await manager.resend_verification_code(account_id)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @router.get("/login/qr/image")
 def read_qr_image(
     account_id: str, request: Request, session: SessionDep, user: CurrentUser

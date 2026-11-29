@@ -44,6 +44,8 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
@@ -66,6 +68,8 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
@@ -91,6 +95,8 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -101,6 +107,8 @@ import androidx.compose.ui.viewinterop.AndroidView
 import io.github.oinzc.flamecontractor.execution.LoginMode
 import io.github.oinzc.flamecontractor.execution.login.DouyinClientVariant
 import io.github.oinzc.flamecontractor.execution.login.LoginDisplayMode
+import io.github.oinzc.flamecontractor.execution.login.LoginVerificationReducer
+import io.github.oinzc.flamecontractor.execution.login.NativeVerificationPhase
 import io.github.oinzc.flamecontractor.execution.login.QrVisualStage
 import io.github.oinzc.flamecontractor.ui.components.FlameCard
 import io.github.oinzc.flamecontractor.ui.components.FlameMotionSpec
@@ -135,6 +143,15 @@ data class LoginScreenState(
     val isSavingQr: Boolean = false,
     val jumpedToDouyin: Boolean = false,
     val verificationRequired: Boolean = false,
+    val verificationPhase: NativeVerificationPhase = NativeVerificationPhase.NONE,
+    val verificationMaskedPhone: String? = null,
+    val verificationCode: String = "",
+    val verificationResendSeconds: Int = 0,
+    val verificationCanResend: Boolean = false,
+    val verificationError: String? = null,
+    val verificationStatusMessage: String? = null,
+    val isSubmittingVerification: Boolean = false,
+    val isResendingVerification: Boolean = false,
     val statusHint: String = "正在准备安全登录环境…",
     val accountSwitchPrompt: AccountSwitchPromptState? = null,
     val isApplyingSwitchDecision: Boolean = false,
@@ -155,6 +172,10 @@ fun LoginScreen(
     onProbeLoginNow: () -> Unit,
     onClearCacheAndReload: () -> Unit,
     onConfirmAccountSwitch: (wipeAndRescan: Boolean) -> Unit,
+    onVerificationCodeChange: (String) -> Unit = {},
+    onSubmitVerificationCode: () -> Unit = {},
+    onResendVerificationCode: () -> Unit = {},
+    onSwitchToWebVerification: () -> Unit = {},
 ) {
     val palette = FlameThemeTokens.palette
     val semantics = FlameThemeTokens.semanticColors
@@ -182,6 +203,7 @@ fun LoginScreen(
                 state = state,
                 onBack = onBack,
                 onToggleDisplayMode = onToggleDisplayMode,
+                onSwitchToWebVerification = onSwitchToWebVerification,
                 onProbeLoginNow = onProbeLoginNow,
                 onClearCacheAndReload = onClearCacheAndReload,
             )
@@ -255,6 +277,10 @@ fun LoginScreen(
                         onSaveQrAndScan = onSaveQrAndScan,
                         onOpenSmsWebLogin = onOpenSmsWebLogin,
                         onSwitchWebMode = onToggleDisplayMode,
+                        onVerificationCodeChange = onVerificationCodeChange,
+                        onSubmitVerificationCode = onSubmitVerificationCode,
+                        onResendVerificationCode = onResendVerificationCode,
+                        onSwitchToWebVerification = onSwitchToWebVerification,
                     )
                 }
             }
@@ -276,11 +302,18 @@ private fun LoginTopBar(
     state: LoginScreenState,
     onBack: () -> Unit,
     onToggleDisplayMode: () -> Unit,
+    onSwitchToWebVerification: () -> Unit,
     onProbeLoginNow: () -> Unit,
     onClearCacheAndReload: () -> Unit,
 ) {
     val palette = FlameThemeTokens.palette
     val layout = LocalFlameWindowLayout.current
+    val inNativeVerification = state.displayMode == LoginDisplayMode.NATIVE_QR &&
+        state.verificationPhase in setOf(
+            NativeVerificationPhase.AUTO_SELECTING,
+            NativeVerificationPhase.WAITING_CODE,
+            NativeVerificationPhase.SUBMITTING,
+        )
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -312,13 +345,12 @@ private fun LoginTopBar(
                 verticalArrangement = Arrangement.spacedBy(1.dp),
             ) {
                 Text(
-                    text = if (state.loginMode == LoginMode.INSPECT_OR_VERIFY &&
-                        state.displayMode == LoginDisplayMode.WEB_FALLBACK &&
-                        !state.verificationRequired
-                    ) {
-                        "网页状态排查"
-                    } else {
-                        "登录抖音账号"
+                    text = when {
+                        inNativeVerification -> "安全验证"
+                        state.loginMode == LoginMode.INSPECT_OR_VERIFY &&
+                            state.displayMode == LoginDisplayMode.WEB_FALLBACK &&
+                            !state.verificationRequired -> "网页状态排查"
+                        else -> "登录抖音账号"
                     },
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.SemiBold,
@@ -337,9 +369,9 @@ private fun LoginTopBar(
 
             if (state.displayMode == LoginDisplayMode.NATIVE_QR) {
                 FlameTopPillButton(
-                    text = "网页/短信",
+                    text = if (inNativeVerification) "网页验证" else "网页/短信",
                     leadingIcon = Icons.Outlined.Language,
-                    onClick = onToggleDisplayMode,
+                    onClick = if (inNativeVerification) onSwitchToWebVerification else onToggleDisplayMode,
                 )
             } else {
                 FlameTopPillButton(
@@ -399,7 +431,7 @@ private fun WebModeStatusBanner(
             )
             Text(
                 text = if (verificationRequired) {
-                    "抖音要求新设备安全验证，请在下方网页完成验证后自动返回"
+                    statusHint.ifBlank { "抖音要求新设备安全验证，请在下方网页完成验证后自动返回" }
                 } else {
                     statusHint
                 },
@@ -444,6 +476,10 @@ private fun NativeQrWorkspace(
     onSaveQrAndScan: () -> Unit,
     onOpenSmsWebLogin: () -> Unit,
     onSwitchWebMode: () -> Unit,
+    onVerificationCodeChange: (String) -> Unit,
+    onSubmitVerificationCode: () -> Unit,
+    onResendVerificationCode: () -> Unit,
+    onSwitchToWebVerification: () -> Unit,
 ) {
     val palette = FlameThemeTokens.palette
     val semantics = FlameThemeTokens.semanticColors
@@ -466,6 +502,12 @@ private fun NativeQrWorkspace(
     val canDirectJump = variant != null &&
         !state.validatedIndexUrl.isNullOrBlank() &&
         qrReadyForUse
+
+    val inNativeVerification = state.verificationPhase in setOf(
+        NativeVerificationPhase.AUTO_SELECTING,
+        NativeVerificationPhase.WAITING_CODE,
+        NativeVerificationPhase.SUBMITTING,
+    )
 
     val useLandscapeTwoPane = layout.formFactor == FlameFormFactor.TABLET_LANDSCAPE ||
         layout.isShortLandscape
@@ -667,7 +709,31 @@ private fun NativeQrWorkspace(
         }
     }
 
-    if (useLandscapeTwoPane) {
+    if (inNativeVerification) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))
+                .verticalScroll(scrollState)
+                .padding(
+                    horizontal = if (layout.formFactor == FlameFormFactor.COMPACT_PORTRAIT) 18.dp else layout.horizontalGutter,
+                    vertical = if (layout.isShortLandscape) 10.dp else 20.dp,
+                ),
+            contentAlignment = if (useLandscapeTwoPane) Alignment.Center else Alignment.TopCenter,
+        ) {
+            NativeSmsVerificationCard(
+                state = state,
+                compact = layout.isShortLandscape,
+                onCodeChange = onVerificationCodeChange,
+                onSubmitCode = onSubmitVerificationCode,
+                onResendCode = onResendVerificationCode,
+                onSwitchToWeb = onSwitchToWebVerification,
+                modifier = Modifier
+                    .widthIn(max = 520.dp)
+                    .fillMaxWidth(),
+            )
+        }
+    } else if (useLandscapeTwoPane) {
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -755,6 +821,213 @@ private fun NativeQrWorkspace(
             jumpedBanner()
             qrCard()
             actionControls()
+        }
+    }
+}
+
+@Composable
+private fun NativeSmsVerificationCard(
+    state: LoginScreenState,
+    compact: Boolean,
+    onCodeChange: (String) -> Unit,
+    onSubmitCode: () -> Unit,
+    onResendCode: () -> Unit,
+    onSwitchToWeb: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val palette = FlameThemeTokens.palette
+    val semantics = FlameThemeTokens.semanticColors
+    val isAutoSelecting = state.verificationPhase == NativeVerificationPhase.AUTO_SELECTING
+    val codeReady = LoginVerificationReducer.isValidSmsCode(state.verificationCode)
+
+    Column(
+        modifier = modifier,
+        verticalArrangement = Arrangement.spacedBy(if (compact) 10.dp else 14.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        FlameCard(
+            modifier = Modifier.fillMaxWidth(),
+            cornerRadius = 24.dp,
+            contentPadding = PaddingValues(
+                horizontal = if (compact) 16.dp else 20.dp,
+                vertical = if (compact) 14.dp else 20.dp,
+            ),
+        ) {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(if (compact) 10.dp else 14.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    val (pillText, pillTone) = when (state.verificationPhase) {
+                        NativeVerificationPhase.AUTO_SELECTING -> "安全验证 · 自动切换中" to FlameTone.EMBER
+                        NativeVerificationPhase.SUBMITTING -> "安全验证 · 正在提交" to FlameTone.EMBER
+                        else -> "安全验证 · 短信验证码" to FlameTone.WARNING
+                    }
+                    FlameStatusPill(text = pillText, tone = pillTone)
+                    Icon(
+                        imageVector = Icons.Outlined.Security,
+                        contentDescription = null,
+                        tint = palette.inkTertiary,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+
+                if (isAutoSelecting) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        CircularProgressIndicator(
+                            strokeWidth = 2.5.dp,
+                            color = palette.ink,
+                            modifier = Modifier.size(22.dp),
+                        )
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(3.dp),
+                        ) {
+                            Text(
+                                text = state.verificationStatusMessage ?: "正在自动选择手机短信验证并获取验证码…",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = palette.ink,
+                            )
+                            Text(
+                                text = "如果出现图形滑块或当前账号不支持短信验证，将自动切到网页视图",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = palette.inkSecondary,
+                            )
+                        }
+                    }
+                } else {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            text = if (!state.verificationMaskedPhone.isNullOrBlank()) {
+                                "验证码已发往 ${state.verificationMaskedPhone}"
+                            } else {
+                                "请填写手机收到的短信验证码"
+                            },
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = palette.ink,
+                        )
+                        Text(
+                            text = state.verificationStatusMessage ?: "输入 4–8 位短信验证码后点击提交，系统将自动完成登录绑定。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = palette.inkSecondary,
+                        )
+                    }
+
+                    OutlinedTextField(
+                        value = state.verificationCode,
+                        onValueChange = onCodeChange,
+                        enabled = !state.isSubmittingVerification,
+                        singleLine = true,
+                        label = { Text("短信验证码") },
+                        placeholder = { Text("输入 6 位数字验证码") },
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = KeyboardType.Number,
+                            imeAction = ImeAction.Done,
+                        ),
+                        keyboardActions = KeyboardActions(
+                            onDone = {
+                                if (codeReady && !state.isSubmittingVerification) {
+                                    onSubmitCode()
+                                }
+                            },
+                        ),
+                        trailingIcon = {
+                            val resendText = when {
+                                state.isResendingVerification -> "发送中…"
+                                state.verificationResendSeconds > 0 -> "${state.verificationResendSeconds}s"
+                                else -> "重新发送"
+                            }
+                            TextButton(
+                                enabled = !state.isSubmittingVerification &&
+                                    !state.isResendingVerification &&
+                                    state.verificationResendSeconds <= 0,
+                                onClick = onResendCode,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            ) {
+                                Text(
+                                    text = resendText,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
+                        },
+                        shape = RoundedCornerShape(14.dp),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = palette.monoCtaContainer,
+                            unfocusedBorderColor = palette.hairlineStrong,
+                            focusedLabelColor = palette.ink,
+                            unfocusedLabelColor = palette.inkSecondary,
+                            cursorColor = palette.monoCtaContainer,
+                        ),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+
+                    if (!state.verificationError.isNullOrBlank()) {
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(12.dp),
+                            color = semantics.dangerContainer,
+                            border = BorderStroke(1.dp, semantics.danger.copy(alpha = 0.28f)),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.ErrorOutline,
+                                    contentDescription = null,
+                                    tint = semantics.danger,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Text(
+                                    text = state.verificationError,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = semantics.onDangerContainer,
+                                )
+                            }
+                        }
+                    }
+
+                    LoginActionButton(
+                        text = if (state.isSubmittingVerification) "正在提交并等待确认…" else "提交并完成登录",
+                        leadingIcon = Icons.Outlined.CheckCircle,
+                        primary = true,
+                        enabled = codeReady && !state.isSubmittingVerification,
+                        onClick = onSubmitCode,
+                    )
+                }
+            }
+        }
+
+        TextButton(
+            onClick = onSwitchToWeb,
+            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Outlined.Language,
+                contentDescription = null,
+                tint = palette.inkSecondary,
+                modifier = Modifier.size(16.dp),
+            )
+            Spacer(modifier = Modifier.width(6.dp))
+            Text(
+                text = if (isAutoSelecting) "不想等待？直接切到网页手动验证" else "遇到滑块或想换其他方式？切到网页手动验证",
+                style = MaterialTheme.typography.labelLarge,
+                color = palette.inkSecondary,
+            )
         }
     }
 }

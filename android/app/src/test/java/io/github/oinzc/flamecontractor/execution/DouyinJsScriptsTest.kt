@@ -1453,6 +1453,56 @@ class DouyinJsScriptsTest {
         )
     }
 
+    @Test
+    fun loginVerificationScriptsExposeUcUiSelectorsSetterAndExcludeCancelButton() {
+        val bundle = SelectorBundle.defaults()
+        val authProbeJs = DouyinJsScripts.buildAuthAndSelfIdentityProbeJs(bundle)
+        assertTrue(authProbeJs.contains("captchaRequired:"))
+        assertTrue(authProbeJs.contains("uc-ui-verify_sms-verify_button"))
+        assertTrue(authProbeJs.contains("#captcha-verify-image"))
+        assertTrue(authProbeJs.contains("验证码中间页"))
+
+        val inspectJs = DouyinJsScripts.buildInspectLoginVerificationJs()
+        assertTrue(inspectJs.contains("captchaRequired:"))
+        assertTrue(inspectJs.contains("verifyIframeOnly:"))
+        assertTrue(inspectJs.contains("smsOptionText:"))
+        assertTrue(inspectJs.contains("hasCodeInput:"))
+        assertTrue(inspectJs.contains("hasSendCodeButton:"))
+        assertTrue(inspectJs.contains("maskedPhone:"))
+        assertTrue(inspectJs.contains("resendAfterSeconds:"))
+        assertTrue(inspectJs.contains("手机验证码验证"))
+        assertTrue(inspectJs.contains("接收短信验证码"))
+        assertTrue(inspectJs.contains("手机刷脸验证"))
+        assertTrue(inspectJs.contains("发送短信验证"))
+        assertTrue(inspectJs.contains("uc-ui-input_right"))
+
+        val clickOptionJs = DouyinJsScripts.buildClickVerificationOptionJs(
+            listOf("接收短信验证码", "手机验证码验证"),
+        )
+        assertTrue(clickOptionJs.contains("pointerover"))
+        assertTrue(clickOptionJs.contains("pointerdown"))
+        assertTrue(clickOptionJs.contains("接收短信验证码"))
+
+        val sendJs = DouyinJsScripts.buildClickVerificationSendCodeJs(allowResend = true)
+        assertTrue(sendJs.contains("获取验证码"))
+        assertTrue(sendJs.contains("重新发送验证码"))
+        assertTrue(sendJs.contains("重新发送"))
+        assertTrue(sendJs.contains("cooldown"))
+
+        val fillJs = DouyinJsScripts.buildFillVerificationCodeJs("654321")
+        assertTrue(fillJs.contains("HTMLInputElement.prototype"))
+        assertTrue(fillJs.contains("InputEvent"))
+        assertTrue(fillJs.contains("654321"))
+
+        val submitJs = DouyinJsScripts.buildClickVerificationSubmitJs()
+        assertTrue(submitJs.contains(".uc-ui-verify_sms-verify_button.primary:not(.second)"))
+        assertTrue(submitJs.contains("验证并登录"))
+        assertTrue(submitJs.contains("__flameIsCancelControl"))
+        assertTrue(submitJs.contains("取消"))
+        assertTrue(submitJs.contains("button_disabled"))
+        assertTrue(submitJs.contains("enter_fallback"))
+    }
+
     private class InMemoryAccountDao : AccountDao {
         private val accounts = LinkedHashMap<String, AccountEntity>()
 

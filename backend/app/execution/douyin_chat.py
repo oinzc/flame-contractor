@@ -96,14 +96,65 @@ def parse_flame_lit_today(
     if label and any(token in label for token in ("重燃", "消失", "点亮中")):
         return None
     return True
-# 「身份验证」风控弹窗里已知的验证方式文案（2026-10-14 真实弹窗截图核准，
-# 注意不是想当然的「手机发送验证码/邮箱验证码」——抖音实际文案如下）。
+# 「身份验证」风控弹窗里已知的验证方式文案（2026-10-14 真实弹窗截图核准 + 2026-11 uc-ui-verify 常见文案）。
 # 点击按可见文案匹配，抖音改版后新增方式不会被点（UI 只展示检测到的）。
-LOGIN_VERIFICATION_OPTION_TEXTS = (
+LOGIN_VERIFICATION_SMS_OPTION_TEXTS = (
+    "接收短信验证码",
+    "接收短信验证",
     "手机验证码验证",
+    "手机短信验证",
+    "短信验证码验证",
+    "短信验证",
+)
+LOGIN_VERIFICATION_NON_SMS_OPTION_TEXTS = (
+    "手机刷脸验证",
+    "手机刷脸认证",
+    "人脸识别验证",
+    "刷脸验证",
+    "扫脸验证",
+    "发送短信验证",
+    "发送短信验证码",
     "授权历史记录验证",
+    "扫码验证",
     "邮箱智能验证",
     "客服协助验证",
+)
+LOGIN_VERIFICATION_OPTION_TEXTS = (
+    *LOGIN_VERIFICATION_SMS_OPTION_TEXTS,
+    *LOGIN_VERIFICATION_NON_SMS_OPTION_TEXTS,
+)
+LOGIN_VERIFICATION_SEND_BUTTON_TEXTS = (
+    "获取验证码",
+    "发送验证码",
+    "获取短信验证码",
+    "免费获取验证码",
+)
+LOGIN_VERIFICATION_RESEND_BUTTON_TEXTS = (
+    *LOGIN_VERIFICATION_SEND_BUTTON_TEXTS,
+    "重新发送验证码",
+    "重新发送",
+    "重新获取",
+)
+LOGIN_VERIFICATION_CAPTCHA_TEXTS = (
+    "向右滑动",
+    "拖动滑块",
+    "滑动拼图",
+    "按顺序点击",
+    "请完成下列验证",
+    "请点击图中",
+    "旋转图片",
+    "验证码中间页",
+    "访问验证",
+)
+LOGIN_VERIFICATION_CAPTCHA_SELECTORS = (
+    'iframe[src*="captcha"]',
+    'iframe[src*="bdturing"]',
+    'iframe[src*="rmc.bytedance"]',
+    '#captcha-verify-image',
+    '[id*="captcha"]',
+    '[class*="captcha_verify"]',
+    '[class*="secsdk-captcha"]',
+    '[class*="bdturing"]',
 )
 SCAN_IDLE_ROUNDS = 3
 IDENTITY_RESPONSE_PATHS = (
@@ -834,69 +885,500 @@ class DouyinChat:
         element = await self.page.query_selector(_s.CONVERSATION_LIST)
         return element is not None
 
+    def _iter_frames(self):
+        frames = getattr(self.page, "frames", None)
+        if isinstance(frames, (list, tuple)) and frames:
+            return list(frames)
+        return [self.page]
+
+    async def is_captcha_required(self) -> bool:
+        """检测页面（含 iframe）是否出现滑块/图形/点选等人机验证码。"""
+        for frame in self._iter_frames():
+            for sel in LOGIN_VERIFICATION_CAPTCHA_SELECTORS:
+                try:
+                    if await frame.locator(sel).count() > 0:
+                        return True
+                except Exception:  # noqa: BLE001
+                    continue
+            for txt in LOGIN_VERIFICATION_CAPTCHA_TEXTS:
+                try:
+                    if await frame.locator(f"text={txt}").count() > 0:
+                        return True
+                except Exception:  # noqa: BLE001
+                    continue
+        return False
+
     async def is_verification_required(self) -> bool:
         """检测扫码后是否出现「身份验证」风控弹窗（新设备/异地登录常见）。
 
-        出现时流程不应按普通超时收场：部分验证方式（如授权历史记录验证）
-        由账号本人在抖音 App 内确认，只要继续等就能自动完成登录。
-        保守策略：页面里找不到该文案或查询异常，一律按「未出现」处理，
-        回到原本的超时路径——检测不到只影响体验，不影响正确性。
+        保守策略：页面里找不到相关信号或查询异常，一律按「未出现」处理。
         """
-        try:
-            return await self.page.locator("text=身份验证").count() > 0
-        except Exception:  # noqa: BLE001 - 检测是尽力而为，异常按未出现处理
-            return False
+        for frame in self._iter_frames():
+            for marker in (
+                "text=身份验证",
+                "text=安全验证",
+                "text=为了你的账号安全",
+                "text=接收短信验证码",
+                "text=接收短信验证",
+                "text=手机验证码验证",
+                ".uc-ui-verify_sms-verify_button",
+                ".uc-ui-input_textbox",
+            ):
+                try:
+                    if await frame.locator(marker).count() > 0:
+                        return True
+                except Exception:  # noqa: BLE001
+                    continue
+        return await self.is_captcha_required()
 
     async def verification_options(self) -> list[str]:
         """读取「身份验证」弹窗里当前可见的验证方式文案（尽力而为）。"""
         options: list[str] = []
-        for text in LOGIN_VERIFICATION_OPTION_TEXTS:
-            try:
-                if await self.page.locator(f"text={text}").count() > 0:
-                    options.append(text)
-            except Exception:  # noqa: BLE001 - 单项查询失败不影响其余项
-                continue
+        for frame in self._iter_frames():
+            for text in LOGIN_VERIFICATION_OPTION_TEXTS:
+                if text in options:
+                    continue
+                try:
+                    if await frame.locator(f"text={text}").count() > 0:
+                        options.append(text)
+                except Exception:  # noqa: BLE001 - 单项查询失败不影响其余项
+                    continue
         return options
 
-    async def click_verification_option(self, option: str) -> bool:
-        """点击「身份验证」弹窗里的某个验证方式（按可见文案匹配，尽力而为）。"""
+    async def inspect_verification_state(self) -> dict:
+        """探测当前「身份验证」弹窗阶段、短信按钮、脱敏手机号、冷却秒数与滑块信号。"""
+        inspect_js = """(args) => {
+          const smsOptions = args.smsOptions || [];
+          const allOptions = args.allOptions || [];
+          const sendLabels = args.sendLabels || [];
+          const resendLabels = args.resendLabels || [];
+          const captchaTexts = args.captchaTexts || [];
+          const isVisible = (el) => {
+            if (!el) return false;
+            const r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+            if (!r || r.width <= 0 || r.height <= 0) return false;
+            const st = getComputedStyle(el);
+            return st.display !== 'none' && st.visibility !== 'hidden' && st.opacity !== '0';
+          };
+          const isDisabled = (el) => {
+            if (!el || el.disabled) return true;
+            if (el.getAttribute && el.getAttribute('aria-disabled') === 'true') return true;
+            const cls = typeof el.className === 'string' ? el.className : '';
+            if (cls.includes('disabled')) return true;
+            const st = getComputedStyle(el);
+            return st.cursor === 'not-allowed' || st.pointerEvents === 'none';
+          };
+          const root = document.querySelector('[class*="uc-ui-verify"], .uc_verification_component, [role="dialog"], [class*="modal"]') || document.body;
+          const bodyText = String(document.body ? (document.body.innerText || '') : '');
+          const rootText = String(root ? (root.innerText || '') : bodyText);
+
+          const hasCaptchaDom = ['iframe[src*="captcha"]', 'iframe[src*="bdturing"]', 'iframe[src*="rmc.bytedance"]', '#captcha-verify-image', '[id*="captcha"]', '[class*="captcha_verify"]', '[class*="secsdk-captcha"]', '[class*="bdturing"]']
+            .some((sel) => [...document.querySelectorAll(sel)].some((n) => isVisible(n)));
+          const hasCaptchaText = String(document.title || '').includes('验证码中间页') || captchaTexts.some((t) => bodyText.includes(t));
+          const captchaRequired = hasCaptchaDom || hasCaptchaText;
+
+          const options = [];
+          const seen = new Set();
+          if (root) {
+            for (const el of root.querySelectorAll('div, p, span, button, a, li')) {
+              if (!isVisible(el)) continue;
+              const txt = (el.innerText || el.textContent || '').replace(/\\s+/g, '').trim();
+              if (!txt || txt.length > 24) continue;
+              if (allOptions.includes(txt) && !seen.has(txt)) {
+                seen.add(txt);
+                options.push(txt);
+              }
+            }
+          }
+          const smsOption = smsOptions.find((o) => seen.has(o)) || null;
+
+          const inputs = [...(root || document).querySelectorAll('input')].filter((inp) => {
+            if (!isVisible(inp) || inp.disabled || inp.readOnly) return false;
+            const tp = String(inp.type || '').toLowerCase();
+            if (['hidden', 'password', 'checkbox', 'radio', 'file', 'submit', 'button'].includes(tp)) return false;
+            const ph = String(inp.placeholder || '');
+            const nm = String(inp.name || '').toLowerCase();
+            if (ph.includes('搜索') || ph.includes('手机号') || nm.includes('phone') || nm.includes('mobile')) return false;
+            const ac = String(inp.getAttribute('autocomplete') || '').toLowerCase();
+            const ml = String(inp.getAttribute('maxlength') || '');
+            return !!inp.closest('.uc-ui-input_textbox, [class*="uc-ui-verify"]') ||
+              ac === 'one-time-code' || ph.includes('验证码') || nm.includes('code') ||
+              (tp === 'number' && ['4', '6', '8'].includes(ml)) || ml === '1';
+          });
+          const hasCodeInput = inputs.length > 0;
+
+          let hasSendButton = false;
+          for (const el of (root || document).querySelectorAll('p, span, div, button, a')) {
+            if (!isVisible(el) || isDisabled(el)) continue;
+            const txt = (el.innerText || el.textContent || '').replace(/\\s+/g, '').trim();
+            if (sendLabels.includes(txt) || resendLabels.includes(txt)) {
+              hasSendButton = true;
+              break;
+            }
+          }
+
+          let resendAfterSeconds = 0;
+          const m1 = /(\\d{1,3})\\s*(?:s|秒)(?:后(?:可)?重新(?:发送|获取))?/i.exec(rootText);
+          const m2 = /重新(?:发送|获取)\\s*[（(]?\\s*(\\d{1,3})\\s*(?:s|秒)?[)）]?/i.exec(rootText);
+          const rawSec = (m1 && m1[1]) || (m2 && m2[1]);
+          if (rawSec) {
+            const parsed = parseInt(rawSec, 10);
+            if (!Number.isNaN(parsed) && parsed > 0 && parsed <= 300) resendAfterSeconds = parsed;
+          }
+
+          const smsSent = resendAfterSeconds > 0 ||
+            rootText.includes('短信已发送') ||
+            rootText.includes('验证码已发送') ||
+            rootText.includes('已发送至');
+          const phoneMatch = /(?:\\+?86[\\s-]?)?(1\\d{2}[*•·]{2,6}\\d{2,4})/.exec(rootText);
+          const maskedPhone = phoneMatch ? phoneMatch[1] : null;
+          const errMatch = rootText.split(/\\r?\\n/).map((s) => s.trim()).find((line) =>
+            line && line.length <= 80 && /(验证码.*(?:错误|不正确|有误|无效|过期|失效)|验证失败|发送.*频繁|操作.*频繁|请稍后再试|次数.*过多|已达上限)/.test(line)
+          ) || null;
+
+          const hasSecondaryText = ['身份验证', '安全验证', '为了你的账号安全', '请选择验证方式', '接收短信验证码', '接收短信验证', '手机验证码验证', '手机刷脸验证', '手机刷脸认证', '发送短信验证', '发送短信验证码']
+            .some((t) => bodyText.includes(t));
+          const hasUcDom = !!(document.querySelector('.uc-ui-verify_sms-verify_button, .uc-ui-input_textbox'));
+          const verificationRequired = captchaRequired || hasSecondaryText || hasUcDom || hasCodeInput || options.length > 0;
+          const stage = captchaRequired ? 'captcha' : (hasCodeInput ? 'code' : (options.length > 0 ? 'choose' : (verificationRequired ? 'unknown' : 'none')));
+          return {
+            verification_required: verificationRequired,
+            captcha_required: captchaRequired,
+            stage,
+            options,
+            sms_option: smsOption,
+            has_code_input: hasCodeInput,
+            has_send_button: hasSendButton,
+            sms_sent: smsSent,
+            resend_after_seconds: resendAfterSeconds,
+            masked_phone: maskedPhone,
+            error_message: errMatch,
+          };
+        }"""
+        js_args = {
+            "smsOptions": list(LOGIN_VERIFICATION_SMS_OPTION_TEXTS),
+            "allOptions": list(LOGIN_VERIFICATION_OPTION_TEXTS),
+            "sendLabels": list(LOGIN_VERIFICATION_SEND_BUTTON_TEXTS),
+            "resendLabels": list(LOGIN_VERIFICATION_RESEND_BUTTON_TEXTS),
+            "captchaTexts": list(LOGIN_VERIFICATION_CAPTCHA_TEXTS),
+        }
+        best: dict | None = None
+        for frame in self._iter_frames():
+            try:
+                res = await frame.evaluate(inspect_js, js_args)
+            except Exception:  # noqa: BLE001
+                res = None
+            if isinstance(res, dict) and res.get("verification_required"):
+                if res.get("captcha_required"):
+                    return res
+                if best is None or (res.get("stage") == "code" and best.get("stage") != "code"):
+                    best = res
+        if best is not None:
+            return best
+
+        # FakePage / 无浏览器 evaluate 兜底：完全走 locator 探测
+        verification_required = await self.is_verification_required()
+        captcha_required = await self.is_captcha_required()
+        options = await self.verification_options()
+        sms_option = next((o for o in LOGIN_VERIFICATION_SMS_OPTION_TEXTS if o in options), None)
+        has_code_input = False
         try:
-            locator = self.page.locator(f"text={option}").first
-            if await locator.count() == 0:
-                return False
-            await locator.click()
-            return True
-        except Exception:  # noqa: BLE001 - 点击失败如实上报，不猜测成功
-            return False
+            has_code_input = await self.page.locator("input:visible").count() > 0
+        except Exception:  # noqa: BLE001
+            has_code_input = False
+        has_send_button = False
+        for lbl in LOGIN_VERIFICATION_SEND_BUTTON_TEXTS:
+            try:
+                if await self.page.locator(f"text={lbl}").count() > 0:
+                    has_send_button = True
+                    break
+            except Exception:  # noqa: BLE001
+                continue
+        sms_sent = False
+        for marker in ("短信已发送", "验证码已发送", "已发送至"):
+            try:
+                if await self.page.locator(f"text={marker}").count() > 0:
+                    sms_sent = True
+                    break
+            except Exception:  # noqa: BLE001
+                continue
+        stage = (
+            "captcha"
+            if captcha_required
+            else ("code" if has_code_input else ("choose" if options else ("unknown" if verification_required else "none")))
+        )
+        return {
+            "verification_required": verification_required,
+            "captcha_required": captcha_required,
+            "stage": stage,
+            "options": options,
+            "sms_option": sms_option,
+            "has_code_input": has_code_input,
+            "has_send_button": has_send_button,
+            "sms_sent": sms_sent,
+            "resend_after_seconds": 0,
+            "masked_phone": None,
+            "error_message": None,
+        }
+
+    async def click_verification_option(self, option: str) -> bool:
+        """点击「身份验证」弹窗里的某个验证方式（兼容 uc_verification_component 事件序列与 FakePage）。"""
+        click_js = """(targetText) => {
+          const isVisible = (el) => {
+            if (!el) return false;
+            const r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+            return !!(r && r.width > 0 && r.height > 0);
+          };
+          const root = document.querySelector('[class*="uc-ui-verify"], .uc_verification_component, [role="dialog"], [class*="modal"]') || document.body;
+          if (!root) return false;
+          for (const el of root.querySelectorAll('button, [role="button"], li, a, div, p, span')) {
+            if (!isVisible(el)) continue;
+            const txt = (el.innerText || el.textContent || '').replace(/\\s+/g, '').trim();
+            if (txt !== targetText) continue;
+            if ([...el.children].some((c) => (c.innerText || c.textContent || '').replace(/\\s+/g, '').trim() === txt)) continue;
+            const r = el.getBoundingClientRect();
+            const opts = { bubbles: true, cancelable: true, composed: true, view: window, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2, pointerId: 1, pointerType: 'mouse', isPrimary: true, button: 0, buttons: 1 };
+            for (const ev of ['pointerover', 'pointerenter', 'pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) {
+              try {
+                const C = ev.startsWith('pointer') ? PointerEvent : MouseEvent;
+                el.dispatchEvent(new C(ev, opts));
+              } catch (_) {}
+            }
+            return true;
+          }
+          return false;
+        }"""
+        for frame in self._iter_frames():
+            try:
+                if await frame.evaluate(click_js, option) is True:
+                    return True
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                locator = frame.locator(f"text={option}").first
+                if await locator.count() > 0:
+                    await locator.click()
+                    return True
+            except Exception:  # noqa: BLE001
+                continue
+        return False
+
+    async def click_verification_send_code(self, *, allow_resend: bool = False) -> tuple[bool, str | None]:
+        """点击「获取验证码」或「重新发送」按钮（先校验无倒计时冷却）。"""
+        state = await self.inspect_verification_state()
+        cooldown = int(state.get("resend_after_seconds") or 0)
+        if cooldown > 0:
+            return False, f"请等待 {cooldown} 秒后重新发送"
+
+        labels = (
+            LOGIN_VERIFICATION_RESEND_BUTTON_TEXTS
+            if allow_resend
+            else LOGIN_VERIFICATION_SEND_BUTTON_TEXTS
+        )
+        click_send_js = """(targetLabels) => {
+          const isVisible = (el) => {
+            if (!el) return false;
+            const r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+            if (!r || r.width <= 0 || r.height <= 0) return false;
+            const st = getComputedStyle(el);
+            return st.display !== 'none' && st.visibility !== 'hidden' && st.opacity !== '0';
+          };
+          const isDisabled = (el) => {
+            if (!el || el.disabled) return true;
+            const cls = typeof el.className === 'string' ? el.className : '';
+            if (cls.includes('disabled')) return true;
+            const st = getComputedStyle(el);
+            return st.cursor === 'not-allowed' || st.pointerEvents === 'none';
+          };
+          const root = document.querySelector('[class*="uc-ui-verify"], .uc_verification_component, [role="dialog"], [class*="modal"]') || document.body;
+          if (!root) return false;
+          const scopes = [...root.querySelectorAll('.uc-ui-input_right, [class*="input_right"]'), root];
+          for (const scope of scopes) {
+            for (const el of scope.querySelectorAll('p, span, div, button, a')) {
+              if (!isVisible(el) || isDisabled(el)) continue;
+              const txt = (el.innerText || el.textContent || '').replace(/\\s+/g, '').trim();
+              if (!targetLabels.includes(txt)) continue;
+              if ([...el.children].some((c) => (c.innerText || c.textContent || '').replace(/\\s+/g, '').trim() === txt)) continue;
+              const r = el.getBoundingClientRect();
+              const opts = { bubbles: true, cancelable: true, composed: true, view: window, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2, pointerId: 1, pointerType: 'mouse', isPrimary: true, button: 0, buttons: 1 };
+              for (const ev of ['pointerover', 'pointerenter', 'pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) {
+                try {
+                  const C = ev.startsWith('pointer') ? PointerEvent : MouseEvent;
+                  el.dispatchEvent(new C(ev, opts));
+                } catch (_) {}
+              }
+              return true;
+            }
+          }
+          return false;
+        }"""
+        for frame in self._iter_frames():
+            try:
+                if await frame.evaluate(click_send_js, list(labels)) is True:
+                    return True, None
+            except Exception:  # noqa: BLE001
+                pass
+            for lbl in labels:
+                try:
+                    locator = frame.locator(f"text={lbl}").first
+                    if await locator.count() > 0 and await locator.is_visible():
+                        await locator.click()
+                        return True, None
+                except Exception:  # noqa: BLE001
+                    continue
+        return False, "页面上未找到「获取验证码」按钮"
 
     async def submit_verification_code(self, code: str) -> bool:
-        """把验证码填进弹窗里可见的输入框并提交（尽力而为）。
+        """把验证码填进弹窗输入框并提交（兼容单格/多格输入，严禁误点「取消」）。"""
+        cleaned = code.strip()
+        if not cleaned:
+            return False
 
-        弹窗 DOM 会随抖音改版变化，这里不绑定具体 selector：按「可见输入框 +
-        常见确认文案按钮」通用驱动，失败时如实返回 False，由前端提示对照
-        截图人工确认。输入后先尝试按钮文案，再回退按 Enter 提交。
-        """
+        fill_js = """(codeVal) => {
+          const isVisible = (el) => {
+            if (!el) return false;
+            const r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+            return !!(r && r.width > 0 && r.height > 0 && getComputedStyle(el).visibility !== 'hidden');
+          };
+          const root = document.querySelector('[class*="uc-ui-verify"], .uc_verification_component, [role="dialog"], [class*="modal"]') || document.body;
+          if (!root) return false;
+          const allInputs = [...root.querySelectorAll('input')].filter((inp) => {
+            if (!isVisible(inp) || inp.disabled || inp.readOnly) return false;
+            const tp = String(inp.type || '').toLowerCase();
+            if (['hidden', 'password', 'checkbox', 'radio', 'file', 'submit', 'button'].includes(tp)) return false;
+            const ph = String(inp.placeholder || '');
+            const nm = String(inp.name || '').toLowerCase();
+            return !(ph.includes('搜索') || ph.includes('手机号') || nm.includes('phone') || nm.includes('mobile'));
+          });
+          if (!allInputs.length) return false;
+          const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+          const setVal = (el, v) => {
+            el.focus();
+            if (setter) setter.call(el, v); else el.value = v;
+            el.dispatchEvent(new InputEvent('input', { bubbles: true, cancelable: true, data: v, inputType: 'insertText' }));
+            el.dispatchEvent(new Event('change', { bubbles: true }));
+          };
+          const split = allInputs.filter((i) => String(i.getAttribute('maxlength') || '') === '1');
+          const single = allInputs.filter((i) => String(i.getAttribute('maxlength') || '') !== '1');
+          if (single.length) {
+            setVal(single[0], codeVal);
+            return String(single[0].value || '').trim() === codeVal;
+          }
+          if (split.length >= 4 && split.length <= 8) {
+            const n = Math.min(split.length, codeVal.length);
+            for (let i = 0; i < n; i++) setVal(split[i], codeVal[i]);
+            return true;
+          }
+          return false;
+        }"""
+        submit_js = """() => {
+          const isVisible = (el) => {
+            if (!el) return false;
+            const r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+            return !!(r && r.width > 0 && r.height > 0 && getComputedStyle(el).visibility !== 'hidden');
+          };
+          const isDisabled = (el) => {
+            if (!el || el.disabled) return true;
+            const cls = typeof el.className === 'string' ? el.className : '';
+            if (cls.includes('disabled')) return true;
+            const st = getComputedStyle(el);
+            return st.cursor === 'not-allowed' || st.pointerEvents === 'none';
+          };
+          const isCancel = (el, txt) => {
+            const cls = typeof el.className === 'string' ? el.className : '';
+            return cls.includes('second') || ['取消', '返回', '关闭'].includes(txt);
+          };
+          const dispatch = (el) => {
+            const r = el.getBoundingClientRect();
+            const opts = { bubbles: true, cancelable: true, composed: true, view: window, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2, pointerId: 1, pointerType: 'mouse', isPrimary: true, button: 0, buttons: 1 };
+            for (const ev of ['pointerover', 'pointerenter', 'pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) {
+              try {
+                const C = ev.startsWith('pointer') ? PointerEvent : MouseEvent;
+                el.dispatchEvent(new C(ev, opts));
+              } catch (_) {}
+            }
+          };
+          for (const btn of document.querySelectorAll('.uc-ui-verify_sms-verify_button.primary:not(.second)')) {
+            if (!isVisible(btn)) continue;
+            const txt = (btn.innerText || btn.textContent || '').replace(/\\s+/g, '').trim();
+            if (isCancel(btn, txt)) continue;
+            if (isDisabled(btn)) return { status: 'disabled' };
+            dispatch(btn);
+            return { status: 'clicked' };
+          }
+          const root = document.querySelector('[class*="uc-ui-verify"], .uc_verification_component, [role="dialog"], [class*="modal"]') || document.body;
+          if (root) {
+            for (const label of ['验证', '验证并登录', '确定', '提交', '下一步', '确认']) {
+              for (const el of root.querySelectorAll('button, [role="button"], div, span, a')) {
+                if (!isVisible(el)) continue;
+                const txt = (el.innerText || el.textContent || '').replace(/\\s+/g, '').trim();
+                if (txt !== label || isCancel(el, txt)) continue;
+                if ([...el.children].some((c) => (c.innerText || c.textContent || '').replace(/\\s+/g, '').trim() === txt)) continue;
+                if (isDisabled(el)) return { status: 'disabled' };
+                dispatch(el);
+                return { status: 'clicked' };
+              }
+            }
+          }
+          return { status: 'not_found' };
+        }"""
         try:
-            inputs = self.page.locator("input:visible")
             filled = False
-            for index in range(await inputs.count()):
-                element = inputs.nth(index)
+            for frame in self._iter_frames():
                 try:
-                    await element.fill(code)
-                    filled = True
+                    if await frame.evaluate(fill_js, cleaned) is True:
+                        filled = True
+                        break
+                except Exception:  # noqa: BLE001
+                    pass
+                try:
+                    inputs = frame.locator("input:visible")
+                    for index in range(await inputs.count()):
+                        element = inputs.nth(index)
+                        try:
+                            await element.fill(cleaned)
+                            filled = True
+                            break
+                        except Exception:  # noqa: BLE001
+                            continue
+                except Exception:  # noqa: BLE001
+                    pass
+                if filled:
                     break
-                except Exception:  # noqa: BLE001 - 换下一个可见输入框
-                    continue
             if not filled:
                 return False
-            for text in ("确定", "提交", "验证", "下一步", "确认"):
-                button = self.page.locator(f"text={text}").first
-                try:
-                    if await button.count() > 0:
-                        await button.click()
-                        return True
-                except Exception:  # noqa: BLE001 - 尝试下一个文案
+
+            saw_disabled = False
+            for attempt in range(6):
+                saw_disabled = False
+                for frame in self._iter_frames():
+                    try:
+                        res = await frame.evaluate(submit_js)
+                        if isinstance(res, dict):
+                            if res.get("status") == "clicked":
+                                return True
+                            if res.get("status") == "disabled":
+                                saw_disabled = True
+                    except Exception:  # noqa: BLE001
+                        pass
+                if saw_disabled:
+                    if attempt < 5:
+                        await self._sleep(0.25)
                     continue
+                break
+
+            if saw_disabled:
+                return False
+
+            for frame in self._iter_frames():
+                for text in ("验证", "验证并登录", "确定", "提交", "下一步", "确认"):
+                    button = frame.locator(f"text={text}").first
+                    try:
+                        if await button.count() > 0:
+                            await button.click()
+                            return True
+                    except Exception:  # noqa: BLE001 - 尝试下一个文案
+                        continue
             await self.page.keyboard.press("Enter")
             return True
         except Exception:  # noqa: BLE001 - 提交失败如实上报，不猜测成功

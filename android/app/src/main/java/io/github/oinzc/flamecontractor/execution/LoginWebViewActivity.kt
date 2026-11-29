@@ -54,8 +54,11 @@ import io.github.oinzc.flamecontractor.execution.login.LoginReturnEvent
 import io.github.oinzc.flamecontractor.execution.login.LoginReturnHelper
 import io.github.oinzc.flamecontractor.execution.login.LoginSessionReducer
 import io.github.oinzc.flamecontractor.execution.login.LoginSubresourceAction
+import io.github.oinzc.flamecontractor.execution.login.LoginVerificationReducer
+import io.github.oinzc.flamecontractor.execution.login.NativeVerificationPhase
 import io.github.oinzc.flamecontractor.execution.login.QrConnectStatus
 import io.github.oinzc.flamecontractor.execution.login.QrVisualStage
+import io.github.oinzc.flamecontractor.execution.login.VerificationStepAction
 import io.github.oinzc.flamecontractor.execution.webview.DesktopWebViewFactory
 import io.github.oinzc.flamecontractor.scheduler.ScheduleCoordinator
 import io.github.oinzc.flamecontractor.ui.components.ProvideFlameWindowLayout
@@ -167,6 +170,7 @@ class LoginWebViewActivity : AppCompatActivity() {
     private var refreshWatchdogJob: Job? = null
     private var backgroundKeepAliveJob: Job? = null
     private var pendingFallbackNotifyJob: Job? = null
+    private var submitWatchdogJob: Job? = null
 
     private var initialAccountStatus: AccountStatus = AccountStatus.PENDING_LOGIN
     private var handlingLoginSuccess = false
@@ -187,6 +191,12 @@ class LoginWebViewActivity : AppCompatActivity() {
     private var isActivityResumed: Boolean = false
     private var notifiedBackgroundQrConfirmed: Boolean = false
     private var notifiedBackgroundVerification: Boolean = false
+    private var verificationStartedAtEpochMs: Long = 0L
+    private var userForcedWebVerification: Boolean = false
+    private var autoVerifyOptionClicks: Int = 0
+    private var autoVerifySendClicks: Int = 0
+    private var lastAutoVerifyActionAtEpochMs: Long = 0L
+    private var lastSeenDomVerifyError: String? = null
     private var askedNotificationPermissionOnce: Boolean = false
     private var pendingExternalLaunchAction: (() -> Unit)? = null
     private var pendingExternalLaunchReadyForResume: Boolean = false
@@ -310,6 +320,10 @@ class LoginWebViewActivity : AppCompatActivity() {
                         onProbeLoginNow = { triggerSingleLoginProbe(userInitiated = true) },
                         onClearCacheAndReload = ::handleClearCacheAndReload,
                         onConfirmAccountSwitch = ::applyAccountSwitchDecision,
+                        onVerificationCodeChange = ::handleVerificationCodeChanged,
+                        onSubmitVerificationCode = ::handleSubmitVerificationCode,
+                        onResendVerificationCode = ::handleResendVerificationCode,
+                        onSwitchToWebVerification = ::handleSwitchToWebVerification,
                     )
                 }
             }
@@ -434,6 +448,8 @@ class LoginWebViewActivity : AppCompatActivity() {
         refreshWatchdogJob = null
         pendingFallbackNotifyJob?.cancel()
         pendingFallbackNotifyJob = null
+        submitWatchdogJob?.cancel()
+        submitWatchdogJob = null
         disarmBackgroundKeepAlive()
 
         LoginKeepAliveService.stop(this)
@@ -514,9 +530,10 @@ class LoginWebViewActivity : AppCompatActivity() {
         qrExpireAtEpochMs = 0L
         currentQrBase64 = null
         notifiedBackgroundQrConfirmed = false
+        resetVerificationState(clearUserForce = true)
         blockedSubresourceCount.set(0)
         stubbedFeedCount.set(0)
-        syncSubresourceFilterFlag(screenState.displayMode, screenState.verificationRequired)
+        syncSubresourceFilterFlag(screenState.displayMode, verificationRequired = false)
         Log.i(TAG, "LOAD_BEGIN mode=$loginMode filter=$allowSubresourceFilter")
         screenState = screenState.copy(
             stage = QrVisualStage.CONNECTING,
@@ -526,6 +543,16 @@ class LoginWebViewActivity : AppCompatActivity() {
             loadProgressPercent = 5,
             isRefreshingQr = false,
             jumpedToDouyin = false,
+            verificationRequired = false,
+            verificationPhase = NativeVerificationPhase.NONE,
+            verificationMaskedPhone = null,
+            verificationCode = "",
+            verificationResendSeconds = 0,
+            verificationCanResend = false,
+            verificationError = null,
+            verificationStatusMessage = null,
+            isSubmittingVerification = false,
+            isResendingVerification = false,
             statusHint = modeHintText(loginMode),
         )
         webView.loadUrl(chatUrl)
@@ -603,7 +630,15 @@ class LoginWebViewActivity : AppCompatActivity() {
             while (isActive && !isFinishing) {
                 delay(1_000L)
                 val nowMs = System.currentTimeMillis()
-                val cur = screenState
+                var cur = screenState
+                if (cur.verificationResendSeconds > 0) {
+                    val nextSec = (cur.verificationResendSeconds - 1).coerceAtLeast(0)
+                    cur = cur.copy(
+                        verificationResendSeconds = nextSec,
+                        verificationCanResend = nextSec == 0 && !cur.isResendingVerification,
+                    )
+                    screenState = cur
+                }
                 if (cur.qrBitmap != null && qrExpireAtEpochMs > 0L) {
                     val rem = ((qrExpireAtEpochMs - nowMs) / 1_000L).coerceAtLeast(0L).toInt()
                     val nextStage = if (rem == 0 && cur.stage in setOf(QrVisualStage.READY, QrVisualStage.SCANNED)) {
@@ -892,29 +927,23 @@ class LoginWebViewActivity : AppCompatActivity() {
 
         val verificationRequired = probe.boolOrDefault("verificationRequired", false)
         if (verificationRequired) {
-            if (!screenState.verificationRequired || screenState.displayMode != LoginDisplayMode.WEB_FALLBACK) {
-                syncSubresourceFilterFlag(LoginDisplayMode.WEB_FALLBACK, verificationRequired = true)
-                screenState = screenState.copy(
-                    verificationRequired = true,
-                    displayMode = LoginDisplayMode.WEB_FALLBACK,
-                    statusHint = "检测到安全验证弹窗，请在下方网页完成身份验证",
-                )
-            }
-            if (LoginSessionReducer.shouldReturnToForegroundFromBackground(isActivityResumed) &&
-                !notifiedBackgroundVerification
-            ) {
-                notifiedBackgroundVerification = true
-                returnHelper.bringAppToFrontAndNotify(
-                    event = LoginReturnEvent.VERIFICATION_REQUIRED,
-                    accountId = accountId,
-                    loginMode = loginMode,
-                )
-            }
+            handleVerificationProbeDetected(probe)
             return
         } else if (screenState.verificationRequired) {
-            notifiedBackgroundVerification = false
+            resetVerificationState(clearUserForce = true)
             syncSubresourceFilterFlag(screenState.displayMode, verificationRequired = false)
-            screenState = screenState.copy(verificationRequired = false)
+            screenState = screenState.copy(
+                verificationRequired = false,
+                verificationPhase = NativeVerificationPhase.NONE,
+                verificationMaskedPhone = null,
+                verificationCode = "",
+                verificationResendSeconds = 0,
+                verificationCanResend = false,
+                verificationError = null,
+                verificationStatusMessage = null,
+                isSubmittingVerification = false,
+                isResendingVerification = false,
+            )
         }
 
         val loggedIn = probe.boolOrDefault("loggedIn", false)
@@ -973,6 +1002,385 @@ class LoginWebViewActivity : AppCompatActivity() {
                 handlingLoginSuccess = false
             }
         }
+    }
+
+    private fun resetVerificationState(clearUserForce: Boolean = true) {
+        submitWatchdogJob?.cancel()
+        submitWatchdogJob = null
+        verificationStartedAtEpochMs = 0L
+        if (clearUserForce) {
+            userForcedWebVerification = false
+        }
+        autoVerifyOptionClicks = 0
+        autoVerifySendClicks = 0
+        lastAutoVerifyActionAtEpochMs = 0L
+        lastSeenDomVerifyError = null
+        notifiedBackgroundVerification = false
+    }
+
+    private suspend fun handleVerificationProbeDetected(probe: Map<String, Any?>) {
+        if (LoginSessionReducer.shouldReturnToForegroundFromBackground(isActivityResumed) &&
+            !notifiedBackgroundVerification
+        ) {
+            notifiedBackgroundVerification = true
+            returnHelper.bringAppToFrontAndNotify(
+                event = LoginReturnEvent.VERIFICATION_REQUIRED,
+                accountId = accountId,
+                loginMode = loginMode,
+            )
+        }
+
+        val nowMs = System.currentTimeMillis()
+        if (verificationStartedAtEpochMs == 0L) {
+            verificationStartedAtEpochMs = nowMs
+            fastPollUntilEpochMs = maxOf(fastPollUntilEpochMs, nowMs + 10_000L)
+        }
+
+        if (loginMode == LoginMode.INSPECT_OR_VERIFY || userForcedWebVerification) {
+            syncSubresourceFilterFlag(LoginDisplayMode.WEB_FALLBACK, verificationRequired = true)
+            if (!screenState.verificationRequired ||
+                screenState.displayMode != LoginDisplayMode.WEB_FALLBACK ||
+                screenState.verificationPhase != NativeVerificationPhase.FALLBACK_WEB
+            ) {
+                screenState = screenState.copy(
+                    verificationRequired = true,
+                    displayMode = LoginDisplayMode.WEB_FALLBACK,
+                    verificationPhase = NativeVerificationPhase.FALLBACK_WEB,
+                    isSubmittingVerification = false,
+                    isResendingVerification = false,
+                    statusHint = if (userForcedWebVerification) {
+                        "请在下方网页完成安全验证，完成后将自动同步登录态"
+                    } else {
+                        "检测到安全验证弹窗，请在下方网页完成身份验证"
+                    },
+                )
+            }
+            return
+        }
+
+        val rawInspect = evaluateJsOnMain(DouyinJsScripts.buildInspectLoginVerificationJs())
+        @Suppress("UNCHECKED_CAST")
+        val inspectMap = ExecJson.unwrapEvaluateResult(rawInspect) as? Map<String, Any?>
+        val snapshot = if (inspectMap != null) {
+            LoginVerificationReducer.parseVerificationProbe(inspectMap)
+        } else {
+            val captcha = probe.boolOrDefault("captchaRequired", false)
+            val signal = probe.stringOrNull("verificationSignal") ?: "none"
+            io.github.oinzc.flamecontractor.execution.login.VerificationProbeSnapshot(
+                verificationRequired = true,
+                captchaRequired = captcha,
+                verifyIframeOnly = signal == "iframe_verify",
+                verificationSignal = signal,
+                stage = if (captcha) "captcha" else "unknown",
+            )
+        }
+
+        val decision = LoginVerificationReducer.resolveNextAction(
+            probe = snapshot,
+            currentPhase = screenState.verificationPhase,
+            userForcedWebFallback = userForcedWebVerification,
+            autoOptionClicks = autoVerifyOptionClicks,
+            autoSendClicks = autoVerifySendClicks,
+            startedAtEpochMs = verificationStartedAtEpochMs,
+            nowEpochMs = nowMs,
+        )
+
+        val domErr = snapshot.errorMessage
+        val newErrorForUi = if (!domErr.isNullOrBlank() && domErr != lastSeenDomVerifyError) {
+            lastSeenDomVerifyError = domErr
+            domErr
+        } else if (domErr.isNullOrBlank()) {
+            lastSeenDomVerifyError = null
+            screenState.verificationError
+        } else {
+            screenState.verificationError
+        }
+
+        when (decision.action) {
+            VerificationStepAction.CLEAR_VERIFICATION -> {
+                resetVerificationState(clearUserForce = true)
+                syncSubresourceFilterFlag(screenState.displayMode, verificationRequired = false)
+                screenState = screenState.copy(
+                    verificationRequired = false,
+                    verificationPhase = NativeVerificationPhase.NONE,
+                    verificationMaskedPhone = null,
+                    verificationCode = "",
+                    verificationResendSeconds = 0,
+                    verificationCanResend = false,
+                    verificationError = null,
+                    verificationStatusMessage = null,
+                    isSubmittingVerification = false,
+                    isResendingVerification = false,
+                )
+            }
+
+            VerificationStepAction.FALLBACK_TO_WEB -> {
+                submitWatchdogJob?.cancel()
+                submitWatchdogJob = null
+                syncSubresourceFilterFlag(LoginDisplayMode.WEB_FALLBACK, verificationRequired = true)
+                screenState = screenState.copy(
+                    verificationRequired = true,
+                    displayMode = LoginDisplayMode.WEB_FALLBACK,
+                    verificationPhase = NativeVerificationPhase.FALLBACK_WEB,
+                    isSubmittingVerification = false,
+                    isResendingVerification = false,
+                    statusHint = decision.fallbackReason ?: "请在下方网页完成身份验证",
+                )
+            }
+
+            VerificationStepAction.CLICK_SMS_OPTION -> {
+                syncSubresourceFilterFlag(LoginDisplayMode.NATIVE_QR, verificationRequired = true)
+                if (nowMs - lastAutoVerifyActionAtEpochMs >= AUTO_ACTION_DEBOUNCE_MS) {
+                    lastAutoVerifyActionAtEpochMs = nowMs
+                    autoVerifyOptionClicks += 1
+                    val clickRaw = evaluateJsOnMain(
+                        DouyinJsScripts.buildClickVerificationOptionJs(LoginVerificationReducer.SMS_OPTION_TEXTS),
+                    )
+                    @Suppress("UNCHECKED_CAST")
+                    val clickRes = ExecJson.unwrapEvaluateResult(clickRaw) as? Map<String, Any?>
+                    val clicked = clickRes?.boolOrDefault("clicked", false) == true
+                    Log.i(TAG, "VERIFY_AUTO_OPTION attempt=$autoVerifyOptionClicks clicked=$clicked")
+                    fastPollUntilEpochMs = maxOf(fastPollUntilEpochMs, System.currentTimeMillis() + 8_000L)
+                }
+                screenState = screenState.copy(
+                    verificationRequired = true,
+                    displayMode = LoginDisplayMode.NATIVE_QR,
+                    verificationPhase = NativeVerificationPhase.AUTO_SELECTING,
+                    verificationStatusMessage = "检测到安全验证，正在自动选择「${snapshot.smsOptionText ?: "手机验证码验证"}」…",
+                    statusHint = "正在自动选择手机短信验证…",
+                )
+            }
+
+            VerificationStepAction.CLICK_SEND_CODE -> {
+                syncSubresourceFilterFlag(LoginDisplayMode.NATIVE_QR, verificationRequired = true)
+                var sentNow = false
+                var cooldownFromDom = snapshot.resendAfterSeconds
+                if (nowMs - lastAutoVerifyActionAtEpochMs >= AUTO_ACTION_DEBOUNCE_MS) {
+                    lastAutoVerifyActionAtEpochMs = nowMs
+                    autoVerifySendClicks += 1
+                    val sendRaw = evaluateJsOnMain(
+                        DouyinJsScripts.buildClickVerificationSendCodeJs(allowResend = false),
+                    )
+                    @Suppress("UNCHECKED_CAST")
+                    val sendRes = ExecJson.unwrapEvaluateResult(sendRaw) as? Map<String, Any?>
+                    sentNow = sendRes?.boolOrDefault("clicked", false) == true
+                    val resCooldown = (sendRes?.get("resendAfterSeconds") as? Number)?.toInt() ?: 0
+                    if (resCooldown > 0) cooldownFromDom = resCooldown
+                    Log.i(TAG, "VERIFY_AUTO_SEND attempt=$autoVerifySendClicks clicked=$sentNow cooldown=$cooldownFromDom")
+                    fastPollUntilEpochMs = maxOf(fastPollUntilEpochMs, System.currentTimeMillis() + 8_000L)
+                }
+                val nextPhase = if (sentNow || cooldownFromDom > 0) {
+                    NativeVerificationPhase.WAITING_CODE
+                } else {
+                    NativeVerificationPhase.AUTO_SELECTING
+                }
+                val nextResendSec = when {
+                    cooldownFromDom > 0 -> cooldownFromDom
+                    sentNow -> 60
+                    else -> screenState.verificationResendSeconds
+                }
+                screenState = screenState.copy(
+                    verificationRequired = true,
+                    displayMode = LoginDisplayMode.NATIVE_QR,
+                    verificationPhase = nextPhase,
+                    verificationMaskedPhone = snapshot.maskedPhone ?: screenState.verificationMaskedPhone,
+                    verificationResendSeconds = nextResendSec,
+                    verificationCanResend = nextResendSec == 0 && !screenState.isResendingVerification,
+                    verificationError = newErrorForUi,
+                    verificationStatusMessage = if (sentNow) {
+                        snapshot.maskedPhone?.let { "已发送短信验证码至 $it" } ?: "已自动发送验证码，请留意手机短信"
+                    } else {
+                        "正在自动获取短信验证码…"
+                    },
+                    statusHint = "正在自动发送手机验证码…",
+                )
+            }
+
+            VerificationStepAction.SHOW_SMS_INPUT -> {
+                submitWatchdogJob?.cancel()
+                submitWatchdogJob = null
+                syncSubresourceFilterFlag(LoginDisplayMode.NATIVE_QR, verificationRequired = true)
+                val nextResendSec = if (snapshot.resendAfterSeconds > 0) {
+                    snapshot.resendAfterSeconds
+                } else if (snapshot.hasSendCodeButton) {
+                    0
+                } else {
+                    screenState.verificationResendSeconds
+                }
+                val phone = snapshot.maskedPhone ?: screenState.verificationMaskedPhone
+                val msg = if (!phone.isNullOrBlank()) {
+                    "短信验证码已发往 $phone，请在下方输入"
+                } else {
+                    "请输入手机收到的短信验证码"
+                }
+                screenState = screenState.copy(
+                    verificationRequired = true,
+                    displayMode = LoginDisplayMode.NATIVE_QR,
+                    verificationPhase = NativeVerificationPhase.WAITING_CODE,
+                    verificationMaskedPhone = phone,
+                    verificationResendSeconds = nextResendSec,
+                    verificationCanResend = nextResendSec == 0 && !screenState.isResendingVerification,
+                    verificationError = newErrorForUi,
+                    verificationStatusMessage = msg,
+                    isSubmittingVerification = false,
+                    statusHint = msg,
+                )
+            }
+
+            VerificationStepAction.WAIT_TRANSITION -> {
+                syncSubresourceFilterFlag(LoginDisplayMode.NATIVE_QR, verificationRequired = true)
+                screenState = screenState.copy(
+                    verificationRequired = true,
+                    displayMode = LoginDisplayMode.NATIVE_QR,
+                    verificationPhase = decision.nextPhase,
+                    verificationMaskedPhone = snapshot.maskedPhone ?: screenState.verificationMaskedPhone,
+                    verificationError = newErrorForUi,
+                    verificationStatusMessage = screenState.verificationStatusMessage ?: "正在准备手机短信验证…",
+                )
+            }
+        }
+    }
+
+    private fun handleVerificationCodeChanged(raw: String) {
+        val normalized = LoginVerificationReducer.normalizeSmsCode(raw)
+        if (normalized == screenState.verificationCode && screenState.verificationError == null) return
+        screenState = screenState.copy(
+            verificationCode = normalized,
+            verificationError = null,
+        )
+    }
+
+    private fun handleSubmitVerificationCode() {
+        val code = LoginVerificationReducer.normalizeSmsCode(screenState.verificationCode)
+        if (!LoginVerificationReducer.isValidSmsCode(code)) {
+            screenState = screenState.copy(verificationError = "请输入 4–8 位数字验证码")
+            return
+        }
+        if (screenState.isSubmittingVerification) return
+
+        submitWatchdogJob?.cancel()
+        submitWatchdogJob = null
+        screenState = screenState.copy(
+            verificationCode = code,
+            isSubmittingVerification = true,
+            verificationPhase = NativeVerificationPhase.SUBMITTING,
+            verificationError = null,
+            verificationStatusMessage = "正在填入并提交验证码…",
+        )
+
+        lifecycleScope.launch {
+            val fillRaw = evaluateJsOnMain(DouyinJsScripts.buildFillVerificationCodeJs(code))
+            @Suppress("UNCHECKED_CAST")
+            val fillRes = ExecJson.unwrapEvaluateResult(fillRaw) as? Map<String, Any?>
+            val filled = fillRes?.boolOrDefault("filled", false) == true
+            if (!filled) {
+                screenState = screenState.copy(
+                    isSubmittingVerification = false,
+                    verificationPhase = NativeVerificationPhase.WAITING_CODE,
+                    verificationError = "未能定位到网页验证码输入框，请切到网页手动完成",
+                )
+                return@launch
+            }
+
+            var submitted = false
+            for (attempt in 0 until 6) {
+                val clickRaw = evaluateJsOnMain(DouyinJsScripts.buildClickVerificationSubmitJs())
+                @Suppress("UNCHECKED_CAST")
+                val clickRes = ExecJson.unwrapEvaluateResult(clickRaw) as? Map<String, Any?>
+                val clicked = clickRes?.boolOrDefault("clicked", false) == true
+                val isDisabled = clickRes?.boolOrDefault("disabled", false) == true
+                if (clicked) {
+                    submitted = true
+                    break
+                }
+                if (!isDisabled) {
+                    break
+                }
+                if (attempt < 5) {
+                    delay(250L)
+                }
+            }
+
+            if (!submitted) {
+                screenState = screenState.copy(
+                    isSubmittingVerification = false,
+                    verificationPhase = NativeVerificationPhase.WAITING_CODE,
+                    verificationError = "「验证」按钮暂不可点，请检查位数或切到网页手动提交",
+                )
+                return@launch
+            }
+
+            fastPollUntilEpochMs = System.currentTimeMillis() + 15_000L
+            screenState = screenState.copy(
+                verificationStatusMessage = "验证码已提交，正在等待平台确认…",
+            )
+            submitWatchdogJob = lifecycleScope.launch {
+                delay(12_000L)
+                if (!isFinishing && !isDestroyed &&
+                    screenState.isSubmittingVerification &&
+                    !handlingLoginSuccess
+                ) {
+                    screenState = screenState.copy(
+                        isSubmittingVerification = false,
+                        verificationPhase = NativeVerificationPhase.WAITING_CODE,
+                        verificationError = "平台尚未通过验证，请核对验证码或点击「重新发送」",
+                    )
+                }
+            }
+            triggerSingleLoginProbe(userInitiated = false)
+        }
+    }
+
+    private fun handleResendVerificationCode() {
+        if (screenState.isResendingVerification || screenState.verificationResendSeconds > 0) return
+        screenState = screenState.copy(
+            isResendingVerification = true,
+            verificationError = null,
+        )
+        lifecycleScope.launch {
+            val raw = evaluateJsOnMain(DouyinJsScripts.buildClickVerificationSendCodeJs(allowResend = true))
+            @Suppress("UNCHECKED_CAST")
+            val res = ExecJson.unwrapEvaluateResult(raw) as? Map<String, Any?>
+            val clicked = res?.boolOrDefault("clicked", false) == true
+            val reason = res?.stringOrNull("reason")
+            val cooldown = (res?.get("resendAfterSeconds") as? Number)?.toInt() ?: 0
+            if (clicked) {
+                fastPollUntilEpochMs = System.currentTimeMillis() + 8_000L
+                screenState = screenState.copy(
+                    isResendingVerification = false,
+                    verificationResendSeconds = 60,
+                    verificationCanResend = false,
+                    verificationStatusMessage = "已请求重新发送验证码，请留意手机短信",
+                )
+                showSnackbar("已请求重新发送验证码")
+            } else if (reason == "cooldown" && cooldown > 0) {
+                screenState = screenState.copy(
+                    isResendingVerification = false,
+                    verificationResendSeconds = cooldown,
+                    verificationCanResend = false,
+                )
+                showSnackbar("请等待 ${cooldown} 秒后再重新发送")
+            } else {
+                screenState = screenState.copy(
+                    isResendingVerification = false,
+                    verificationError = "暂时无法重新发送验证码，可切到网页手动操作",
+                )
+            }
+        }
+    }
+
+    private fun handleSwitchToWebVerification() {
+        submitWatchdogJob?.cancel()
+        submitWatchdogJob = null
+        userForcedWebVerification = true
+        syncSubresourceFilterFlag(LoginDisplayMode.WEB_FALLBACK, verificationRequired = true)
+        screenState = screenState.copy(
+            displayMode = LoginDisplayMode.WEB_FALLBACK,
+            verificationPhase = NativeVerificationPhase.FALLBACK_WEB,
+            isSubmittingVerification = false,
+            isResendingVerification = false,
+            statusHint = "请在下方网页完成安全验证，完成后将自动同步登录态",
+        )
     }
 
     private suspend fun handleLoggedInDetected(
@@ -1407,6 +1815,7 @@ class LoginWebViewActivity : AppCompatActivity() {
         private const val FAST_REFRESH_WAIT_MS = 3_500L
         private const val BG_KEEP_ALIVE_TIMEOUT_MS = 180_000L
         private const val EVALUATE_JS_TIMEOUT_MS = 4_000L
+        private const val AUTO_ACTION_DEBOUNCE_MS = 1_200L
 
         internal fun shouldDeleteGlobalWebStorage(
             multiProfileSupported: Boolean,

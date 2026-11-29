@@ -455,4 +455,231 @@ class LoginQrModelsTest {
         assertFalse(LoginResourceFilter.shouldSkipDuringNativeQr("https://lf-cdn-tos.bytescm.com/obj/static/app.js", isForMainFrame = false))
         assertFalse(LoginResourceFilter.shouldSkipDuringNativeQr("https://lf-cdn-tos.bytescm.com/obj/static/style.css", isForMainFrame = false))
     }
+
+    @Test
+    fun verificationReducerAutoAdvancesTwoStepSmsFlowAndNormalizesCode() {
+        assertEquals("123456", LoginVerificationReducer.normalizeSmsCode(" 12-3a4b56 "))
+        assertEquals("12345678", LoginVerificationReducer.normalizeSmsCode("1234567890"))
+        assertFalse(LoginVerificationReducer.isValidSmsCode("123"))
+        assertTrue(LoginVerificationReducer.isValidSmsCode("1234"))
+        assertTrue(LoginVerificationReducer.isValidSmsCode("123456"))
+        assertTrue(LoginVerificationReducer.isValidSmsCode("12345678"))
+        assertFalse(LoginVerificationReducer.isValidSmsCode("12345a"))
+
+        // Step 1: 出现「接收短信验证码」选项时，自动点击该选项
+        val step1 = LoginVerificationReducer.resolveNextAction(
+            probe = VerificationProbeSnapshot(
+                verificationRequired = true,
+                stage = "choose",
+                availableOptions = listOf("人脸识别验证", "接收短信验证码"),
+                smsOptionText = "接收短信验证码",
+            ),
+            currentPhase = NativeVerificationPhase.NONE,
+            userForcedWebFallback = false,
+            autoOptionClicks = 0,
+            autoSendClicks = 0,
+            startedAtEpochMs = 1_000L,
+            nowEpochMs = 1_500L,
+        )
+        assertEquals(VerificationStepAction.CLICK_SMS_OPTION, step1.action)
+        assertEquals(NativeVerificationPhase.AUTO_SELECTING, step1.nextPhase)
+
+        // Step 2a: 进入短信输入页且有「获取验证码」且未在冷却 -> 自动点击发送 1 次
+        val step2a = LoginVerificationReducer.resolveNextAction(
+            probe = VerificationProbeSnapshot(
+                verificationRequired = true,
+                stage = "code",
+                hasCodeInput = true,
+                hasSendCodeButton = true,
+                sendCodeButtonText = "获取验证码",
+                smsAlreadySent = false,
+                resendAfterSeconds = 0,
+            ),
+            currentPhase = NativeVerificationPhase.AUTO_SELECTING,
+            userForcedWebFallback = false,
+            autoOptionClicks = 1,
+            autoSendClicks = 0,
+            startedAtEpochMs = 1_000L,
+            nowEpochMs = 2_000L,
+        )
+        assertEquals(VerificationStepAction.CLICK_SEND_CODE, step2a.action)
+        assertEquals(NativeVerificationPhase.AUTO_SELECTING, step2a.nextPhase)
+
+        // Step 2b: 已发送或已达最大自动发送次数 -> 切到原生输入等待态（绝不重复发短信）
+        val step2b = LoginVerificationReducer.resolveNextAction(
+            probe = VerificationProbeSnapshot(
+                verificationRequired = true,
+                stage = "code",
+                hasCodeInput = true,
+                hasSendCodeButton = true,
+                smsAlreadySent = false,
+                resendAfterSeconds = 0,
+            ),
+            currentPhase = NativeVerificationPhase.AUTO_SELECTING,
+            userForcedWebFallback = false,
+            autoOptionClicks = 1,
+            autoSendClicks = 1,
+            startedAtEpochMs = 1_000L,
+            nowEpochMs = 3_000L,
+        )
+        assertEquals(VerificationStepAction.SHOW_SMS_INPUT, step2b.action)
+        assertEquals(NativeVerificationPhase.WAITING_CODE, step2b.nextPhase)
+
+        // Step 2c: 页面自带倒计时/已发送 -> 直接进入 WAITING_CODE
+        val step2c = LoginVerificationReducer.resolveNextAction(
+            probe = VerificationProbeSnapshot(
+                verificationRequired = true,
+                stage = "code",
+                hasCodeInput = true,
+                smsAlreadySent = true,
+                resendAfterSeconds = 55,
+                maskedPhone = "138****1234",
+            ),
+            currentPhase = NativeVerificationPhase.AUTO_SELECTING,
+            userForcedWebFallback = false,
+            autoOptionClicks = 1,
+            autoSendClicks = 0,
+            startedAtEpochMs = 1_000L,
+            nowEpochMs = 2_500L,
+        )
+        assertEquals(VerificationStepAction.SHOW_SMS_INPUT, step2c.action)
+        assertEquals(NativeVerificationPhase.WAITING_CODE, step2c.nextPhase)
+
+        // Submitting 状态：无错误时保持 SUBMITTING，有页面错误时切回 WAITING_CODE
+        val submittingWait = LoginVerificationReducer.resolveNextAction(
+            probe = VerificationProbeSnapshot(
+                verificationRequired = true,
+                stage = "code",
+                hasCodeInput = true,
+                smsAlreadySent = true,
+            ),
+            currentPhase = NativeVerificationPhase.SUBMITTING,
+            userForcedWebFallback = false,
+            autoOptionClicks = 1,
+            autoSendClicks = 1,
+            startedAtEpochMs = 1_000L,
+            nowEpochMs = 4_000L,
+        )
+        assertEquals(VerificationStepAction.WAIT_TRANSITION, submittingWait.action)
+        assertEquals(NativeVerificationPhase.SUBMITTING, submittingWait.nextPhase)
+
+        val submittingError = LoginVerificationReducer.resolveNextAction(
+            probe = VerificationProbeSnapshot(
+                verificationRequired = true,
+                stage = "code",
+                hasCodeInput = true,
+                smsAlreadySent = true,
+                errorMessage = "验证码错误，请重新输入",
+            ),
+            currentPhase = NativeVerificationPhase.SUBMITTING,
+            userForcedWebFallback = false,
+            autoOptionClicks = 1,
+            autoSendClicks = 1,
+            startedAtEpochMs = 1_000L,
+            nowEpochMs = 4_500L,
+        )
+        assertEquals(VerificationStepAction.SHOW_SMS_INPUT, submittingError.action)
+        assertEquals(NativeVerificationPhase.WAITING_CODE, submittingError.nextPhase)
+    }
+
+    @Test
+    fun verificationReducerFallsBackToWebOnCaptchaFaceOnlyIframeOrTimeout() {
+        // 1. 滑块/图形人机验证：即便在 WAITING_CODE 也立即切网页
+        val captcha = LoginVerificationReducer.resolveNextAction(
+            probe = VerificationProbeSnapshot(
+                verificationRequired = true,
+                captchaRequired = true,
+                stage = "captcha",
+                hasCodeInput = true,
+            ),
+            currentPhase = NativeVerificationPhase.WAITING_CODE,
+            userForcedWebFallback = false,
+            autoOptionClicks = 1,
+            autoSendClicks = 1,
+            startedAtEpochMs = 1_000L,
+            nowEpochMs = 2_000L,
+        )
+        assertEquals(VerificationStepAction.FALLBACK_TO_WEB, captcha.action)
+        assertEquals(NativeVerificationPhase.FALLBACK_WEB, captcha.nextPhase)
+        assertNotNull(captcha.fallbackReason)
+
+        // 2. 仅提供非接收短信方式（如手机刷脸验证 + 上行发送短信验证）-> 立即降级网页，绝不误点上行短信
+        assertFalse(LoginVerificationReducer.SMS_OPTION_TEXTS.contains("发送短信验证"))
+        assertTrue(LoginVerificationReducer.NON_SMS_OPTION_TEXTS.contains("发送短信验证"))
+        assertTrue(LoginVerificationReducer.NON_SMS_OPTION_TEXTS.contains("手机刷脸验证"))
+
+        val faceOnly = LoginVerificationReducer.resolveNextAction(
+            probe = VerificationProbeSnapshot(
+                verificationRequired = true,
+                stage = "choose",
+                availableOptions = listOf("手机刷脸验证", "发送短信验证"),
+                smsOptionText = null,
+            ),
+            currentPhase = NativeVerificationPhase.AUTO_SELECTING,
+            userForcedWebFallback = false,
+            autoOptionClicks = 0,
+            autoSendClicks = 0,
+            startedAtEpochMs = 1_000L,
+            nowEpochMs = 1_500L,
+        )
+        assertEquals(VerificationStepAction.FALLBACK_TO_WEB, faceOnly.action)
+        assertEquals(NativeVerificationPhase.FALLBACK_WEB, faceOnly.nextPhase)
+
+        // 3. 跨源 iframe 无法读取内部控件 -> 立即降级网页
+        val iframeOnly = LoginVerificationReducer.resolveNextAction(
+            probe = VerificationProbeSnapshot(
+                verificationRequired = true,
+                verifyIframeOnly = true,
+                stage = "unknown",
+            ),
+            currentPhase = NativeVerificationPhase.AUTO_SELECTING,
+            userForcedWebFallback = false,
+            autoOptionClicks = 0,
+            autoSendClicks = 0,
+            startedAtEpochMs = 1_000L,
+            nowEpochMs = 1_500L,
+        )
+        assertEquals(VerificationStepAction.FALLBACK_TO_WEB, iframeOnly.action)
+        assertEquals(NativeVerificationPhase.FALLBACK_WEB, iframeOnly.nextPhase)
+
+        // 4. 未知结构超过 10s -> 超时降级网页
+        val timeout = LoginVerificationReducer.resolveNextAction(
+            probe = VerificationProbeSnapshot(
+                verificationRequired = true,
+                stage = "unknown",
+            ),
+            currentPhase = NativeVerificationPhase.AUTO_SELECTING,
+            userForcedWebFallback = false,
+            autoOptionClicks = 0,
+            autoSendClicks = 0,
+            startedAtEpochMs = 1_000L,
+            nowEpochMs = 1_000L + LoginVerificationReducer.AUTO_TAKEOVER_TIMEOUT_MS,
+        )
+        assertEquals(VerificationStepAction.FALLBACK_TO_WEB, timeout.action)
+        assertEquals(NativeVerificationPhase.FALLBACK_WEB, timeout.nextPhase)
+
+        // 5. 解析 probe 映射健壮性
+        val parsed = LoginVerificationReducer.parseVerificationProbe(
+            mapOf(
+                "verificationRequired" to true,
+                "captchaRequired" to false,
+                "verifyIframeOnly" to false,
+                "verificationSignal" to "text_verify",
+                "stage" to "code",
+                "availableOptions" to listOf("手机验证码验证", "人脸识别验证"),
+                "smsOptionText" to "手机验证码验证",
+                "hasCodeInput" to true,
+                "hasSendCodeButton" to true,
+                "sendCodeButtonText" to "获取验证码",
+                "smsAlreadySent" to true,
+                "resendAfterSeconds" to 42.0,
+                "maskedPhone" to "138****5678",
+                "errorMessage" to null,
+            ),
+        )
+        assertTrue(parsed.verificationRequired)
+        assertEquals(42, parsed.resendAfterSeconds)
+        assertEquals("138****5678", parsed.maskedPhone)
+        assertEquals(2, parsed.availableOptions.size)
+    }
 }

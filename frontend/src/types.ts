@@ -475,8 +475,20 @@ export interface LoginVerificationOptions {
   detail: string | null
   /** 「身份验证」弹窗当前可见的验证方式文案 */
   options: string[]
-  /** 已自动点选的验证方式（如手机发送验证码）；非空时手动按钮隐藏 */
+  /** 已自动点选的验证方式（如手机验证码验证）；非空时手动按钮隐藏 */
   autoOption?: string | null
+  /** 当前验证阶段：choose / code / captcha / unknown / none */
+  stage?: string
+  /** 是否已触发短信发送（进入倒计时或页面提示已发送） */
+  smsSent?: boolean
+  /** 页面识别到的脱敏手机号 */
+  maskedPhone?: string | null
+  /** 距下次可重发验证码的剩余秒数 */
+  resendAfterSeconds?: number
+  /** 是否检出滑块/图形人机验证（出现时不可自动绕过，需切换窗口/人工处理） */
+  captchaRequired?: boolean
+  /** 验证弹窗内的可见报错文案 */
+  errorMessage?: string | null
 }
 
 export interface LoginVerificationAction {

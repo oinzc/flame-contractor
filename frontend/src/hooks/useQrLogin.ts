@@ -11,6 +11,12 @@ export function useQrLogin(
   const [qrBlobUrl, setQrBlobUrl] = useState<string | null>(null)
   const [verifyOptions, setVerifyOptions] = useState<string[]>([])
   const [verifyAutoOption, setVerifyAutoOption] = useState<string | null>(null)
+  const [verifyStage, setVerifyStage] = useState<string>('unknown')
+  const [verifySmsSent, setVerifySmsSent] = useState(false)
+  const [verifyMaskedPhone, setVerifyMaskedPhone] = useState<string | null>(null)
+  const [verifyResendAfter, setVerifyResendAfter] = useState(0)
+  const [verifyCaptchaRequired, setVerifyCaptchaRequired] = useState(false)
+  const [verifyPageError, setVerifyPageError] = useState<string | null>(null)
   const [verifyBusy, setVerifyBusy] = useState(false)
   const [verifyFeedback, setVerifyFeedback] = useState<string | null>(null)
 
@@ -50,6 +56,12 @@ export function useQrLogin(
     setWindowStatus(null)
     setVerifyOptions([])
     setVerifyAutoOption(null)
+    setVerifyStage('unknown')
+    setVerifySmsSent(false)
+    setVerifyMaskedPhone(null)
+    setVerifyResendAfter(0)
+    setVerifyCaptchaRequired(false)
+    setVerifyPageError(null)
     setVerifyFeedback(null)
     setError(null)
     replaceBlobUrl(null)
@@ -61,6 +73,17 @@ export function useQrLogin(
       }
     }
   }, [accountId, active, clearTimers, replaceBlobUrl])
+
+  // 1 秒本地倒计时同步重发冷却秒数，组件卸载或关闭抽屉自动清理
+  useEffect(() => {
+    if (!active || verifyResendAfter <= 0) return
+    const timer = window.setTimeout(() => {
+      setVerifyResendAfter((prev) => (prev > 0 ? prev - 1 : 0))
+    }, 1000)
+    return () => {
+      window.clearTimeout(timer)
+    }
+  }, [active, verifyResendAfter])
 
   const pollQr = useCallback(
     async (id: string, gen: number) => {
@@ -98,6 +121,12 @@ export function useQrLogin(
             if (opts.state === 'verification_required') {
               setVerifyOptions(opts.options)
               setVerifyAutoOption(opts.autoOption ?? null)
+              setVerifyStage(opts.stage ?? 'unknown')
+              setVerifySmsSent(Boolean(opts.smsSent))
+              setVerifyMaskedPhone(opts.maskedPhone ?? null)
+              setVerifyResendAfter(Math.max(0, opts.resendAfterSeconds ?? 0))
+              setVerifyCaptchaRequired(Boolean(opts.captchaRequired))
+              setVerifyPageError(opts.errorMessage ?? null)
             }
           } catch {
             // verification window may have closed
@@ -169,6 +198,24 @@ export function useQrLogin(
     [accountId],
   )
 
+  const resendVerifyCode = useCallback(async () => {
+    if (!accountId || verifyResendAfter > 0) return false
+    setVerifyBusy(true)
+    setVerifyFeedback(null)
+    try {
+      const res = await api.resendVerificationCode(accountId)
+      setVerifySmsSent(true)
+      setVerifyResendAfter(60)
+      setVerifyFeedback(res.detail ?? '已重新发送验证码，请留意手机短信')
+      return res.ok
+    } catch (err) {
+      setVerifyFeedback(err instanceof ApiError ? err.message : '重新发送验证码失败')
+      return false
+    } finally {
+      setVerifyBusy(false)
+    }
+  }, [accountId, verifyResendAfter])
+
   const pollWindowLogin = useCallback(
     async (id: string, gen: number) => {
       try {
@@ -231,6 +278,12 @@ export function useQrLogin(
     qrBlobUrl,
     verifyOptions,
     verifyAutoOption,
+    verifyStage,
+    verifySmsSent,
+    verifyMaskedPhone,
+    verifyResendAfter,
+    verifyCaptchaRequired,
+    verifyPageError,
     verifyBusy,
     verifyFeedback,
     windowStatus,
@@ -238,6 +291,7 @@ export function useQrLogin(
     startQr,
     selectVerifyOption,
     submitVerifyCode,
+    resendVerifyCode,
     startWindow,
     cancelAllLogin,
   }
