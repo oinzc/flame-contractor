@@ -620,4 +620,36 @@ class DailySchedulePlannerTest {
         assertTrue(allLitEval.pendingTargets.isEmpty())
         assertEquals(instantAt("2026-11-22T20:00:00"), allLitEval.nextWakeAt)
     }
+
+    @Test
+    fun filtersTargetsWithoutValidBoundTemplateWhenValidTemplateIdsProvided() {
+        val acc = account(windowStart = "20:00", windowEnd = "22:00")
+        val boundTarget = target(id = "t-bound", enabled = true, sendTimeHhmm = "20:00").copy(templateId = "tpl-ok")
+        val unboundTarget = target(id = "t-unbound", enabled = true, sendTimeHhmm = "20:00").copy(templateId = null)
+        val disabledTplTarget = target(id = "t-disabled", enabled = true, sendTimeHhmm = "20:00").copy(templateId = "tpl-off")
+
+        val eval = DailySchedulePlanner.evaluateNow(
+            now = instantAt("2026-11-21T20:00:00"),
+            account = acc,
+            targets = listOf(boundTarget, unboundTarget, disabledTplTarget),
+            todayJobs = emptyList(),
+            zoneId = zoneId,
+            validTemplateIds = setOf("tpl-ok"),
+        )
+        assertEquals(listOf("t-bound"), eval.dueTargets.map { it.target.id })
+        assertTrue(eval.pendingTargets.isEmpty())
+
+        // 全部未绑定有效模板时，当天与次日都不应触发无意义闹钟唤醒
+        val noneBoundEval = DailySchedulePlanner.evaluateNow(
+            now = instantAt("2026-11-21T20:00:00"),
+            account = acc,
+            targets = listOf(unboundTarget, disabledTplTarget),
+            todayJobs = emptyList(),
+            zoneId = zoneId,
+            validTemplateIds = setOf("tpl-ok"),
+        )
+        assertTrue(noneBoundEval.dueTargets.isEmpty())
+        assertTrue(noneBoundEval.pendingTargets.isEmpty())
+        assertNull(noneBoundEval.nextWakeAt)
+    }
 }

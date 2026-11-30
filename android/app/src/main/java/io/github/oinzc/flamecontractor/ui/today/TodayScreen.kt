@@ -197,6 +197,7 @@ fun TodayRoute(
     urgentSignalNonce: Long = 0L,
     accountId: String = DEFAULT_ACCOUNT_ID,
     displayMode: UiDisplayMode = UiDisplayMode.STANDARD,
+    unreadFeedbackCount: Int = 0,
     onSwitchToStandardMode: () -> Unit = {},
     onSwitchToSimpleMode: () -> Unit = {},
 ) {
@@ -311,6 +312,7 @@ fun TodayRoute(
                     }
                 },
                 onOpenFeedback = onOpenFeedback,
+                unreadFeedbackCount = unreadFeedbackCount,
                 onOpenSettings = { onOpenSettings(null) },
             )
         },
@@ -386,6 +388,8 @@ fun TodayRoute(
                     onOpenTab = onOpenTab,
                     onOpenSettings = onOpenSettings,
                     onOpenFeedback = onOpenFeedback,
+                    unreadFeedbackCount = unreadFeedbackCount,
+                    onBindDefaultTemplateToUnbound = viewModel::bindDefaultTemplateToUnboundTargets,
                     onCopyDiagnosticsLog = handleCopyDiagnosticsLog,
                     onFeedbackIssue = handleFeedbackIssue,
                     onOpenAccountSwitcher = onOpenAccountSwitcher,
@@ -424,6 +428,8 @@ fun TodayRoute(
                     onOpenTab = onOpenTab,
                     onOpenSettings = onOpenSettings,
                     onOpenFeedback = onOpenFeedback,
+                    unreadFeedbackCount = unreadFeedbackCount,
+                    onBindDefaultTemplateToUnbound = viewModel::bindDefaultTemplateToUnboundTargets,
                     onCopyDiagnosticsLog = handleCopyDiagnosticsLog,
                     onFeedbackIssue = handleFeedbackIssue,
                     onOpenAccountSwitcher = onOpenAccountSwitcher,
@@ -455,6 +461,7 @@ private fun TodayPersistentTopBar(
     onSelectDisplayMode: (UiDisplayMode) -> Unit,
     onOpenFeedback: () -> Unit,
     onOpenSettings: () -> Unit,
+    unreadFeedbackCount: Int = 0,
 ) {
     val palette = FlameThemeTokens.palette
     val layout = LocalFlameWindowLayout.current
@@ -581,6 +588,7 @@ private fun TodayPersistentTopBar(
                         FlameFeedbackTopButton(
                             onClick = onOpenFeedback,
                             compact = true,
+                            unreadCount = unreadFeedbackCount,
                         )
                         FlameIconButton(
                             icon = Icons.Outlined.Settings,
@@ -601,6 +609,7 @@ private fun TodayPersistentTopBar(
                 FlameFeedbackTopButton(
                     onClick = onOpenFeedback,
                     compact = true,
+                    unreadCount = unreadFeedbackCount,
                 )
                 FlameIconButton(
                     icon = Icons.Outlined.Settings,
@@ -647,6 +656,8 @@ fun TodayScreen(
     onOpenTab: (MainTab) -> Unit,
     onOpenSettings: (SettingsSection?) -> Unit = {},
     onOpenFeedback: () -> Unit = { onOpenSettings(SettingsSection.ABOUT) },
+    unreadFeedbackCount: Int = 0,
+    onBindDefaultTemplateToUnbound: () -> Unit = {},
     onCopyDiagnosticsLog: (() -> Unit)? = null,
     onFeedbackIssue: ((title: String, content: String) -> Unit)? = null,
     onOpenAccountSwitcher: () -> Unit = {},
@@ -724,6 +735,7 @@ fun TodayScreen(
                             FlameFeedbackTopButton(
                                 onClick = onOpenFeedback,
                                 compact = true,
+                                unreadCount = unreadFeedbackCount,
                             )
                             FlameIconButton(
                                 icon = Icons.Outlined.Settings,
@@ -806,6 +818,7 @@ fun TodayScreen(
                                 onFeedbackIssue = onFeedbackIssue,
                                 onOpenTab = onOpenTab,
                                 onOpenSettings = onOpenSettings,
+                                onBindDefaultTemplateToUnbound = onBindDefaultTemplateToUnbound,
                             )
                         }
 
@@ -852,6 +865,7 @@ fun TodayScreen(
                             onFeedbackIssue = onFeedbackIssue,
                             onOpenTab = onOpenTab,
                             onOpenSettings = onOpenSettings,
+                            onBindDefaultTemplateToUnbound = onBindDefaultTemplateToUnbound,
                         )
 
                         TodayTabletPortraitBentoRow(
@@ -915,6 +929,7 @@ fun TodayScreen(
                                 onFeedbackIssue = onFeedbackIssue,
                                 onOpenTab = onOpenTab,
                                 onOpenSettings = onOpenSettings,
+                                onBindDefaultTemplateToUnbound = onBindDefaultTemplateToUnbound,
                             )
                         }
 
@@ -1179,6 +1194,7 @@ private fun TodayOverviewColumn(
     onFeedbackIssue: ((title: String, content: String) -> Unit)?,
     onOpenTab: (MainTab) -> Unit,
     onOpenSettings: (SettingsSection?) -> Unit,
+    onBindDefaultTemplateToUnbound: () -> Unit = {},
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         if (alertStripsFirst) {
@@ -1190,6 +1206,7 @@ private fun TodayOverviewColumn(
                 onReloginClick = onReloginClick,
                 onOpenTab = onOpenTab,
                 onOpenSettings = onOpenSettings,
+                onBindDefaultTemplateToUnbound = onBindDefaultTemplateToUnbound,
             )
         }
 
@@ -1219,6 +1236,7 @@ private fun TodayOverviewColumn(
                 onReloginClick = onReloginClick,
                 onOpenTab = onOpenTab,
                 onOpenSettings = onOpenSettings,
+                onBindDefaultTemplateToUnbound = onBindDefaultTemplateToUnbound,
             )
         }
 
@@ -2162,6 +2180,7 @@ private fun TodayConditionalAlertStrips(
     onReloginClick: () -> Unit,
     onOpenTab: (MainTab) -> Unit,
     onOpenSettings: (SettingsSection?) -> Unit,
+    onBindDefaultTemplateToUnbound: () -> Unit = {},
 ) {
     val account = state.account
     val hasAnyAlert = state.otherRunningAccountName != null ||
@@ -2173,6 +2192,7 @@ private fun TodayConditionalAlertStrips(
             AccountStatus.AUTH_EXPIRED,
             AccountStatus.PENDING_LOGIN,
         ) ||
+        state.unboundEnabledTargetCount > 0 ||
         state.missingImageEnabledTargetCount > 0 ||
         state.missingImageTemplateCount > 0
 
@@ -2273,6 +2293,17 @@ private fun TodayConditionalAlertStrips(
                 AccountStatus.PAUSED,
                 -> Unit
             }
+        }
+
+        if (state.unboundEnabledTargetCount > 0) {
+            FlameAlertStrip(
+                title = "有 ${state.unboundEnabledTargetCount} 位启用好友未绑定有效模板",
+                subtitle = "定时自动续火与手动发送都会跳过未绑模板或模板已停用的好友，点击可一键绑定默认模板。",
+                tone = FlameTone.WARNING,
+                actionLabel = "一键绑定",
+                icon = Icons.Outlined.WarningAmber,
+                onClick = onBindDefaultTemplateToUnbound,
+            )
         }
 
         if (state.missingImageEnabledTargetCount > 0 || state.missingImageTemplateCount > 0) {

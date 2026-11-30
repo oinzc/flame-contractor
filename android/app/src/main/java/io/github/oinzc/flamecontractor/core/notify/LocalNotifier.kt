@@ -56,6 +56,16 @@ class LocalNotifier(context: Context) {
             }
             manager.createNotificationChannel(urgentChannel)
         }
+        if (manager.getNotificationChannel(CHANNEL_FEEDBACK_REPLIES) == null) {
+            val feedbackChannel = NotificationChannel(
+                CHANNEL_FEEDBACK_REPLIES,
+                "反馈回复提醒",
+                NotificationManager.IMPORTANCE_DEFAULT,
+            ).apply {
+                description = "开发者回复应用内提交的反馈工单时推送本机提醒"
+            }
+            manager.createNotificationChannel(feedbackChannel)
+        }
     }
 
     @SuppressLint("MissingPermission")
@@ -124,6 +134,60 @@ class LocalNotifier(context: Context) {
         }
     }
 
+    @SuppressLint("MissingPermission")
+    fun notifyFeedbackReply(
+        issueNumber: Int,
+        title: String,
+        preview: String,
+    ): Boolean {
+        if (issueNumber <= 0) return false
+        ensureChannels()
+        if (!canPostNotifications()) return false
+        val safeTitle = title.trim().ifEmpty { "反馈 #$issueNumber" }
+        val safePreview = preview.trim().ifEmpty { "收到新的回复，点击查看详情" }
+        val notifBody = "$safeTitle：$safePreview"
+        val builder = NotificationCompat.Builder(appContext, CHANNEL_FEEDBACK_REPLIES)
+            .setSmallIcon(android.R.drawable.ic_dialog_email)
+            .setContentTitle("反馈 #$issueNumber 有新回复")
+            .setContentText(notifBody)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(notifBody))
+            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+            .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setAutoCancel(true)
+        createFeedbackReplyPendingIntent(issueNumber)?.let {
+            builder.setContentIntent(it)
+        }
+        return try {
+            NotificationManagerCompat.from(appContext).notify(
+                feedbackNotificationIdFor(issueNumber),
+                builder.build(),
+            )
+            true
+        } catch (_: SecurityException) {
+            false
+        }
+    }
+
+    private fun createFeedbackReplyPendingIntent(issueNumber: Int): PendingIntent? {
+        val launchIntent = appContext.packageManager
+            ?.getLaunchIntentForPackage(appContext.packageName)
+            ?: return null
+        launchIntent.addFlags(
+            Intent.FLAG_ACTIVITY_NEW_TASK or
+                Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                Intent.FLAG_ACTIVITY_SINGLE_TOP,
+        )
+        launchIntent.putExtra(EXTRA_URGENT_CATEGORY, CATEGORY_FEEDBACK_REPLY)
+        launchIntent.putExtra(EXTRA_FEEDBACK_ISSUE_NUMBER, issueNumber)
+        return PendingIntent.getActivity(
+            appContext,
+            feedbackNotificationIdFor(issueNumber),
+            launchIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+    }
+
     private fun canPostNotifications(): Boolean {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             val granted = ContextCompat.checkSelfPermission(
@@ -164,9 +228,16 @@ class LocalNotifier(context: Context) {
     companion object {
         const val CHANNEL_DAILY_SUMMARY = "daily_summary"
         const val CHANNEL_ALERTS_URGENT = "alerts_urgent"
+        const val CHANNEL_FEEDBACK_REPLIES = "feedback_replies"
         const val EXTRA_URGENT_CATEGORY = "extra_urgent_category"
         const val EXTRA_ACCOUNT_ID = "extra_account_id"
+        const val EXTRA_FEEDBACK_ISSUE_NUMBER = "extra_feedback_issue_number"
+        const val CATEGORY_FEEDBACK_REPLY = "feedback_reply"
         const val NOTIFICATION_ID_DAILY_SUMMARY = 3001
+        private const val NOTIFICATION_ID_FEEDBACK_BASE = 3200
+
+        fun feedbackNotificationIdFor(issueNumber: Int): Int =
+            NOTIFICATION_ID_FEEDBACK_BASE + (issueNumber.coerceAtLeast(1) % 500)
 
         private const val ACCOUNT_ID_BUCKET_BASE = 100_000
         private const val ACCOUNT_ID_BUCKET_STRIDE = 16

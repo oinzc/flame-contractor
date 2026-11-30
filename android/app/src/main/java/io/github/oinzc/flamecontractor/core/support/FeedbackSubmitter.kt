@@ -1,5 +1,13 @@
 package io.github.oinzc.flamecontractor.core.support
 
+import io.github.oinzc.flamecontractor.core.support.SimpleJsonCodec.appendEscapedJsonString
+import io.github.oinzc.flamecontractor.core.support.SimpleJsonCodec.asJsonArray
+import io.github.oinzc.flamecontractor.core.support.SimpleJsonCodec.asJsonObject
+import io.github.oinzc.flamecontractor.core.support.SimpleJsonCodec.optBoolean
+import io.github.oinzc.flamecontractor.core.support.SimpleJsonCodec.optInt
+import io.github.oinzc.flamecontractor.core.support.SimpleJsonCodec.optLong
+import io.github.oinzc.flamecontractor.core.support.SimpleJsonCodec.optString
+import io.github.oinzc.flamecontractor.core.support.SimpleJsonCodec.optStringList
 import java.io.IOException
 import java.util.Base64
 import java.util.Locale
@@ -70,6 +78,8 @@ sealed class FeedbackSubmitResult {
         val message: String,
         val imageCount: Int = 0,
         val hasDiagnosticLog: Boolean = false,
+        val threadToken: String? = null,
+        val createdAt: String? = null,
     ) : FeedbackSubmitResult()
 
     data class Failure(
@@ -143,9 +153,148 @@ class FeedbackSubmitter(
         }
     }
 
+    suspend fun fetchThread(
+        issueNumber: Int,
+        threadToken: String? = null,
+        readonly: Boolean = false,
+    ): FeedbackThreadFetchResult {
+        if (issueNumber <= 0) {
+            return FeedbackThreadFetchResult.Failure("反馈编号无效", retryable = false)
+        }
+        val baseUrl = resolveFeedbackBaseUrl(endpointProvider())
+            ?: return FeedbackThreadFetchResult.Failure(
+                message = "当前构建尚未配置直连反馈中转地址",
+                retryable = false,
+            )
+        val cleanToken = threadToken?.trim()?.takeIf { it.isNotEmpty() }
+        if (cleanToken == null && !readonly) {
+            return FeedbackThreadFetchResult.Failure("缺少反馈访问凭据", retryable = false, forbidden = true)
+        }
+        val targetUrl = if (cleanToken == null) {
+            "$baseUrl/$issueNumber?readonly=1"
+        } else {
+            "$baseUrl/$issueNumber"
+        }
+
+        return try {
+            withContext(Dispatchers.IO) {
+                val builder = Request.Builder()
+                    .url(targetUrl)
+                    .header("Accept", "application/json")
+                    .get()
+                if (cleanToken != null) {
+                    builder.header("X-Feedback-Token", cleanToken)
+                }
+                effectiveClient.newCall(builder.build()).execute().use { resp ->
+                    val bodyStr = resp.body?.string().orEmpty()
+                    parseThreadDetailResponse(resp.code, resp.isSuccessful, bodyStr)
+                }
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: IOException) {
+            FeedbackThreadFetchResult.Failure("网络连接失败，请稍后重试", retryable = true)
+        } catch (_: Throwable) {
+            FeedbackThreadFetchResult.Failure("读取反馈详情失败，请稍后重试", retryable = true)
+        }
+    }
+
+    suspend fun postComment(
+        issueNumber: Int,
+        threadToken: String,
+        content: String,
+        version: String,
+        images: List<FeedbackImageAttachment> = emptyList(),
+        client: String = "android",
+    ): FeedbackCommentPostResult {
+        if (issueNumber <= 0) {
+            return FeedbackCommentPostResult.Failure("反馈编号无效", retryable = false)
+        }
+        val cleanToken = threadToken.trim()
+        if (cleanToken.isEmpty()) {
+            return FeedbackCommentPostResult.Failure("缺少反馈凭据，仅支持只读查看", retryable = false)
+        }
+        val cleanContent = content.trim()
+        if (cleanContent.length < MIN_REPLY_LEN) {
+            return FeedbackCommentPostResult.Failure("请至少输入 $MIN_REPLY_LEN 个字的回复内容", retryable = false)
+        }
+        if (cleanContent.length > MAX_CONTENT_LEN) {
+            return FeedbackCommentPostResult.Failure("回复内容请控制在 $MAX_CONTENT_LEN 字以内", retryable = false)
+        }
+        validateImages(images)?.let { err ->
+            return FeedbackCommentPostResult.Failure(err, retryable = false)
+        }
+        val baseUrl = resolveFeedbackBaseUrl(endpointProvider())
+            ?: return FeedbackCommentPostResult.Failure("当前构建尚未配置直连反馈中转地址", retryable = false)
+
+        val payloadJson = encodeCommentRequestJson(
+            content = cleanContent,
+            version = version,
+            client = client,
+            images = images,
+        )
+
+        return try {
+            withContext(Dispatchers.IO) {
+                val httpReq = Request.Builder()
+                    .url("$baseUrl/$issueNumber/comments")
+                    .header("Accept", "application/json")
+                    .header("X-Feedback-Token", cleanToken)
+                    .post(payloadJson.toRequestBody(JSON_MEDIA_TYPE))
+                    .build()
+
+                effectiveClient.newCall(httpReq).execute().use { resp ->
+                    val bodyStr = resp.body?.string().orEmpty()
+                    parseCommentPostResponse(resp.code, resp.isSuccessful, bodyStr)
+                }
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: IOException) {
+            FeedbackCommentPostResult.Failure("网络连接失败，请检查网络后重试", retryable = true)
+        } catch (_: Throwable) {
+            FeedbackCommentPostResult.Failure("发送回复失败，请稍后重试", retryable = true)
+        }
+    }
+
+    suspend fun syncThreads(items: List<FeedbackSyncQueryItem>): FeedbackSyncResult {
+        val cleaned = items
+            .filter { it.issueNumber > 0 && it.threadToken.isNotBlank() }
+            .distinctBy { it.issueNumber }
+            .take(MAX_SYNC_ITEMS)
+        if (cleaned.isEmpty()) {
+            return FeedbackSyncResult.Success(emptyList())
+        }
+        val baseUrl = resolveFeedbackBaseUrl(endpointProvider())
+            ?: return FeedbackSyncResult.Failure("当前构建尚未配置直连反馈中转地址", retryable = false)
+        val payloadJson = encodeSyncRequestJson(cleaned)
+
+        return try {
+            withContext(Dispatchers.IO) {
+                val httpReq = Request.Builder()
+                    .url("$baseUrl/sync")
+                    .header("Accept", "application/json")
+                    .post(payloadJson.toRequestBody(JSON_MEDIA_TYPE))
+                    .build()
+                effectiveClient.newCall(httpReq).execute().use { resp ->
+                    val bodyStr = resp.body?.string().orEmpty()
+                    parseSyncResponse(resp.code, resp.isSuccessful, bodyStr)
+                }
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: IOException) {
+            FeedbackSyncResult.Failure("网络连接失败，同步未完成", retryable = true)
+        } catch (_: Throwable) {
+            FeedbackSyncResult.Failure("同步反馈状态失败", retryable = true)
+        }
+    }
+
     companion object {
         const val MIN_CONTENT_LEN: Int = 5
+        const val MIN_REPLY_LEN: Int = 2
         const val MAX_CONTENT_LEN: Int = 2000
+        const val MAX_SYNC_ITEMS: Int = 20
         const val MAX_TITLE_LEN: Int = 100
         const val MAX_CONTACT_LEN: Int = 100
         const val MAX_DIAGNOSTIC_LOG_LEN: Int = 16_000
@@ -173,6 +322,18 @@ class FeedbackSubmitter(
             val parsed = trimmed.toHttpUrlOrNull() ?: return null
             if (parsed.scheme != "https" && parsed.scheme != "http") return null
             return parsed.toString()
+        }
+
+        fun resolveFeedbackBaseUrl(raw: String?): String? {
+            val normalized = normalizeEndpoint(raw) ?: return null
+            val parsed = normalized.toHttpUrlOrNull() ?: return null
+            val cleanBase = normalized.trimEnd('/')
+            val path = parsed.encodedPath.trimEnd('/')
+            return when {
+                path.isEmpty() -> "$cleanBase/v1/feedback"
+                path.endsWith("/v1/feedback") -> cleanBase
+                else -> cleanBase
+            }
         }
 
         fun validateInput(
@@ -306,12 +467,15 @@ class FeedbackSubmitter(
             isSuccessful: Boolean,
             bodyStr: String,
         ): FeedbackSubmitResult {
-            val message = extractJsonString(bodyStr, "message")
-            val error = extractJsonString(bodyStr, "error")
-            val issueNumber = extractJsonInt(bodyStr, "issueNumber")
-            val issueUrl = extractJsonString(bodyStr, "issueUrl")
-            val imageCount = (extractJsonInt(bodyStr, "imageCount") ?: 0).coerceAtLeast(0)
-            val hasDiagnosticLog = extractJsonBoolean(bodyStr, "hasDiagnosticLog") ?: false
+            val obj = SimpleJsonCodec.parseObjectOrNull(bodyStr)
+            val message = obj?.optString("message") ?: extractJsonString(bodyStr, "message")
+            val error = obj?.optString("error") ?: extractJsonString(bodyStr, "error")
+            val issueNumber = obj?.optInt("issueNumber") ?: extractJsonInt(bodyStr, "issueNumber")
+            val issueUrl = obj?.optString("issueUrl") ?: extractJsonString(bodyStr, "issueUrl")
+            val threadToken = obj?.optString("threadToken")?.trim()?.takeIf { it.isNotEmpty() }
+            val createdAt = obj?.optString("createdAt")?.trim()?.takeIf { it.isNotEmpty() }
+            val imageCount = (obj?.optInt("imageCount") ?: extractJsonInt(bodyStr, "imageCount") ?: 0).coerceAtLeast(0)
+            val hasDiagnosticLog = obj?.optBoolean("hasDiagnosticLog") ?: extractJsonBoolean(bodyStr, "hasDiagnosticLog") ?: false
 
             if (isSuccessful) {
                 val okMessage = message?.takeIf { it.isNotBlank() }
@@ -334,6 +498,8 @@ class FeedbackSubmitter(
                     message = okMessage,
                     imageCount = imageCount,
                     hasDiagnosticLog = hasDiagnosticLog,
+                    threadToken = threadToken,
+                    createdAt = createdAt,
                 )
             }
 
@@ -347,6 +513,173 @@ class FeedbackSubmitter(
             return FeedbackSubmitResult.Failure(
                 message = errMessage,
                 retryable = statusCode >= 500 || statusCode == 429,
+            )
+        }
+
+        internal fun encodeCommentRequestJson(
+            content: String,
+            version: String,
+            client: String = "android",
+            images: List<FeedbackImageAttachment> = emptyList(),
+        ): String = buildString {
+            append('{')
+            append("\"content\":"); appendEscapedJsonString(content.trim()); append(',')
+            append("\"client\":"); appendEscapedJsonString(client.trim().ifEmpty { "android" }); append(',')
+            append("\"version\":"); appendEscapedJsonString(version.trim()); append(',')
+            append("\"website\":\"\"")
+            if (images.isNotEmpty()) {
+                append(",\"images\":[")
+                images.forEachIndexed { index, img ->
+                    if (index > 0) append(',')
+                    val mime = img.mimeType.trim().lowercase(Locale.ROOT)
+                    val ext = extensionForMime(mime)
+                    val safeName = img.name.trim().take(80).ifEmpty { "reply_${index + 1}.$ext" }
+                    append('{')
+                    append("\"name\":"); appendEscapedJsonString(safeName); append(',')
+                    append("\"mimeType\":"); appendEscapedJsonString(mime); append(',')
+                    append("\"dataBase64\":"); appendEscapedJsonString(img.dataBase64.trim())
+                    append('}')
+                }
+                append(']')
+            }
+            append('}')
+        }
+
+        internal fun encodeSyncRequestJson(items: List<FeedbackSyncQueryItem>): String = buildString {
+            append("{\"items\":[")
+            items.forEachIndexed { index, item ->
+                if (index > 0) append(',')
+                append("{\"issueNumber\":"); append(item.issueNumber)
+                append(",\"threadToken\":"); appendEscapedJsonString(item.threadToken.trim())
+                append('}')
+            }
+            append("]}")
+        }
+
+        internal fun parseThreadDetailResponse(
+            statusCode: Int,
+            isSuccessful: Boolean,
+            bodyStr: String,
+        ): FeedbackThreadFetchResult {
+            val root = SimpleJsonCodec.parseObjectOrNull(bodyStr)
+            if (!isSuccessful || root == null) {
+                val err = root?.optString("error")?.takeIf { it.isNotBlank() } ?: when (statusCode) {
+                    401, 403 -> "无权访问该反馈凭据"
+                    404 -> "未找到对应的反馈记录"
+                    429 -> "查询过于频繁，请稍后再试"
+                    else -> "读取反馈失败（HTTP $statusCode）"
+                }
+                return FeedbackThreadFetchResult.Failure(
+                    message = err,
+                    retryable = statusCode >= 500 || statusCode == 429,
+                    notFound = statusCode == 404,
+                    forbidden = statusCode == 401 || statusCode == 403,
+                )
+            }
+            val issueObj = root["issue"].asJsonObject()
+                ?: return FeedbackThreadFetchResult.Failure("服务端返回格式无效", retryable = false)
+            val issueNumber = issueObj.optInt("issueNumber") ?: 0
+            if (issueNumber <= 0) {
+                return FeedbackThreadFetchResult.Failure("服务端返回缺少工单编号", retryable = false)
+            }
+            val kind = when (issueObj.optString("kind")?.lowercase(Locale.ROOT)) {
+                "feature" -> FeedbackKind.FEATURE
+                "question" -> FeedbackKind.QUESTION
+                else -> FeedbackKind.BUG
+            }
+            val issue = FeedbackIssueDetail(
+                issueNumber = issueNumber,
+                issueUrl = issueObj.optString("issueUrl"),
+                title = issueObj.optString("title").orEmpty(),
+                kind = kind,
+                state = issueObj.optString("state") ?: "open",
+                locked = issueObj.optBoolean("locked") ?: false,
+                canReply = issueObj.optBoolean("canReply") ?: false,
+                bodyText = issueObj.optString("bodyText").orEmpty(),
+                images = issueObj.optStringList("images"),
+                hasDiagnosticLog = issueObj.optBoolean("hasDiagnosticLog") ?: false,
+                createdAt = issueObj.optString("createdAt").orEmpty(),
+                updatedAt = issueObj.optString("updatedAt").orEmpty(),
+            )
+            val comments = root["comments"].asJsonArray()
+                ?.mapNotNull { parseCommentObject(it.asJsonObject()) }
+                .orEmpty()
+            return FeedbackThreadFetchResult.Success(FeedbackThreadDetail(issue = issue, comments = comments))
+        }
+
+        internal fun parseCommentPostResponse(
+            statusCode: Int,
+            isSuccessful: Boolean,
+            bodyStr: String,
+        ): FeedbackCommentPostResult {
+            val root = SimpleJsonCodec.parseObjectOrNull(bodyStr)
+            if (!isSuccessful || root == null) {
+                val err = root?.optString("error")?.takeIf { it.isNotBlank() } ?: when (statusCode) {
+                    401, 403 -> "反馈凭据无效，无法追加回复"
+                    409 -> "该反馈已关闭，如有新问题请提交新反馈"
+                    413 -> "截图或回复内容体积过大"
+                    429 -> "回复过于频繁，请稍后再试"
+                    503 -> "当前反馈服务暂不支持追评或图片存储未就绪"
+                    else -> "发送回复失败（HTTP $statusCode）"
+                }
+                return FeedbackCommentPostResult.Failure(
+                    message = err,
+                    retryable = statusCode >= 500 || statusCode == 429,
+                    closedOrLocked = statusCode == 409,
+                )
+            }
+            val comment = parseCommentObject(root["comment"].asJsonObject())
+                ?: return FeedbackCommentPostResult.Failure("回复已提交但响应解析失败", retryable = false)
+            val message = root.optString("message")?.takeIf { it.isNotBlank() } ?: "回复已发送"
+            return FeedbackCommentPostResult.Success(comment = comment, message = message)
+        }
+
+        internal fun parseSyncResponse(
+            statusCode: Int,
+            isSuccessful: Boolean,
+            bodyStr: String,
+        ): FeedbackSyncResult {
+            val root = SimpleJsonCodec.parseObjectOrNull(bodyStr)
+            if (!isSuccessful || root == null) {
+                val err = root?.optString("error")?.takeIf { it.isNotBlank() } ?: "同步失败（HTTP $statusCode）"
+                return FeedbackSyncResult.Failure(
+                    message = err,
+                    retryable = statusCode >= 500 || statusCode == 429,
+                )
+            }
+            val items = root["items"].asJsonArray()?.mapNotNull { raw ->
+                val obj = raw.asJsonObject() ?: return@mapNotNull null
+                val issueNumber = obj.optInt("issueNumber") ?: return@mapNotNull null
+                if (issueNumber <= 0) return@mapNotNull null
+                FeedbackSyncSummary(
+                    issueNumber = issueNumber,
+                    title = obj.optString("title").orEmpty(),
+                    state = obj.optString("state") ?: "open",
+                    locked = obj.optBoolean("locked") ?: false,
+                    commentCount = (obj.optInt("commentCount") ?: 0).coerceAtLeast(0),
+                    latestCommentId = obj.optLong("latestCommentId"),
+                    latestCommentAt = obj.optString("latestCommentAt"),
+                    latestCommentRole = obj.optString("latestCommentRole")?.let { FeedbackAuthorRole.fromWire(it) },
+                    latestCommentPreview = obj.optString("latestCommentPreview"),
+                    latestOtherCommentId = obj.optLong("latestOtherCommentId"),
+                    latestOtherCommentAt = obj.optString("latestOtherCommentAt"),
+                    latestOtherCommentRole = obj.optString("latestOtherCommentRole")?.let { FeedbackAuthorRole.fromWire(it) },
+                    latestOtherCommentPreview = obj.optString("latestOtherCommentPreview"),
+                )
+            }.orEmpty()
+            return FeedbackSyncResult.Success(items)
+        }
+
+        private fun parseCommentObject(obj: Map<String, Any?>?): FeedbackCommentItem? {
+            obj ?: return null
+            val role = FeedbackAuthorRole.fromWire(obj.optString("authorRole"))
+            return FeedbackCommentItem(
+                id = obj.optLong("id") ?: 0L,
+                authorRole = role,
+                authorLabel = obj.optString("authorLabel")?.takeIf { it.isNotBlank() } ?: role.defaultLabel,
+                bodyText = obj.optString("bodyText").orEmpty(),
+                images = obj.optStringList("images"),
+                createdAt = obj.optString("createdAt").orEmpty(),
             )
         }
 

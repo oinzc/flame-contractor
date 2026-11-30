@@ -4,6 +4,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.util.Log
+import io.github.oinzc.flamecontractor.core.diagnostics.DiagnosticLogStore
 import java.time.Instant
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -26,6 +27,11 @@ class AlarmWakeReceiver : BroadcastReceiver() {
             return
         }
         val appContext = context.applicationContext ?: context
+        val alarmKind = intent?.getStringExtra(ScheduleCoordinator.EXTRA_ALARM_KIND)
+            ?.trim()
+            ?.replace(Regex("[^a-zA-Z0-9_]+"), "_")
+            ?.takeIf { it.isNotEmpty() }
+            ?: "unknown"
         val pendingResult = goAsync()
 
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
@@ -38,11 +44,26 @@ class AlarmWakeReceiver : BroadcastReceiver() {
                     )
                     if (snapshot != null) {
                         val evaluation = snapshot.evaluation
+                        DiagnosticLogStore.recordGlobal(
+                            category = "SCHED",
+                            event = "alarm_fire",
+                            level = "INFO",
+                            detail = "kind=$alarmKind due=${evaluation.dueTargets.size} " +
+                                "expired=${evaluation.expiredTargets.size} " +
+                                "authRecheck=${evaluation.shouldTriggerAuthRecheck}",
+                        )
                         Log.i(
                             TAG,
                             "Alarm wake evaluated due=${evaluation.dueTargets.size} " +
                                 "authRecheck=${evaluation.shouldTriggerAuthRecheck} " +
                                 "expired=${evaluation.expiredTargets.size}",
+                        )
+                    } else {
+                        DiagnosticLogStore.recordGlobal(
+                            category = "SCHED",
+                            event = "alarm_fire",
+                            level = "INFO",
+                            detail = "kind=$alarmKind snapshot=none",
                         )
                     }
                 }

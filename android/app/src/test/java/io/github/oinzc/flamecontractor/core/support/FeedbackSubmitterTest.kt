@@ -360,4 +360,103 @@ class FeedbackSubmitterTest {
         val fallback = FeedbackSubmitter.buildClipboardFallbackText(req)
         assertFalse(fallback.contains("联系方式："))
     }
+
+    @Test
+    fun `resolveFeedbackBaseUrl and two-way endpoints parse detail reply and sync payloads`() = runTest {
+        assertEquals(
+            "https://feedback.example.com/v1/feedback",
+            FeedbackSubmitter.resolveFeedbackBaseUrl("https://feedback.example.com/v1/feedback/"),
+        )
+        assertEquals(
+            "https://feedback.example.com/v1/feedback",
+            FeedbackSubmitter.resolveFeedbackBaseUrl("https://feedback.example.com/"),
+        )
+
+        val server = MockWebServer()
+        // 1. submit returning threadToken + createdAt
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(201)
+                .setBody(
+                    """{"ok":true,"issueNumber":30,"issueUrl":"https://github.com/oinzc/flame-contractor/issues/30","threadToken":"tok-30","createdAt":"2026-11-30T10:00:00Z","imageCount":0,"hasDiagnosticLog":false,"message":"反馈已提交（#30）"}""",
+                ),
+        )
+        // 2. fetchThread with token
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setBody(
+                    """{"ok":true,"issue":{"issueNumber":30,"issueUrl":"https://github.com/oinzc/flame-contractor/issues/30","title":"[Bug] 续火问题","kind":"bug","state":"open","locked":false,"canReply":true,"bodyText":"示例好友一无法续火","images":["https://feedback.example.com/v1/images/1.jpg"],"hasDiagnosticLog":true,"createdAt":"2026-11-30T10:00:00Z","updatedAt":"2026-11-30T10:05:00Z"},"comments":[{"id":201,"authorRole":"maintainer","authorLabel":"作者","bodyText":"请先绑定续火花模板","images":[],"createdAt":"2026-11-30T10:05:00Z"}]}""",
+                ),
+        )
+        // 3. postComment
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(201)
+                .setBody(
+                    """{"ok":true,"comment":{"id":202,"authorRole":"user","authorLabel":"我","bodyText":"已经绑定好啦","images":[],"createdAt":"2026-11-30T10:10:00Z"},"message":"回复已发送"}""",
+                ),
+        )
+        // 4. syncThreads
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setBody(
+                    """{"ok":true,"items":[{"issueNumber":30,"title":"[Bug] 续火问题","state":"open","locked":false,"commentCount":2,"latestCommentId":202,"latestCommentAt":"2026-11-30T10:10:00Z","latestCommentRole":"user","latestCommentPreview":"已经绑定好啦","latestOtherCommentId":201,"latestOtherCommentAt":"2026-11-30T10:05:00Z","latestOtherCommentRole":"maintainer","latestOtherCommentPreview":"请先绑定续火花模板"}]}""",
+                ),
+        )
+        server.start()
+        try {
+            val submitter = FeedbackSubmitter(endpointProvider = { server.url("/v1/feedback").toString() })
+
+            val submitRes = submitter.submit(
+                FeedbackSubmissionRequest(
+                    kind = FeedbackKind.BUG,
+                    title = "续火问题",
+                    content = "示例好友一无法续火",
+                    version = "v0.9.5",
+                    environment = "Android 16",
+                    includeEnv = true,
+                ),
+            ) as FeedbackSubmitResult.Success
+            assertEquals("tok-30", submitRes.threadToken)
+            assertEquals("2026-11-30T10:00:00Z", submitRes.createdAt)
+            server.takeRequest()
+
+            val detailRes = submitter.fetchThread(issueNumber = 30, threadToken = "tok-30")
+            assertTrue(detailRes is FeedbackThreadFetchResult.Success)
+            val detail = (detailRes as FeedbackThreadFetchResult.Success).detail
+            assertEquals(30, detail.issue.issueNumber)
+            assertTrue(detail.issue.canReply)
+            assertTrue(detail.issue.hasDiagnosticLog)
+            assertEquals(1, detail.comments.size)
+            assertEquals(FeedbackAuthorRole.MAINTAINER, detail.comments[0].authorRole)
+            val fetchReq = server.takeRequest()
+            assertEquals("/v1/feedback/30", fetchReq.path)
+            assertEquals("tok-30", fetchReq.getHeader("X-Feedback-Token"))
+
+            val postRes = submitter.postComment(
+                issueNumber = 30,
+                threadToken = "tok-30",
+                content = "已经绑定好啦",
+                version = "v0.9.5",
+            )
+            assertTrue(postRes is FeedbackCommentPostResult.Success)
+            assertEquals(202L, (postRes as FeedbackCommentPostResult.Success).comment.id)
+            val postReq = server.takeRequest()
+            assertEquals("/v1/feedback/30/comments", postReq.path)
+            assertEquals("tok-30", postReq.getHeader("X-Feedback-Token"))
+
+            val syncRes = submitter.syncThreads(listOf(FeedbackSyncQueryItem(30, "tok-30")))
+            assertTrue(syncRes is FeedbackSyncResult.Success)
+            val summaries = (syncRes as FeedbackSyncResult.Success).items
+            assertEquals(1, summaries.size)
+            assertEquals(201L, summaries[0].latestOtherCommentId)
+            assertEquals(FeedbackAuthorRole.MAINTAINER, summaries[0].latestOtherCommentRole)
+            val syncReq = server.takeRequest()
+            assertEquals("/v1/feedback/sync", syncReq.path)
+        } finally {
+            server.shutdown()
+        }
+    }
 }

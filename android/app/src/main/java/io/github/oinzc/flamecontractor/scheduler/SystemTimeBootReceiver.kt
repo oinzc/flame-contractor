@@ -4,6 +4,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.util.Log
+import io.github.oinzc.flamecontractor.core.diagnostics.DiagnosticLogStore
 import java.time.Instant
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -33,6 +34,12 @@ class SystemTimeBootReceiver : BroadcastReceiver() {
                     val coordinator = ScheduleCoordinator(appContext)
                     coordinator.ensureSafetyNetPeriodicWork()
                     val nextWakeAt = coordinator.rescheduleAll(Instant.now())
+                    DiagnosticLogStore.recordGlobal(
+                        category = "SCHED",
+                        event = "sys_resched",
+                        level = "INFO",
+                        detail = "action=${action.substringAfterLast('.')} hasWake=${nextWakeAt != null}",
+                    )
                     Log.i(
                         TAG,
                         "Rescheduled after system event action=$action hasNextWake=${nextWakeAt != null}",

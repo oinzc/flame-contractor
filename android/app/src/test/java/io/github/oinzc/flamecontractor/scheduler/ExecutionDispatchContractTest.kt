@@ -115,6 +115,8 @@ class ExecutionDispatchContractTest {
         assertNull(ExecutionDispatchContract.decideAction(idleEvaluation, null))
         assertNull(ExecutionDispatchContract.decideAction(idleEvaluation, waitingAutoScan))
         assertEquals(3106, LocalNotifier.notificationIdFor(UrgentCategory.SPARK_DETERIORATING))
+        assertEquals(3242, LocalNotifier.feedbackNotificationIdFor(42))
+        assertEquals("feedback_reply", LocalNotifier.CATEGORY_FEEDBACK_REPLY)
         assertEquals(4104, ScheduleCoordinator.REQUEST_CODE_AUTO_SCAN)
         assertEquals("auto_scan", ScheduleCoordinator.KIND_AUTO_SCAN)
     }

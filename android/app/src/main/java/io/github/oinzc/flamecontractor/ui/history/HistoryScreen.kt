@@ -159,6 +159,7 @@ fun HistoryRoute(
     onNavigateToTodayReview: () -> Unit,
     onOpenSettings: (SettingsSection?) -> Unit = {},
     onOpenFeedback: () -> Unit = { onOpenSettings(SettingsSection.ABOUT) },
+    unreadFeedbackCount: Int = 0,
     onOpenFeedbackWithDraft: (FeedbackPreFillDraft) -> Unit = { onOpenFeedback() },
     onBuildDiagnosticsReportText: (suspend () -> String)? = null,
     modifier: Modifier = Modifier,
@@ -269,6 +270,7 @@ fun HistoryRoute(
         onNavigateToTodayReview = onNavigateToTodayReview,
         onOpenSettings = { onOpenSettings(null) },
         onOpenFeedback = onOpenFeedback,
+        unreadFeedbackCount = unreadFeedbackCount,
         onCopyDiagnosticsLog = handleCopyDiagnosticsLog,
         onFeedbackIssueJob = { detail ->
             val (title, content) = buildSanitizedHistoryIssueDraft(detail)
@@ -308,6 +310,7 @@ fun HistoryScreen(
     onNavigateToTodayReview: () -> Unit,
     onOpenSettings: () -> Unit = {},
     onOpenFeedback: () -> Unit = {},
+    unreadFeedbackCount: Int = 0,
     onCopyDiagnosticsLog: (() -> Unit)? = null,
     onFeedbackIssueJob: ((HistoryJobDetailUiState) -> Unit)? = null,
     resolveAttemptScreenshotFile: (String) -> File? = { null },
@@ -399,6 +402,7 @@ fun HistoryScreen(
                     if (!chromeHandlesGlobalNav) {
                         FlameFeedbackTopButton(
                             onClick = onOpenFeedback,
+                            unreadCount = unreadFeedbackCount,
                         )
                         FlameIconButton(
                             icon = Icons.Outlined.Settings,

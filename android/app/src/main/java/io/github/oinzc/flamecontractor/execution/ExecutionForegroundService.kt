@@ -457,6 +457,11 @@ class ExecutionForegroundService : Service() {
                 } else {
                     emptySet()
                 }
+                val validTemplateIds = database.templateDao().listTemplates(accountId)
+                    .asSequence()
+                    .filter { it.enabled }
+                    .map { it.id }
+                    .toHashSet()
                 val evaluation = DailySchedulePlanner.evaluateNow(
                     now = now,
                     account = account,
@@ -465,6 +470,7 @@ class ExecutionForegroundService : Service() {
                     zoneId = zoneId,
                     networkDeferCountToday = networkDeferCountToday,
                     skipOfficialLitTargetIds = knownOfficialLitIds,
+                    validTemplateIds = validTemplateIds,
                 )
                 evaluation.dueTargets.map { it.target }
             }

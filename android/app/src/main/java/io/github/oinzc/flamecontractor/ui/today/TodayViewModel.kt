@@ -27,6 +27,7 @@ import io.github.oinzc.flamecontractor.execution.ExecutionLiveState
 import io.github.oinzc.flamecontractor.execution.ExecutionRuntimeBus
 import io.github.oinzc.flamecontractor.execution.LoginMode
 import io.github.oinzc.flamecontractor.scheduler.DailySchedulePlanner
+import io.github.oinzc.flamecontractor.ui.targets.TargetsViewModel
 import java.time.Clock
 import java.time.Instant
 import java.time.LocalDate
@@ -65,6 +66,10 @@ interface TodayRepository {
     suspend fun resolveUnknownJobAsSucceeded(jobId: String, nowEpochMs: Long): Boolean
     suspend fun resolveUnknownJobAsCancelled(jobId: String, nowEpochMs: Long): Boolean
     suspend fun clearAccountCooldown(accountId: String, nowEpochMs: Long): AccountEntity?
+    suspend fun bindDefaultTemplateToUnboundTargets(
+        accountId: String,
+        nowEpochMs: Long,
+    ): Pair<Int, String?> = 0 to null
 }
 
 interface TodayScheduleGateway {
@@ -183,6 +188,33 @@ class RoomTodayRepository(
                 accountDao.update(recovered)
             }
             recovered
+        }
+
+    override suspend fun bindDefaultTemplateToUnboundTargets(
+        accountId: String,
+        nowEpochMs: Long,
+    ): Pair<Int, String?> =
+        database.withTransaction {
+            val templates = database.templateDao().listTemplates(accountId)
+            val enabledTemplates = templates.filter { it.enabled }
+            val preferredTemplateId = TargetsViewModel.resolvePreferredDefaultTemplateId(enabledTemplates)
+            val preferredTemplate = enabledTemplates.firstOrNull { it.id == preferredTemplateId }
+                ?: return@withTransaction 0 to null
+            val enabledIds = enabledTemplates.mapTo(HashSet()) { it.id }
+            val targetDao = database.targetDao()
+            val unboundTargets = targetDao.listEnabledTargets(accountId).filter { target ->
+                target.deletedAt == null &&
+                    (target.templateId.isNullOrBlank() || target.templateId !in enabledIds)
+            }
+            unboundTargets.forEach { target ->
+                targetDao.update(
+                    target.copy(
+                        templateId = preferredTemplate.id,
+                        updatedAt = nowEpochMs,
+                    ),
+                )
+            }
+            unboundTargets.size to preferredTemplate.name
         }
 }
 
@@ -724,6 +756,29 @@ class TodayViewModel(
         }
     }
 
+    fun bindDefaultTemplateToUnboundTargets() {
+        vmScope.launch {
+            val (boundCount, templateName) = withContext(ioDispatcher) {
+                val res = repository.bindDefaultTemplateToUnboundTargets(
+                    accountId = accountId,
+                    nowEpochMs = clock.instant().toEpochMilli(),
+                )
+                if (res.first > 0) {
+                    scheduleGateway.rescheduleAll(clock.instant())
+                }
+                res
+            }
+            when {
+                templateName == null ->
+                    _effects.tryEmit(TodayUiEffect.ShowSnackbar("暂无可用的启用模板，请先前往「模板」页启用"))
+                boundCount > 0 ->
+                    _effects.tryEmit(TodayUiEffect.ShowSnackbar("已为 $boundCount 位好友绑定模板「$templateName」"))
+                else ->
+                    _effects.tryEmit(TodayUiEffect.ShowSnackbar("所有启用好友均已绑定有效模板"))
+            }
+        }
+    }
+
     private fun validateManualBatchPreconditions(snapshot: TodayUiState): AccountEntity? {
         val account = snapshot.account
         val unknownJobs = snapshot.unknownReviewJobs
@@ -922,11 +977,12 @@ class TodayViewModel(
         val account = db.account
         val targetsById = db.targets.associateBy { it.id }
         val templatesById = meta.templates.associateBy { it.id }
+        val enabledTemplateIds = meta.templates.filter { it.enabled }.mapTo(HashSet()) { it.id }
         val enabledTargets = db.targets.filter { it.enabled }
         val enabledTargetIds = enabledTargets.mapTo(HashSet()) { it.id }
         val boundEnabledTargetCount = enabledTargets.count { target ->
             val tplId = target.templateId?.trim()
-            !tplId.isNullOrEmpty() && templatesById.containsKey(tplId)
+            !tplId.isNullOrEmpty() && tplId in enabledTemplateIds
         }
         val unboundEnabledTargetCount = (enabledTargets.size - boundEnabledTargetCount).coerceAtLeast(0)
         val pausedTargetCount = db.targets.count { !it.enabled }
@@ -978,6 +1034,7 @@ class TodayViewModel(
                 targets = enabledTargets,
                 todayJobs = db.todayJobs,
                 zoneId = zoneId,
+                validTemplateIds = enabledTemplateIds,
             )
         } else {
             null

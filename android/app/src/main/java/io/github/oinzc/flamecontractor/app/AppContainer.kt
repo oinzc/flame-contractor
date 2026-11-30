@@ -18,6 +18,9 @@ import io.github.oinzc.flamecontractor.core.storage.AndroidTemplateImageStore
 import io.github.oinzc.flamecontractor.core.storage.DiagnosticScreenshotStore
 import io.github.oinzc.flamecontractor.core.storage.OfficialSparkLitStore
 import io.github.oinzc.flamecontractor.core.storage.SchedulePreferencesStore
+import io.github.oinzc.flamecontractor.core.support.FeedbackSubmitter
+import io.github.oinzc.flamecontractor.core.support.FeedbackThreadManager
+import io.github.oinzc.flamecontractor.core.support.FeedbackThreadStore
 import io.github.oinzc.flamecontractor.core.theme.ThemePreferencesStore
 import io.github.oinzc.flamecontractor.core.update.AppUpdateManager
 import io.github.oinzc.flamecontractor.core.update.AppUpdatePreferencesStore
@@ -70,6 +73,21 @@ class AppContainer(context: Context) {
         currentVersionCode = BuildConfig.VERSION_CODE.toLong(),
         isDebugVariant = BuildConfig.DEBUG,
         cacheDir = appContext.cacheDir,
+    )
+    val feedbackSubmitter: FeedbackSubmitter = FeedbackSubmitter(
+        endpointProvider = { BuildConfig.FEEDBACK_ENDPOINT },
+    )
+    val feedbackThreadStore: FeedbackThreadStore = FeedbackThreadStore.fromContext(appContext)
+    val feedbackThreadManager: FeedbackThreadManager = FeedbackThreadManager(
+        submitter = feedbackSubmitter,
+        store = feedbackThreadStore,
+        onNotifyReply = { issueNumber, title, preview ->
+            localNotifier.notifyFeedbackReply(
+                issueNumber = issueNumber,
+                title = title,
+                preview = preview,
+            )
+        },
     )
     val accountManager: AccountManager = AccountManager(
         database = database,

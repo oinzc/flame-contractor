@@ -40,6 +40,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
@@ -75,6 +76,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -115,6 +117,7 @@ import io.github.oinzc.flamecontractor.core.support.FeedbackSubmissionRequest
 import io.github.oinzc.flamecontractor.core.support.FeedbackSubmitResult
 import io.github.oinzc.flamecontractor.core.support.FeedbackSubmitter
 import io.github.oinzc.flamecontractor.core.support.FeedbackTextDraft
+import io.github.oinzc.flamecontractor.core.support.FeedbackThreadManager
 import io.github.oinzc.flamecontractor.core.support.ProjectLinks
 import io.github.oinzc.flamecontractor.core.support.mergeFeedbackPreFillDraft
 import io.github.oinzc.flamecontractor.ui.components.FlameCard
@@ -142,6 +145,11 @@ private data class FeedbackImageUiItem(
     val thumbnail: ImageBitmap?,
 )
 
+private enum class AboutFeedbackTab {
+    COMPOSE,
+    THREADS,
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun SettingsAboutPage(
@@ -152,6 +160,9 @@ internal fun SettingsAboutPage(
     preFillDraft: FeedbackPreFillDraft? = null,
     onConsumePreFillDraft: (Long) -> Unit = {},
     onBuildDiagnosticsReportText: (suspend () -> String)? = null,
+    feedbackThreadManager: FeedbackThreadManager? = null,
+    initialFeedbackIssueNumber: Int? = null,
+    onConsumeInitialFeedbackIssue: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val haptics = LocalHapticFeedback.current
@@ -216,7 +227,18 @@ internal fun SettingsAboutPage(
     var contentValidationError by rememberSaveable { mutableStateOf<String?>(null) }
     var submitting by remember { mutableStateOf(false) }
     var submitResult by remember { mutableStateOf<FeedbackSubmitResult?>(null) }
+    var activeFeedbackTab by rememberSaveable { mutableStateOf(AboutFeedbackTab.COMPOSE) }
+    var selectedThreadIssueNumber by rememberSaveable { mutableStateOf<Int?>(null) }
+    val threads by (feedbackThreadManager?.threads?.collectAsState() ?: remember { mutableStateOf(emptyList()) })
+    val unreadFeedbackCount by (feedbackThreadManager?.unreadCount?.collectAsState() ?: remember { mutableStateOf(0) })
     val contentFocusRequester = remember { FocusRequester() }
+
+    LaunchedEffect(initialFeedbackIssueNumber) {
+        val issueNum = initialFeedbackIssueNumber ?: return@LaunchedEffect
+        activeFeedbackTab = AboutFeedbackTab.THREADS
+        selectedThreadIssueNumber = issueNum
+        onConsumeInitialFeedbackIssue()
+    }
 
     fun persistTextDraft(
         kind: FeedbackKind = selectedKind,
@@ -257,6 +279,7 @@ internal fun SettingsAboutPage(
         val draft = preFillDraft ?: return@LaunchedEffect
         if (draft.nonce == lastConsumedDraftNonce) return@LaunchedEffect
         lastConsumedDraftNonce = draft.nonce
+        activeFeedbackTab = AboutFeedbackTab.COMPOSE
         val current = FeedbackTextDraft(
             kind = selectedKind,
             title = titleInput,
@@ -553,6 +576,20 @@ internal fun SettingsAboutPage(
             submitting = false
             submitResult = result
             if (result is FeedbackSubmitResult.Success) {
+                val submittedIssueNumber = result.issueNumber
+                if (submittedIssueNumber != null && submittedIssueNumber > 0) {
+                    val fallbackTitle = finalReq.title.trim().ifBlank {
+                        finalReq.content.trim().lineSequence().firstOrNull().orEmpty().take(60)
+                    }
+                    feedbackThreadManager?.recordSubmitted(
+                        issueNumber = submittedIssueNumber,
+                        threadToken = result.threadToken,
+                        title = fallbackTitle.ifBlank { "反馈 #$submittedIssueNumber" },
+                        kind = finalReq.kind,
+                        issueUrl = result.issueUrl,
+                        createdAt = result.createdAt,
+                    )
+                }
                 selectedKindName = FeedbackKind.BUG.name
                 titleInput = ""
                 contentInput = ""
@@ -639,6 +676,87 @@ internal fun SettingsAboutPage(
                         }
                     }
 
+                    // 双标签分段切换：提交新反馈 / 我的反馈
+                    if (feedbackThreadManager != null) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(palette.surfaceSubtle)
+                                .border(1.dp, palette.hairline, RoundedCornerShape(12.dp))
+                                .padding(3.dp),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            listOf(
+                                AboutFeedbackTab.COMPOSE to "提交新反馈",
+                                AboutFeedbackTab.THREADS to "我的反馈",
+                            ).forEach { (tab, label) ->
+                                val selected = activeFeedbackTab == tab
+                                Surface(
+                                    onClick = {
+                                        haptics.performFlameLightTick()
+                                        activeFeedbackTab = tab
+                                        if (tab == AboutFeedbackTab.THREADS && selectedThreadIssueNumber == null) {
+                                            coroutineScope.launch {
+                                                runCatching { feedbackThreadManager.syncIfDue(force = false) }
+                                            }
+                                        }
+                                    },
+                                    modifier = Modifier.weight(1f),
+                                    shape = RoundedCornerShape(9.dp),
+                                    color = if (selected) palette.surface else Color.Transparent,
+                                    border = if (selected) BorderStroke(1.dp, palette.hairline) else null,
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                                        horizontalArrangement = Arrangement.Center,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Text(
+                                            text = if (tab == AboutFeedbackTab.THREADS && threads.isNotEmpty()) {
+                                                "$label (${threads.size})"
+                                            } else {
+                                                label
+                                            },
+                                            style = MaterialTheme.typography.labelLarge,
+                                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                            color = if (selected) palette.ink else palette.inkSecondary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        if (tab == AboutFeedbackTab.THREADS && unreadFeedbackCount > 0) {
+                                            Spacer(modifier = Modifier.width(6.dp))
+                                            Surface(
+                                                shape = CircleShape,
+                                                color = palette.ember,
+                                                contentColor = Color.White,
+                                            ) {
+                                                Text(
+                                                    text = if (unreadFeedbackCount > 99) "99+" else unreadFeedbackCount.toString(),
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    fontWeight = FontWeight.Bold,
+                                                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (activeFeedbackTab == AboutFeedbackTab.THREADS) {
+                        FeedbackThreadsSection(
+                            manager = feedbackThreadManager,
+                            selectedIssueNumber = selectedThreadIssueNumber,
+                            onSelectIssue = { selectedThreadIssueNumber = it },
+                            onSwitchToSubmitTab = { activeFeedbackTab = AboutFeedbackTab.COMPOSE },
+                            onShowNotice = { showNotice(it) },
+                            onOpenExternalUrl = { url -> openUrlWithFeedback(url) },
+                        )
+                    } else {
                     // 温和提示已自动恢复上次未提交草稿
                     val showRestoredDraftNotice = restoredDraftNoticeVisible && (
                         titleInput.isNotBlank() ||
@@ -1027,6 +1145,14 @@ internal fun SettingsAboutPage(
                                 result = result,
                                 showCopyFallback = titleInput.isNotBlank() || contentInput.isNotBlank(),
                                 onOpenIssue = { url -> openUrlWithFeedback(url) },
+                                onViewThread = if (feedbackThreadManager != null) {
+                                    { issueNum ->
+                                        activeFeedbackTab = AboutFeedbackTab.THREADS
+                                        selectedThreadIssueNumber = issueNum
+                                    }
+                                } else {
+                                    null
+                                },
                                 onCopyFallback = {
                                     haptics.performFlameLightTick()
                                     coroutineScope.launch {
@@ -1201,6 +1327,7 @@ internal fun SettingsAboutPage(
                                 )
                             }
                         }
+                    }
                     }
                 }
             }
@@ -1668,6 +1795,7 @@ private fun FeedbackResultBanner(
     result: FeedbackSubmitResult,
     showCopyFallback: Boolean,
     onOpenIssue: (String) -> Unit,
+    onViewThread: ((Int) -> Unit)? = null,
     onCopyFallback: () -> Unit,
 ) {
     val semantics = FlameThemeTokens.semanticColors
@@ -1719,6 +1847,20 @@ private fun FeedbackResultBanner(
                                 text = "已附脱敏诊断日志",
                                 tone = FlameTone.HEALTHY,
                             )
+                        }
+                        val submittedIssueNum = result.issueNumber
+                        if (submittedIssueNum != null && submittedIssueNum > 0 && onViewThread != null) {
+                            TextButton(
+                                onClick = { onViewThread(submittedIssueNum) },
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                            ) {
+                                Text(
+                                    text = "查看此反馈进度 ›",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = fg,
+                                )
+                            }
                         }
                         result.issueUrl?.takeIf { it.isNotBlank() }?.let { url ->
                             TextButton(

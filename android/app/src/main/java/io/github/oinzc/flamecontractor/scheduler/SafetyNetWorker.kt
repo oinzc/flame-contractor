@@ -4,6 +4,7 @@ import android.content.Context
 import android.util.Log
 import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
+import io.github.oinzc.flamecontractor.core.diagnostics.DiagnosticLogStore
 import java.time.Instant
 import kotlinx.coroutines.CancellationException
 
@@ -28,6 +29,21 @@ class SafetyNetWorker(
             )
             if (snapshot != null) {
                 val evaluation = snapshot.evaluation
+                if (evaluation.dueTargets.isNotEmpty() ||
+                    evaluation.shouldTriggerAuthRecheck ||
+                    snapshot.crashInProgressCount > 0 ||
+                    evaluation.expiredTargets.isNotEmpty()
+                ) {
+                    DiagnosticLogStore.recordGlobal(
+                        category = "SCHED",
+                        event = "safety_net_tick",
+                        level = "INFO",
+                        detail = "due=${evaluation.dueTargets.size} " +
+                            "authRecheck=${evaluation.shouldTriggerAuthRecheck} " +
+                            "expired=${evaluation.expiredTargets.size} " +
+                            "crash=${snapshot.crashInProgressCount}",
+                    )
+                }
                 Log.i(
                     TAG,
                     "SafetyNet checked due=${evaluation.dueTargets.size} " +

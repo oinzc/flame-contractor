@@ -33,6 +33,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -78,10 +79,12 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
 
 private data class LaunchIntentSignal(
     val accountId: String?,
     val category: String?,
+    val feedbackIssueNumber: Int? = null,
     val nonce: Long,
 )
 
@@ -145,7 +148,10 @@ class MainActivity : AppCompatActivity() {
                     var onboardingInitialStep by rememberSaveable { mutableStateOf(0) }
                     var lastHandledLaunchNonce by rememberSaveable { mutableStateOf(0L) }
                     var pendingFeedbackDraft by remember { mutableStateOf<FeedbackPreFillDraft?>(null) }
+                    var pendingFeedbackIssueNumber by rememberSaveable { mutableStateOf<Int?>(null) }
                     val launchSignal = pendingLaunchSignal
+                    val unreadFeedbackCount by container.feedbackThreadManager.unreadCount.collectAsState()
+                    val appCoroutineScope = rememberCoroutineScope()
 
                     val useEmbeddedSettings = !isSimpleMode &&
                         !showOnboardingWizard &&
@@ -177,11 +183,17 @@ class MainActivity : AppCompatActivity() {
                         survivalSnapshot = RomSurvivalChecker.inspect(applicationContext)
                         survivalRefreshNonce += 1L
                     }
+                    LaunchedEffect(container) {
+                        runCatching { container.feedbackThreadManager.syncIfDue(force = false) }
+                    }
                     val lifecycleOwner = LocalLifecycleOwner.current
                     DisposableEffect(lifecycleOwner) {
                         val observer = LifecycleEventObserver { _, event ->
                             if (event == Lifecycle.Event.ON_RESUME) {
                                 refreshSurvivalSnapshot()
+                                appCoroutineScope.launch {
+                                    runCatching { container.feedbackThreadManager.syncIfDue(force = false) }
+                                }
                                 val resumeOutcome = container.appUpdateManager.onHostResumed(this@MainActivity)
                                 if (resumeOutcome is AppUpdateInstallOutcome.Failed) {
                                     Toast.makeText(
@@ -253,6 +265,11 @@ class MainActivity : AppCompatActivity() {
                                 hasAccountTarget = targetAccountId != null,
                                 displayMode = themePreference.displayMode,
                             )
+                            if (launchSignal.category == LocalNotifier.CATEGORY_FEEDBACK_REPLY ||
+                                launchSignal.feedbackIssueNumber != null
+                            ) {
+                                pendingFeedbackIssueNumber = launchSignal.feedbackIssueNumber
+                            }
                             isFullscreenEditorOpen = false
                             showAccountManagerSheet = false
                             lastHandledLaunchNonce = launchSignal.nonce
@@ -448,6 +465,10 @@ class MainActivity : AppCompatActivity() {
                                 },
                                 onOpenFeedbackWithDraft = openFeedbackWithDraft,
                                 appUpdateManager = container.appUpdateManager,
+                                feedbackThreadManager = container.feedbackThreadManager,
+                                unreadFeedbackCount = unreadFeedbackCount,
+                                initialFeedbackIssueNumber = pendingFeedbackIssueNumber,
+                                onConsumeInitialFeedbackIssue = { pendingFeedbackIssueNumber = null },
                             )
                         }
                     }
@@ -470,6 +491,7 @@ class MainActivity : AppCompatActivity() {
                             enabledTargetCount = activeEnabledTargetCount.takeIf { it >= 0 },
                             isSettingsSelected = showEmbeddedSettings,
                             appVersionLabel = shortVersionLabel,
+                            unreadFeedbackCount = unreadFeedbackCount,
                             onOpenAccountSwitcher = { showAccountManagerSheet = true },
                             onSwitchToSimpleMode = {
                                 isFullscreenEditorOpen = false
@@ -501,6 +523,7 @@ class MainActivity : AppCompatActivity() {
                                     urgentSignalNonce = urgentNonceForActive,
                                     accountId = activeAccountId,
                                     displayMode = themePreference.displayMode,
+                                    unreadFeedbackCount = unreadFeedbackCount,
                                     onSwitchToStandardMode = {
                                         isFullscreenEditorOpen = false
                                         container.themePreferencesStore.setDisplayMode(UiDisplayMode.STANDARD)
@@ -521,6 +544,7 @@ class MainActivity : AppCompatActivity() {
                                     },
                                     onOpenSettings = openSettings,
                                     onOpenFeedback = openFeedbackDirect,
+                                    unreadFeedbackCount = unreadFeedbackCount,
                                     accountId = activeAccountId,
                                     imageStore = container.templateImageStore,
                                     onBack = if (isSimpleMode) {
@@ -538,6 +562,7 @@ class MainActivity : AppCompatActivity() {
                                     database = container.database,
                                     onOpenSettings = openSettings,
                                     onOpenFeedback = openFeedbackDirect,
+                                    unreadFeedbackCount = unreadFeedbackCount,
                                     onEditorVisibleChanged = { visible -> isFullscreenEditorOpen = visible },
                                     accountId = activeAccountId,
                                     imageStore = container.templateImageStore,
@@ -560,6 +585,7 @@ class MainActivity : AppCompatActivity() {
                                     },
                                     onOpenSettings = openSettings,
                                     onOpenFeedback = openFeedbackDirect,
+                                    unreadFeedbackCount = unreadFeedbackCount,
                                     onOpenFeedbackWithDraft = openFeedbackWithDraft,
                                     onBuildDiagnosticsReportText = buildQuickDiagnosticsReportText,
                                     accountId = activeAccountId,
@@ -709,12 +735,15 @@ class MainActivity : AppCompatActivity() {
             ?.takeIf { it.isNotBlank() }
         val categoryExtra = intent?.getStringExtra(LocalNotifier.EXTRA_URGENT_CATEGORY)
             ?.takeIf { it.isNotBlank() }
-        if (accountIdExtra == null && categoryExtra == null) return
+        val issueNumberExtra = intent?.getIntExtra(LocalNotifier.EXTRA_FEEDBACK_ISSUE_NUMBER, -1)
+            ?.takeIf { it > 0 }
+        if (accountIdExtra == null && categoryExtra == null && issueNumberExtra == null) return
 
         signalCounter += 1L
         pendingLaunchSignal = LaunchIntentSignal(
             accountId = accountIdExtra,
             category = categoryExtra,
+            feedbackIssueNumber = issueNumberExtra,
             nonce = signalCounter,
         )
     }

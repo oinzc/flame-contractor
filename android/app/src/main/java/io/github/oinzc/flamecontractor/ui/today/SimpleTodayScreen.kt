@@ -539,6 +539,8 @@ fun SimpleTodayScreen(
     onOpenTab: (MainTab) -> Unit,
     onOpenSettings: (SettingsSection?) -> Unit = {},
     onOpenFeedback: () -> Unit = { onOpenSettings(SettingsSection.ABOUT) },
+    unreadFeedbackCount: Int = 0,
+    onBindDefaultTemplateToUnbound: () -> Unit = {},
     onCopyDiagnosticsLog: (() -> Unit)? = null,
     onFeedbackIssue: ((title: String, content: String) -> Unit)? = null,
     onOpenAccountSwitcher: () -> Unit = {},
@@ -604,6 +606,7 @@ fun SimpleTodayScreen(
                     onOpenAccountSwitcher = onOpenAccountSwitcher,
                     onSwitchToStandardMode = onSwitchToStandardMode,
                     onOpenFeedback = onOpenFeedback,
+                    unreadFeedbackCount = unreadFeedbackCount,
                     onOpenSettings = { onOpenSettings(null) },
                 )
             }
@@ -667,6 +670,7 @@ fun SimpleTodayScreen(
                                 compactVertical = isShortLandscape,
                                 onOpenTargets = { onOpenTab(MainTab.TARGETS) },
                                 onOpenSchedule = { onOpenSettings(SettingsSection.SCHEDULE) },
+                                onBindDefaultTemplateToUnbound = onBindDefaultTemplateToUnbound,
                             )
                         }
 
@@ -680,6 +684,7 @@ fun SimpleTodayScreen(
                             onOpenTargets = { onOpenTab(MainTab.TARGETS) },
                             onOpenTemplates = { onOpenTab(MainTab.TEMPLATES) },
                             onReloginClick = onReloginClick,
+                            onBindDefaultTemplateToUnbound = onBindDefaultTemplateToUnbound,
                             modifier = Modifier.weight(rightWeight),
                         )
                     }
@@ -714,6 +719,7 @@ fun SimpleTodayScreen(
                         compactVertical = false,
                         onOpenTargets = { onOpenTab(MainTab.TARGETS) },
                         onOpenSchedule = { onOpenSettings(SettingsSection.SCHEDULE) },
+                        onBindDefaultTemplateToUnbound = onBindDefaultTemplateToUnbound,
                     )
 
                     // 底部拇指操作区：高对比单色主按钮 + 极轻文字次入口
@@ -867,6 +873,7 @@ private fun SimpleTodayTopBar(
     onSwitchToStandardMode: () -> Unit,
     onOpenFeedback: () -> Unit,
     onOpenSettings: () -> Unit,
+    unreadFeedbackCount: Int = 0,
 ) {
     val palette = FlameThemeTokens.palette
     val semantics = FlameThemeTokens.semanticColors
@@ -981,6 +988,7 @@ private fun SimpleTodayTopBar(
             FlameFeedbackTopButton(
                 onClick = onOpenFeedback,
                 compact = true,
+                unreadCount = unreadFeedbackCount,
             )
         }
 
@@ -1023,6 +1031,7 @@ private fun SimpleConsoleActionCard(
     onOpenTargets: () -> Unit,
     onOpenTemplates: () -> Unit,
     onReloginClick: () -> Unit,
+    onBindDefaultTemplateToUnbound: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val palette = FlameThemeTokens.palette
@@ -1105,6 +1114,15 @@ private fun SimpleConsoleActionCard(
                     textAlign = TextAlign.Center,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
+                )
+            }
+
+            if (state.unboundEnabledTargetCount > 0 && state.boundEnabledTargetCount > 0) {
+                SimpleInlineCallout(
+                    text = "${state.unboundEnabledTargetCount} 位启用好友未绑模板，续火将跳过 · 点此一键绑定",
+                    tone = FlameTone.WARNING,
+                    maxLines = 2,
+                    onClick = onBindDefaultTemplateToUnbound,
                 )
             }
 
@@ -1285,6 +1303,7 @@ private fun SimpleHeroEditorialSection(
     compactVertical: Boolean,
     onOpenTargets: () -> Unit,
     onOpenSchedule: () -> Unit,
+    onBindDefaultTemplateToUnbound: () -> Unit = {},
 ) {
     val palette = FlameThemeTokens.palette
     val reducedMotion = rememberReducedMotion()
@@ -1537,6 +1556,16 @@ private fun SimpleHeroEditorialSection(
                     isActive = state.account?.enabled == true &&
                         state.account.status in setOf(AccountStatus.HEALTHY, AccountStatus.RUNNING),
                     onClick = onOpenSchedule,
+                )
+            }
+
+            if (state.unboundEnabledTargetCount > 0 && state.boundEnabledTargetCount > 0) {
+                Spacer(modifier = Modifier.height(12.dp))
+                SimpleInlineCallout(
+                    text = "${state.unboundEnabledTargetCount} 位启用好友未绑模板，续火将跳过 · 点此一键绑定",
+                    tone = FlameTone.WARNING,
+                    maxLines = 2,
+                    onClick = onBindDefaultTemplateToUnbound,
                 )
             }
         } else {
@@ -1816,6 +1845,7 @@ private fun SimpleInlineCallout(
     text: String,
     tone: FlameTone,
     maxLines: Int = 4,
+    onClick: (() -> Unit)? = null,
 ) {
     val palette = FlameThemeTokens.palette
     val toneColors = resolveFlameToneColors(tone)
@@ -1824,7 +1854,16 @@ private fun SimpleInlineCallout(
     val textColor = if (tone == FlameTone.NEUTRAL) palette.inkSecondary else toneColors.onContainer
 
     Surface(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .then(
+                if (onClick != null) {
+                    Modifier.clickable(role = Role.Button, onClick = onClick)
+                } else {
+                    Modifier
+                },
+            ),
         shape = RoundedCornerShape(16.dp),
         color = bgColor,
         border = BorderStroke(1.dp, borderColor),

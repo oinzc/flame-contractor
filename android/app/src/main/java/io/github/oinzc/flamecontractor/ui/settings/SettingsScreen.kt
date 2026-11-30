@@ -104,6 +104,7 @@ import io.github.oinzc.flamecontractor.core.notify.EncryptedSecretStore
 import io.github.oinzc.flamecontractor.core.selectors.SelectorBundleStore
 import io.github.oinzc.flamecontractor.core.support.FeedbackKind
 import io.github.oinzc.flamecontractor.core.support.FeedbackPreFillDraft
+import io.github.oinzc.flamecontractor.core.support.FeedbackThreadManager
 import io.github.oinzc.flamecontractor.core.theme.ThemeMode
 import io.github.oinzc.flamecontractor.core.theme.ThemePreferencesStore
 import io.github.oinzc.flamecontractor.core.theme.UiDisplayMode
@@ -167,6 +168,10 @@ fun SettingsRoute(
     onConsumeFeedbackDraft: (Long) -> Unit = {},
     onOpenFeedbackWithDraft: (FeedbackPreFillDraft) -> Unit = { onSelectSection(SettingsSection.ABOUT) },
     appUpdateManager: AppUpdateManager? = null,
+    feedbackThreadManager: FeedbackThreadManager? = null,
+    unreadFeedbackCount: Int = 0,
+    initialFeedbackIssueNumber: Int? = null,
+    onConsumeInitialFeedbackIssue: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val resolvedAccountId = accountId.trim().ifEmpty { DEFAULT_ACCOUNT_ID }
@@ -458,6 +463,12 @@ fun SettingsRoute(
                 themePreference = themePreference,
                 onSelectThemeMode = resolvedThemeStore::setThemeMode,
                 onSelectDisplayMode = resolvedThemeStore::setDisplayMode,
+                onOpenWidgets = { onSelectSection(SettingsSection.WIDGETS) },
+                onBack = onBack,
+                embeddedInSplitPane = embeddedInSplitPane,
+            )
+
+            SettingsSection.WIDGETS -> SettingsWidgetsPage(
                 onBack = onBack,
                 embeddedInSplitPane = embeddedInSplitPane,
             )
@@ -581,6 +592,9 @@ fun SettingsRoute(
                 preFillDraft = pendingFeedbackDraft,
                 onConsumePreFillDraft = onConsumeFeedbackDraft,
                 onBuildDiagnosticsReportText = viewModel::buildDiagnosticsReportText,
+                feedbackThreadManager = feedbackThreadManager,
+                initialFeedbackIssueNumber = initialFeedbackIssueNumber,
+                onConsumeInitialFeedbackIssue = onConsumeInitialFeedbackIssue,
                 onBack = onBack,
                 embeddedInSplitPane = embeddedInSplitPane,
             )
@@ -682,6 +696,7 @@ fun SettingsRoute(
                         onStartOnboardingWizard = onStartOnboardingWizard,
                         updateUiState = updateUiState,
                         onOpenUpdateDialog = { appUpdateManager?.reopenUpdateDialog() },
+                        unreadFeedbackCount = unreadFeedbackCount,
                         onSwitchToStandardMode = {
                             resolvedThemeStore.setDisplayMode(UiDisplayMode.STANDARD)
                         },
@@ -807,6 +822,7 @@ fun SettingsRoute(
                         onBack = onBack,
                         updateUiState = updateUiState,
                         onOpenUpdateDialog = { appUpdateManager?.reopenUpdateDialog() },
+                        unreadFeedbackCount = unreadFeedbackCount,
                         onSwitchToStandardMode = {
                             resolvedThemeStore.setDisplayMode(UiDisplayMode.STANDARD)
                         },

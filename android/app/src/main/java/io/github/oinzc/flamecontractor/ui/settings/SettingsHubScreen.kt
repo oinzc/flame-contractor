@@ -32,6 +32,7 @@ import androidx.compose.material.icons.outlined.Security
 import androidx.compose.material.icons.outlined.SystemUpdate
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material.icons.outlined.WarningAmber
+import androidx.compose.material.icons.outlined.Widgets
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -80,6 +81,7 @@ internal fun SettingsHubScreen(
     updateUiState: AppUpdateUiState? = null,
     onOpenUpdateDialog: () -> Unit = {},
     onSwitchToStandardMode: () -> Unit = {},
+    unreadFeedbackCount: Int = 0,
 ) {
     val context = LocalContext.current
     val haptics = LocalHapticFeedback.current
@@ -197,6 +199,7 @@ internal fun SettingsHubScreen(
 
             // 快捷醒目入口：问题反馈与建议（紧跟上手清单，首屏可见）
             ProminentFeedbackHubCard(
+                unreadFeedbackCount = unreadFeedbackCount,
                 onClick = {
                     haptics.performFlameLightTick()
                     onSelectSection(SettingsSection.ABOUT)
@@ -205,7 +208,7 @@ internal fun SettingsHubScreen(
 
             // 1. 个性化
             val appearanceSummary =
-                "${themeModeLabel(themePreference.mode)} · ${displayModeLabel(themePreference.displayMode)} · 桌面状态小组件"
+                "${themeModeLabel(themePreference.mode)} · ${displayModeLabel(themePreference.displayMode)}"
 
             FlameGroupedSection(title = "个性化") {
                 FlameListRow(
@@ -221,8 +224,26 @@ internal fun SettingsHubScreen(
                         }
                     },
                     trailing = { HubChevron() },
-                    showDivider = false,
+                    showDivider = true,
                     onClick = { onSelectSection(SettingsSection.APPEARANCE) },
+                )
+
+                FlameListRow(
+                    title = SettingsSection.WIDGETS.title,
+                    subtitle = "5 款多尺寸桌面卡片 · 独立外观 · 一键添加到桌面",
+                    titleTag = { FlameMiniTag(text = "5 款", tone = FlameTone.EMBER) },
+                    leading = {
+                        FlameRowAvatar(tone = FlameTone.EMBER) {
+                            Icon(
+                                imageVector = Icons.Outlined.Widgets,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    },
+                    trailing = { HubChevron() },
+                    showDivider = false,
+                    onClick = { onSelectSection(SettingsSection.WIDGETS) },
                 )
             }
 
@@ -460,6 +481,7 @@ internal fun SettingsHubScreen(
 
 @Composable
 private fun ProminentFeedbackHubCard(
+    unreadFeedbackCount: Int = 0,
     onClick: () -> Unit,
 ) {
     val palette = FlameThemeTokens.palette
@@ -500,10 +522,17 @@ private fun ProminentFeedbackHubCard(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f, fill = false),
                     )
-                    FlameMiniTag(text = "可传截图", tone = FlameTone.EMBER)
+                    FlameMiniTag(
+                        text = if (unreadFeedbackCount > 0) "$unreadFeedbackCount 条新回复" else "可传截图",
+                        tone = FlameTone.EMBER,
+                    )
                 }
                 Text(
-                    text = "支持传截图 · 无需翻墙 · 遇到问题或有优化建议随时告诉我",
+                    text = if (unreadFeedbackCount > 0) {
+                        "开发者回复了你的反馈，点击查看对话并继续追评"
+                    } else {
+                        "支持传截图 · 查看作者回复 · 遇到问题或有建议随时告诉我"
+                    },
                     style = MaterialTheme.typography.bodySmall,
                     color = palette.inkSecondary,
                     maxLines = 2,
@@ -539,6 +568,7 @@ internal fun SettingsMasterDirectoryPane(
     updateUiState: AppUpdateUiState? = null,
     onOpenUpdateDialog: () -> Unit = {},
     onSwitchToStandardMode: () -> Unit = {},
+    unreadFeedbackCount: Int = 0,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -631,6 +661,18 @@ internal fun SettingsMasterDirectoryPane(
             },
         )
         SettingsDirectoryItem(
+            title = SettingsSection.WIDGETS.title,
+            subtitle = "5 款多尺寸桌面卡片",
+            icon = Icons.Outlined.Widgets,
+            selected = selectedSection == SettingsSection.WIDGETS,
+            badgeText = "5 款",
+            badgeTone = FlameTone.EMBER,
+            onClick = {
+                haptics.performFlameLightTick()
+                onSelectSection(SettingsSection.WIDGETS)
+            },
+        )
+        SettingsDirectoryItem(
             title = SettingsSection.SCHEDULE.title,
             subtitle = if (hasScheduleDraft) "存在未保存修改" else if (uiState.enabledInput) "每日自动调度开启" else "每日调度已暂停",
             icon = Icons.Outlined.Schedule,
@@ -678,10 +720,10 @@ internal fun SettingsMasterDirectoryPane(
         SettingsDirectoryGroupLabel("反馈与版本")
         SettingsDirectoryItem(
             title = SettingsSection.ABOUT.title,
-            subtitle = "问题反馈与关于",
+            subtitle = if (unreadFeedbackCount > 0) "收到 $unreadFeedbackCount 条新回复" else "问题反馈与我的讨论",
             icon = Icons.Outlined.Feedback,
             selected = selectedSection == SettingsSection.ABOUT,
-            badgeText = "可传截图",
+            badgeText = if (unreadFeedbackCount > 0) "$unreadFeedbackCount 新" else "可传截图",
             badgeTone = FlameTone.EMBER,
             onClick = {
                 haptics.performFlameLightTick()

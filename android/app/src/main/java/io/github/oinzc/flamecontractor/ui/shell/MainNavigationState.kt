@@ -12,6 +12,7 @@ import androidx.compose.material.icons.outlined.LocalFireDepartment
 import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.ui.graphics.vector.ImageVector
+import io.github.oinzc.flamecontractor.core.notify.LocalNotifier
 import io.github.oinzc.flamecontractor.core.notify.UrgentCategory
 import io.github.oinzc.flamecontractor.core.theme.UiDisplayMode
 import io.github.oinzc.flamecontractor.data.db.AccountStatus
@@ -46,6 +47,7 @@ enum class MainTab(
 
 enum class SettingsSection(val title: String) {
     APPEARANCE("外观与主题"),
+    WIDGETS("桌面小组件"),
     SCHEDULE("自动调度与定时扫描"),
     NOTIFICATIONS("通知与 Bark 推送"),
     SURVIVAL("初始化与权限清单"),
@@ -138,6 +140,13 @@ data class MainNavState(
         displayMode: UiDisplayMode = UiDisplayMode.STANDARD,
     ): MainNavState {
         val cleanCategory = category?.trim()?.takeIf { it.isNotEmpty() }
+        if (cleanCategory == LocalNotifier.CATEGORY_FEEDBACK_REPLY) {
+            return copy(
+                isSettingsOpen = true,
+                activeSettingsSection = SettingsSection.ABOUT,
+                returnToTabOnBack = true,
+            )
+        }
         return when {
             cleanCategory != null -> {
                 val targetTab = when (cleanCategory) {

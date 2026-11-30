@@ -344,32 +344,65 @@ fun FlameFeedbackTopButton(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     compact: Boolean = false,
+    unreadCount: Int = 0,
 ) {
     val palette = FlameThemeTokens.palette
     val haptics = LocalHapticFeedback.current
     val interactionSource = remember { MutableInteractionSource() }
+    val normalizedUnread = unreadCount.coerceAtLeast(0)
+    val unreadBadgeLabel = if (normalizedUnread > 99) "99+" else normalizedUnread.toString()
+    val a11yDescription = if (normalizedUnread > 0) {
+        "问题反馈，有 $normalizedUnread 条新回复"
+    } else {
+        "问题反馈"
+    }
 
     if (compact) {
-        Surface(
-            onClick = {
-                haptics.performFlameLightTick()
-                onClick()
-            },
-            interactionSource = interactionSource,
-            modifier = modifier
-                .flamePressScale(interactionSource = interactionSource)
-                .size(38.dp),
-            shape = CircleShape,
-            color = palette.emberContainer,
-            contentColor = palette.ember,
-            border = BorderStroke(1.dp, palette.emberBorder),
-        ) {
-            Box(contentAlignment = Alignment.Center) {
-                Icon(
-                    imageVector = Icons.Outlined.Feedback,
-                    contentDescription = "问题反馈",
-                    modifier = Modifier.size(18.dp),
-                )
+        Box(modifier = modifier) {
+            Surface(
+                onClick = {
+                    haptics.performFlameLightTick()
+                    onClick()
+                },
+                interactionSource = interactionSource,
+                modifier = Modifier
+                    .flamePressScale(interactionSource = interactionSource)
+                    .size(38.dp)
+                    .semantics {
+                        contentDescription = a11yDescription
+                    },
+                shape = CircleShape,
+                color = palette.emberContainer,
+                contentColor = palette.ember,
+                border = BorderStroke(1.dp, palette.emberBorder),
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = Icons.Outlined.Feedback,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+            }
+            if (normalizedUnread > 0) {
+                Surface(
+                    shape = CircleShape,
+                    color = palette.ember,
+                    contentColor = Color.White,
+                    border = BorderStroke(1.5.dp, palette.canvas),
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .offset(x = 3.dp, y = (-3).dp),
+                ) {
+                    Text(
+                        text = unreadBadgeLabel,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        softWrap = false,
+                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp),
+                    )
+                }
             }
         }
     } else {
@@ -383,7 +416,7 @@ fun FlameFeedbackTopButton(
                 .flamePressScale(interactionSource = interactionSource)
                 .heightIn(min = 38.dp)
                 .semantics(mergeDescendants = true) {
-                    contentDescription = "问题反馈"
+                    contentDescription = a11yDescription
                 },
             shape = RoundedCornerShape(999.dp),
             color = palette.emberContainer,
@@ -407,6 +440,22 @@ fun FlameFeedbackTopButton(
                     maxLines = 1,
                     softWrap = false,
                 )
+                if (normalizedUnread > 0) {
+                    Surface(
+                        shape = CircleShape,
+                        color = palette.ember,
+                        contentColor = Color.White,
+                    ) {
+                        Text(
+                            text = unreadBadgeLabel,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            softWrap = false,
+                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                        )
+                    }
+                }
             }
         }
     }

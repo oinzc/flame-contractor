@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import androidx.room.withTransaction
 import io.github.oinzc.flamecontractor.core.identity.MatchStatus
 import io.github.oinzc.flamecontractor.core.storage.AndroidTemplateImageStore
 import io.github.oinzc.flamecontractor.core.storage.OfficialSparkLitRecord
@@ -86,6 +87,11 @@ interface TargetsRepository {
 
     suspend fun insertTarget(target: ContractTargetEntity)
     suspend fun updateTarget(target: ContractTargetEntity)
+    suspend fun bindTemplateToTargets(
+        targetIds: List<String>,
+        templateId: String,
+        updatedAtEpochMs: Long,
+    ) {}
     suspend fun softDeleteTarget(id: String, deletedAt: Long)
 
     suspend fun reviveTarget(
@@ -193,6 +199,26 @@ class RoomTargetsRepository(
         targetDao.update(target)
     }
 
+    override suspend fun bindTemplateToTargets(
+        targetIds: List<String>,
+        templateId: String,
+        updatedAtEpochMs: Long,
+    ) {
+        database.withTransaction {
+            targetIds.forEach { targetId ->
+                val current = targetDao.getById(targetId) ?: return@forEach
+                if (current.deletedAt == null) {
+                    targetDao.update(
+                        current.copy(
+                            templateId = templateId,
+                            updatedAt = updatedAtEpochMs,
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
     override suspend fun softDeleteTarget(id: String, deletedAt: Long) {
         targetDao.softDelete(id, deletedAt)
     }
@@ -290,6 +316,7 @@ data class TargetItemUi(
     val target: ContractTargetEntity,
     val templateName: String?,
     val templateType: TemplateType? = null,
+    val isTemplateEnabled: Boolean = true,
     val isTemplateMissingImage: Boolean = false,
     val hasBoundIdentity: Boolean,
     val isAmbiguousInLatestScan: Boolean,
@@ -372,6 +399,7 @@ data class TargetsUiState(
     val searchQuery: String = "",
     val filter: TargetFilter = TargetFilter.ALL,
     val allTargetsCount: Int = 0,
+    val unboundEnabledCount: Int = 0,
     val filterCounts: Map<TargetFilter, Int> = emptyMap(),
     val items: List<TargetItemUi> = emptyList(),
     val templates: List<MessageTemplateEntity> = emptyList(),
@@ -657,6 +685,7 @@ class TargetsViewModel(
                 target = target,
                 templateName = tpl?.name,
                 templateType = tpl?.type,
+                isTemplateEnabled = tpl?.enabled ?: false,
                 isTemplateMissingImage = tpl != null && tpl.id in data.missingImageTemplateIds,
                 hasBoundIdentity = hasBound,
                 isAmbiguousInLatestScan = !hasBound && target.nicknameSnapshot in ambiguousNamesInLatestScan,
@@ -785,11 +814,18 @@ class TargetsViewModel(
         val scanTaskActive = (live.running && belongsToThisAccount && live.currentTask?.contains("扫描") == true) ||
             pendingOpenReconcileAfterScan
 
+        val enabledTemplateIds = data.templates.filter { it.enabled }.mapTo(HashSet()) { it.id }
+        val unboundEnabledCount = data.targets.count { target ->
+            target.enabled && target.deletedAt == null &&
+                (target.templateId.isNullOrBlank() || target.templateId !in enabledTemplateIds)
+        }
+
         return TargetsUiState(
             accountStatus = data.account?.status ?: AccountStatus.PENDING_LOGIN,
             searchQuery = controls.searchQuery,
             filter = controls.filter,
             allTargetsCount = allItemUis.size,
+            unboundEnabledCount = unboundEnabledCount,
             filterCounts = filterCounts,
             items = filteredItems,
             templates = data.templates,
@@ -1463,6 +1499,51 @@ class TargetsViewModel(
                 val nowMs = nowInstant().toEpochMilli()
                 repository.updateTarget(target.copy(enabled = enabled, updatedAt = nowMs))
                 scheduleGateway.rescheduleAll(nowInstant())
+            }
+        }
+    }
+
+    fun bindDefaultTemplateToUnboundEnabledTargets() {
+        val currentState = _uiState.value
+        val enabledTemplates = currentState.templates.filter { it.enabled }
+        val preferredTemplateId = resolvePreferredDefaultTemplateId(enabledTemplates)
+        val preferredTemplate = enabledTemplates.firstOrNull { it.id == preferredTemplateId }
+        if (preferredTemplate == null) {
+            localControls.update {
+                it.copy(feedbackMessage = "暂无可用的启用模板，请先前往「模板」页启用")
+            }
+            return
+        }
+        val enabledTemplateIds = enabledTemplates.mapTo(HashSet()) { it.id }
+        scope.launch {
+            val boundCount = withContext(ioDispatcher) {
+                val activeTargets = repository.listActiveTargets(accountId)
+                val unboundIds = activeTargets
+                    .filter { t ->
+                        t.enabled && t.deletedAt == null &&
+                            (t.templateId.isNullOrBlank() || t.templateId !in enabledTemplateIds)
+                    }
+                    .map { it.id }
+                if (unboundIds.isEmpty()) {
+                    0
+                } else {
+                    repository.bindTemplateToTargets(
+                        targetIds = unboundIds,
+                        templateId = preferredTemplate.id,
+                        updatedAtEpochMs = nowInstant().toEpochMilli(),
+                    )
+                    scheduleGateway.rescheduleAll(nowInstant())
+                    unboundIds.size
+                }
+            }
+            localControls.update {
+                it.copy(
+                    feedbackMessage = if (boundCount > 0) {
+                        "已为 $boundCount 位好友绑定模板「${preferredTemplate.name}」"
+                    } else {
+                        "所有启用好友均已绑定有效模板"
+                    },
+                )
             }
         }
     }

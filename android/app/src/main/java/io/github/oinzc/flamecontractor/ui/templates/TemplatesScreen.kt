@@ -130,6 +130,7 @@ fun TemplatesRoute(
     database: FlameDatabase,
     onOpenSettings: (SettingsSection?) -> Unit = {},
     onOpenFeedback: () -> Unit = { onOpenSettings(SettingsSection.ABOUT) },
+    unreadFeedbackCount: Int = 0,
     onEditorVisibleChanged: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier,
     accountId: String = DEFAULT_ACCOUNT_ID,
@@ -255,6 +256,7 @@ fun TemplatesRoute(
             onRequestDelete = viewModel::requestDeleteTemplate,
             onOpenSettings = { onOpenSettings(null) },
             onOpenFeedback = onOpenFeedback,
+            unreadFeedbackCount = unreadFeedbackCount,
             onBack = onBack,
             modifier = modifier,
         )
@@ -287,6 +289,7 @@ fun TemplatesScreen(
     onRequestDelete: (MessageTemplateEntity) -> Unit,
     onOpenSettings: () -> Unit = {},
     onOpenFeedback: () -> Unit = {},
+    unreadFeedbackCount: Int = 0,
     listState: LazyListState = rememberLazyListState(),
     onBack: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
@@ -404,6 +407,7 @@ fun TemplatesScreen(
                         if (!hideGlobalTopActions) {
                             FlameFeedbackTopButton(
                                 onClick = onOpenFeedback,
+                                unreadCount = unreadFeedbackCount,
                             )
                             FlameIconButton(
                                 icon = Icons.Outlined.Settings,

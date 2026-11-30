@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.util.Log
 import androidx.core.content.ContextCompat
+import io.github.oinzc.flamecontractor.core.diagnostics.DiagnosticLogStore
 
 /**
  * 调度层与 Task 6 ExecutionForegroundService 之间的共享启动契约。
@@ -49,14 +50,37 @@ object ExecutionDispatchContract {
             accountId = accountId,
             triggerReason = triggerReason,
         )
+        val safeAccountTag = DiagnosticLogStore.safeAccountTag(accountId)
+        val shortAction = action.substringAfterLast('.')
         return try {
             ContextCompat.startForegroundService(appContext, intent)
+            DiagnosticLogStore.recordGlobal(
+                category = "SCHED",
+                event = "fgs_start_ok",
+                level = "INFO",
+                detail = "action=$shortAction reason=$triggerReason",
+                accountTag = safeAccountTag,
+            )
             true
         } catch (ex: SecurityException) {
+            DiagnosticLogStore.recordGlobal(
+                category = "SCHED",
+                event = "fgs_start_denied",
+                level = "ERROR",
+                detail = "action=$shortAction reason=$triggerReason ex=${ex.javaClass.simpleName}",
+                accountTag = safeAccountTag,
+            )
             Log.w(TAG, "Foreground service start denied action=$action reason=$triggerReason type=${ex.javaClass.simpleName}")
             false
         } catch (ex: IllegalStateException) {
             // 包含 Android 12+ ForegroundServiceStartNotAllowedException
+            DiagnosticLogStore.recordGlobal(
+                category = "SCHED",
+                event = "fgs_start_denied",
+                level = "ERROR",
+                detail = "action=$shortAction reason=$triggerReason ex=${ex.javaClass.simpleName}",
+                accountTag = safeAccountTag,
+            )
             Log.w(TAG, "Foreground service start disallowed action=$action reason=$triggerReason type=${ex.javaClass.simpleName}")
             false
         }

@@ -155,6 +155,7 @@ object DailySchedulePlanner {
         zoneId: ZoneId = ZoneId.systemDefault(),
         networkDeferCountToday: Int = 0,
         skipOfficialLitTargetIds: Set<String> = emptySet(),
+        validTemplateIds: Set<String>? = null,
     ): ScheduleEvaluation {
         val today = ZonedDateTime.ofInstant(now, zoneId).toLocalDate()
         val todayStr = today.toString()
@@ -199,7 +200,11 @@ object DailySchedulePlanner {
 
         val jobsForToday = todayJobs.filter { it.businessDate == todayStr }
         val jobsByTarget = jobsForToday.groupBy { it.targetId }
-        val activeTargets = targets.filter { it.enabled && it.deletedAt == null }
+        val activeTargets = targets.filter { target ->
+            target.enabled &&
+                target.deletedAt == null &&
+                (validTemplateIds == null || target.templateId?.trim()?.takeIf { it.isNotEmpty() } in validTemplateIds)
+        }
 
         val candidates = mutableListOf<ScheduledTarget>()
         val expiredTargets = mutableListOf<ScheduledTarget>()

@@ -103,6 +103,7 @@ import io.github.oinzc.flamecontractor.data.db.MessageTemplateEntity
 import io.github.oinzc.flamecontractor.data.db.TemplateType
 import io.github.oinzc.flamecontractor.scheduler.ScheduleCoordinator
 import io.github.oinzc.flamecontractor.ui.components.FLAME_TWO_PANE_CONTENT_MIN_WIDTH
+import io.github.oinzc.flamecontractor.ui.components.FlameAlertStrip
 import io.github.oinzc.flamecontractor.ui.components.FlameCard
 import io.github.oinzc.flamecontractor.ui.components.FlameClockTime
 import io.github.oinzc.flamecontractor.ui.components.FlameEmptyStateCard
@@ -144,6 +145,7 @@ fun TargetsRoute(
     onNavigateToTodayReview: () -> Unit,
     onOpenSettings: (SettingsSection?) -> Unit = {},
     onOpenFeedback: () -> Unit = { onOpenSettings(SettingsSection.ABOUT) },
+    unreadFeedbackCount: Int = 0,
     modifier: Modifier = Modifier,
     accountId: String = DEFAULT_ACCOUNT_ID,
     imageStore: TemplateImageStorage? = null,
@@ -196,8 +198,10 @@ fun TargetsRoute(
         onSingleSend = viewModel::requestSingleSend,
         onRepairIdentity = viewModel::requestIdentityRepair,
         onRequestDelete = viewModel::requestDeleteTarget,
+        onBindDefaultTemplateToUnbound = viewModel::bindDefaultTemplateToUnboundEnabledTargets,
         onOpenSettings = onOpenSettings,
         onOpenFeedback = onOpenFeedback,
+        unreadFeedbackCount = unreadFeedbackCount,
         onBack = onBack,
         modifier = modifier,
     )
@@ -302,8 +306,10 @@ fun TargetsScreen(
     onSingleSend: (ContractTargetEntity) -> Unit,
     onRepairIdentity: (ContractTargetEntity) -> Unit,
     onRequestDelete: (ContractTargetEntity) -> Unit,
+    onBindDefaultTemplateToUnbound: () -> Unit = {},
     onOpenSettings: (SettingsSection?) -> Unit = {},
     onOpenFeedback: () -> Unit = { onOpenSettings(SettingsSection.ABOUT) },
+    unreadFeedbackCount: Int = 0,
     onBack: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
@@ -440,6 +446,7 @@ fun TargetsScreen(
                             FlameFeedbackTopButton(
                                 onClick = onOpenFeedback,
                                 compact = compactFeedbackButton,
+                                unreadCount = unreadFeedbackCount,
                             )
                             FlameIconButton(
                                 icon = Icons.Outlined.Settings,
@@ -549,6 +556,31 @@ fun TargetsScreen(
                     RecentScanReconcileShortcut(
                         reconcileState = uiState.reconcileState,
                         onOpenReconcile = onOpenReconcileSheet,
+                    )
+                }
+
+                AnimatedVisibility(
+                    visible = uiState.unboundEnabledCount > 0,
+                    enter = if (reducedMotion) {
+                        EnterTransition.None
+                    } else {
+                        fadeIn(tween(180, easing = FlameMotionSpec.easeOut)) +
+                            expandVertically(tween(200, easing = FlameMotionSpec.easeOut))
+                    },
+                    exit = if (reducedMotion) {
+                        ExitTransition.None
+                    } else {
+                        fadeOut(tween(150, easing = FlameMotionSpec.easeOut)) +
+                            shrinkVertically(tween(180, easing = FlameMotionSpec.easeOut))
+                    },
+                ) {
+                    FlameAlertStrip(
+                        title = "有 ${uiState.unboundEnabledCount} 位启用好友未绑定有效模板",
+                        subtitle = "自动与手动续火会跳过未绑定或模板已停用的好友，点击可一键绑定默认模板。",
+                        tone = FlameTone.WARNING,
+                        actionLabel = "一键绑定",
+                        icon = Icons.Outlined.WarningAmber,
+                        onClick = onBindDefaultTemplateToUnbound,
                     )
                 }
 
@@ -892,11 +924,13 @@ private fun TargetGritListRow(
     val target = item.target
     val avatarMeta = resolveTargetAvatarMeta(item)
 
+    val isUnboundOrDisabledTemplate = item.templateName == null || !item.isTemplateEnabled
     val subtitleLine1 = buildString {
         append(item.templateName?.let { name ->
             val typeTag = item.templateType?.let { "·${targetTemplateTypeLabel(it)}" }.orEmpty()
-            "模板：$name$typeTag"
-        } ?: "未绑定模板")
+            val disabledTag = if (!item.isTemplateEnabled) "（已停用）" else ""
+            "模板：$name$typeTag$disabledTag"
+        } ?: "未绑定模板 · 续火跳过")
         if (!target.sendTimeHhmm.isNullOrBlank()) {
             append(" · 定时 ")
             append(target.sendTimeHhmm)
@@ -962,13 +996,19 @@ private fun TargetGritListRow(
                         }
                         if (item.isTemplateMissingImage) {
                             FlameMiniTag(text = "待补图", tone = FlameTone.DANGER)
+                        } else if (target.enabled && isUnboundOrDisabledTemplate) {
+                            FlameMiniTag(text = "未绑模板 · 不发", tone = FlameTone.WARNING)
                         }
                     }
 
                     Text(
                         text = subtitleLine1,
                         style = MaterialTheme.typography.bodySmall,
-                        color = if (item.isTemplateMissingImage) semantics.danger else palette.inkSecondary,
+                        color = when {
+                            item.isTemplateMissingImage -> semantics.danger
+                            target.enabled && isUnboundOrDisabledTemplate -> semantics.warning
+                            else -> palette.inkSecondary
+                        },
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
@@ -1316,15 +1356,24 @@ private fun TargetActionDetailContent(
                             }
                         },
                     )
+                    val isUnboundOrDisabledTemplate = item.templateName == null || !item.isTemplateEnabled
                     val tplDisplay = item.templateName?.let { name ->
                         val typeTag = item.templateType?.let { "（${targetTemplateTypeLabel(it)}）" }.orEmpty()
-                        val missingTag = if (item.isTemplateMissingImage) " · 待补图" else ""
-                        "$name$typeTag$missingTag"
-                    } ?: "未绑定模板"
+                        val stateTag = when {
+                            !item.isTemplateEnabled -> " · 模板已停用（续火跳过）"
+                            item.isTemplateMissingImage -> " · 待补图"
+                            else -> ""
+                        }
+                        "$name$typeTag$stateTag"
+                    } ?: "未绑定模板（自动与手动续火会跳过）"
                     TargetDetailKeyValueRow(
                         label = "绑定模板",
                         value = tplDisplay,
-                        valueColor = if (item.isTemplateMissingImage) semantics.danger else palette.ink,
+                        valueColor = when {
+                            item.isTemplateMissingImage -> semantics.danger
+                            target.enabled && isUnboundOrDisabledTemplate -> semantics.warning
+                            else -> palette.ink
+                        },
                     )
                     TargetDetailKeyValueRow(
                         label = "发送时刻",

@@ -1041,6 +1041,33 @@ class TodayViewModelTest {
         assertEquals(ManualBatchBlockReason.UNKNOWN_OR_INFLIGHT, vm.uiState.value.manualBatchFeedback?.reason)
     }
 
+    @Test
+    fun bindDefaultTemplateToUnboundTargets_updatesUnboundEnabledTargetsAndReschedules() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val repo = FakeTodayRepository(
+            initialAccount = sampleAccount(),
+            initialTargets = listOf(
+                sampleTarget(id = "t-bound", nickname = "已绑", templateId = "tpl-1"),
+                sampleTarget(id = "t-unbound", nickname = "未绑", templateId = ""),
+            ),
+        )
+        val scheduler = FakeTodayScheduleGateway()
+        val launcher = FakeTodayExecutionLauncher()
+        val vm = createViewModel(repo, scheduler, launcher, dispatcher)
+        advanceUntilIdle()
+
+        assertEquals(1, vm.uiState.value.unboundEnabledTargetCount)
+        assertEquals(1, vm.uiState.value.boundEnabledTargetCount)
+
+        vm.bindDefaultTemplateToUnboundTargets()
+        advanceUntilIdle()
+
+        assertEquals(0, vm.uiState.value.unboundEnabledTargetCount)
+        assertEquals(2, vm.uiState.value.boundEnabledTargetCount)
+        assertEquals("tpl-1", repo.targets.value.first { it.id == "t-unbound" }.templateId)
+        assertEquals(1, scheduler.rescheduleCount)
+    }
+
     private fun createViewModel(
         repo: FakeTodayRepository,
         scheduler: FakeTodayScheduleGateway,
@@ -1288,6 +1315,27 @@ class TodayViewModelTest {
             val recovered = AccountHealthReducer.recoverFromCooldown(current, nowEpochMs)
             account.value = recovered
             return recovered
+        }
+
+        override suspend fun bindDefaultTemplateToUnboundTargets(
+            accountId: String,
+            nowEpochMs: Long,
+        ): Pair<Int, String?> {
+            val enabledTemplates = templates.value.filter { it.accountId == accountId && it.enabled }
+            val preferred = enabledTemplates.firstOrNull() ?: return 0 to null
+            val enabledIds = enabledTemplates.mapTo(HashSet()) { it.id }
+            var boundCount = 0
+            targets.value = targets.value.map { target ->
+                if (target.accountId == accountId && target.enabled && target.deletedAt == null &&
+                    (target.templateId.isNullOrBlank() || target.templateId !in enabledIds)
+                ) {
+                    boundCount += 1
+                    target.copy(templateId = preferred.id, updatedAt = nowEpochMs)
+                } else {
+                    target
+                }
+            }
+            return boundCount to preferred.name
         }
     }
 }

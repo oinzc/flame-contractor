@@ -124,6 +124,7 @@ fun AdaptiveNavShell(
     enabledTargetCount: Int? = null,
     isSettingsSelected: Boolean = false,
     appVersionLabel: String? = null,
+    unreadFeedbackCount: Int = 0,
     onOpenAccountSwitcher: (() -> Unit)? = null,
     onSwitchToSimpleMode: (() -> Unit)? = null,
     onOpenFeedback: (() -> Unit)? = null,
@@ -227,6 +228,7 @@ fun AdaptiveNavShell(
                             todayAlertBadge = todayAlertBadge,
                             currentAccount = currentAccount,
                             otherAccountAlertBadge = otherAccountAlertBadge,
+                            unreadFeedbackCount = unreadFeedbackCount,
                             onOpenAccountSwitcher = onOpenAccountSwitcher,
                             onSwitchToSimpleMode = onSwitchToSimpleMode,
                             onOpenFeedback = onOpenFeedback,
@@ -241,6 +243,7 @@ fun AdaptiveNavShell(
                             currentAccount = currentAccount,
                             totalAccountCount = totalAccountCount,
                             otherAccountAlertBadge = otherAccountAlertBadge,
+                            unreadFeedbackCount = unreadFeedbackCount,
                             onOpenAccountSwitcher = onOpenAccountSwitcher,
                             onSwitchToSimpleMode = onSwitchToSimpleMode,
                             onOpenFeedback = onOpenFeedback,
@@ -257,6 +260,7 @@ fun AdaptiveNavShell(
                             totalAccountCount = totalAccountCount,
                             otherAccountAlertBadge = otherAccountAlertBadge,
                             appVersionLabel = appVersionLabel,
+                            unreadFeedbackCount = unreadFeedbackCount,
                             onOpenAccountSwitcher = onOpenAccountSwitcher,
                             onSwitchToSimpleMode = onSwitchToSimpleMode,
                             onOpenFeedback = onOpenFeedback,
@@ -467,6 +471,7 @@ private fun FlameCompactIconRail(
     todayAlertBadge: Boolean,
     currentAccount: AccountEntity?,
     otherAccountAlertBadge: Boolean,
+    unreadFeedbackCount: Int = 0,
     onOpenAccountSwitcher: (() -> Unit)?,
     onSwitchToSimpleMode: (() -> Unit)?,
     onOpenFeedback: (() -> Unit)?,
@@ -595,11 +600,12 @@ private fun FlameCompactIconRail(
                     if (onOpenFeedback != null) {
                         CompactRailActionIcon(
                             icon = Icons.Outlined.Feedback,
-                            contentDescription = "问题反馈",
+                            contentDescription = if (unreadFeedbackCount > 0) "问题反馈，有 $unreadFeedbackCount 条新回复" else "问题反馈",
                             tint = palette.ember,
                             containerColor = palette.emberContainer,
                             borderColor = palette.emberBorder,
                             selected = false,
+                            badgeCount = unreadFeedbackCount,
                             onClick = {
                                 haptics.performFlameLightTick()
                                 onOpenFeedback()
@@ -638,6 +644,7 @@ private fun FlameTabletNavigationRail(
     currentAccount: AccountEntity?,
     totalAccountCount: Int,
     otherAccountAlertBadge: Boolean,
+    unreadFeedbackCount: Int = 0,
     onOpenAccountSwitcher: (() -> Unit)?,
     onSwitchToSimpleMode: (() -> Unit)?,
     onOpenFeedback: (() -> Unit)?,
@@ -795,12 +802,13 @@ private fun FlameTabletNavigationRail(
                         TabletRailToolItem(
                             icon = Icons.Outlined.Feedback,
                             label = "反馈",
-                            contentDescription = "问题反馈",
+                            contentDescription = if (unreadFeedbackCount > 0) "问题反馈，有 $unreadFeedbackCount 条新回复" else "问题反馈",
                             iconTint = palette.ember,
                             labelColor = palette.ember,
                             containerColor = palette.emberContainer,
                             borderColor = palette.emberBorder,
                             selected = false,
+                            badgeCount = unreadFeedbackCount,
                             onClick = {
                                 haptics.performFlameLightTick()
                                 onOpenFeedback()
@@ -843,6 +851,7 @@ private fun FlamePermanentSidebar(
     totalAccountCount: Int,
     otherAccountAlertBadge: Boolean,
     appVersionLabel: String?,
+    unreadFeedbackCount: Int = 0,
     onOpenAccountSwitcher: (() -> Unit)?,
     onSwitchToSimpleMode: (() -> Unit)?,
     onOpenFeedback: (() -> Unit)?,
@@ -1142,6 +1151,7 @@ private fun FlamePermanentSidebar(
                         SidebarUtilityRow(
                             icon = Icons.Outlined.Feedback,
                             label = "反馈与建议",
+                            trailingBadgeCount = unreadFeedbackCount,
                             iconTint = palette.ember,
                             labelColor = palette.ember,
                             containerColor = palette.emberContainer,
@@ -1239,30 +1249,45 @@ private fun CompactRailActionIcon(
     containerColor: Color,
     borderColor: Color?,
     selected: Boolean,
+    badgeCount: Int = 0,
     onClick: () -> Unit,
 ) {
+    val palette = FlameThemeTokens.palette
     val interaction = remember { MutableInteractionSource() }
-    Surface(
-        onClick = onClick,
-        interactionSource = interaction,
-        modifier = Modifier
-            .flamePressScale(interactionSource = interaction)
-            .size(width = 44.dp, height = 36.dp)
-            .semantics {
-                this.contentDescription = contentDescription
-                this.selected = selected
-            },
-        shape = RoundedCornerShape(12.dp),
-        color = containerColor,
-        contentColor = tint,
-        border = borderColor?.let { BorderStroke(1.dp, it) },
-    ) {
-        Box(contentAlignment = Alignment.Center) {
-            Icon(
-                imageVector = icon,
-                contentDescription = contentDescription,
-                tint = tint,
-                modifier = Modifier.size(19.dp),
+    Box {
+        Surface(
+            onClick = onClick,
+            interactionSource = interaction,
+            modifier = Modifier
+                .flamePressScale(interactionSource = interaction)
+                .size(width = 44.dp, height = 36.dp)
+                .semantics {
+                    this.contentDescription = contentDescription
+                    this.selected = selected
+                },
+            shape = RoundedCornerShape(12.dp),
+            color = containerColor,
+            contentColor = tint,
+            border = borderColor?.let { BorderStroke(1.dp, it) },
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = contentDescription,
+                    tint = tint,
+                    modifier = Modifier.size(19.dp),
+                )
+            }
+        }
+        if (badgeCount > 0) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .offset(x = 2.dp, y = (-2).dp)
+                    .size(8.dp)
+                    .clip(CircleShape)
+                    .background(palette.ember)
+                    .border(1.dp, palette.surface, CircleShape),
             )
         }
     }
@@ -1278,42 +1303,66 @@ private fun TabletRailToolItem(
     containerColor: Color,
     borderColor: Color?,
     selected: Boolean,
+    badgeCount: Int = 0,
     onClick: () -> Unit,
 ) {
+    val palette = FlameThemeTokens.palette
     val interaction = remember { MutableInteractionSource() }
-    Surface(
-        onClick = onClick,
-        interactionSource = interaction,
-        modifier = Modifier
-            .fillMaxWidth()
-            .flamePressScale(interactionSource = interaction)
-            .semantics {
-                this.contentDescription = contentDescription
-                this.selected = selected
-            },
-        shape = RoundedCornerShape(14.dp),
-        color = containerColor,
-        border = borderColor?.let { BorderStroke(1.dp, it) },
-    ) {
-        Column(
-            modifier = Modifier.padding(vertical = 7.dp, horizontal = 4.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(2.dp),
+    Box(modifier = Modifier.fillMaxWidth()) {
+        Surface(
+            onClick = onClick,
+            interactionSource = interaction,
+            modifier = Modifier
+                .fillMaxWidth()
+                .flamePressScale(interactionSource = interaction)
+                .semantics {
+                    this.contentDescription = contentDescription
+                    this.selected = selected
+                },
+            shape = RoundedCornerShape(14.dp),
+            color = containerColor,
+            border = borderColor?.let { BorderStroke(1.dp, it) },
         ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = null,
-                tint = iconTint,
-                modifier = Modifier.size(19.dp),
-            )
-            Text(
-                text = label,
-                style = MaterialTheme.typography.labelSmall,
-                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                color = labelColor,
-                maxLines = 1,
-                softWrap = false,
-            )
+            Column(
+                modifier = Modifier.padding(vertical = 7.dp, horizontal = 4.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = iconTint,
+                    modifier = Modifier.size(19.dp),
+                )
+                Text(
+                    text = label,
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                    color = labelColor,
+                    maxLines = 1,
+                    softWrap = false,
+                )
+            }
+        }
+        if (badgeCount > 0) {
+            Surface(
+                shape = CircleShape,
+                color = palette.ember,
+                contentColor = Color.White,
+                border = BorderStroke(1.dp, palette.surface),
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .offset(x = (-2).dp, y = 2.dp),
+            ) {
+                Text(
+                    text = if (badgeCount > 99) "99+" else badgeCount.toString(),
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    softWrap = false,
+                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp),
+                )
+            }
         }
     }
 }
@@ -1329,6 +1378,7 @@ private fun SidebarUtilityRow(
     selected: Boolean,
     onClick: () -> Unit,
     trailingText: String? = null,
+    trailingBadgeCount: Int = 0,
 ) {
     val palette = FlameThemeTokens.palette
     val interaction = remember { MutableInteractionSource() }
@@ -1368,6 +1418,22 @@ private fun SidebarUtilityRow(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
+            if (trailingBadgeCount > 0) {
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = palette.ember,
+                    contentColor = Color.White,
+                ) {
+                    Text(
+                        text = if (trailingBadgeCount > 99) "99+" else trailingBadgeCount.toString(),
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        softWrap = false,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                    )
+                }
+            }
             if (!trailingText.isNullOrBlank()) {
                 Text(
                     text = trailingText,

@@ -1,5 +1,6 @@
 package io.github.oinzc.flamecontractor.ui.shell
 
+import io.github.oinzc.flamecontractor.core.notify.LocalNotifier
 import io.github.oinzc.flamecontractor.core.notify.UrgentCategory
 import io.github.oinzc.flamecontractor.core.theme.UiDisplayMode
 import io.github.oinzc.flamecontractor.data.db.AccountStatus
@@ -324,5 +325,18 @@ class MainNavigationStateTest {
         assertFalse(afterTabClick.isSettingsOpen)
         assertNull(afterTabClick.activeSettingsSection)
         assertEquals(MainTab.TARGETS, afterTabClick.selectedTab)
+    }
+
+    @Test
+    fun `feedback reply notification category opens about settings and widgets section exists`() {
+        val next = MainNavState(selectedTab = MainTab.TODAY).applyLaunchIntent(
+            category = LocalNotifier.CATEGORY_FEEDBACK_REPLY,
+            hasAccountTarget = false,
+            displayMode = UiDisplayMode.SIMPLE,
+        )
+        assertTrue(next.isSettingsOpen)
+        assertEquals(SettingsSection.ABOUT, next.activeSettingsSection)
+        assertTrue(next.returnToTabOnBack)
+        assertTrue(SettingsSection.entries.contains(SettingsSection.WIDGETS))
     }
 }

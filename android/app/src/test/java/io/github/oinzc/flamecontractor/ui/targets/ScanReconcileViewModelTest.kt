@@ -155,6 +155,21 @@ class ScanReconcileViewModelTest {
             }
         }
 
+        override suspend fun bindTemplateToTargets(
+            targetIds: List<String>,
+            templateId: String,
+            updatedAtEpochMs: Long,
+        ) {
+            val idSet = targetIds.toSet()
+            targetsState.value = targetsState.value.map { target ->
+                if (target.id in idSet && target.deletedAt == null) {
+                    target.copy(templateId = templateId, updatedAt = updatedAtEpochMs)
+                } else {
+                    target
+                }
+            }
+        }
+
         override suspend fun softDeleteTarget(id: String, deletedAt: Long) {
             targetsState.value = targetsState.value.map {
                 if (it.id == id) it.copy(deletedAt = deletedAt, enabled = false, updatedAt = deletedAt) else it
@@ -1536,6 +1551,95 @@ class ScanReconcileViewModelTest {
             assertEquals("无火花", existingAfter.sparkLabel)
             assertEquals(9, existingAfter.streakDays)
             assertNull(litStore.getTodayLitState("t-existing-none", "2026-11-26"))
+        } finally {
+            vmScope.cancel()
+        }
+    }
+
+    @Test
+    fun bindDefaultTemplateToUnboundEnabledTargets_bindsOnlyEnabledUnboundOrDisabledTemplateTargets() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val vmScope = CoroutineScope(SupervisorJob() + dispatcher)
+        try {
+            val repo = FakeTargetsRepository().apply {
+                templatesState.value = listOf(
+                    MessageTemplateEntity(
+                        id = "tpl-disabled",
+                        name = "已停用模板",
+                        type = TemplateType.TEXT,
+                        content = "hi",
+                        enabled = false,
+                        createdAt = 1L,
+                        updatedAt = 1L,
+                    ),
+                    MessageTemplateEntity(
+                        id = "tpl-sticker",
+                        name = "续火花",
+                        type = TemplateType.STICKER,
+                        stickerName = "续火花",
+                        stickerLabel = "续火花",
+                        enabled = true,
+                        createdAt = 2L,
+                        updatedAt = 2L,
+                    ),
+                )
+                targetsState.value = listOf(
+                    ContractTargetEntity(
+                        id = "t-unbound",
+                        accountId = DEFAULT_ACCOUNT_ID,
+                        nicknameSnapshot = "示例好友一",
+                        platformUserId = "sec-1",
+                        templateId = null,
+                        enabled = true,
+                        createdAt = 1L,
+                        updatedAt = 1L,
+                    ),
+                    ContractTargetEntity(
+                        id = "t-disabled-tpl",
+                        accountId = DEFAULT_ACCOUNT_ID,
+                        nicknameSnapshot = "时代少年团",
+                        platformUserId = "sec-2",
+                        templateId = "tpl-disabled",
+                        enabled = true,
+                        createdAt = 2L,
+                        updatedAt = 2L,
+                    ),
+                    ContractTargetEntity(
+                        id = "t-paused",
+                        accountId = DEFAULT_ACCOUNT_ID,
+                        nicknameSnapshot = "暂停好友",
+                        platformUserId = "sec-3",
+                        templateId = null,
+                        enabled = false,
+                        createdAt = 3L,
+                        updatedAt = 3L,
+                    ),
+                )
+            }
+            val scheduler = FakeScheduleGateway()
+            val vm = TargetsViewModel(
+                repository = repo,
+                executionGateway = FakeExecutionGateway(),
+                scheduleGateway = scheduler,
+                imageStore = FakeTargetsImageStorage(),
+                accountId = DEFAULT_ACCOUNT_ID,
+                ioDispatcher = dispatcher,
+                externalScope = vmScope,
+            )
+            advanceUntilIdle()
+
+            assertEquals(2, vm.uiState.value.unboundEnabledCount)
+
+            vm.bindDefaultTemplateToUnboundEnabledTargets()
+            advanceUntilIdle()
+
+            assertEquals(0, vm.uiState.value.unboundEnabledCount)
+            val byId = repo.targetsState.value.associateBy { it.id }
+            assertEquals("tpl-sticker", byId.getValue("t-unbound").templateId)
+            assertEquals("tpl-sticker", byId.getValue("t-disabled-tpl").templateId)
+            assertNull(byId.getValue("t-paused").templateId)
+            assertTrue(scheduler.rescheduleCount >= 1)
+            assertTrue(vm.uiState.value.feedbackMessage?.contains("已为 2 位好友绑定模板") == true)
         } finally {
             vmScope.cancel()
         }
