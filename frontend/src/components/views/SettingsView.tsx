@@ -40,6 +40,7 @@ import {
 } from '../../lib/workspace.ts'
 import type { Account, AuthSessionRead, SchedulerStatus, User } from '../../types.ts'
 import { FeedbackComposer } from '../shell/FeedbackComposer.tsx'
+import { FeedbackThreadsPanel } from '../shell/FeedbackThreadsPanel.tsx'
 import {
   CheckIcon,
   CloseIcon,
@@ -65,6 +66,7 @@ export interface SettingsViewProps {
   desktopBootstrap?: DesktopBootstrap | null
   themePreference: ThemePreference
   resolvedTheme: ResolvedTheme
+  unreadFeedbackCount?: number
   onChangeTheme: (next: ThemePreference) => void
   onChanged: () => Promise<void> | void
   onLogout: () => void
@@ -77,6 +79,7 @@ export function SettingsView({
   desktopBootstrap = null,
   themePreference,
   resolvedTheme,
+  unreadFeedbackCount = 0,
   onChangeTheme,
   onChanged,
   onLogout,
@@ -85,6 +88,8 @@ export function SettingsView({
   const appVersionLabel = formatProjectVersion(desktopBootstrap?.version ?? packageMeta.version)
   const feedbackEndpoint = useMemo(() => getConfiguredFeedbackEndpoint(), [])
   const [tab, setTab] = useState<SettingsTabKey>('scheduler')
+  const [feedbackCardTab, setFeedbackCardTab] = useState<'compose' | 'threads'>('compose')
+  const [selectedFeedbackIssue, setSelectedFeedbackIssue] = useState<number | null>(null)
   const [copiedRepoUrl, setCopiedRepoUrl] = useState(false)
   const copyRepoTimerRef = useRef<number | null>(null)
 
@@ -916,13 +921,57 @@ export function SettingsView({
                   </div>
                 </div>
 
-                <FeedbackComposer
-                  idPrefix="fc-settings-fb"
-                  isDesktop={isDesktop}
-                  appVersionLabel={appVersionLabel}
-                  browserRuntimeLabel={schedulerStatus?.browserRuntime?.label ?? null}
-                  onNotice={setNotice}
-                />
+                <div className="fc-feedback-tabs-bar is-embedded" role="tablist" aria-label="设置页反馈切换">
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={feedbackCardTab === 'compose'}
+                    className={`fc-feedback-tab-btn${feedbackCardTab === 'compose' ? ' is-active' : ''}`}
+                    onClick={() => setFeedbackCardTab('compose')}
+                  >
+                    提交新反馈
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={feedbackCardTab === 'threads'}
+                    className={`fc-feedback-tab-btn${feedbackCardTab === 'threads' ? ' is-active' : ''}`}
+                    onClick={() => {
+                      setFeedbackCardTab('threads')
+                      setSelectedFeedbackIssue(null)
+                    }}
+                  >
+                    <span>我的反馈</span>
+                    {unreadFeedbackCount > 0 && (
+                      <span className="fc-feedback-tab-badge">
+                        {unreadFeedbackCount > 99 ? '99+' : unreadFeedbackCount}
+                      </span>
+                    )}
+                  </button>
+                </div>
+
+                {feedbackCardTab === 'compose' ? (
+                  <FeedbackComposer
+                    idPrefix="fc-settings-fb"
+                    isDesktop={isDesktop}
+                    appVersionLabel={appVersionLabel}
+                    browserRuntimeLabel={schedulerStatus?.browserRuntime?.label ?? null}
+                    onNotice={setNotice}
+                    onViewThread={(issueNum) => {
+                      setSelectedFeedbackIssue(issueNum)
+                      setFeedbackCardTab('threads')
+                    }}
+                  />
+                ) : (
+                  <FeedbackThreadsPanel
+                    isDesktop={isDesktop}
+                    appVersionLabel={appVersionLabel}
+                    selectedIssueNumber={selectedFeedbackIssue}
+                    onSelectIssueNumber={setSelectedFeedbackIssue}
+                    onSwitchToSubmit={() => setFeedbackCardTab('compose')}
+                    onNotice={setNotice}
+                  />
+                )}
 
                 <div className="fc-support-repo-row">
                   <a

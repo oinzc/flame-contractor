@@ -1,15 +1,20 @@
-import { useEffect, useRef, type MouseEvent } from 'react'
+import { useEffect, useRef, useState, type MouseEvent } from 'react'
 import { isTauriDesktop, openDesktopExternalUrl } from '../../lib/desktop.ts'
 import { PROJECT_LINKS } from '../../lib/links.ts'
 import { CloseIcon, ExternalLinkIcon, FeedbackIcon, GithubIcon } from '../ui/Icons.tsx'
 import { StatusPill } from '../ui/StatusPill.tsx'
 import { FeedbackComposer } from './FeedbackComposer.tsx'
+import { FeedbackThreadsPanel } from './FeedbackThreadsPanel.tsx'
+
+export type FeedbackModalTab = 'compose' | 'threads'
 
 export interface FeedbackModalProps {
   open: boolean
   isDesktop: boolean
   appVersionLabel: string
   browserRuntimeLabel?: string | null
+  unreadFeedbackCount?: number
+  initialTab?: FeedbackModalTab
   onClose: () => void
 }
 
@@ -21,6 +26,8 @@ export function FeedbackModal({
   isDesktop,
   appVersionLabel,
   browserRuntimeLabel = null,
+  unreadFeedbackCount = 0,
+  initialTab = 'compose',
   onClose,
 }: FeedbackModalProps) {
   const dialogRef = useRef<HTMLDivElement | null>(null)
@@ -28,6 +35,22 @@ export function FeedbackModal({
   const backdropPointerDownRef = useRef(false)
   const onCloseRef = useRef(onClose)
   onCloseRef.current = onClose
+
+  const [tab, setTab] = useState<FeedbackModalTab>(initialTab)
+  const [selectedIssueNumber, setSelectedIssueNumber] = useState<number | null>(null)
+  const [modalNotice, setModalNotice] = useState<string | null>(null)
+
+  useEffect(() => {
+    if (!open) return
+    setTab(unreadFeedbackCount > 0 && initialTab === 'compose' ? 'threads' : initialTab)
+    setModalNotice(null)
+  }, [open, initialTab, unreadFeedbackCount])
+
+  useEffect(() => {
+    if (!modalNotice) return undefined
+    const timer = window.setTimeout(() => setModalNotice(null), 2600)
+    return () => window.clearTimeout(timer)
+  }, [modalNotice])
 
   useEffect(() => {
     if (!open) return undefined
@@ -127,7 +150,7 @@ export function FeedbackModal({
                 <StatusPill tone="neutral">{appVersionLabel}</StatusPill>
               </div>
               <p id="fc-feedback-modal-desc" className="fc-modal-subtitle">
-                提交后自动创建 GitHub Issue，支持拖拽或 Ctrl+V 粘贴截图与附带脱敏诊断日志
+                提交后自动创建 GitHub Issue，可在「我的反馈」查看回复并继续追评
               </p>
             </div>
           </div>
@@ -143,15 +166,66 @@ export function FeedbackModal({
           </button>
         </header>
 
+        <div className="fc-feedback-tabs-bar" role="tablist" aria-label="反馈功能切换">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === 'compose'}
+            className={`fc-feedback-tab-btn${tab === 'compose' ? ' is-active' : ''}`}
+            onClick={() => setTab('compose')}
+          >
+            提交新反馈
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === 'threads'}
+            className={`fc-feedback-tab-btn${tab === 'threads' ? ' is-active' : ''}`}
+            onClick={() => {
+              setTab('threads')
+              setSelectedIssueNumber(null)
+            }}
+          >
+            <span>我的反馈</span>
+            {unreadFeedbackCount > 0 && (
+              <span className="fc-feedback-tab-badge">
+                {unreadFeedbackCount > 99 ? '99+' : unreadFeedbackCount}
+              </span>
+            )}
+          </button>
+        </div>
+
         <div className="fc-modal-body">
-          <FeedbackComposer
-            idPrefix="fc-modal-fb"
-            isDesktop={isDesktop}
-            appVersionLabel={appVersionLabel}
-            browserRuntimeLabel={browserRuntimeLabel}
-            captureWindowPaste
-            showUnconfiguredNotice
-          />
+          {modalNotice && (
+            <div className="fc-feedback-inline-notice" role="status">
+              {modalNotice}
+            </div>
+          )}
+
+          {tab === 'compose' ? (
+            <FeedbackComposer
+              idPrefix="fc-modal-fb"
+              isDesktop={isDesktop}
+              appVersionLabel={appVersionLabel}
+              browserRuntimeLabel={browserRuntimeLabel}
+              captureWindowPaste
+              showUnconfiguredNotice
+              onNotice={setModalNotice}
+              onViewThread={(issueNum) => {
+                setSelectedIssueNumber(issueNum)
+                setTab('threads')
+              }}
+            />
+          ) : (
+            <FeedbackThreadsPanel
+              isDesktop={isDesktop}
+              appVersionLabel={appVersionLabel}
+              selectedIssueNumber={selectedIssueNumber}
+              onSelectIssueNumber={setSelectedIssueNumber}
+              onSwitchToSubmit={() => setTab('compose')}
+              onNotice={setModalNotice}
+            />
+          )}
         </div>
 
         <footer className="fc-modal-footer">

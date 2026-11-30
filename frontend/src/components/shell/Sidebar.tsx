@@ -34,6 +34,7 @@ export interface SidebarProps {
   onCreateAccount: () => void
   onInspectScan: (accountId: string) => void
   onOpenFeedback: () => void
+  unreadFeedbackCount?: number
 }
 
 export function Sidebar({
@@ -53,6 +54,7 @@ export function Sidebar({
   onCreateAccount,
   onInspectScan,
   onOpenFeedback,
+  unreadFeedbackCount = 0,
 }: SidebarProps) {
   function navTo(next: WorkspaceView) {
     onSelectView(next)
@@ -169,8 +171,19 @@ export function Sidebar({
             <FeedbackIcon width={15} height={15} />
           </span>
           <span className="fc-sidebar-feedback-copy">
-            <span className="fc-sidebar-feedback-title">反馈与建议</span>
-            <span className="fc-sidebar-feedback-sub">支持传截图 / Ctrl+V 粘贴</span>
+            <span className="fc-sidebar-feedback-title">
+              反馈与建议
+              {unreadFeedbackCount > 0 && (
+                <span className="fc-feedback-tab-badge">
+                  {unreadFeedbackCount > 99 ? '99+' : unreadFeedbackCount}
+                </span>
+              )}
+            </span>
+            <span className="fc-sidebar-feedback-sub">
+              {unreadFeedbackCount > 0
+                ? `${unreadFeedbackCount} 条新回复 · 点击查看`
+                : '支持传截图 / 查看回复'}
+            </span>
           </span>
           <ChevronRightIcon width={14} height={14} className="fc-sidebar-feedback-arrow" />
         </button>

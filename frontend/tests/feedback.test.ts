@@ -11,13 +11,24 @@ import {
   estimateBase64DecodedBytes,
   hasPersistedFeedbackDraft,
   loadPersistedFeedbackDraft,
+  markLocalFeedbackThreadRead,
   normalizeFeedbackEndpoint,
   normalizePersistedFeedbackDraft,
+  postFeedbackComment,
+  recordLocalFeedbackThread,
+  removeLocalFeedbackThread,
+  resolveFeedbackBaseUrl,
   savePersistedFeedbackDraft,
   submitInAppFeedback,
+  syncFeedbackThreads,
   validateDiagnosticLog,
   validateFeedbackDraft,
   validateFeedbackImages,
+  applyFeedbackSyncSummaries,
+  applyFeedbackThreadDetailToStore,
+  countUnreadFeedbackThreads,
+  fetchFeedbackThread,
+  loadLocalFeedbackThreads,
   type FeedbackDraftStorageLike,
 } from '../src/lib/feedback.ts'
 import {
@@ -772,4 +783,191 @@ test('submitInAppFeedback always sends empty contact even if caller passes a leg
   assert.equal(result.ok, true)
   const parsed = JSON.parse(capturedBody) as Record<string, unknown>
   assert.equal(parsed.contact, '')
+})
+
+test('resolveFeedbackBaseUrl strips trailing /v1/feedback safely', () => {
+  assert.equal(
+    resolveFeedbackBaseUrl('https://relay.example.com/v1/feedback'),
+    'https://relay.example.com',
+  )
+  assert.equal(
+    resolveFeedbackBaseUrl('https://relay.example.com/prefix/v1/feedback/'),
+    'https://relay.example.com/prefix',
+  )
+  assert.equal(resolveFeedbackBaseUrl('not-a-url'), null)
+})
+
+test('local feedback threads store records, tracks unread excluding self, marks read and removes cleanly', () => {
+  const storage = createMemoryStorage()
+  let list = recordLocalFeedbackThread(
+    {
+      issueNumber: 29,
+      threadToken: 'tok-29',
+      title: '定时不触发',
+      kind: 'bug',
+      issueUrl: 'https://github.com/o/r/issues/29',
+      createdAt: '2026-11-29T00:00:00Z',
+    },
+    storage,
+  )
+  assert.equal(list.length, 1)
+  assert.equal(countUnreadFeedbackThreads(list), 0)
+
+  // Summary arrives with maintainer reply #501 -> becomes unread
+  list = applyFeedbackSyncSummaries(
+    [
+      {
+        issueNumber: 29,
+        title: '定时不触发',
+        state: 'open',
+        locked: false,
+        commentCount: 2,
+        latestCommentId: 502,
+        latestCommentAt: '2026-11-30T10:00:00Z',
+        latestCommentRole: 'user',
+        latestCommentPreview: '用户自己追评',
+        latestOtherCommentId: 501,
+        latestOtherCommentAt: '2026-11-30T09:00:00Z',
+        latestOtherCommentRole: 'maintainer',
+        latestOtherCommentPreview: '已定位到小米休眠拦截',
+      },
+    ],
+    1_700_000_000_000,
+    storage,
+  )
+  assert.equal(countUnreadFeedbackThreads(list), 1)
+  assert.equal(list[0].latestOtherCommentId, 501)
+  assert.equal(list[0].lastSeenOtherCommentId, 0)
+
+  // Mark read clears unread count
+  list = markLocalFeedbackThreadRead(29, storage)
+  assert.equal(countUnreadFeedbackThreads(list), 0)
+  assert.equal(loadLocalFeedbackThreads(storage)[0].lastSeenOtherCommentId, 501)
+
+  // Detail fetch updates unread & stores readonly follow when requested
+  list = applyFeedbackThreadDetailToStore(
+    {
+      issue: {
+        issueNumber: 31,
+        issueUrl: 'https://github.com/o/r/issues/31',
+        title: '桌面小组件',
+        kind: 'feature',
+        state: 'open',
+        locked: false,
+        canReply: false,
+        bodyText: '想要桌面小组件',
+        images: [],
+        hasDiagnosticLog: false,
+        createdAt: '2026-11-29T01:00:00Z',
+        updatedAt: '2026-11-29T02:00:00Z',
+      },
+      comments: [
+        {
+          id: 600,
+          authorRole: 'maintainer',
+          authorLabel: '作者',
+          bodyText: '已放到设置顶层',
+          images: [],
+          createdAt: '2026-11-29T02:00:00Z',
+        },
+      ],
+    },
+    { markAsRead: true, followIfMissing: true, storage },
+  )
+  assert.equal(list.length, 2)
+  assert.equal(countUnreadFeedbackThreads(list), 0)
+
+  list = removeLocalFeedbackThread(29, storage)
+  assert.equal(list.length, 1)
+  assert.equal(list[0].issueNumber, 31)
+})
+
+test('fetchFeedbackThread, postFeedbackComment and syncFeedbackThreads use expected endpoints and headers', async () => {
+  const calls: Array<{ url: string; method: string; token: string | null }> = []
+  const mockFetch: typeof fetch = async (input, init) => {
+    const url = String(input)
+    const method = init?.method ?? 'GET'
+    const headers = (init?.headers ?? {}) as Record<string, string>
+    calls.push({ url, method, token: headers['X-Feedback-Token'] ?? null })
+
+    if (url.endsWith('/v1/feedback/29?readonly=1')) {
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          issue: {
+            issueNumber: 29,
+            issueUrl: 'https://github.com/o/r/issues/29',
+            title: '定时不触发',
+            kind: 'bug',
+            state: 'open',
+            locked: false,
+            canReply: false,
+            bodyText: '内容',
+            images: [],
+            hasDiagnosticLog: true,
+            createdAt: '2026-11-29T00:00:00Z',
+            updatedAt: '2026-11-30T00:00:00Z',
+          },
+          comments: [],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      )
+    }
+
+    if (url.endsWith('/v1/feedback/29/comments')) {
+      return new Response(
+        JSON.stringify({ ok: false, error: '该反馈已关闭' }),
+        { status: 409, headers: { 'Content-Type': 'application/json' } },
+      )
+    }
+
+    return new Response(
+      JSON.stringify({
+        ok: true,
+        items: [
+          {
+            issueNumber: 29,
+            title: '定时不触发',
+            state: 'open',
+            locked: false,
+            commentCount: 1,
+            latestOtherCommentId: 88,
+            latestOtherCommentRole: 'maintainer',
+            latestOtherCommentPreview: '修复中',
+          },
+        ],
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    )
+  }
+
+  const ro = await fetchFeedbackThread(29, {
+    endpoint: 'https://relay.example.com/v1/feedback',
+    readonly: true,
+    fetchImpl: mockFetch,
+  })
+  assert.equal(ro.ok, true)
+
+  const post = await postFeedbackComment(29, {
+    endpoint: 'https://relay.example.com/v1/feedback',
+    threadToken: 'tok-29',
+    content: '补充一条消息',
+    version: 'v0.9.5',
+    fetchImpl: mockFetch,
+  })
+  assert.equal(post.ok, false)
+  if (!post.ok) {
+    assert.equal(post.closedOrLocked, true)
+  }
+
+  const sync = await syncFeedbackThreads(
+    [{ issueNumber: 29, threadToken: 'tok-29', state: 'open' }],
+    { endpoint: 'https://relay.example.com/v1/feedback', fetchImpl: mockFetch },
+  )
+  assert.equal(sync.ok, true)
+  if (sync.ok) {
+    assert.equal(sync.items[0].latestOtherCommentId, 88)
+  }
+  assert.equal(calls[0].token, null)
+  assert.equal(calls[1].token, 'tok-29')
 })

@@ -2,6 +2,17 @@ import { useCallback, useEffect, useMemo, useState } from 'react'
 import packageMeta from '../package.json'
 import { api, ApiError, getToken, setApiRuntime, setToken } from './api.ts'
 import { loadDesktopBootstrap, type DesktopBootstrap } from './lib/desktop.ts'
+import {
+  FEEDBACK_SYNC_THROTTLE_MS,
+  FEEDBACK_THREADS_SYNC_EVENT,
+  applyFeedbackSyncSummaries,
+  countUnreadFeedbackThreads,
+  getConfiguredFeedbackEndpoint,
+  getLastFeedbackSyncAttemptAt,
+  loadLocalFeedbackThreads,
+  recordFeedbackSyncAttemptAt,
+  syncFeedbackThreads,
+} from './lib/feedback.ts'
 import { formatProjectVersion } from './lib/links.ts'
 import { AccountManageDrawer } from './components/drawers/AccountManageDrawer.tsx'
 import { CreateEntityDrawer } from './components/drawers/CreateEntityDrawer.tsx'
@@ -49,8 +60,46 @@ export default function App() {
   const [globalError, setGlobalError] = useState<string | null>(null)
   const [mobileNavOpen, setMobileNavOpen] = useState(false)
   const [feedbackModalOpen, setFeedbackModalOpen] = useState(false)
+  const [unreadFeedbackCount, setUnreadFeedbackCount] = useState(() =>
+    countUnreadFeedbackThreads(loadLocalFeedbackThreads()),
+  )
   const handleOpenFeedbackModal = useCallback(() => setFeedbackModalOpen(true), [])
   const handleCloseFeedbackModal = useCallback(() => setFeedbackModalOpen(false), [])
+
+  useEffect(() => {
+    const syncUnreadCount = () => {
+      setUnreadFeedbackCount(countUnreadFeedbackThreads(loadLocalFeedbackThreads()))
+    }
+    window.addEventListener(FEEDBACK_THREADS_SYNC_EVENT, syncUnreadCount)
+    return () => window.removeEventListener(FEEDBACK_THREADS_SYNC_EVENT, syncUnreadCount)
+  }, [])
+
+  useEffect(() => {
+    const endpoint = getConfiguredFeedbackEndpoint()
+    if (!endpoint) return undefined
+
+    let disposed = false
+    const syncIfDue = async () => {
+      const threads = loadLocalFeedbackThreads()
+      if (!threads.some((t) => Boolean(t.threadToken))) return
+      const lastAttempt = getLastFeedbackSyncAttemptAt()
+      if (lastAttempt > 0 && Date.now() - lastAttempt < FEEDBACK_SYNC_THROTTLE_MS) return
+      recordFeedbackSyncAttemptAt(Date.now())
+      const outcome = await syncFeedbackThreads(threads, { endpoint })
+      if (!disposed && outcome.ok) {
+        const updated = applyFeedbackSyncSummaries(outcome.items, Date.now())
+        setUnreadFeedbackCount(countUnreadFeedbackThreads(updated))
+      }
+    }
+
+    void syncIfDue()
+    const onFocus = () => void syncIfDue()
+    window.addEventListener('focus', onFocus)
+    return () => {
+      disposed = true
+      window.removeEventListener('focus', onFocus)
+    }
+  }, [])
 
   const isDesktop = Boolean(desktopBootstrap?.desktopMode)
   const appVersionLabel = formatProjectVersion(desktopBootstrap?.version ?? packageMeta.version)
@@ -339,12 +388,21 @@ export default function App() {
         </div>
         <button
           type="button"
-          className="fc-btn fc-btn-secondary fc-btn-icon"
-          aria-label="问题反馈与建议"
+          className="fc-btn fc-btn-secondary fc-btn-icon fc-mobile-fb-btn"
+          aria-label={
+            unreadFeedbackCount > 0
+              ? `问题反馈与建议，有 ${unreadFeedbackCount} 条新回复`
+              : '问题反馈与建议'
+          }
           title="问题反馈与建议"
           onClick={handleOpenFeedbackModal}
         >
           <FeedbackIcon width={16} height={16} />
+          {unreadFeedbackCount > 0 && (
+            <span className="fc-mobile-fb-badge">
+              {unreadFeedbackCount > 99 ? '99+' : unreadFeedbackCount}
+            </span>
+          )}
         </button>
       </div>
 
@@ -374,6 +432,7 @@ export default function App() {
             setDrawer({ kind: 'scan-reconcile' })
           }}
           onOpenFeedback={handleOpenFeedbackModal}
+          unreadFeedbackCount={unreadFeedbackCount}
         />
 
         <main className="fc-main">
@@ -428,6 +487,7 @@ export default function App() {
               desktopBootstrap={desktopBootstrap}
               themePreference={themePreference}
               resolvedTheme={resolvedTheme}
+              unreadFeedbackCount={unreadFeedbackCount}
               onChangeTheme={setThemePreference}
               onChanged={refresh}
               onLogout={() => void handleLogout()}
@@ -543,6 +603,7 @@ export default function App() {
         isDesktop={isDesktop}
         appVersionLabel={appVersionLabel}
         browserRuntimeLabel={schedulerStatus?.browserRuntime?.label ?? null}
+        unreadFeedbackCount={unreadFeedbackCount}
         onClose={handleCloseFeedbackModal}
       />
     </div>

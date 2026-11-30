@@ -101,12 +101,98 @@ export type FeedbackSubmitOutcome =
       imageCount: number
       hasDiagnosticLog: boolean
       message: string
+      threadToken: string | null
+      createdAt: string | null
     }
   | {
       ok: false
       error: string
       retryable: boolean
     }
+
+export type FeedbackAuthorRole = 'user' | 'maintainer' | 'community'
+
+export interface FeedbackCommentItem {
+  id: number
+  authorRole: FeedbackAuthorRole
+  authorLabel: string
+  bodyText: string
+  images: string[]
+  createdAt: string
+}
+
+export interface FeedbackIssueDetail {
+  issueNumber: number
+  issueUrl: string | null
+  title: string
+  kind: FeedbackKind
+  state: string
+  locked: boolean
+  canReply: boolean
+  bodyText: string
+  images: string[]
+  hasDiagnosticLog: boolean
+  createdAt: string
+  updatedAt: string
+}
+
+export interface FeedbackThreadDetail {
+  issue: FeedbackIssueDetail
+  comments: FeedbackCommentItem[]
+}
+
+export interface FeedbackSyncSummary {
+  issueNumber: number
+  title: string
+  state: string
+  locked: boolean
+  commentCount: number
+  latestCommentId: number | null
+  latestCommentAt: string | null
+  latestCommentRole: FeedbackAuthorRole | null
+  latestCommentPreview: string | null
+  latestOtherCommentId: number | null
+  latestOtherCommentAt: string | null
+  latestOtherCommentRole: FeedbackAuthorRole | null
+  latestOtherCommentPreview: string | null
+}
+
+export interface LocalFeedbackThread {
+  issueNumber: number
+  threadToken: string | null
+  title: string
+  kind: FeedbackKind
+  issueUrl: string | null
+  state: string
+  locked: boolean
+  createdAt: string
+  updatedAt: string
+  lastSyncedAtEpochMs: number
+  commentCount: number
+  lastSeenOtherCommentId: number
+  latestOtherCommentId: number
+  latestOtherCommentRole: FeedbackAuthorRole | null
+  latestOtherCommentPreview: string | null
+  latestOtherCommentAt: string | null
+}
+
+export type FeedbackThreadFetchOutcome =
+  | { ok: true; detail: FeedbackThreadDetail }
+  | { ok: false; error: string; status?: number }
+
+export type FeedbackCommentPostOutcome =
+  | { ok: true; comment: FeedbackCommentItem; message: string }
+  | { ok: false; error: string; closedOrLocked?: boolean; status?: number }
+
+export type FeedbackSyncOutcome =
+  | { ok: true; items: FeedbackSyncSummary[] }
+  | { ok: false; error: string }
+
+export const FEEDBACK_THREADS_STORAGE_KEY = 'flame_feedback_threads_v1'
+export const FEEDBACK_THREADS_SYNC_EVENT = 'flame-feedback-threads-changed'
+export const FEEDBACK_SYNC_THROTTLE_MS = 30 * 60 * 1000
+export const MAX_LOCAL_FEEDBACK_THREADS = 50
+export const MAX_SYNC_FEEDBACK_ITEMS = 20
 
 export interface WebDiagnosticLogOptions {
   version: string
@@ -316,6 +402,21 @@ export function normalizeFeedbackEndpoint(raw?: string | null): string | null {
 export function getConfiguredFeedbackEndpoint(): string | null {
   const env = (import.meta as unknown as { env?: Record<string, string | undefined> }).env
   return normalizeFeedbackEndpoint(env?.VITE_FEEDBACK_ENDPOINT)
+}
+
+export function resolveFeedbackBaseUrl(raw?: string | null): string | null {
+  const normalized = normalizeFeedbackEndpoint(raw)
+  if (!normalized) return null
+  try {
+    const parsed = new URL(normalized)
+    let pathname = parsed.pathname.replace(/\/+$/, '')
+    if (pathname.endsWith('/v1/feedback')) {
+      pathname = pathname.slice(0, -'/v1/feedback'.length)
+    }
+    return `${parsed.origin}${pathname}`
+  } catch {
+    return null
+  }
 }
 
 export function validateDiagnosticLog(raw?: string | null): string | null {
@@ -720,7 +821,24 @@ export async function submitInAppFeedback(
         typeof parsed.message === 'string' && parsed.message.trim()
           ? parsed.message
           : defaultMessage
-      return { ok: true, issueNumber, issueUrl, imageCount, hasDiagnosticLog, message }
+      const threadToken =
+        typeof parsed.threadToken === 'string' && parsed.threadToken.trim()
+          ? parsed.threadToken.trim()
+          : null
+      const createdAt =
+        typeof parsed.createdAt === 'string' && parsed.createdAt.trim()
+          ? parsed.createdAt.trim()
+          : null
+      return {
+        ok: true,
+        issueNumber,
+        issueUrl,
+        imageCount,
+        hasDiagnosticLog,
+        message,
+        threadToken,
+        createdAt,
+      }
     }
 
     const serverError =
@@ -746,6 +864,625 @@ export async function submitInAppFeedback(
         ? '提交超时，请稍后重试（已保留你填写的内容与截图）'
         : '网络连接失败，请稍后重试或复制已填反馈内容',
       retryable: true,
+    }
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+interface PersistedThreadsEnvelope {
+  lastSyncAttemptAtEpochMs: number
+  threads: LocalFeedbackThread[]
+}
+
+function isFeedbackAuthorRole(value: unknown): value is FeedbackAuthorRole {
+  return value === 'user' || value === 'maintainer' || value === 'community'
+}
+
+function normalizeAuthorRole(value: unknown): FeedbackAuthorRole {
+  return isFeedbackAuthorRole(value) ? value : 'community'
+}
+
+export function feedbackAuthorRoleLabel(role: FeedbackAuthorRole): string {
+  if (role === 'maintainer') return '作者'
+  if (role === 'user') return '我'
+  return '社区用户'
+}
+
+function dispatchThreadsChangedEvent(): void {
+  if (typeof window === 'undefined' || typeof CustomEvent === 'undefined') return
+  window.dispatchEvent(new CustomEvent(FEEDBACK_THREADS_SYNC_EVENT))
+}
+
+function normalizeThreadRecord(raw: unknown): LocalFeedbackThread | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const obj = raw as Record<string, unknown>
+  const issueNumber =
+    typeof obj.issueNumber === 'number' && Number.isInteger(obj.issueNumber) && obj.issueNumber > 0
+      ? obj.issueNumber
+      : null
+  if (!issueNumber) return null
+  return {
+    issueNumber,
+    threadToken:
+      typeof obj.threadToken === 'string' && obj.threadToken.trim() ? obj.threadToken.trim() : null,
+    title: typeof obj.title === 'string' ? obj.title : `反馈 #${issueNumber}`,
+    kind: isFeedbackKind(obj.kind) ? obj.kind : 'bug',
+    issueUrl: typeof obj.issueUrl === 'string' && obj.issueUrl.trim() ? obj.issueUrl.trim() : null,
+    state: typeof obj.state === 'string' && obj.state.trim() ? obj.state.trim() : 'open',
+    locked: Boolean(obj.locked),
+    createdAt: typeof obj.createdAt === 'string' ? obj.createdAt : '',
+    updatedAt: typeof obj.updatedAt === 'string' ? obj.updatedAt : '',
+    lastSyncedAtEpochMs:
+      typeof obj.lastSyncedAtEpochMs === 'number' && Number.isFinite(obj.lastSyncedAtEpochMs)
+        ? obj.lastSyncedAtEpochMs
+        : 0,
+    commentCount:
+      typeof obj.commentCount === 'number' && Number.isFinite(obj.commentCount)
+        ? Math.max(0, Math.floor(obj.commentCount))
+        : 0,
+    lastSeenOtherCommentId:
+      typeof obj.lastSeenOtherCommentId === 'number' && Number.isFinite(obj.lastSeenOtherCommentId)
+        ? Math.max(0, Math.floor(obj.lastSeenOtherCommentId))
+        : 0,
+    latestOtherCommentId:
+      typeof obj.latestOtherCommentId === 'number' && Number.isFinite(obj.latestOtherCommentId)
+        ? Math.max(0, Math.floor(obj.latestOtherCommentId))
+        : 0,
+    latestOtherCommentRole: isFeedbackAuthorRole(obj.latestOtherCommentRole)
+      ? obj.latestOtherCommentRole
+      : null,
+    latestOtherCommentPreview:
+      typeof obj.latestOtherCommentPreview === 'string' && obj.latestOtherCommentPreview.trim()
+        ? obj.latestOtherCommentPreview.trim()
+        : null,
+    latestOtherCommentAt:
+      typeof obj.latestOtherCommentAt === 'string' && obj.latestOtherCommentAt.trim()
+        ? obj.latestOtherCommentAt.trim()
+        : null,
+  }
+}
+
+function sortAndTrimThreads(threads: LocalFeedbackThread[]): LocalFeedbackThread[] {
+  return [...threads]
+    .sort((a, b) => {
+      const aTs = a.latestOtherCommentAt || a.updatedAt || a.createdAt || ''
+      const bTs = b.latestOtherCommentAt || b.updatedAt || b.createdAt || ''
+      if (bTs !== aTs) return bTs.localeCompare(aTs)
+      return b.issueNumber - a.issueNumber
+    })
+    .slice(0, MAX_LOCAL_FEEDBACK_THREADS)
+}
+
+function readThreadsEnvelope(storage?: FeedbackDraftStorageLike | null): PersistedThreadsEnvelope {
+  const resolved = resolveFeedbackDraftStorage(storage)
+  if (!resolved) {
+    return { lastSyncAttemptAtEpochMs: 0, threads: [] }
+  }
+  try {
+    const raw = resolved.getItem(FEEDBACK_THREADS_STORAGE_KEY)
+    if (!raw) return { lastSyncAttemptAtEpochMs: 0, threads: [] }
+    const parsed = JSON.parse(raw) as unknown
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { lastSyncAttemptAtEpochMs: 0, threads: [] }
+    }
+    const obj = parsed as Record<string, unknown>
+    const rawThreads = Array.isArray(obj.threads) ? obj.threads : []
+    const threads = sortAndTrimThreads(
+      rawThreads.map(normalizeThreadRecord).filter((t): t is LocalFeedbackThread => t !== null),
+    )
+    const lastSyncAttemptAtEpochMs =
+      typeof obj.lastSyncAttemptAtEpochMs === 'number' && Number.isFinite(obj.lastSyncAttemptAtEpochMs)
+        ? obj.lastSyncAttemptAtEpochMs
+        : 0
+    return { lastSyncAttemptAtEpochMs, threads }
+  } catch {
+    return { lastSyncAttemptAtEpochMs: 0, threads: [] }
+  }
+}
+
+function writeThreadsEnvelope(
+  envelope: PersistedThreadsEnvelope,
+  storage?: FeedbackDraftStorageLike | null,
+): boolean {
+  const resolved = resolveFeedbackDraftStorage(storage)
+  if (!resolved) return false
+  try {
+    const normalized: PersistedThreadsEnvelope = {
+      lastSyncAttemptAtEpochMs: envelope.lastSyncAttemptAtEpochMs,
+      threads: sortAndTrimThreads(envelope.threads),
+    }
+    resolved.setItem(FEEDBACK_THREADS_STORAGE_KEY, JSON.stringify(normalized))
+    dispatchThreadsChangedEvent()
+    return true
+  } catch {
+    return false
+  }
+}
+
+export function loadLocalFeedbackThreads(
+  storage?: FeedbackDraftStorageLike | null,
+): LocalFeedbackThread[] {
+  return readThreadsEnvelope(storage).threads
+}
+
+export function saveLocalFeedbackThreads(
+  threads: LocalFeedbackThread[],
+  storage?: FeedbackDraftStorageLike | null,
+): boolean {
+  const env = readThreadsEnvelope(storage)
+  return writeThreadsEnvelope({ ...env, threads }, storage)
+}
+
+export function isFeedbackThreadUnread(thread: LocalFeedbackThread): boolean {
+  return thread.latestOtherCommentId > thread.lastSeenOtherCommentId
+}
+
+export function countUnreadFeedbackThreads(threads: ReadonlyArray<LocalFeedbackThread>): number {
+  return threads.filter(isFeedbackThreadUnread).length
+}
+
+export function getLastFeedbackSyncAttemptAt(
+  storage?: FeedbackDraftStorageLike | null,
+): number {
+  return readThreadsEnvelope(storage).lastSyncAttemptAtEpochMs
+}
+
+export function recordFeedbackSyncAttemptAt(
+  epochMs: number = Date.now(),
+  storage?: FeedbackDraftStorageLike | null,
+): void {
+  const env = readThreadsEnvelope(storage)
+  writeThreadsEnvelope({ ...env, lastSyncAttemptAtEpochMs: epochMs }, storage)
+}
+
+export function recordLocalFeedbackThread(
+  input: {
+    issueNumber: number
+    threadToken: string | null
+    title: string
+    kind: FeedbackKind
+    issueUrl: string | null
+    createdAt?: string | null
+  },
+  storage?: FeedbackDraftStorageLike | null,
+): LocalFeedbackThread[] {
+  const env = readThreadsEnvelope(storage)
+  const nowIso = (input.createdAt ?? '').trim() || new Date().toISOString()
+  const existing = env.threads.find((item) => item.issueNumber === input.issueNumber)
+  const nextItem: LocalFeedbackThread = {
+    issueNumber: input.issueNumber,
+    threadToken: input.threadToken ?? existing?.threadToken ?? null,
+    title: input.title.trim() || existing?.title || `反馈 #${input.issueNumber}`,
+    kind: input.kind,
+    issueUrl: input.issueUrl ?? existing?.issueUrl ?? null,
+    state: existing?.state ?? 'open',
+    locked: existing?.locked ?? false,
+    createdAt: existing?.createdAt || nowIso,
+    updatedAt: nowIso,
+    lastSyncedAtEpochMs: Date.now(),
+    commentCount: existing?.commentCount ?? 0,
+    lastSeenOtherCommentId: existing?.lastSeenOtherCommentId ?? 0,
+    latestOtherCommentId: existing?.latestOtherCommentId ?? 0,
+    latestOtherCommentRole: existing?.latestOtherCommentRole ?? null,
+    latestOtherCommentPreview: existing?.latestOtherCommentPreview ?? null,
+    latestOtherCommentAt: existing?.latestOtherCommentAt ?? null,
+  }
+  const merged = sortAndTrimThreads([
+    nextItem,
+    ...env.threads.filter((item) => item.issueNumber !== input.issueNumber),
+  ])
+  writeThreadsEnvelope({ ...env, threads: merged }, storage)
+  return merged
+}
+
+export function applyFeedbackThreadDetailToStore(
+  detail: FeedbackThreadDetail,
+  options?: { markAsRead?: boolean; followIfMissing?: boolean; storage?: FeedbackDraftStorageLike | null },
+): LocalFeedbackThread[] {
+  const env = readThreadsEnvelope(options?.storage)
+  const existing = env.threads.find((t) => t.issueNumber === detail.issue.issueNumber)
+  if (!existing && !options?.followIfMissing) {
+    return env.threads
+  }
+  const latestOther = [...detail.comments].reverse().find((c) => c.authorRole !== 'user') ?? null
+  const latestOtherId = Math.max(existing?.latestOtherCommentId ?? 0, latestOther?.id ?? 0)
+  const markRead = options?.markAsRead !== false
+  const nextSeen = markRead
+    ? latestOtherId
+    : Math.max(existing?.lastSeenOtherCommentId ?? 0, 0)
+  const nextItem: LocalFeedbackThread = {
+    issueNumber: detail.issue.issueNumber,
+    threadToken: existing?.threadToken ?? null,
+    title: detail.issue.title || existing?.title || `反馈 #${detail.issue.issueNumber}`,
+    kind: detail.issue.kind,
+    issueUrl: detail.issue.issueUrl ?? existing?.issueUrl ?? null,
+    state: detail.issue.state,
+    locked: detail.issue.locked,
+    createdAt: detail.issue.createdAt || existing?.createdAt || '',
+    updatedAt: detail.issue.updatedAt || existing?.updatedAt || '',
+    lastSyncedAtEpochMs: Date.now(),
+    commentCount: detail.comments.length,
+    lastSeenOtherCommentId: nextSeen,
+    latestOtherCommentId: latestOtherId,
+    latestOtherCommentRole: latestOther?.authorRole ?? existing?.latestOtherCommentRole ?? null,
+    latestOtherCommentPreview:
+      latestOther?.bodyText.replace(/\s+/g, ' ').trim().slice(0, 140) ||
+      existing?.latestOtherCommentPreview ||
+      null,
+    latestOtherCommentAt: latestOther?.createdAt ?? existing?.latestOtherCommentAt ?? null,
+  }
+  const merged = sortAndTrimThreads([
+    nextItem,
+    ...env.threads.filter((t) => t.issueNumber !== detail.issue.issueNumber),
+  ])
+  writeThreadsEnvelope({ ...env, threads: merged }, options?.storage)
+  return merged
+}
+
+export function applyFeedbackSyncSummaries(
+  summaries: ReadonlyArray<FeedbackSyncSummary>,
+  syncedAtEpochMs: number = Date.now(),
+  storage?: FeedbackDraftStorageLike | null,
+): LocalFeedbackThread[] {
+  const env = readThreadsEnvelope(storage)
+  if (env.threads.length === 0 || summaries.length === 0) {
+    return env.threads
+  }
+  const byNumber = new Map(summaries.map((s) => [s.issueNumber, s]))
+  const updated = sortAndTrimThreads(
+    env.threads.map((thread) => {
+      const summary = byNumber.get(thread.issueNumber)
+      if (!summary) return thread
+      const nextLatestOtherId = Math.max(
+        thread.latestOtherCommentId,
+        summary.latestOtherCommentId ?? 0,
+      )
+      return {
+        ...thread,
+        title: summary.title || thread.title,
+        state: summary.state || thread.state,
+        locked: summary.locked,
+        commentCount: Math.max(thread.commentCount, summary.commentCount),
+        lastSyncedAtEpochMs: syncedAtEpochMs,
+        latestOtherCommentId: nextLatestOtherId,
+        latestOtherCommentRole: summary.latestOtherCommentRole ?? thread.latestOtherCommentRole,
+        latestOtherCommentPreview:
+          summary.latestOtherCommentPreview ?? thread.latestOtherCommentPreview,
+        latestOtherCommentAt: summary.latestOtherCommentAt ?? thread.latestOtherCommentAt,
+        updatedAt:
+          summary.latestOtherCommentAt ?? summary.latestCommentAt ?? thread.updatedAt,
+      }
+    }),
+  )
+  writeThreadsEnvelope({ ...env, threads: updated }, storage)
+  return updated
+}
+
+export function markLocalFeedbackThreadRead(
+  issueNumber: number,
+  storage?: FeedbackDraftStorageLike | null,
+): LocalFeedbackThread[] {
+  const env = readThreadsEnvelope(storage)
+  let changed = false
+  const next = env.threads.map((thread) => {
+    if (thread.issueNumber !== issueNumber) return thread
+    if (thread.lastSeenOtherCommentId >= thread.latestOtherCommentId) return thread
+    changed = true
+    return {
+      ...thread,
+      lastSeenOtherCommentId: thread.latestOtherCommentId,
+    }
+  })
+  if (changed) {
+    writeThreadsEnvelope({ ...env, threads: next }, storage)
+  }
+  return next
+}
+
+export function removeLocalFeedbackThread(
+  issueNumber: number,
+  storage?: FeedbackDraftStorageLike | null,
+): LocalFeedbackThread[] {
+  const env = readThreadsEnvelope(storage)
+  const next = env.threads.filter((t) => t.issueNumber !== issueNumber)
+  writeThreadsEnvelope({ ...env, threads: next }, storage)
+  return next
+}
+
+function parseCommentItem(raw: unknown): FeedbackCommentItem | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const obj = raw as Record<string, unknown>
+  const id = typeof obj.id === 'number' && Number.isFinite(obj.id) ? obj.id : null
+  if (id === null) return null
+  const authorRole = normalizeAuthorRole(obj.authorRole)
+  return {
+    id,
+    authorRole,
+    authorLabel:
+      typeof obj.authorLabel === 'string' && obj.authorLabel.trim()
+        ? obj.authorLabel.trim()
+        : feedbackAuthorRoleLabel(authorRole),
+    bodyText: typeof obj.bodyText === 'string' ? obj.bodyText : '',
+    images: Array.isArray(obj.images)
+      ? obj.images.filter((u): u is string => typeof u === 'string' && u.trim().length > 0)
+      : [],
+    createdAt: typeof obj.createdAt === 'string' ? obj.createdAt : '',
+  }
+}
+
+export async function fetchFeedbackThread(
+  issueNumber: number,
+  options?: {
+    endpoint?: string | null
+    threadToken?: string | null
+    readonly?: boolean
+    fetchImpl?: typeof fetch
+  },
+): Promise<FeedbackThreadFetchOutcome> {
+  const baseUrl = resolveFeedbackBaseUrl(options?.endpoint ?? getConfiguredFeedbackEndpoint())
+  if (!baseUrl) {
+    return { ok: false, error: '当前构建未绑定直连反馈中转地址，无法查询工单对话。' }
+  }
+  const fetchImpl = options?.fetchImpl ?? fetch
+  const token = (options?.threadToken ?? '').trim()
+  const useReadonly = !token || Boolean(options?.readonly)
+  const url = useReadonly
+    ? `${baseUrl}/v1/feedback/${issueNumber}?readonly=1`
+    : `${baseUrl}/v1/feedback/${issueNumber}`
+  const headers: Record<string, string> = { Accept: 'application/json' }
+  if (token) {
+    headers['X-Feedback-Token'] = token
+  }
+
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), FEEDBACK_LIMITS.submitTimeoutMs)
+  try {
+    const response = await fetchImpl(url, {
+      method: 'GET',
+      headers,
+      signal: controller.signal,
+    })
+    let parsed: Record<string, unknown> = {}
+    try {
+      parsed = (await response.json()) as Record<string, unknown>
+    } catch {
+      parsed = {}
+    }
+    if (!response.ok) {
+      const serverErr = typeof parsed.error === 'string' && parsed.error.trim() ? parsed.error : null
+      const fallbackErr =
+        response.status === 404
+          ? `未找到反馈 #${issueNumber}`
+          : response.status === 401 || response.status === 403
+            ? '反馈对话凭证无效或无权访问'
+            : `获取对话失败（HTTP ${response.status}）`
+      return { ok: false, error: serverErr ?? fallbackErr, status: response.status }
+    }
+    const issueRaw = parsed.issue as Record<string, unknown> | undefined
+    if (!issueRaw || typeof issueRaw !== 'object') {
+      return { ok: false, error: '服务端返回数据格式无效' }
+    }
+    const commentsRaw = Array.isArray(parsed.comments) ? parsed.comments : []
+    const comments = commentsRaw
+      .map(parseCommentItem)
+      .filter((c): c is FeedbackCommentItem => c !== null)
+    const issue: FeedbackIssueDetail = {
+      issueNumber:
+        typeof issueRaw.issueNumber === 'number' ? issueRaw.issueNumber : issueNumber,
+      issueUrl:
+        typeof issueRaw.issueUrl === 'string' && issueRaw.issueUrl.trim() ? issueRaw.issueUrl : null,
+      title: typeof issueRaw.title === 'string' ? issueRaw.title : `反馈 #${issueNumber}`,
+      kind: isFeedbackKind(issueRaw.kind) ? issueRaw.kind : 'bug',
+      state: typeof issueRaw.state === 'string' ? issueRaw.state : 'open',
+      locked: Boolean(issueRaw.locked),
+      canReply: Boolean(issueRaw.canReply),
+      bodyText: typeof issueRaw.bodyText === 'string' ? issueRaw.bodyText : '',
+      images: Array.isArray(issueRaw.images)
+        ? issueRaw.images.filter((u): u is string => typeof u === 'string' && u.trim().length > 0)
+        : [],
+      hasDiagnosticLog: Boolean(issueRaw.hasDiagnosticLog),
+      createdAt: typeof issueRaw.createdAt === 'string' ? issueRaw.createdAt : '',
+      updatedAt: typeof issueRaw.updatedAt === 'string' ? issueRaw.updatedAt : '',
+    }
+    return { ok: true, detail: { issue, comments } }
+  } catch (err) {
+    const aborted = err instanceof Error && err.name === 'AbortError'
+    return {
+      ok: false,
+      error: aborted ? '加载超时，请稍后重试' : '网络连接失败，请稍后重试',
+    }
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+export async function postFeedbackComment(
+  issueNumber: number,
+  options: {
+    endpoint?: string | null
+    threadToken: string
+    content: string
+    version: string
+    client?: 'desktop' | 'web'
+    images?: FeedbackImageAttachment[]
+    fetchImpl?: typeof fetch
+  },
+): Promise<FeedbackCommentPostOutcome> {
+  const cleanContent = options.content.trim()
+  if (cleanContent.length < 2 || cleanContent.length > FEEDBACK_LIMITS.maxContent) {
+    return { ok: false, error: `回复内容需为 2-${FEEDBACK_LIMITS.maxContent} 个字` }
+  }
+  const imgErr = validateFeedbackImages(options.images)
+  if (imgErr) return { ok: false, error: imgErr }
+
+  const token = options.threadToken.trim()
+  if (!token) {
+    return { ok: false, error: '当前工单为只读模式，无法在此发送追评' }
+  }
+  const baseUrl = resolveFeedbackBaseUrl(options.endpoint ?? getConfiguredFeedbackEndpoint())
+  if (!baseUrl) {
+    return { ok: false, error: '当前构建未绑定直连反馈中转地址' }
+  }
+  const fetchImpl = options.fetchImpl ?? fetch
+  const serializedImages =
+    options.images && options.images.length > 0
+      ? options.images.map((img, idx) => ({
+          name:
+            img.name.trim().slice(0, 120) ||
+            `reply-shot-${idx + 1}.${defaultImageExtension(img.mimeType)}`,
+          mimeType: img.mimeType,
+          dataBase64: img.dataBase64.trim(),
+        }))
+      : undefined
+
+  const body: Record<string, unknown> = {
+    content: cleanContent,
+    version: options.version.trim(),
+    client: options.client ?? 'web',
+  }
+  if (serializedImages) body.images = serializedImages
+
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), FEEDBACK_LIMITS.submitTimeoutMs)
+  try {
+    const response = await fetchImpl(`${baseUrl}/v1/feedback/${issueNumber}/comments`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        'X-Feedback-Token': token,
+      },
+      body: JSON.stringify(body),
+      signal: controller.signal,
+    })
+    let parsed: Record<string, unknown> = {}
+    try {
+      parsed = (await response.json()) as Record<string, unknown>
+    } catch {
+      parsed = {}
+    }
+    if (response.ok) {
+      const comment = parseCommentItem(parsed.comment)
+      if (!comment) {
+        return { ok: false, error: '追评已发送但返回格式异常' }
+      }
+      const message =
+        typeof parsed.message === 'string' && parsed.message.trim()
+          ? parsed.message
+          : '追评已发送'
+      return { ok: true, comment, message }
+    }
+    const serverErr = typeof parsed.error === 'string' && parsed.error.trim() ? parsed.error : null
+    const closedOrLocked = response.status === 409
+    const fallbackErr = closedOrLocked
+      ? '该反馈已关闭或被锁定，暂不可继续回复'
+      : response.status === 401 || response.status === 403
+        ? '反馈凭证无效或已过期'
+        : response.status === 429
+          ? '回复过于频繁，请稍后再试'
+          : `追评发送失败（HTTP ${response.status}）`
+    return {
+      ok: false,
+      error: serverErr ?? fallbackErr,
+      closedOrLocked,
+      status: response.status,
+    }
+  } catch (err) {
+    const aborted = err instanceof Error && err.name === 'AbortError'
+    return {
+      ok: false,
+      error: aborted ? '发送超时，请稍后重试' : '网络连接失败，请稍后重试',
+    }
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+export async function syncFeedbackThreads(
+  threads: ReadonlyArray<Pick<LocalFeedbackThread, 'issueNumber' | 'threadToken' | 'state'>>,
+  options?: {
+    endpoint?: string | null
+    fetchImpl?: typeof fetch
+  },
+): Promise<FeedbackSyncOutcome> {
+  const baseUrl = resolveFeedbackBaseUrl(options?.endpoint ?? getConfiguredFeedbackEndpoint())
+  if (!baseUrl) {
+    return { ok: false, error: '当前构建未绑定反馈中转地址' }
+  }
+  const queryItems = threads
+    .filter((t): t is { issueNumber: number; threadToken: string; state: string } =>
+      Boolean(t.threadToken && t.threadToken.trim()),
+    )
+    .sort((a, b) => (b.state === 'open' ? 1 : 0) - (a.state === 'open' ? 1 : 0))
+    .slice(0, MAX_SYNC_FEEDBACK_ITEMS)
+    .map((t) => ({ issueNumber: t.issueNumber, threadToken: t.threadToken.trim() }))
+
+  if (queryItems.length === 0) {
+    return { ok: true, items: [] }
+  }
+
+  const fetchImpl = options?.fetchImpl ?? fetch
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), FEEDBACK_LIMITS.submitTimeoutMs)
+  try {
+    const response = await fetchImpl(`${baseUrl}/v1/feedback/sync`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      body: JSON.stringify({ items: queryItems }),
+      signal: controller.signal,
+    })
+    let parsed: Record<string, unknown> = {}
+    try {
+      parsed = (await response.json()) as Record<string, unknown>
+    } catch {
+      parsed = {}
+    }
+    if (!response.ok) {
+      const serverErr = typeof parsed.error === 'string' && parsed.error.trim() ? parsed.error : null
+      return { ok: false, error: serverErr ?? `同步失败（HTTP ${response.status}）` }
+    }
+    const rawItems = Array.isArray(parsed.items) ? parsed.items : []
+    const items: FeedbackSyncSummary[] = []
+    for (const raw of rawItems) {
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue
+      const obj = raw as Record<string, unknown>
+      const issueNumber = typeof obj.issueNumber === 'number' ? obj.issueNumber : null
+      if (!issueNumber) continue
+      items.push({
+        issueNumber,
+        title: typeof obj.title === 'string' ? obj.title : '',
+        state: typeof obj.state === 'string' ? obj.state : 'open',
+        locked: Boolean(obj.locked),
+        commentCount:
+          typeof obj.commentCount === 'number' ? Math.max(0, Math.floor(obj.commentCount)) : 0,
+        latestCommentId: typeof obj.latestCommentId === 'number' ? obj.latestCommentId : null,
+        latestCommentAt: typeof obj.latestCommentAt === 'string' ? obj.latestCommentAt : null,
+        latestCommentRole: isFeedbackAuthorRole(obj.latestCommentRole)
+          ? obj.latestCommentRole
+          : null,
+        latestCommentPreview:
+          typeof obj.latestCommentPreview === 'string' ? obj.latestCommentPreview : null,
+        latestOtherCommentId:
+          typeof obj.latestOtherCommentId === 'number' ? obj.latestOtherCommentId : null,
+        latestOtherCommentAt:
+          typeof obj.latestOtherCommentAt === 'string' ? obj.latestOtherCommentAt : null,
+        latestOtherCommentRole: isFeedbackAuthorRole(obj.latestOtherCommentRole)
+          ? obj.latestOtherCommentRole
+          : null,
+        latestOtherCommentPreview:
+          typeof obj.latestOtherCommentPreview === 'string' ? obj.latestOtherCommentPreview : null,
+      })
+    }
+    return { ok: true, items }
+  } catch (err) {
+    const aborted = err instanceof Error && err.name === 'AbortError'
+    return {
+      ok: false,
+      error: aborted ? '同步超时，请稍后重试' : '网络连接失败，请稍后重试',
     }
   } finally {
     clearTimeout(timer)

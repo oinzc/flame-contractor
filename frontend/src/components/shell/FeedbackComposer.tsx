@@ -23,6 +23,7 @@ import {
   getConfiguredFeedbackEndpoint,
   hasPersistedFeedbackDraft,
   loadPersistedFeedbackDraft,
+  recordLocalFeedbackThread,
   savePersistedFeedbackDraft,
   submitInAppFeedback,
   validateDiagnosticLog,
@@ -59,6 +60,7 @@ export interface FeedbackComposerProps {
   showUnconfiguredNotice?: boolean
   onNotice?: (message: string) => void
   onSubmitted?: (outcome: Extract<FeedbackSubmitOutcome, { ok: true }>) => void
+  onViewThread?: (issueNumber: number) => void
 }
 
 const FEEDBACK_DRAFT_SYNC_EVENT = 'flame-feedback-draft-sync'
@@ -102,6 +104,7 @@ export function FeedbackComposer({
   showUnconfiguredNotice = false,
   onNotice,
   onSubmitted,
+  onViewThread,
 }: FeedbackComposerProps) {
   const feedbackEndpoint = useMemo(() => getConfiguredFeedbackEndpoint(), [])
   const bugReportUrl = useMemo(
@@ -483,6 +486,20 @@ export function FeedbackComposer({
     try {
       const result = await submitInAppFeedback(feedbackEndpoint, payload)
       if (result.ok) {
+        if (result.issueNumber !== null && result.issueNumber > 0) {
+          const fallbackTitle =
+            payload.title.trim() ||
+            payload.content.trim().split('\n')[0]?.slice(0, 60) ||
+            `反馈 #${result.issueNumber}`
+          recordLocalFeedbackThread({
+            issueNumber: result.issueNumber,
+            threadToken: result.threadToken,
+            title: fallbackTitle,
+            kind: payload.kind,
+            issueUrl: result.issueUrl,
+            createdAt: result.createdAt,
+          })
+        }
         const emptyDraft = createDefaultPersistedFeedbackDraft()
         lastSyncedDraftRef.current = emptyDraft
         clearPersistedFeedbackDraft()
@@ -907,6 +924,15 @@ export function FeedbackComposer({
             )}
             {outcome.ok && outcome.issueNumber === null && outcome.hasDiagnosticLog && (
               <span className="fc-mono fc-feedback-issue-tag">已附诊断日志</span>
+            )}
+            {outcome.ok && outcome.issueNumber !== null && onViewThread && (
+              <button
+                type="button"
+                className="fc-feedback-inline-link"
+                onClick={() => onViewThread(outcome.issueNumber as number)}
+              >
+                查看此反馈进度 ›
+              </button>
             )}
             {outcome.ok && outcome.issueUrl && (
               <a
