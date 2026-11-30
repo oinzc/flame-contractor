@@ -6,6 +6,11 @@ compatibility_date = "2026-01-01"
 GITHUB_REPO = "oinzc/flame-contractor"
 RATE_LIMIT_MAX = "5"
 RATE_LIMIT_WINDOW_SEC = "600"
+READ_RATE_LIMIT_MAX = "30"
+REPLY_RATE_LIMIT_MAX = "10"
+SYNC_RATE_LIMIT_MAX = "30"
+# 可选 Secret（推荐独立配置）：用于签发/验签匿名双向反馈 threadToken 的密钥；未配置时自动基于 GITHUB_TOKEN 派生
+# npx wrangler secret put THREAD_TOKEN_SECRET
 # 可选：自定义图片公网访问基准地址（默认自动使用当前 Worker 请求的 origin）
 # PUBLIC_BASE_URL = "https://feedback.yourdomain.com"
 

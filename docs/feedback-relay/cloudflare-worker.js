@@ -8,10 +8,14 @@
  *
  * 环境变量（Secrets / Vars / Bindings）：
  * - GITHUB_TOKEN (Secret，必填)：Fine-Grained PAT，仅需授予目标仓库 `Issues: Read and write` 权限
+ * - THREAD_TOKEN_SECRET (Secret，可选)：用于签发/校验匿名工单 `threadToken` 的 HMAC 密钥；未配置时自动从 GITHUB_TOKEN 派生
  * - GITHUB_REPO  (Var，可选)：默认 `oinzc/flame-contractor`
  * - PUBLIC_BASE_URL (Var，可选)：图片公网访问基准 URL，默认使用当前请求的 `url.origin`
- * - RATE_LIMIT_MAX (Var，可选)：单 IP 时间窗内最大提交次数，默认 `5`
+ * - RATE_LIMIT_MAX (Var，可选)：单 IP 时间窗内最大新建反馈次数，默认 `5`
  * - RATE_LIMIT_WINDOW_SEC (Var，可选)：限流窗口秒数，默认 `600`（10 分钟）
+ * - READ_RATE_LIMIT_MAX (Var，可选)：单 IP 时间窗内读取工单详情最大次数，默认 `30`
+ * - REPLY_RATE_LIMIT_MAX (Var，可选)：单 IP 时间窗内追加回复最大次数，默认 `10`
+ * - SYNC_RATE_LIMIT_MAX (Var，可选)：单 IP 时间窗内批量同步最大次数，默认 `30`
  * - RATE_LIMIT_KV (可选 KV 命名空间)：绑定后跨节点共享限流计数；未绑定时自动退化为实例内限流
  * - FEEDBACK_IMAGES_R2 (可选 R2 存储桶)：优先用于托管反馈截图（永久存储、容量大）
  * - FEEDBACK_IMAGES_KV (可选 KV 命名空间)：免信用卡降级图片存储（TTL 180 天）；与 R2 同时存在时优先 R2
@@ -23,12 +27,19 @@ const MAX_IMAGES = 3
 const MAX_IMAGE_BYTES = 800 * 1024
 const IMAGE_KV_TTL_SEC = 180 * 86400
 const MIN_CONTENT_LEN = 5
+const MIN_REPLY_LEN = 2
 const MAX_CONTENT_LEN = 2000
 const MAX_TITLE_LEN = 100
 const MAX_ENV_LEN = 400
 const MAX_DIAGNOSTIC_LOG_LEN = 16_000
+const MAX_SYNC_ITEMS = 20
+const SYNC_CACHE_TTL_MS = 60_000
+const SYNC_CACHE_MAX_ENTRIES = 200
+const USER_REPLY_MARKER = '<!-- flame-user-reply -->'
 
 const IMAGE_PATH_REGEX = /^\/v1\/images\/([0-9a-f-]{36}\.(jpg|png|webp))$/i
+const THREAD_DETAIL_PATH_REGEX = /^\/v1\/feedback\/([1-9]\d{0,7})$/
+const THREAD_COMMENTS_PATH_REGEX = /^\/v1\/feedback\/([1-9]\d{0,7})\/comments$/
 const DATA_URL_IMAGE_PREFIX_REGEX = /^data:image\/[a-z0-9.+-]+(?:;[^;,]*)*;base64,/i
 const BASE64_REGEX = /^[A-Za-z0-9+/]+={0,2}$/
 
@@ -44,6 +55,8 @@ const IMAGE_STORAGE_UNAVAILABLE_ERROR =
   '当前反馈中转服务尚未绑定图片存储（FEEDBACK_IMAGES_R2 / FEEDBACK_IMAGES_KV），请先移除图片或联系维护者配置后重试'
 
 const memoryBuckets = new Map()
+const syncSummaryCache = new Map()
+const textEncoder = new TextEncoder()
 
 const KIND_META = {
   bug: { prefix: '[Bug] ', label: 'bug', display: 'Bug 反馈' },
@@ -61,7 +74,7 @@ function corsHeaders() {
   return {
     'Access-Control-Allow-Origin': '*',
     'Access-Control-Allow-Methods': 'POST, GET, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type',
+    'Access-Control-Allow-Headers': 'Content-Type, X-Feedback-Token',
     'Access-Control-Max-Age': '86400',
   }
 }
@@ -380,13 +393,26 @@ function deriveTitle(rawTitle, content, kindMeta) {
   return `${kindMeta.prefix}${summary}`
 }
 
-async function checkRateLimit(ip, env) {
-  const maxReq = Math.max(1, Number.parseInt(env.RATE_LIMIT_MAX || '5', 10) || 5)
-  const windowSec = Math.max(60, Number.parseInt(env.RATE_LIMIT_WINDOW_SEC || '600', 10) || 600)
-  const nowSec = Math.floor(Date.now() / 1000)
-  const bucketKey = `rl:${ip}:${Math.floor(nowSec / windowSec)}`
+function parsePositiveInt(raw, fallback) {
+  const num = Number.parseInt(String(raw ?? ''), 10)
+  return Number.isFinite(num) && num >= 1 ? num : fallback
+}
 
-  if (env.RATE_LIMIT_KV && typeof env.RATE_LIMIT_KV.get === 'function') {
+function getClientIp(request) {
+  return (
+    request.headers.get('CF-Connecting-IP') ||
+    (request.headers.get('X-Forwarded-For') || '').split(',')[0].trim() ||
+    'unknown'
+  )
+}
+
+async function checkRateLimit(ip, env, prefix = 'rl', maxOverride = null) {
+  const maxReq = maxOverride ?? parsePositiveInt(env && env.RATE_LIMIT_MAX, 5)
+  const windowSec = Math.max(60, Number.parseInt((env && env.RATE_LIMIT_WINDOW_SEC) || '600', 10) || 600)
+  const nowSec = Math.floor(Date.now() / 1000)
+  const bucketKey = `${prefix}:${ip}:${Math.floor(nowSec / windowSec)}`
+
+  if (env && env.RATE_LIMIT_KV && typeof env.RATE_LIMIT_KV.get === 'function') {
     const current = Number.parseInt((await env.RATE_LIMIT_KV.get(bucketKey)) || '0', 10) || 0
     if (current >= maxReq) return false
     await env.RATE_LIMIT_KV.put(bucketKey, String(current + 1), { expirationTtl: windowSec + 30 })
@@ -394,19 +420,377 @@ async function checkRateLimit(ip, env) {
   }
 
   // Fallback: isolate-local sliding window
+  const memKey = `${prefix}:${ip}`
   const cutoff = nowSec - windowSec
-  const history = (memoryBuckets.get(ip) || []).filter((ts) => ts > cutoff)
+  const history = (memoryBuckets.get(memKey) || []).filter((ts) => ts > cutoff)
   if (history.length >= maxReq) {
-    memoryBuckets.set(ip, history)
+    memoryBuckets.set(memKey, history)
     return false
   }
   history.push(nowSec)
-  memoryBuckets.set(ip, history)
+  memoryBuckets.set(memKey, history)
   if (memoryBuckets.size > 500) {
     const oldestKey = memoryBuckets.keys().next().value
     if (oldestKey) memoryBuckets.delete(oldestKey)
   }
   return true
+}
+
+function bytesToBase64Url(bytes) {
+  let binary = ''
+  for (let i = 0; i < bytes.length; i += 1) {
+    binary += String.fromCharCode(bytes[i])
+  }
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
+}
+
+function base64UrlToBytes(raw) {
+  if (typeof raw !== 'string') return null
+  const trimmed = raw.trim()
+  if (!trimmed || !/^[A-Za-z0-9_-]+$/.test(trimmed)) return null
+  const padded = trimmed.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (trimmed.length % 4)) % 4)
+  try {
+    const binary = atob(padded)
+    const bytes = new Uint8Array(binary.length)
+    for (let i = 0; i < binary.length; i += 1) {
+      bytes[i] = binary.charCodeAt(i)
+    }
+    return bytes
+  } catch {
+    return null
+  }
+}
+
+async function resolveThreadHmacKey(env) {
+  const explicit = env && typeof env.THREAD_TOKEN_SECRET === 'string' ? env.THREAD_TOKEN_SECRET.trim() : ''
+  let keyMaterialBytes = null
+  if (explicit) {
+    keyMaterialBytes = textEncoder.encode(explicit)
+  } else if (env && typeof env.GITHUB_TOKEN === 'string' && env.GITHUB_TOKEN.trim()) {
+    const derived = await crypto.subtle.digest(
+      'SHA-256',
+      textEncoder.encode(`${env.GITHUB_TOKEN.trim()}:flame-feedback-thread-token-v1`),
+    )
+    keyMaterialBytes = new Uint8Array(derived)
+  }
+  if (!keyMaterialBytes) return null
+  return crypto.subtle.importKey(
+    'raw',
+    keyMaterialBytes,
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign'],
+  )
+}
+
+export async function createThreadToken(issueNumber, env) {
+  const parsedNumber = Number(issueNumber)
+  if (!Number.isInteger(parsedNumber) || parsedNumber <= 0) return null
+  const hmacKey = await resolveThreadHmacKey(env)
+  if (!hmacKey) return null
+  const repo = ((env && env.GITHUB_REPO) || DEFAULT_REPO).trim()
+  const payload = `${repo}#${parsedNumber}`
+  const sigBuf = await crypto.subtle.sign('HMAC', hmacKey, textEncoder.encode(payload))
+  return bytesToBase64Url(new Uint8Array(sigBuf))
+}
+
+export async function verifyThreadToken(issueNumber, token, env) {
+  const parsedNumber = Number(issueNumber)
+  if (!Number.isInteger(parsedNumber) || parsedNumber <= 0) return false
+  const actualBytes = base64UrlToBytes(token)
+  if (!actualBytes) return false
+  const hmacKey = await resolveThreadHmacKey(env)
+  if (!hmacKey) return false
+  const repo = ((env && env.GITHUB_REPO) || DEFAULT_REPO).trim()
+  const payload = `${repo}#${parsedNumber}`
+  const expectedBuf = await crypto.subtle.sign('HMAC', hmacKey, textEncoder.encode(payload))
+  const expectedBytes = new Uint8Array(expectedBuf)
+  if (expectedBytes.length !== actualBytes.length) return false
+  let diff = 0
+  for (let i = 0; i < expectedBytes.length; i += 1) {
+    diff |= expectedBytes[i] ^ actualBytes[i]
+  }
+  return diff === 0
+}
+
+function extractMarkdownImages(rawText) {
+  if (!rawText) return []
+  const urls = []
+  const regex = /!\[[^\]]*\]\((https?:\/\/[^\s)]+)\)/gi
+  let match
+  while ((match = regex.exec(rawText)) !== null) {
+    urls.push(match[1])
+  }
+  return urls
+}
+
+function stripMarkdownImages(rawText) {
+  if (!rawText) return ''
+  return String(rawText)
+    .replace(/!\[[^\]]*\]\((https?:\/\/[^\s)]+)\)/gi, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim()
+}
+
+function inferKindFromLabels(labels) {
+  if (!Array.isArray(labels)) return 'bug'
+  for (const label of labels) {
+    const name = typeof label === 'string' ? label : label && label.name
+    if (name === 'enhancement') return 'feature'
+    if (name === 'question') return 'question'
+  }
+  return 'bug'
+}
+
+export function hasInAppFeedbackLabel(issue) {
+  if (!issue || !Array.isArray(issue.labels)) return false
+  return issue.labels.some((label) => {
+    const name = typeof label === 'string' ? label : label && label.name
+    return name === 'in-app-feedback'
+  })
+}
+
+export function parseIssueDetailBody(rawBody) {
+  const source = String(rawBody || '').replace(/\r\n/g, '\n')
+  const hasDiagnosticLog = /<details>\s*<summary>[\s\S]*?<\/summary>[\s\S]*?<\/details>/i.test(source)
+  const withoutDetails = source.replace(/<details>[\s\S]*?<\/details>/gi, '').trim()
+
+  const contentMatch = withoutDetails.match(/###\s*反馈内容\s*\n([\s\S]*?)(?=\n###\s+|$)/)
+  const imagesSectionMatch = withoutDetails.match(/###\s*附图\s*\n([\s\S]*?)(?=\n###\s+|$)/)
+
+  let bodyText = ''
+  let images = []
+
+  if (contentMatch) {
+    bodyText = contentMatch[1].trim()
+    images = imagesSectionMatch ? extractMarkdownImages(imagesSectionMatch[1]) : []
+  } else {
+    const cleaned = withoutDetails
+      .replace(/^>\s*来源：[^\n]*\n*/i, '')
+      .replace(/###\s*运行环境（已脱敏）[\s\S]*$/i, '')
+      .trim()
+    images = extractMarkdownImages(cleaned)
+    bodyText = stripMarkdownImages(cleaned)
+  }
+
+  return {
+    bodyText,
+    images,
+    hasDiagnosticLog,
+  }
+}
+
+export function parseCommentItem(comment, repo = DEFAULT_REPO) {
+  const rawBody = String((comment && comment.body) || '').replace(/\r\n/g, '\n')
+  const isUserReply = rawBody.includes(USER_REPLY_MARKER)
+
+  if (isUserReply) {
+    let cleaned = rawBody.replace(USER_REPLY_MARKER, '').trim()
+    cleaned = cleaned.replace(/^>\s*来自反馈用户补充[^\n]*\n*/i, '').trim()
+    const splitParts = cleaned.split(/\n###\s*补充附图\s*\n/)
+    const textPart = (splitParts[0] || '').trim()
+    const imagesPart = splitParts.length > 1 ? splitParts.slice(1).join('\n') : ''
+    const images = imagesPart ? extractMarkdownImages(imagesPart) : extractMarkdownImages(textPart)
+    const bodyText = imagesPart ? textPart : stripMarkdownImages(textPart)
+    return {
+      id: comment && comment.id ? comment.id : 0,
+      authorRole: 'user',
+      authorLabel: '我',
+      bodyText,
+      images,
+      createdAt: (comment && comment.created_at) || '',
+    }
+  }
+
+  const repoOwner = String(repo || DEFAULT_REPO).split('/')[0].trim().toLowerCase()
+  const assoc = String((comment && comment.author_association) || '').toUpperCase()
+  const login = String((comment && comment.user && comment.user.login) || '').trim()
+  const isMaintainer =
+    assoc === 'OWNER' ||
+    assoc === 'MEMBER' ||
+    assoc === 'COLLABORATOR' ||
+    (repoOwner && login.toLowerCase() === repoOwner)
+
+  const images = extractMarkdownImages(rawBody)
+  const bodyText = stripMarkdownImages(rawBody)
+
+  return {
+    id: comment && comment.id ? comment.id : 0,
+    authorRole: isMaintainer ? 'maintainer' : 'community',
+    authorLabel: isMaintainer ? '作者' : login || '社区用户',
+    bodyText,
+    images,
+    createdAt: (comment && comment.created_at) || '',
+  }
+}
+
+function buildCommentPreview(parsedComment) {
+  if (!parsedComment) return null
+  const flat = String(parsedComment.bodyText || '').replace(/\s+/g, ' ').trim()
+  if (flat) {
+    return flat.length > 80 ? `${flat.slice(0, 80)}…` : flat
+  }
+  if (Array.isArray(parsedComment.images) && parsedComment.images.length > 0) {
+    return '[附图]'
+  }
+  return null
+}
+
+function githubHeaders(token, hasJsonBody = false) {
+  const headers = {
+    Authorization: `Bearer ${token}`,
+    Accept: 'application/vnd.github+json',
+    'X-GitHub-Api-Version': '2022-11-28',
+    'User-Agent': 'flame-contractor-feedback-relay',
+  }
+  if (hasJsonBody) {
+    headers['Content-Type'] = 'application/json'
+  }
+  return headers
+}
+
+async function fetchIssueAndComments(repo, issueNumber, token, includeComments = true) {
+  const issueResp = await fetch(`https://api.github.com/repos/${repo}/issues/${issueNumber}`, {
+    method: 'GET',
+    headers: githubHeaders(token, false),
+  })
+  if (issueResp.status === 404 || issueResp.status === 410) {
+    return { notFound: true }
+  }
+  if (!issueResp.ok) {
+    return { upstreamErrorStatus: issueResp.status }
+  }
+  const issue = await issueResp.json()
+  if (!issue || issue.pull_request || !hasInAppFeedbackLabel(issue)) {
+    return { notFound: true }
+  }
+  if (!includeComments) {
+    return { issue, comments: [] }
+  }
+  const commentsResp = await fetch(
+    `https://api.github.com/repos/${repo}/issues/${issueNumber}/comments?per_page=100`,
+    {
+      method: 'GET',
+      headers: githubHeaders(token, false),
+    },
+  )
+  if (!commentsResp.ok) {
+    return { upstreamErrorStatus: commentsResp.status }
+  }
+  const rawComments = await commentsResp.json()
+  return {
+    issue,
+    comments: Array.isArray(rawComments) ? rawComments : [],
+  }
+}
+
+function buildSyncSummary(issue, rawComments, repo) {
+  const parsedComments = rawComments.map((item) => parseCommentItem(item, repo))
+  const latest = parsedComments.length > 0 ? parsedComments[parsedComments.length - 1] : null
+  const otherComments = parsedComments.filter((item) => item.authorRole !== 'user')
+  const latestOther = otherComments.length > 0 ? otherComments[otherComments.length - 1] : null
+  return {
+    issueNumber: issue.number,
+    title: issue.title || '',
+    state: issue.state || 'open',
+    locked: Boolean(issue.locked),
+    commentCount: parsedComments.length,
+    latestCommentId: latest ? latest.id : null,
+    latestCommentAt: latest ? latest.createdAt : null,
+    latestCommentRole: latest ? latest.authorRole : null,
+    latestCommentPreview: latest ? buildCommentPreview(latest) : null,
+    latestOtherCommentId: latestOther ? latestOther.id : null,
+    latestOtherCommentAt: latestOther ? latestOther.createdAt : null,
+    latestOtherCommentRole: latestOther ? latestOther.authorRole : null,
+    latestOtherCommentPreview: latestOther ? buildCommentPreview(latestOther) : null,
+  }
+}
+
+function getCachedSyncSummary(cacheKey) {
+  const entry = syncSummaryCache.get(cacheKey)
+  if (!entry) return null
+  if (Date.now() - entry.cachedAt > SYNC_CACHE_TTL_MS) {
+    syncSummaryCache.delete(cacheKey)
+    return null
+  }
+  return entry.summary
+}
+
+function setCachedSyncSummary(cacheKey, summary) {
+  if (syncSummaryCache.has(cacheKey)) {
+    syncSummaryCache.delete(cacheKey)
+  }
+  syncSummaryCache.set(cacheKey, { cachedAt: Date.now(), summary })
+  while (syncSummaryCache.size > SYNC_CACHE_MAX_ENTRIES) {
+    const oldestKey = syncSummaryCache.keys().next().value
+    if (!oldestKey) break
+    syncSummaryCache.delete(oldestKey)
+  }
+}
+
+export function invalidateSyncCache(repo, issueNumber) {
+  syncSummaryCache.delete(`${repo}#${issueNumber}`)
+}
+
+export function resetRelayCachesForTest() {
+  memoryBuckets.clear()
+  syncSummaryCache.clear()
+}
+
+async function readJsonBodyWithLimit(request) {
+  const contentLength = Number.parseInt(request.headers.get('content-length') || '0', 10)
+  if (Number.isFinite(contentLength) && contentLength > MAX_BODY_BYTES) {
+    return { errorResponse: jsonResponse({ ok: false, error: '提交内容体积过大' }, 413) }
+  }
+
+  let rawText
+  if (typeof request.arrayBuffer === 'function') {
+    const rawBytes = new Uint8Array(await request.arrayBuffer())
+    if (rawBytes.byteLength > MAX_BODY_BYTES) {
+      return { errorResponse: jsonResponse({ ok: false, error: '提交内容体积过大' }, 413) }
+    }
+    rawText = new TextDecoder().decode(rawBytes)
+  } else {
+    rawText = await request.text()
+    if (new TextEncoder().encode(rawText).byteLength > MAX_BODY_BYTES) {
+      return { errorResponse: jsonResponse({ ok: false, error: '提交内容体积过大' }, 413) }
+    }
+  }
+
+  let body
+  try {
+    body = JSON.parse(rawText)
+  } catch {
+    return { errorResponse: jsonResponse({ ok: false, error: '请求体 JSON 格式不正确' }, 400) }
+  }
+
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return { errorResponse: jsonResponse({ ok: false, error: '请求参数无效' }, 400) }
+  }
+
+  return { body }
+}
+
+function buildReplyCommentBody(input, imageUrls = []) {
+  const clientKey = Object.prototype.hasOwnProperty.call(CLIENT_LABELS, input.client) ? input.client : 'web'
+  const clientLabel = CLIENT_LABELS[clientKey]
+  const version = sanitizeSensitiveText(input.version || '').trim().slice(0, 40) || '未提供'
+  const content = sanitizeSensitiveText(input.content).trim()
+
+  const sections = [
+    USER_REPLY_MARKER,
+    `> 来自反馈用户补充（\`${clientLabel}\` · \`${version}\`）`,
+    '',
+    content,
+  ]
+  if (Array.isArray(imageUrls) && imageUrls.length > 0) {
+    sections.push(
+      '',
+      '### 补充附图',
+      ...imageUrls.map((imageUrl, index) => `![补充截图 ${index + 1}](${imageUrl})`),
+    )
+  }
+  return sections.join('\n')
 }
 
 export function buildIssuePayload(input, imageUrls = []) {
@@ -470,6 +854,265 @@ export function buildIssuePayload(input, imageUrls = []) {
   }
 }
 
+async function handleGetThreadDetail(issueNumber, request, url, env) {
+  if (!env || !env.GITHUB_TOKEN) {
+    return jsonResponse({ ok: false, error: '反馈中转服务尚未配置 GITHUB_TOKEN' }, 503)
+  }
+
+  const headerToken = (request.headers.get('X-Feedback-Token') || '').trim()
+  const queryToken = (url.searchParams.get('token') || '').trim()
+  const suppliedToken = headerToken || queryToken
+  const readonlyRequested = url.searchParams.get('readonly') === '1'
+
+  let tokenVerified = false
+  if (suppliedToken) {
+    tokenVerified = await verifyThreadToken(issueNumber, suppliedToken, env)
+    if (!tokenVerified) {
+      return jsonResponse({ ok: false, error: '无权访问该反馈凭据' }, 403)
+    }
+  } else if (!readonlyRequested) {
+    return jsonResponse({ ok: false, error: '缺少反馈访问凭据' }, 401)
+  }
+
+  const readMax = parsePositiveInt(env.READ_RATE_LIMIT_MAX, 30)
+  const allowed = await checkRateLimit(getClientIp(request), env, 'rl_read', readMax)
+  if (!allowed) {
+    return jsonResponse({ ok: false, error: '查询过于频繁，请稍后再试' }, 429)
+  }
+
+  const repo = (env.GITHUB_REPO || DEFAULT_REPO).trim()
+  let fetched
+  try {
+    fetched = await fetchIssueAndComments(repo, issueNumber, env.GITHUB_TOKEN, true)
+  } catch {
+    return jsonResponse({ ok: false, error: '读取反馈失败（上游网络异常），请稍后重试' }, 502)
+  }
+
+  if (fetched.notFound) {
+    return jsonResponse({ ok: false, error: '反馈记录不存在' }, 404)
+  }
+  if (fetched.upstreamErrorStatus) {
+    return jsonResponse(
+      { ok: false, error: `读取反馈失败（上游 HTTP ${fetched.upstreamErrorStatus}），请稍后重试` },
+      502,
+    )
+  }
+
+  const { issue, comments } = fetched
+  const detailBody = parseIssueDetailBody(issue.body)
+  const parsedComments = comments.map((item) => parseCommentItem(item, repo))
+  const canReply = tokenVerified && issue.state === 'open' && !issue.locked
+
+  return jsonResponse({
+    ok: true,
+    issue: {
+      issueNumber: issue.number,
+      issueUrl: issue.html_url ?? null,
+      title: issue.title || '',
+      kind: inferKindFromLabels(issue.labels),
+      state: issue.state || 'open',
+      locked: Boolean(issue.locked),
+      canReply,
+      bodyText: detailBody.bodyText,
+      images: detailBody.images,
+      hasDiagnosticLog: detailBody.hasDiagnosticLog,
+      createdAt: issue.created_at || '',
+      updatedAt: issue.updated_at || issue.created_at || '',
+    },
+    comments: parsedComments,
+  })
+}
+
+async function handlePostThreadComment(issueNumber, request, url, env) {
+  if (!env || !env.GITHUB_TOKEN) {
+    return jsonResponse({ ok: false, error: '反馈中转服务尚未配置 GITHUB_TOKEN' }, 503)
+  }
+
+  const token = (request.headers.get('X-Feedback-Token') || '').trim()
+  if (!token) {
+    return jsonResponse({ ok: false, error: '缺少反馈访问凭据' }, 401)
+  }
+  const verified = await verifyThreadToken(issueNumber, token, env)
+  if (!verified) {
+    return jsonResponse({ ok: false, error: '无权访问该反馈凭据' }, 403)
+  }
+
+  const parsedJson = await readJsonBodyWithLimit(request)
+  if (parsedJson.errorResponse) return parsedJson.errorResponse
+  const body = parsedJson.body
+
+  if (typeof body.website === 'string' && body.website.trim().length > 0) {
+    return jsonResponse({ ok: false, error: '请求被拦截' }, 400)
+  }
+
+  const rawContent = typeof body.content === 'string' ? body.content.trim() : ''
+  const imageValidation = parseAndValidateImages(body.images)
+  if (imageValidation.error) {
+    return jsonResponse({ ok: false, error: imageValidation.error }, 400)
+  }
+  const parsedImages = imageValidation.images
+
+  if (rawContent.length < MIN_REPLY_LEN) {
+    return jsonResponse({ ok: false, error: `请至少输入 ${MIN_REPLY_LEN} 个字的回复内容` }, 400)
+  }
+  if (rawContent.length > MAX_CONTENT_LEN) {
+    return jsonResponse({ ok: false, error: `回复内容请控制在 ${MAX_CONTENT_LEN} 字以内` }, 400)
+  }
+
+  const storage = parsedImages.length > 0 ? getPreferredImageStorage(env) : 'none'
+  if (parsedImages.length > 0 && storage === 'none') {
+    return jsonResponse({ ok: false, error: IMAGE_STORAGE_UNAVAILABLE_ERROR }, 503)
+  }
+
+  const replyMax = parsePositiveInt(env.REPLY_RATE_LIMIT_MAX, 10)
+  const allowed = await checkRateLimit(getClientIp(request), env, 'rl_reply', replyMax)
+  if (!allowed) {
+    return jsonResponse({ ok: false, error: '回复过于频繁，请稍后再试' }, 429)
+  }
+
+  const repo = (env.GITHUB_REPO || DEFAULT_REPO).trim()
+  let issueCheck
+  try {
+    issueCheck = await fetchIssueAndComments(repo, issueNumber, env.GITHUB_TOKEN, false)
+  } catch {
+    return jsonResponse({ ok: false, error: '发送回复失败（上游网络异常），请稍后重试' }, 502)
+  }
+
+  if (issueCheck.notFound) {
+    return jsonResponse({ ok: false, error: '反馈记录不存在' }, 404)
+  }
+  if (issueCheck.upstreamErrorStatus) {
+    return jsonResponse(
+      { ok: false, error: `发送回复失败（上游 HTTP ${issueCheck.upstreamErrorStatus}），请稍后重试` },
+      502,
+    )
+  }
+  if (issueCheck.issue.state !== 'open' || issueCheck.issue.locked) {
+    return jsonResponse({ ok: false, error: '该反馈已关闭，如有新问题请提交新反馈' }, 409)
+  }
+
+  const uploadedImages = []
+  if (parsedImages.length > 0) {
+    try {
+      for (const image of parsedImages) {
+        uploadedImages.push(await storeImage(image, storage, env))
+      }
+    } catch {
+      await cleanupUploadedImages(uploadedImages, env)
+      return jsonResponse({ ok: false, error: '图片上传失败，请稍后重试' }, 502)
+    }
+  }
+
+  const configuredPublicBase =
+    env && typeof env.PUBLIC_BASE_URL === 'string' ? env.PUBLIC_BASE_URL.trim() : ''
+  const publicBaseUrl = (configuredPublicBase || url.origin).replace(/\/+$/, '')
+  const imageUrls = uploadedImages.map((item) => `${publicBaseUrl}/v1/images/${item.filename}`)
+  const commentMarkdown = buildReplyCommentBody(body, imageUrls)
+
+  let ghResp
+  try {
+    ghResp = await fetch(`https://api.github.com/repos/${repo}/issues/${issueNumber}/comments`, {
+      method: 'POST',
+      headers: githubHeaders(env.GITHUB_TOKEN, true),
+      body: JSON.stringify({ body: commentMarkdown }),
+    })
+  } catch {
+    await cleanupUploadedImages(uploadedImages, env)
+    return jsonResponse({ ok: false, error: '发送回复暂时不可用（上游网络异常），请稍后重试' }, 502)
+  }
+
+  if (!ghResp.ok) {
+    await cleanupUploadedImages(uploadedImages, env)
+    return jsonResponse(
+      { ok: false, error: `发送回复暂时不可用（上游 HTTP ${ghResp.status}），请稍后重试` },
+      502,
+    )
+  }
+
+  const createdComment = await ghResp.json()
+  invalidateSyncCache(repo, issueNumber)
+  const parsedComment = parseCommentItem(
+    {
+      ...createdComment,
+      body: createdComment.body || commentMarkdown,
+    },
+    repo,
+  )
+
+  return jsonResponse(
+    {
+      ok: true,
+      comment: parsedComment,
+      message: '回复已发送',
+    },
+    201,
+  )
+}
+
+async function handleSyncThreads(request, env) {
+  if (!env || !env.GITHUB_TOKEN) {
+    return jsonResponse({ ok: false, error: '反馈中转服务尚未配置 GITHUB_TOKEN' }, 503)
+  }
+
+  const parsedJson = await readJsonBodyWithLimit(request)
+  if (parsedJson.errorResponse) return parsedJson.errorResponse
+  const body = parsedJson.body
+
+  if (!Array.isArray(body.items)) {
+    return jsonResponse({ ok: false, error: 'items 参数必须为数组' }, 400)
+  }
+  if (body.items.length > MAX_SYNC_ITEMS) {
+    return jsonResponse({ ok: false, error: `单次最多同步 ${MAX_SYNC_ITEMS} 条反馈` }, 400)
+  }
+  if (body.items.length === 0) {
+    return jsonResponse({ ok: true, items: [] })
+  }
+
+  const syncMax = parsePositiveInt(env.SYNC_RATE_LIMIT_MAX, 30)
+  const allowed = await checkRateLimit(getClientIp(request), env, 'rl_sync', syncMax)
+  if (!allowed) {
+    return jsonResponse({ ok: false, error: '同步过于频繁，请稍后再试' }, 429)
+  }
+
+  const repo = (env.GITHUB_REPO || DEFAULT_REPO).trim()
+  const seen = new Set()
+  const validItems = []
+
+  for (const item of body.items) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue
+    const num = Number(item.issueNumber)
+    const token = typeof item.threadToken === 'string' ? item.threadToken.trim() : ''
+    if (!Number.isInteger(num) || num <= 0 || !token || seen.has(num)) continue
+    const verified = await verifyThreadToken(num, token, env)
+    if (!verified) continue
+    seen.add(num)
+    validItems.push(num)
+  }
+
+  const results = await Promise.all(
+    validItems.map(async (issueNumber) => {
+      const cacheKey = `${repo}#${issueNumber}`
+      const cached = getCachedSyncSummary(cacheKey)
+      if (cached) return cached
+
+      try {
+        const fetched = await fetchIssueAndComments(repo, issueNumber, env.GITHUB_TOKEN, true)
+        if (fetched.notFound || fetched.upstreamErrorStatus) return null
+        const summary = buildSyncSummary(fetched.issue, fetched.comments, repo)
+        setCachedSyncSummary(cacheKey, summary)
+        return summary
+      } catch {
+        return null
+      }
+    }),
+  )
+
+  return jsonResponse({
+    ok: true,
+    items: results.filter(Boolean),
+  })
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url)
@@ -487,6 +1130,7 @@ export default {
         imageStorage: env && env.FEEDBACK_IMAGES_R2 ? 'r2' : env && env.FEEDBACK_IMAGES_KV ? 'kv' : 'none',
         diagnosticLogSupported: true,
         contactPubliclyDropped: true,
+        twoWayFeedbackSupported: true,
       })
     }
 
@@ -513,6 +1157,26 @@ export default {
           },
         })
       }
+
+      const threadMatch = rawPathname === url.pathname ? THREAD_DETAIL_PATH_REGEX.exec(url.pathname) : null
+      if (threadMatch) {
+        const issueNumber = Number.parseInt(threadMatch[1], 10)
+        return handleGetThreadDetail(issueNumber, request, url, env)
+      }
+    }
+
+    if (request.method === 'POST' && url.pathname === '/v1/feedback/sync') {
+      return handleSyncThreads(request, env)
+    }
+
+    if (request.method === 'POST') {
+      const rawPathname = getRawPathname(request.url)
+      const commentsMatch =
+        rawPathname === url.pathname ? THREAD_COMMENTS_PATH_REGEX.exec(url.pathname) : null
+      if (commentsMatch) {
+        const issueNumber = Number.parseInt(commentsMatch[1], 10)
+        return handlePostThreadComment(issueNumber, request, url, env)
+      }
     }
 
     if (request.method !== 'POST' || (url.pathname !== '/' && url.pathname !== '/v1/feedback')) {
@@ -523,35 +1187,9 @@ export default {
       return jsonResponse({ ok: false, error: '反馈中转服务尚未配置 GITHUB_TOKEN' }, 503)
     }
 
-    const contentLength = Number.parseInt(request.headers.get('content-length') || '0', 10)
-    if (Number.isFinite(contentLength) && contentLength > MAX_BODY_BYTES) {
-      return jsonResponse({ ok: false, error: '提交内容体积过大' }, 413)
-    }
-
-    let rawText
-    if (typeof request.arrayBuffer === 'function') {
-      const rawBytes = new Uint8Array(await request.arrayBuffer())
-      if (rawBytes.byteLength > MAX_BODY_BYTES) {
-        return jsonResponse({ ok: false, error: '提交内容体积过大' }, 413)
-      }
-      rawText = new TextDecoder().decode(rawBytes)
-    } else {
-      rawText = await request.text()
-      if (new TextEncoder().encode(rawText).byteLength > MAX_BODY_BYTES) {
-        return jsonResponse({ ok: false, error: '提交内容体积过大' }, 413)
-      }
-    }
-
-    let body
-    try {
-      body = JSON.parse(rawText)
-    } catch {
-      return jsonResponse({ ok: false, error: '请求体 JSON 格式不正确' }, 400)
-    }
-
-    if (!body || typeof body !== 'object' || Array.isArray(body)) {
-      return jsonResponse({ ok: false, error: '请求参数无效' }, 400)
-    }
+    const parsedJson = await readJsonBodyWithLimit(request)
+    if (parsedJson.errorResponse) return parsedJson.errorResponse
+    const body = parsedJson.body
 
     // 蜜罐字段：正常客户端始终为空字符串，机器人填充则直接拦截
     if (typeof body.website === 'string' && body.website.trim().length > 0) {
@@ -583,12 +1221,7 @@ export default {
       return jsonResponse({ ok: false, error: IMAGE_STORAGE_UNAVAILABLE_ERROR }, 503)
     }
 
-    const clientIp =
-      request.headers.get('CF-Connecting-IP') ||
-      (request.headers.get('X-Forwarded-For') || '').split(',')[0].trim() ||
-      'unknown'
-
-    const allowed = await checkRateLimit(clientIp, env)
+    const allowed = await checkRateLimit(getClientIp(request), env, 'rl')
     if (!allowed) {
       return jsonResponse({ ok: false, error: '提交过于频繁，请稍后再试' }, 429)
     }
@@ -618,13 +1251,7 @@ export default {
     try {
       ghResp = await fetch(`https://api.github.com/repos/${repo}/issues`, {
         method: 'POST',
-        headers: {
-          Authorization: `Bearer ${env.GITHUB_TOKEN}`,
-          Accept: 'application/vnd.github+json',
-          'Content-Type': 'application/json',
-          'X-GitHub-Api-Version': '2022-11-28',
-          'User-Agent': 'flame-contractor-feedback-relay',
-        },
+        headers: githubHeaders(env.GITHUB_TOKEN, true),
         body: JSON.stringify(issuePayload),
       })
     } catch {
@@ -646,15 +1273,21 @@ export default {
     const created = await ghResp.json()
     const imageCount = uploadedImages.length
     const imageSummary = imageCount > 0 ? `，含 ${imageCount} 张截图` : ''
+    const issueNumber = created.number ?? null
+    const threadToken = issueNumber ? await createThreadToken(issueNumber, env) : null
+    const createdAt = created.created_at || new Date().toISOString()
+
     return jsonResponse(
       {
         ok: true,
-        issueNumber: created.number ?? null,
+        issueNumber,
         issueUrl: created.html_url ?? null,
+        threadToken,
+        createdAt,
         imageCount,
         hasDiagnosticLog: Boolean(sanitizedDiagnosticLog),
-        message: created.number
-          ? `反馈已提交（#${created.number}${imageSummary}），感谢你的帮助！`
+        message: issueNumber
+          ? `反馈已提交（#${issueNumber}${imageSummary}），感谢你的帮助！`
           : imageCount > 0
             ? `反馈已提交成功（含 ${imageCount} 张截图），感谢你的帮助！`
             : '反馈已提交成功，感谢你的帮助！',

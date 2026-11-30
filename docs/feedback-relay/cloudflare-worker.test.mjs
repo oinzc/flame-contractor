@@ -1,6 +1,15 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import worker, { buildIssuePayload, detectImageFormat, sanitizeSensitiveText } from './cloudflare-worker.js'
+import worker, {
+  buildIssuePayload,
+  createThreadToken,
+  detectImageFormat,
+  parseCommentItem,
+  parseIssueDetailBody,
+  resetRelayCachesForTest,
+  sanitizeSensitiveText,
+  verifyThreadToken,
+} from './cloudflare-worker.js'
 
 const PNG_BYTES = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d])
 const JPEG_BYTES = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46])
@@ -141,6 +150,7 @@ test('GET /health 与 GET / 返回存储能力与配置状态字段', async () =
         ...item.expected,
         diagnosticLogSupported: true,
         contactPubliclyDropped: true,
+        twoWayFeedbackSupported: true,
       })
     }
   }
@@ -155,7 +165,11 @@ test('纯文本反馈完全向后兼容（未绑定图片存储仍可提交）',
       assert.equal(url, 'https://api.github.com/repos/oinzc/flame-contractor/issues')
       capturedIssue = JSON.parse(init.body)
       return new Response(
-        JSON.stringify({ number: 77, html_url: 'https://github.com/oinzc/flame-contractor/issues/77' }),
+        JSON.stringify({
+          number: 77,
+          html_url: 'https://github.com/oinzc/flame-contractor/issues/77',
+          created_at: '2026-11-30T10:00:00Z',
+        }),
         { status: 201, headers: { 'Content-Type': 'application/json' } },
       )
     },
@@ -176,14 +190,29 @@ test('纯文本反馈完全向后兼容（未绑定图片存储仍可提交）',
 
       assert.equal(resp.status, 201)
       const data = await resp.json()
-      assert.deepEqual(data, {
-        ok: true,
-        issueNumber: 77,
-        issueUrl: 'https://github.com/oinzc/flame-contractor/issues/77',
-        imageCount: 0,
-        hasDiagnosticLog: false,
-        message: '反馈已提交（#77），感谢你的帮助！',
-      })
+      assert.equal(typeof data.threadToken, 'string')
+      assert.ok(data.threadToken.length > 20)
+      assert.equal(data.createdAt, '2026-11-30T10:00:00Z')
+      assert.deepEqual(
+        {
+          ok: data.ok,
+          issueNumber: data.issueNumber,
+          issueUrl: data.issueUrl,
+          imageCount: data.imageCount,
+          hasDiagnosticLog: data.hasDiagnosticLog,
+          message: data.message,
+        },
+        {
+          ok: true,
+          issueNumber: 77,
+          issueUrl: 'https://github.com/oinzc/flame-contractor/issues/77',
+          imageCount: 0,
+          hasDiagnosticLog: false,
+          message: '反馈已提交（#77），感谢你的帮助！',
+        },
+      )
+      assert.equal(await verifyThreadToken(77, data.threadToken, env), true)
+      assert.equal(await verifyThreadToken(78, data.threadToken, env), false)
       assert.ok(capturedIssue)
       assert.equal(capturedIssue.title, '[Bug] 扫码后未跳转')
       assert.ok(capturedIssue.body.includes('[REDACTED_BARK_KEY]'))
@@ -683,14 +712,27 @@ test('diagnosticLog 折叠渲染、顺序位置、防反引号注入与二次脱
 
       assert.equal(resp.status, 201)
       const data = await resp.json()
-      assert.deepEqual(data, {
-        ok: true,
-        issueNumber: 91,
-        issueUrl: 'https://github.com/oinzc/flame-contractor/issues/91',
-        imageCount: 0,
-        hasDiagnosticLog: true,
-        message: '反馈已提交（#91），感谢你的帮助！',
-      })
+      assert.equal(typeof data.threadToken, 'string')
+      assert.ok(data.threadToken.length > 20)
+      assert.ok(typeof data.createdAt === 'string' && data.createdAt.length > 0)
+      assert.deepEqual(
+        {
+          ok: data.ok,
+          issueNumber: data.issueNumber,
+          issueUrl: data.issueUrl,
+          imageCount: data.imageCount,
+          hasDiagnosticLog: data.hasDiagnosticLog,
+          message: data.message,
+        },
+        {
+          ok: true,
+          issueNumber: 91,
+          issueUrl: 'https://github.com/oinzc/flame-contractor/issues/91',
+          imageCount: 0,
+          hasDiagnosticLog: true,
+          message: '反馈已提交（#91），感谢你的帮助！',
+        },
+      )
     },
   )
 
@@ -996,4 +1038,449 @@ test('隐私加固：中国大陆 11 位手机号自动脱敏为前 3 后 4，�
   assert.equal(capturedIssue.body.includes('18899990000'), false)
   assert.equal(capturedIssue.body.includes('188****0000'), false)
   assert.equal(capturedIssue.body.includes('### 联系方式'), false)
+})
+
+test('threadToken 签发与恒定时间验签支持独立秘钥与派生密钥', async () => {
+  const envDerived = { GITHUB_TOKEN: 'ghp_secret_1234567890' }
+  const envExplicit = {
+    GITHUB_TOKEN: 'ghp_secret_1234567890',
+    THREAD_TOKEN_SECRET: 'explicit-hmac-secret-xyz',
+  }
+
+  const tok30 = await createThreadToken(30, envDerived)
+  assert.ok(tok30 && tok30.length > 20)
+  assert.equal(await verifyThreadToken(30, tok30, envDerived), true)
+  assert.equal(await verifyThreadToken(31, tok30, envDerived), false)
+  assert.equal(await verifyThreadToken(30, `${tok30}a`, envDerived), false)
+  assert.equal(await verifyThreadToken(30, tok30, envExplicit), false)
+
+  const tokExplicit = await createThreadToken(30, envExplicit)
+  assert.equal(await verifyThreadToken(30, tokExplicit, envExplicit), true)
+  assert.equal(await verifyThreadToken(0, tokExplicit, envExplicit), false)
+  assert.equal(await createThreadToken(-1, envExplicit), null)
+})
+
+test('parseIssueDetailBody 与 parseCommentItem 正确清洗正文、提取附图并分类评论角色', () => {
+  const issueBody = [
+    '> 来源：应用内直连反馈（`Android App` · Bug 反馈）',
+    '',
+    '### 反馈内容',
+    '示例好友一无法续火，但是另一个好友可以续火成功',
+    '',
+    '### 附图',
+    '![反馈截图 1](https://feedback.example.com/v1/images/00000000-0000-4000-8000-000000000001.jpg)',
+    '',
+    '### 运行环境（已脱敏）',
+    '- 客户端：Android App',
+    '',
+    '<details>',
+    '<summary>展开脱敏诊断日志（供排查定位）</summary>',
+    'secret log',
+    '</details>',
+  ].join('\n')
+
+  const parsed = parseIssueDetailBody(issueBody)
+  assert.equal(parsed.bodyText, '示例好友一无法续火，但是另一个好友可以续火成功')
+  assert.deepEqual(parsed.images, [
+    'https://feedback.example.com/v1/images/00000000-0000-4000-8000-000000000001.jpg',
+  ])
+  assert.equal(parsed.hasDiagnosticLog, true)
+
+  const userComment = parseCommentItem(
+    {
+      id: 101,
+      user: { login: 'oinzc' },
+      author_association: 'OWNER',
+      created_at: '2026-11-30T11:00:00Z',
+      body: [
+        '<!-- flame-user-reply -->',
+        '> 来自反馈用户补充（`Android App` · `v0.9.5`）',
+        '',
+        '已经按你说的绑定了模板，再看下这张截图',
+        '',
+        '### 补充附图',
+        '![补充截图 1](https://feedback.example.com/v1/images/00000000-0000-4000-8000-000000000002.png)',
+      ].join('\n'),
+    },
+    'oinzc/flame-contractor',
+  )
+  assert.equal(userComment.authorRole, 'user')
+  assert.equal(userComment.authorLabel, '我')
+  assert.equal(userComment.bodyText, '已经按你说的绑定了模板，再看下这张截图')
+  assert.deepEqual(userComment.images, [
+    'https://feedback.example.com/v1/images/00000000-0000-4000-8000-000000000002.png',
+  ])
+
+  const maintainerComment = parseCommentItem(
+    {
+      id: 102,
+      user: { login: 'oinzc' },
+      author_association: 'OWNER',
+      created_at: '2026-11-30T11:05:00Z',
+      body: '在好友列表里点「示例好友一」绑定续火花模板即可。',
+    },
+    'oinzc/flame-contractor',
+  )
+  assert.equal(maintainerComment.authorRole, 'maintainer')
+  assert.equal(maintainerComment.authorLabel, '作者')
+
+  const communityComment = parseCommentItem(
+    {
+      id: 103,
+      user: { login: 'helper-user' },
+      author_association: 'NONE',
+      created_at: '2026-11-30T11:10:00Z',
+      body: '我也遇到过，绑一下模板就好了',
+    },
+    'oinzc/flame-contractor',
+  )
+  assert.equal(communityComment.authorRole, 'community')
+  assert.equal(communityComment.authorLabel, 'helper-user')
+})
+
+test('GET /v1/feedback/:issueNumber 校验 token、只读放行、拦截非反馈 Issue 并解析详情与评论', async () => {
+  resetRelayCachesForTest()
+  const env = { GITHUB_TOKEN: 'ghp_test_read', THREAD_TOKEN_SECRET: 'secret-read' }
+  const token30 = await createThreadToken(30, env)
+
+  await withMockFetch(
+    async (url) => {
+      if (url.endsWith('/issues/30')) {
+        return new Response(
+          JSON.stringify({
+            number: 30,
+            html_url: 'https://github.com/oinzc/flame-contractor/issues/30',
+            title: '[Bug] 续火问题',
+            state: 'open',
+            locked: false,
+            labels: [{ name: 'bug' }, { name: 'in-app-feedback' }],
+            created_at: '2026-11-29T02:33:41Z',
+            updated_at: '2026-11-30T01:00:00Z',
+            body: '### 反馈内容\n示例好友一无法续火\n\n<details><summary>log</summary>x</details>',
+          }),
+          { status: 200 },
+        )
+      }
+      if (url.endsWith('/issues/30/comments?per_page=100')) {
+        return new Response(
+          JSON.stringify([
+            {
+              id: 201,
+              user: { login: 'oinzc' },
+              author_association: 'OWNER',
+              created_at: '2026-11-30T01:00:00Z',
+              body: '请绑定默认模板后再试。',
+            },
+          ]),
+          { status: 200 },
+        )
+      }
+      if (url.endsWith('/issues/99')) {
+        // 非 in-app-feedback Issue 不得暴露
+        return new Response(
+          JSON.stringify({
+            number: 99,
+            title: '内部开发 Issue',
+            state: 'open',
+            labels: [{ name: 'enhancement' }],
+            body: 'secret',
+          }),
+          { status: 200 },
+        )
+      }
+      return new Response(JSON.stringify({ message: 'Not Found' }), { status: 404 })
+    },
+    async () => {
+      // 1. 缺 token 且无 readonly -> 401
+      const noAuth = await worker.fetch(
+        new Request('https://feedback.example.com/v1/feedback/30', {
+          headers: { 'CF-Connecting-IP': nextClientIp() },
+        }),
+        env,
+      )
+      assert.equal(noAuth.status, 401)
+
+      // 2. 错误 token -> 403
+      const badAuth = await worker.fetch(
+        new Request('https://feedback.example.com/v1/feedback/30', {
+          headers: { 'X-Feedback-Token': 'invalid-token', 'CF-Connecting-IP': nextClientIp() },
+        }),
+        env,
+      )
+      assert.equal(badAuth.status, 403)
+
+      // 3. 正确 token -> 200 且 canReply=true
+      const okAuth = await worker.fetch(
+        new Request('https://feedback.example.com/v1/feedback/30', {
+          headers: { 'X-Feedback-Token': token30, 'CF-Connecting-IP': nextClientIp() },
+        }),
+        env,
+      )
+      assert.equal(okAuth.status, 200)
+      const detail = await okAuth.json()
+      assert.equal(detail.ok, true)
+      assert.equal(detail.issue.issueNumber, 30)
+      assert.equal(detail.issue.canReply, true)
+      assert.equal(detail.issue.hasDiagnosticLog, true)
+      assert.equal(detail.issue.bodyText, '示例好友一无法续火')
+      assert.equal(detail.comments.length, 1)
+      assert.equal(detail.comments[0].authorRole, 'maintainer')
+
+      // 4. readonly=1 -> 200 但 canReply=false
+      const readonlyResp = await worker.fetch(
+        new Request('https://feedback.example.com/v1/feedback/30?readonly=1', {
+          headers: { 'CF-Connecting-IP': nextClientIp() },
+        }),
+        env,
+      )
+      assert.equal(readonlyResp.status, 200)
+      const readonlyData = await readonlyResp.json()
+      assert.equal(readonlyData.issue.canReply, false)
+
+      // 5. 无 in-app-feedback 标签的 Issue 统一返回 404
+      const token99 = await createThreadToken(99, env)
+      const nonFeedbackResp = await worker.fetch(
+        new Request('https://feedback.example.com/v1/feedback/99', {
+          headers: { 'X-Feedback-Token': token99, 'CF-Connecting-IP': nextClientIp() },
+        }),
+        env,
+      )
+      assert.equal(nonFeedbackResp.status, 404)
+    },
+  )
+})
+
+test('POST /v1/feedback/:issueNumber/comments 支持带图追评、脱敏、关闭工单拦截与图片失败清理', async () => {
+  resetRelayCachesForTest()
+  const r2 = createMockR2()
+  const env = {
+    GITHUB_TOKEN: 'ghp_test_reply',
+    THREAD_TOKEN_SECRET: 'secret-reply',
+    FEEDBACK_IMAGES_R2: r2,
+  }
+  const token42 = await createThreadToken(42, env)
+  const token43 = await createThreadToken(43, env)
+  let postedBody = null
+
+  await withMockFetch(
+    async (url, init) => {
+      if (url.endsWith('/issues/42') && (!init || init.method === 'GET')) {
+        return new Response(
+          JSON.stringify({
+            number: 42,
+            state: 'open',
+            locked: false,
+            labels: [{ name: 'in-app-feedback' }],
+          }),
+          { status: 200 },
+        )
+      }
+      if (url.endsWith('/issues/42/comments') && init && init.method === 'POST') {
+        postedBody = JSON.parse(init.body).body
+        return new Response(
+          JSON.stringify({
+            id: 5001,
+            created_at: '2026-11-30T12:00:00Z',
+            body: postedBody,
+          }),
+          { status: 201 },
+        )
+      }
+      if (url.endsWith('/issues/43') && (!init || init.method === 'GET')) {
+        return new Response(
+          JSON.stringify({
+            number: 43,
+            state: 'closed',
+            locked: false,
+            labels: [{ name: 'in-app-feedback' }],
+          }),
+          { status: 200 },
+        )
+      }
+      return new Response(JSON.stringify({ message: 'err' }), { status: 500 })
+    },
+    async () => {
+      // 1. 缺 token -> 401
+      const noTok = await worker.fetch(
+        new Request('https://feedback.example.com/v1/feedback/42/comments', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': nextClientIp() },
+          body: JSON.stringify({ content: '补充一条回复' }),
+        }),
+        env,
+      )
+      assert.equal(noTok.status, 401)
+
+      // 2. 已关闭工单 -> 409
+      const closedResp = await worker.fetch(
+        new Request('https://feedback.example.com/v1/feedback/43/comments', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Feedback-Token': token43,
+            'CF-Connecting-IP': nextClientIp(),
+          },
+          body: JSON.stringify({ content: '我再补充一下' }),
+        }),
+        env,
+      )
+      assert.equal(closedResp.status, 409)
+
+      // 3. 正常带图追评 + 手机号脱敏 -> 201
+      const okResp = await worker.fetch(
+        new Request('https://feedback.example.com/v1/feedback/42/comments', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Feedback-Token': token42,
+            'CF-Connecting-IP': nextClientIp(),
+          },
+          body: JSON.stringify({
+            content: '我换了模板还是不行，联系13812345678看看',
+            client: 'android',
+            version: 'v0.9.5',
+            website: '',
+            images: [{ name: 'shot.png', mimeType: 'image/png', dataBase64: toBase64(PNG_BYTES) }],
+          }),
+        }),
+        env,
+      )
+      assert.equal(okResp.status, 201)
+      const data = await okResp.json()
+      assert.equal(data.ok, true)
+      assert.equal(data.comment.authorRole, 'user')
+      assert.equal(data.comment.authorLabel, '我')
+      assert.equal(data.comment.images.length, 1)
+      assert.ok(postedBody.includes('<!-- flame-user-reply -->'))
+      assert.ok(postedBody.includes('138****5678'))
+      assert.equal(postedBody.includes('13812345678'), false)
+      assert.equal(r2.store.size, 1)
+    },
+  )
+
+  // 4. GitHub 创建评论失败时清理刚上传的图片
+  await withMockFetch(
+    async (url, init) => {
+      if (url.endsWith('/issues/42') && (!init || init.method === 'GET')) {
+        return new Response(
+          JSON.stringify({
+            number: 42,
+            state: 'open',
+            locked: false,
+            labels: [{ name: 'in-app-feedback' }],
+          }),
+          { status: 200 },
+        )
+      }
+      return new Response(JSON.stringify({ message: 'Bad Gateway' }), { status: 502 })
+    },
+    async () => {
+      const failResp = await worker.fetch(
+        new Request('https://feedback.example.com/v1/feedback/42/comments', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Feedback-Token': token42,
+            'CF-Connecting-IP': nextClientIp(),
+          },
+          body: JSON.stringify({
+            content: '上游失败清理图片测试',
+            images: [{ name: 'fail.jpg', mimeType: 'image/jpeg', dataBase64: toBase64(JPEG_BYTES) }],
+          }),
+        }),
+        env,
+      )
+      assert.equal(failResp.status, 502)
+      assert.equal(r2.deleted.length, 1)
+      assert.equal(r2.store.size, 1)
+    },
+  )
+})
+
+test('POST /v1/feedback/sync 仅同步验签通过的工单、区分 latestOther* 并命中 60s 缓存', async () => {
+  resetRelayCachesForTest()
+  const env = { GITHUB_TOKEN: 'ghp_test_sync', THREAD_TOKEN_SECRET: 'secret-sync' }
+  const token50 = await createThreadToken(50, env)
+  let ghIssueCalls = 0
+
+  await withMockFetch(
+    async (url) => {
+      if (url.endsWith('/issues/50')) {
+        ghIssueCalls += 1
+        return new Response(
+          JSON.stringify({
+            number: 50,
+            title: '[Bug] 闹钟未触发',
+            state: 'open',
+            locked: false,
+            labels: [{ name: 'in-app-feedback' }],
+          }),
+          { status: 200 },
+        )
+      }
+      if (url.endsWith('/issues/50/comments?per_page=100')) {
+        return new Response(
+          JSON.stringify([
+            {
+              id: 701,
+              user: { login: 'oinzc' },
+              author_association: 'OWNER',
+              created_at: '2026-11-30T08:00:00Z',
+              body: '下个版本会切到 setAlarmClock。',
+            },
+            {
+              id: 702,
+              user: { login: 'oinzc' },
+              author_association: 'OWNER',
+              created_at: '2026-11-30T08:10:00Z',
+              body: '<!-- flame-user-reply -->\n> 来自反馈用户补充\n\n好的谢谢作者！',
+            },
+          ]),
+          { status: 200 },
+        )
+      }
+      return new Response(JSON.stringify({ message: 'Not Found' }), { status: 404 })
+    },
+    async () => {
+      const payload = {
+        items: [
+          { issueNumber: 50, threadToken: token50 },
+          { issueNumber: 51, threadToken: 'forged-token' },
+        ],
+      }
+      const firstResp = await worker.fetch(
+        new Request('https://feedback.example.com/v1/feedback/sync', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': nextClientIp() },
+          body: JSON.stringify(payload),
+        }),
+        env,
+      )
+      assert.equal(firstResp.status, 200)
+      const firstData = await firstResp.json()
+      assert.equal(firstData.ok, true)
+      assert.equal(firstData.items.length, 1)
+      const item = firstData.items[0]
+      assert.equal(item.issueNumber, 50)
+      assert.equal(item.commentCount, 2)
+      assert.equal(item.latestCommentId, 702)
+      assert.equal(item.latestCommentRole, 'user')
+      assert.equal(item.latestOtherCommentId, 701)
+      assert.equal(item.latestOtherCommentRole, 'maintainer')
+      assert.equal(item.latestOtherCommentPreview, '下个版本会切到 setAlarmClock。')
+      assert.equal(ghIssueCalls, 1)
+
+      // 第二次同步命中 60s 缓存，不再打 GitHub API
+      const secondResp = await worker.fetch(
+        new Request('https://feedback.example.com/v1/feedback/sync', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': nextClientIp() },
+          body: JSON.stringify(payload),
+        }),
+        env,
+      )
+      assert.equal(secondResp.status, 200)
+      assert.equal(ghIssueCalls, 1)
+    },
+  )
 })

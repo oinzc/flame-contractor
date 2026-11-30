@@ -73,10 +73,11 @@ npx wrangler deploy
      "imageUploadSupported": true,
      "imageStorage": "kv",
      "diagnosticLogSupported": true,
-     "contactPubliclyDropped": true
+     "contactPubliclyDropped": true,
+     "twoWayFeedbackSupported": true
    }
    ```
-   其中 `imageStorage` 取值为 `"r2"` / `"kv"` / `"none"`，`contactPubliclyDropped: true` 表示服务端已启用隐私加固策略，彻底丢弃任何客户端传入的 `contact` 字段，绝不写入公开 Issue。
+   其中 `imageStorage` 取值为 `"r2"` / `"kv"` / `"none"`，`contactPubliclyDropped: true` 表示服务端已启用隐私加固策略，彻底丢弃任何客户端传入的 `contact` 字段，绝不写入公开 Issue；`twoWayFeedbackSupported: true` 表示已支持无账号双向讨论与未读同步。
 
 ### 第 5 步：一键注入到正式发版（Android APK + Windows 桌面端）
 
@@ -113,7 +114,8 @@ npx wrangler deploy
   "imageUploadSupported": true,
   "imageStorage": "r2",
   "diagnosticLogSupported": true,
-  "contactPubliclyDropped": true
+  "contactPubliclyDropped": true,
+  "twoWayFeedbackSupported": true
 }
 ```
 
@@ -152,17 +154,32 @@ npx wrangler deploy
     "ok": true,
     "issueNumber": 42,
     "issueUrl": "https://github.com/oinzc/flame-contractor/issues/42",
+    "threadToken": "HMAC-SHA256-Base64URL",
+    "createdAt": "2026-11-30T10:00:00Z",
     "imageCount": 1,
     "hasDiagnosticLog": true,
     "message": "反馈已提交（#42，含 1 张截图），感谢你的帮助！"
   }
   ```
-  有附图时，生成的 GitHub Issue 正文会在「反馈内容」与「运行环境（已脱敏）」之间自动插入 `### 附图` 区块并嵌入 Markdown 图片外链；有脱敏诊断日志时，会在「运行环境（已脱敏）」之后以折叠 `<details>` 区块展示。
+  有附图时，生成的 GitHub Issue 正文会在「反馈内容」与「运行环境（已脱敏）」之间自动插入 `### 附图` 区块并嵌入 Markdown 图片外链；有脱敏诊断日志时，会在「运行环境（已脱敏）」之后以折叠 `<details>` 区块展示。客户端会保存 `threadToken` 用于后续查看讨论与追评。
 
 ### 3. 读取托管图片：`GET /v1/images/:filename`
 
 - 文件名由服务端通过 `crypto.randomUUID()` 生成，仅严格匹配 `/^\/v1\/images\/([0-9a-f-]{36}\.(jpg|png|webp))$/i`。
 - 命中返回 `200 OK` 及图片二进制流，未命中或非法路径返回 `404`。
+
+### 4. 查看反馈详情与讨论：`GET /v1/feedback/:issueNumber`
+
+- 携带 `X-Feedback-Token` 请求头（或 `?token=`）验签通过后返回原工单内容、附图与全部讨论评论；若仅传 `?readonly=1` 则允许只读查看（`canReply: false`）。
+- 仅放行带 `in-app-feedback` 标签的非 PR Issue，并将评论自动归类为 `user`（我）/ `maintainer`（作者）/ `community`（社区）。
+
+### 5. 提交追评：`POST /v1/feedback/:issueNumber/comments`
+
+- 强制校验 `X-Feedback-Token`，支持 `2..2000` 字内容与最多 3 张截图（同样走魔数校验、脱敏与失败清理），已关闭或锁定 Issue 返回 `409`。
+
+### 6. 批量同步未读状态：`POST /v1/feedback/sync`
+
+- 传入最多 20 条 `{ issueNumber, threadToken }`，验签后返回各工单最新状态及 `latestOtherComment*`（不含用户自身追评，带 60 秒内存缓存保护 GitHub API 额度）。
 
 ---
 
