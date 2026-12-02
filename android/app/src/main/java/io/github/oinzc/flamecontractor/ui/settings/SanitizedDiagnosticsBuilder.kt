@@ -149,6 +149,8 @@ object SanitizedDiagnosticsBuilder {
     private val DOUYIN_SEC_UID_REGEX = Regex("""\bMS4wLjAB[A-Za-z0-9_-]{8,}""")
     private val LONG_DIGIT_ID_REGEX = Regex("""\b\d{14,}\b""")
     private val LONG_OPAQUE_TOKEN_REGEX = Regex("""\b[A-Za-z0-9_-]{24,}\b""")
+    private val SAFE_EXCEPTION_CLASS_NAME_REGEX = Regex("""^[A-Z][A-Za-z]+(?:Exception|Error|Throwable)$""")
+    private val EXCEPTION_CLASS_NAME_REGEX = Regex("""\b[A-Z][A-Za-z0-9_-]*(?:Exception|Error|Throwable)\b""")
     private val TEMPLATE_IMAGE_PATH_REGEX =
         Regex("""(?:file://[^\s"'`<>\\]+|[^\s"'`<>\\]*template_images[/\\][^\s"'`<>\\]+)""", RegexOption.IGNORE_CASE)
     private val ALREADY_MASKED_BARK_URL_REGEX =
@@ -440,12 +442,14 @@ object SanitizedDiagnosticsBuilder {
         // 5. 脱敏抖音 sec_uid、长数字会话 ID（>=14位）及疑似长高熵密钥
         text = DOUYIN_SEC_UID_REGEX.replace(text, "[REDACTED_UID]")
         text = LONG_DIGIT_ID_REGEX.replace(text, "[REDACTED_ID]")
+        // Sensitive pseudo exception names must be removed even below the opaque-token length threshold.
+        text = EXCEPTION_CLASS_NAME_REGEX.replace(text) { mr ->
+            if (SENSITIVE_WORD_REGEX.containsMatchIn(mr.value)) "[REDACTED_TOKEN]" else mr.value
+        }
         text = LONG_OPAQUE_TOKEN_REGEX.replace(text) { mr ->
             val token = mr.value
             if (token in SAFE_SCHEMA_IDENTIFIERS ||
-                token.startsWith("UNKNOWN_") ||
-                token.startsWith("VERIFICATION_") ||
-                token.startsWith("FAILED_")
+                (SAFE_EXCEPTION_CLASS_NAME_REGEX.matches(token) && !SENSITIVE_WORD_REGEX.containsMatchIn(token))
             ) {
                 token
             } else {

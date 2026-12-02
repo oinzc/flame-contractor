@@ -36,6 +36,9 @@ class AlarmWakeReceiver : BroadcastReceiver() {
 
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
             try {
+                DiagnosticLogStore.recordGlobal(
+                    category = "SCHED", event = "alarm_received", detail = "kind=$alarmKind",
+                )
                 withTimeoutOrNull(RECEIVER_TIMEOUT_MS) {
                     val snapshot = ScheduleCoordinator(appContext).evaluateAndDispatchIfNeeded(
                         triggerSource = "alarm",
@@ -70,6 +73,10 @@ class AlarmWakeReceiver : BroadcastReceiver() {
             } catch (ex: CancellationException) {
                 throw ex
             } catch (ex: Throwable) {
+                DiagnosticLogStore.recordGlobal(
+                    category = "SCHED", event = "alarm_fire_error", level = "ERROR",
+                    detail = "kind=$alarmKind ex=${ex.javaClass.simpleName}",
+                )
                 Log.w(TAG, "Alarm wake evaluation failed: ${ex.javaClass.simpleName}")
             } finally {
                 pendingResult.finish()

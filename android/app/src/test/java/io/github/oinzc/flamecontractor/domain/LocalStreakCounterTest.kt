@@ -445,6 +445,7 @@ class LocalStreakCounterTest {
         override suspend fun listRecent(accountId: String, limit: Int): List<ScanRunEntity> = emptyList()
         override suspend fun insert(scanRun: ScanRunEntity) {}
         override suspend fun update(scanRun: ScanRunEntity) {}
+        override suspend fun markRunningScansInterrupted(accountId: String, finishedAt: Long): Int = 0
         override suspend fun deleteAllByAccount(accountId: String) {}
     }
 }

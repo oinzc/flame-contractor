@@ -22,6 +22,36 @@ import org.junit.Test
 class SanitizedDiagnosticsBuilderTest {
 
     @Test
+    fun preservesStandardExceptionTypesInTextAndRuntimeReports() {
+        val names = listOf(
+            "ForegroundServiceStartNotAllowedException",
+            "ForegroundServiceDidNotStartInTimeException",
+            "IllegalArgumentException", "SQLiteDatabaseLockedException",
+        )
+        val lines = names.map { "cmd_error ex=$it" }
+        val report = SanitizedDiagnosticsBuilder.build(RawDiagnosticsContext(
+            appVersionName = "0.9.6", appVersionCode = 906,
+            androidSdkInt = 36, androidRelease = "16", selectorDigest = "60dbb6a6f9e1",
+            hasSelectorOverrides = false, runtimeLogLines = lines,
+        ))
+        assertEquals(lines, report.runtimeLogLines)
+        for (name in names) assertEquals(name, SanitizedDiagnosticsBuilder.redactSensitiveText(name))
+        assertEquals("[REDACTED]", SanitizedDiagnosticsBuilder.redactSensitiveText(names.first(), setOf(names.first())))
+    }
+
+    @Test
+    fun rejectsOpaqueAndSensitivePseudoExceptionNames() {
+        for (name in listOf(
+            "SecretTokenException", "Abc12345678901234567890Exception",
+            "OpaqueTrackingTokenABCDEF123456789", "SessionAuthenticationException",
+            "CookieAuthenticationException", "PasswordAuthenticationException",
+            "UNKNOWN_SecretTokenABCDEF123456789", "FAILED_PrivateTokenABCDEF123456789",
+        )) {
+            assertFalse(name, SanitizedDiagnosticsBuilder.redactSensitiveText(name).contains(name))
+        }
+    }
+
+    @Test
     fun redactsAllPiiAndBarkKeysLeavingOnlyVersionsDigestAndCounts() {
         val secretSelfUid = "MS4wLjABAAAA_RealSelfUidSecret_998877"
         val secretDouyinNickname = "王小明的私人抖音主号"

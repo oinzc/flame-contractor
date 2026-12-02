@@ -521,6 +521,15 @@ interface SendJobDao {
 @Dao
 interface ScanRunDao {
 
+    @Query(
+        """
+        UPDATE scan_runs
+        SET status = 'interrupted', finished_at = :finishedAt
+        WHERE account_id = :accountId AND status = 'running'
+        """,
+    )
+    suspend fun markRunningScansInterrupted(accountId: String, finishedAt: Long): Int
+
     @Query("SELECT * FROM scan_runs WHERE account_id = :accountId ORDER BY started_at DESC LIMIT 1")
     fun observeLatestScanRun(accountId: String = DEFAULT_ACCOUNT_ID): Flow<ScanRunEntity?>
 

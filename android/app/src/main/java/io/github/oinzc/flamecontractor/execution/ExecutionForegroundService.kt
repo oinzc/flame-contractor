@@ -13,6 +13,7 @@ import android.os.IBinder
 import android.os.PowerManager
 import android.util.Log
 import android.webkit.CookieManager
+import androidx.annotation.RequiresApi
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
@@ -39,6 +40,7 @@ import io.github.oinzc.flamecontractor.data.db.FailureClass
 import io.github.oinzc.flamecontractor.data.db.FlameDatabase
 import io.github.oinzc.flamecontractor.data.db.JobStatus
 import io.github.oinzc.flamecontractor.data.db.MessageTemplateEntity
+import io.github.oinzc.flamecontractor.data.db.ScanRunDao
 import io.github.oinzc.flamecontractor.data.db.ScanRunEntity
 import io.github.oinzc.flamecontractor.data.db.ScanRunStatus
 import io.github.oinzc.flamecontractor.data.db.SendAttemptEntity
@@ -95,6 +97,7 @@ class ExecutionForegroundService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
     private var hardTimeoutJob: Job? = null
     private var workerJob: Job? = null
+    private val foregroundNotificationGuard = ForegroundNotificationGuard()
 
     private lateinit var database: FlameDatabase
     private lateinit var selectorStore: SelectorBundleStore
@@ -154,7 +157,35 @@ class ExecutionForegroundService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        promoteForeground("正在准备执行任务…")
+        val action = intent?.action ?: ExecutionDispatchContract.ACTION_RUN_SCHEDULED
+        val accountId = intent?.getStringExtra(ExecutionDispatchContract.EXTRA_ACCOUNT_ID)
+            ?.trim()?.takeIf { it.isNotEmpty() } ?: DEFAULT_ACCOUNT_ID
+        val reason = intent?.getStringExtra(ExecutionDispatchContract.EXTRA_TRIGGER_REASON) ?: action
+        if (!ensureForegroundPromoted("正在准备执行任务…", action, accountId, reason)) {
+            if (action == ExecutionDispatchContract.ACTION_RUN_AUTO_SCAN) {
+                // This bounded DB-only recovery must survive immediate service destruction.
+                CoroutineScope(Dispatchers.IO).launch {
+                    try {
+                        withTimeoutOrNull(8_000L) {
+                            val nowMs = System.currentTimeMillis()
+                            database.accountDao().updateLastAutoScanAttemptAt(accountId, nowMs, nowMs)
+                            ScheduleCoordinator(applicationContext, database).rescheduleAll()
+                        }
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (ex: Exception) {
+                        DiagnosticLogStore.recordGlobal(
+                            category = "SERVICE", event = "fgs_recovery_error", level = "ERROR",
+                            detail = "ex=${ex.javaClass.simpleName}",
+                            accountTag = DiagnosticLogStore.safeAccountTag(accountId),
+                        )
+                    }
+                }
+            }
+            releaseWakeLock()
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
         acquireWakeLock()
         armHardTimeout()
         synchronized(queueLock) {
@@ -183,6 +214,7 @@ class ExecutionForegroundService : Service() {
         }
         serviceJob.cancel()
         releaseWakeLock()
+        stopForegroundSafely()
         try {
             CookieManager.getInstance().flush()
         } catch (_: Throwable) {
@@ -199,6 +231,30 @@ class ExecutionForegroundService : Service() {
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        handleForegroundTimeout(startId, fgsType)
+    }
+
+    @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+    override fun onTimeout(startId: Int) {
+        handleForegroundTimeout(startId, ServiceInfo.FOREGROUND_SERVICE_TYPE_SHORT_SERVICE)
+    }
+
+    private fun handleForegroundTimeout(startId: Int, fgsType: Int) {
+        DiagnosticLogStore.recordGlobal(
+            category = "SERVICE", event = "fgs_timeout", level = "WARN", detail = "fgsType=$fgsType",
+        )
+        convergeInterruptState(includeRunningAccount = true)
+        synchronized(queueLock) {
+            pendingIntents.clear()
+            workerJob?.cancel()
+        }
+        hardTimeoutJob?.cancel()
+        releaseWakeLock()
+        stopForegroundSafely()
+        stopSelf(startId)
+    }
 
     private fun startWorkerLoopLocked() {
         workerJob = serviceScope.launch {
@@ -236,10 +292,7 @@ class ExecutionForegroundService : Service() {
                         }
                         if (!restartWorker) {
                             releaseWakeLock()
-                            ServiceCompat.stopForeground(
-                                this@ExecutionForegroundService,
-                                ServiceCompat.STOP_FOREGROUND_REMOVE,
-                            )
+                            stopForegroundSafely()
                             stopSelf()
                         }
                     }
@@ -331,6 +384,7 @@ class ExecutionForegroundService : Service() {
             sendJobDao = database.sendJobDao(),
             nowMs = nowMs,
             isMutexLocked = ExecutionMutex.isLocked(scopeKey),
+            scanRunDao = database.scanRunDao(),
         )
         if (hasUnknown) {
             sendUrgentBoth(
@@ -593,7 +647,7 @@ class ExecutionForegroundService : Service() {
                 lastUpdatedAtEpochMs = System.currentTimeMillis(),
             )
         }
-        promoteForeground("正在检查抖音登录态…")
+        updateForegroundProgress("正在检查抖音登录态…")
 
         val outcomes = mutableListOf<BatchTargetOutcome>()
         var succeededCount = 0
@@ -698,7 +752,7 @@ class ExecutionForegroundService : Service() {
                 // 可选策略「定时跳过今日抖音已亮火花」：同会话先做一次只读实时核对，再剔除已亮好友；
                 // 核对失败或未观察到时保守回退为继续发送，绝不因预检失败误漏续。
                 val effectiveTargetsToRun: List<ContractTargetEntity> = if (skipScheduledOfficialLit) {
-                    promoteForeground("正在实时核对抖音今日火花状态…")
+                    updateForegroundProgress("正在实时核对抖音今日火花状态…")
                     val allActiveTargets = database.targetDao().listActiveTargets(accountId)
                     val preScanResult = try {
                         executor.scanAllChats(
@@ -785,12 +839,12 @@ class ExecutionForegroundService : Service() {
                         } else {
                             Random.nextLong(minCooldownMs, maxCooldownMs + 1L)
                         }
-                        promoteForeground("冷却等待中（${index}/${effectiveTargetsToRun.size}）…")
+                        updateForegroundProgress("冷却等待中（${index}/${effectiveTargetsToRun.size}）…")
                         delay(waitMs)
                     }
 
                     val progressText = "正在执行今日续火任务 ${index + 1}/${effectiveTargetsToRun.size}"
-                    promoteForeground(progressText)
+                    updateForegroundProgress(progressText)
                     updateProgressState(progressText, index, effectiveTargetsToRun.size, accountId)
 
                     val outcome = executeSingleTargetJob(
@@ -1108,7 +1162,7 @@ class ExecutionForegroundService : Service() {
             val account = database.accountDao().getAccount(accountId) ?: return@tryWithLock
             if (!account.enabled || account.status != AccountStatus.HEALTHY) return@tryWithLock
 
-            promoteForeground("正在复判抖音登录状态…")
+            updateForegroundProgress("正在复判抖音登录状态…")
             updateProgressState("正在复判登录态…", 0, 1, accountId)
 
             val authResult = executor.checkAuthAndIdentity(accountId = accountId)
@@ -1246,7 +1300,7 @@ class ExecutionForegroundService : Service() {
                 return@tryWithLock
             }
 
-            promoteForeground("正在执行单发测试…")
+            updateForegroundProgress("正在执行单发测试…")
             updateProgressState("正在执行单发测试…", 0, 1, accountId)
 
             executor.withOffscreenSession(accountId = accountId) { session ->
@@ -1378,153 +1432,154 @@ class ExecutionForegroundService : Service() {
                 startedAt = startedAt,
             )
             database.scanRunDao().insert(scanEntity)
+            ExecutionServiceStoreOps.runWithScanRecovery(scanEntity, database.scanRunDao()) {
+                updateForegroundProgress("正在扫描抖音会话与官方火花…")
+                ExecutionRuntimeBus.update {
+                    it.copy(
+                        running = true,
+                        activeAccountId = accountId,
+                        currentTask = "正在扫描抖音会话…",
+                        scanDiscoveredCount = 0,
+                        lastUpdatedAtEpochMs = startedAt,
+                    )
+                }
 
-            promoteForeground("正在扫描抖音会话与官方火花…")
-            ExecutionRuntimeBus.update {
-                it.copy(
-                    running = true,
-                    activeAccountId = accountId,
-                    currentTask = "正在扫描抖音会话…",
-                    scanDiscoveredCount = 0,
-                    lastUpdatedAtEpochMs = startedAt,
+                val allTargets = database.targetDao().listActiveTargets(accountId)
+                val result = executor.scanAllChats(
+                    existingTargets = allTargets,
+                    scanRunId = scanId,
+                    onProgress = { count ->
+                        updateForegroundProgress("已扫描发现 $count 条会话…")
+                        ExecutionRuntimeBus.update {
+                            it.copy(
+                                activeAccountId = accountId,
+                                scanDiscoveredCount = count,
+                                lastUpdatedAtEpochMs = System.currentTimeMillis(),
+                            )
+                        }
+                    },
+                    accountId = accountId,
                 )
-            }
 
-            val allTargets = database.targetDao().listActiveTargets(accountId)
-            val result = executor.scanAllChats(
-                existingTargets = allTargets,
-                scanRunId = scanId,
-                onProgress = { count ->
-                    promoteForeground("已扫描发现 $count 条会话…")
-                    ExecutionRuntimeBus.update {
-                        it.copy(
-                            activeAccountId = accountId,
-                            scanDiscoveredCount = count,
-                            lastUpdatedAtEpochMs = System.currentTimeMillis(),
+                val finishedAt = System.currentTimeMillis()
+                when (result) {
+                    is ScanExecutionResult.Success -> {
+                        val sparkEvaluation = SparkDeteriorationDetector.evaluate(
+                            existingTargets = allTargets,
+                            candidates = result.snapshot.candidates,
+                            scannedAtEpochMs = finishedAt,
                         )
-                    }
-                },
-                accountId = accountId,
-            )
-
-            val finishedAt = System.currentTimeMillis()
-            when (result) {
-                is ScanExecutionResult.Success -> {
-                    val sparkEvaluation = SparkDeteriorationDetector.evaluate(
-                        existingTargets = allTargets,
-                        candidates = result.snapshot.candidates,
-                        scannedAtEpochMs = finishedAt,
-                    )
-                    for (update in sparkEvaluation.updates) {
-                        database.targetDao().updateOfficialSparkSnapshot(
-                            id = update.targetId,
-                            sparkDays = update.sparkDays,
-                            sparkKind = update.sparkKind,
-                            sparkLabel = update.sparkLabel,
-                            scannedAt = update.scannedAtEpochMs,
-                        )
-                    }
-
-                    val account = database.accountDao().getAccount(accountId)
-                    syncOfficialSparkLitFromScan(
-                        accountId = accountId,
-                        accountTimezone = account?.timezone,
-                        existingTargets = allTargets,
-                        candidates = result.snapshot.candidates,
-                        scannedAtEpochMs = finishedAt,
-                    )
-
-                    val encoded = ScanReconciliationCodec.encode(result.snapshot)
-                    database.scanRunDao().update(
-                        scanEntity.copy(
-                            status = ScanRunStatus.COMPLETED,
-                            discoveredCount = result.snapshot.discoveredCount,
-                            sparkCount = result.snapshot.sparkCount,
-                            reconciliationJson = encoded,
-                            finishedAt = finishedAt,
-                        ),
-                    )
-                    account?.let { acc ->
-                        val authTransition = AccountHealthReducer.onAuthProbeResult(
-                            acc,
-                            AuthProbeOutcome.AUTHENTICATED,
-                            finishedAt,
-                        )
-                        database.accountDao().update(authTransition.account)
-                        if (result.selfUid != null || result.douyinNickname != null) {
-                            database.accountDao().updateLoginIdentity(
-                                accountId = accountId,
-                                selfUid = result.selfUid ?: acc.selfUid,
-                                douyinNickname = result.douyinNickname ?: acc.douyinNickname,
-                                verifiedAt = finishedAt,
+                        for (update in sparkEvaluation.updates) {
+                            database.targetDao().updateOfficialSparkSnapshot(
+                                id = update.targetId,
+                                sparkDays = update.sparkDays,
+                                sparkKind = update.sparkKind,
+                                sparkLabel = update.sparkLabel,
+                                scannedAt = update.scannedAtEpochMs,
                             )
                         }
-                    }
-                    ExecutionRuntimeBus.update {
-                        it.copy(
-                            running = false,
-                            activeAccountId = null,
-                            currentTask = null,
-                            scanDiscoveredCount = result.snapshot.discoveredCount,
-                            latestScanSnapshotAccountId = accountId,
-                            latestScanSnapshot = result.snapshot,
-                            lastMessage = "扫描完成：共 ${result.snapshot.discoveredCount} 条会话，含官方火花 ${result.snapshot.sparkCount} 条",
-                            lastUpdatedAtEpochMs = finishedAt,
-                        )
-                    }
-                }
 
-                is ScanExecutionResult.AuthOrGateFailure -> {
-                    database.scanRunDao().update(
-                        scanEntity.copy(
-                            status = ScanRunStatus.FAILED,
-                            finishedAt = finishedAt,
-                        ),
-                    )
-                    database.accountDao().getAccount(accountId)?.let { acc ->
-                        val transition = AccountHealthReducer.onAuthProbeResult(acc, result.outcome, finishedAt)
-                        database.accountDao().update(transition.account)
-                        if (transition.shouldNotifyUrgent) {
-                            val cat = if (result.outcome == AuthProbeOutcome.VERIFICATION_REQUIRED) {
-                                UrgentCategory.VERIFICATION_REQUIRED
-                            } else {
-                                UrgentCategory.AUTH_EXPIRED
+                        val account = database.accountDao().getAccount(accountId)
+                        syncOfficialSparkLitFromScan(
+                            accountId = accountId,
+                            accountTimezone = account?.timezone,
+                            existingTargets = allTargets,
+                            candidates = result.snapshot.candidates,
+                            scannedAtEpochMs = finishedAt,
+                        )
+
+                        val encoded = ScanReconciliationCodec.encode(result.snapshot)
+                        database.scanRunDao().update(
+                            scanEntity.copy(
+                                status = ScanRunStatus.COMPLETED,
+                                discoveredCount = result.snapshot.discoveredCount,
+                                sparkCount = result.snapshot.sparkCount,
+                                reconciliationJson = encoded,
+                                finishedAt = finishedAt,
+                            ),
+                        )
+                        account?.let { acc ->
+                            val authTransition = AccountHealthReducer.onAuthProbeResult(
+                                acc,
+                                AuthProbeOutcome.AUTHENTICATED,
+                                finishedAt,
+                            )
+                            database.accountDao().update(authTransition.account)
+                            if (result.selfUid != null || result.douyinNickname != null) {
+                                database.accountDao().updateLoginIdentity(
+                                    accountId = accountId,
+                                    selfUid = result.selfUid ?: acc.selfUid,
+                                    douyinNickname = result.douyinNickname ?: acc.douyinNickname,
+                                    verifiedAt = finishedAt,
+                                )
                             }
-                            sendUrgentBoth(
-                                accountId = accountId,
-                                category = cat,
-                                title = "扫描前登录校验未通过",
-                                body = result.detail,
-                                knownAccount = transition.account,
+                        }
+                        ExecutionRuntimeBus.update {
+                            it.copy(
+                                running = false,
+                                activeAccountId = null,
+                                currentTask = null,
+                                scanDiscoveredCount = result.snapshot.discoveredCount,
+                                latestScanSnapshotAccountId = accountId,
+                                latestScanSnapshot = result.snapshot,
+                                lastMessage = "扫描完成：共 ${result.snapshot.discoveredCount} 条会话，含官方火花 ${result.snapshot.sparkCount} 条",
+                                lastUpdatedAtEpochMs = finishedAt,
                             )
                         }
                     }
-                    ExecutionRuntimeBus.update {
-                        it.copy(
-                            running = false,
-                            activeAccountId = null,
-                            currentTask = null,
-                            lastMessage = result.detail,
-                            lastUpdatedAtEpochMs = finishedAt,
-                        )
-                    }
-                }
 
-                is ScanExecutionResult.Error -> {
-                    database.scanRunDao().update(
-                        scanEntity.copy(
-                            status = ScanRunStatus.FAILED,
-                            finishedAt = finishedAt,
-                        ),
-                    )
-                    ExecutionRuntimeBus.update {
-                        it.copy(
-                            running = false,
-                            activeAccountId = null,
-                            currentTask = null,
-                            lastMessage = result.detail,
-                            lastUpdatedAtEpochMs = finishedAt,
+                    is ScanExecutionResult.AuthOrGateFailure -> {
+                        database.scanRunDao().update(
+                            scanEntity.copy(
+                                status = ScanRunStatus.FAILED,
+                                finishedAt = finishedAt,
+                            ),
                         )
+                        database.accountDao().getAccount(accountId)?.let { acc ->
+                            val transition = AccountHealthReducer.onAuthProbeResult(acc, result.outcome, finishedAt)
+                            database.accountDao().update(transition.account)
+                            if (transition.shouldNotifyUrgent) {
+                                val cat = if (result.outcome == AuthProbeOutcome.VERIFICATION_REQUIRED) {
+                                    UrgentCategory.VERIFICATION_REQUIRED
+                                } else {
+                                    UrgentCategory.AUTH_EXPIRED
+                                }
+                                sendUrgentBoth(
+                                    accountId = accountId,
+                                    category = cat,
+                                    title = "扫描前登录校验未通过",
+                                    body = result.detail,
+                                    knownAccount = transition.account,
+                                )
+                            }
+                        }
+                        ExecutionRuntimeBus.update {
+                            it.copy(
+                                running = false,
+                                activeAccountId = null,
+                                currentTask = null,
+                                lastMessage = result.detail,
+                                lastUpdatedAtEpochMs = finishedAt,
+                            )
+                        }
+                    }
+
+                    is ScanExecutionResult.Error -> {
+                        database.scanRunDao().update(
+                            scanEntity.copy(
+                                status = ScanRunStatus.FAILED,
+                                finishedAt = finishedAt,
+                            ),
+                        )
+                        ExecutionRuntimeBus.update {
+                            it.copy(
+                                running = false,
+                                activeAccountId = null,
+                                currentTask = null,
+                                lastMessage = result.detail,
+                                lastUpdatedAtEpochMs = finishedAt,
+                            )
+                        }
                     }
                 }
             }
@@ -1603,24 +1658,23 @@ class ExecutionForegroundService : Service() {
                 startedAt = startedAt,
             )
             database.scanRunDao().insert(scanEntity)
+            ExecutionServiceStoreOps.runWithScanRecovery(scanEntity, database.scanRunDao()) {
+                updateForegroundProgress("正在自动同步抖音会话与官方火花…")
+                ExecutionRuntimeBus.update {
+                    it.copy(
+                        running = true,
+                        activeAccountId = accountId,
+                        currentTask = "正在自动同步抖音会话…",
+                        scanDiscoveredCount = 0,
+                        lastUpdatedAtEpochMs = startedAt,
+                    )
+                }
 
-            promoteForeground("正在自动同步抖音会话与官方火花…")
-            ExecutionRuntimeBus.update {
-                it.copy(
-                    running = true,
-                    activeAccountId = accountId,
-                    currentTask = "正在自动同步抖音会话…",
-                    scanDiscoveredCount = 0,
-                    lastUpdatedAtEpochMs = startedAt,
-                )
-            }
-
-            val result = try {
-                executor.scanAllChats(
+                val result = executor.scanAllChats(
                     existingTargets = activeTargets,
                     scanRunId = scanId,
                     onProgress = { count ->
-                        promoteForeground("自动同步已发现 $count 条会话…")
+                        updateForegroundProgress("自动同步已发现 $count 条会话…")
                         ExecutionRuntimeBus.update {
                             it.copy(
                                 activeAccountId = accountId,
@@ -1631,185 +1685,157 @@ class ExecutionForegroundService : Service() {
                     },
                     accountId = accountId,
                 )
-            } catch (ce: CancellationException) {
-                withContext(NonCancellable) {
-                    database.scanRunDao().update(
-                        scanEntity.copy(
-                            status = ScanRunStatus.INTERRUPTED,
-                            finishedAt = System.currentTimeMillis(),
-                        ),
-                    )
-                }
-                throw ce
-            } catch (ex: Throwable) {
-                val failedAt = System.currentTimeMillis()
-                database.scanRunDao().update(
-                    scanEntity.copy(
-                        status = ScanRunStatus.FAILED,
-                        finishedAt = failedAt,
-                    ),
-                )
-                ExecutionRuntimeBus.update {
-                    it.copy(
-                        running = false,
-                        activeAccountId = null,
-                        currentTask = null,
-                        lastMessage = "自动同步失败（${ex.javaClass.simpleName}）",
-                        lastUpdatedAtEpochMs = failedAt,
-                    )
-                }
-                return@tryWithLock
-            }
 
-            val finishedAt = System.currentTimeMillis()
-            when (result) {
-                is ScanExecutionResult.Success -> {
-                    val sparkEvaluation = SparkDeteriorationDetector.evaluate(
-                        existingTargets = activeTargets,
-                        candidates = result.snapshot.candidates,
-                        scannedAtEpochMs = finishedAt,
-                    )
-                    for (update in sparkEvaluation.updates) {
-                        database.targetDao().updateOfficialSparkSnapshot(
-                            id = update.targetId,
-                            sparkDays = update.sparkDays,
-                            sparkKind = update.sparkKind,
-                            sparkLabel = update.sparkLabel,
-                            scannedAt = update.scannedAtEpochMs,
+                val finishedAt = System.currentTimeMillis()
+                when (result) {
+                    is ScanExecutionResult.Success -> {
+                        val sparkEvaluation = SparkDeteriorationDetector.evaluate(
+                            existingTargets = activeTargets,
+                            candidates = result.snapshot.candidates,
+                            scannedAtEpochMs = finishedAt,
                         )
-                    }
-
-                    syncOfficialSparkLitFromScan(
-                        accountId = accountId,
-                        accountTimezone = account.timezone,
-                        existingTargets = activeTargets,
-                        candidates = result.snapshot.candidates,
-                        scannedAtEpochMs = finishedAt,
-                    )
-
-                    val alertSummary = ExecutionServiceStoreOps.formatSparkDeteriorationAlertSummary(
-                        sparkEvaluation.alerts,
-                    )
-                    val encoded = ScanReconciliationCodec.encode(result.snapshot)
-                    database.scanRunDao().update(
-                        scanEntity.copy(
-                            status = ScanRunStatus.COMPLETED,
-                            discoveredCount = result.snapshot.discoveredCount,
-                            sparkCount = result.snapshot.sparkCount,
-                            reconciliationJson = encoded,
-                            finishedAt = finishedAt,
-                            alertSummary = alertSummary,
-                        ),
-                    )
-
-                    database.accountDao().getAccount(accountId)?.let { acc ->
-                        val authTransition = AccountHealthReducer.onAuthProbeResult(
-                            acc,
-                            AuthProbeOutcome.AUTHENTICATED,
-                            finishedAt,
-                        )
-                        database.accountDao().update(authTransition.account)
-                        if (result.selfUid != null || result.douyinNickname != null) {
-                            database.accountDao().updateLoginIdentity(
-                                accountId = accountId,
-                                selfUid = result.selfUid ?: acc.selfUid,
-                                douyinNickname = result.douyinNickname ?: acc.douyinNickname,
-                                verifiedAt = finishedAt,
+                        for (update in sparkEvaluation.updates) {
+                            database.targetDao().updateOfficialSparkSnapshot(
+                                id = update.targetId,
+                                sparkDays = update.sparkDays,
+                                sparkKind = update.sparkKind,
+                                sparkLabel = update.sparkLabel,
+                                scannedAt = update.scannedAtEpochMs,
                             )
                         }
-                    }
 
-                    ExecutionRuntimeBus.update {
-                        it.copy(
-                            running = false,
-                            activeAccountId = null,
-                            currentTask = null,
-                            scanDiscoveredCount = result.snapshot.discoveredCount,
-                            latestScanSnapshotAccountId = accountId,
-                            latestScanSnapshot = result.snapshot,
-                            lastMessage = if (sparkEvaluation.alerts.isNotEmpty()) {
-                                "自动同步完成：发现 ${sparkEvaluation.alerts.size} 位好友火花告急"
-                            } else {
-                                "自动同步完成：共 ${result.snapshot.discoveredCount} 条会话，含官方火花 ${result.snapshot.sparkCount} 条"
-                            },
-                            lastUpdatedAtEpochMs = finishedAt,
+                        syncOfficialSparkLitFromScan(
+                            accountId = accountId,
+                            accountTimezone = account.timezone,
+                            existingTargets = activeTargets,
+                            candidates = result.snapshot.candidates,
+                            scannedAtEpochMs = finishedAt,
                         )
-                    }
 
-                    if (sparkEvaluation.alerts.isNotEmpty()) {
-                        val body = ExecutionServiceStoreOps.formatSparkDeteriorationAlertBody(
+                        val alertSummary = ExecutionServiceStoreOps.formatSparkDeteriorationAlertSummary(
                             sparkEvaluation.alerts,
                         )
-                        sendUrgentBoth(
-                            accountId = accountId,
-                            category = UrgentCategory.SPARK_DETERIORATING,
-                            title = "好友火花告急",
-                            body = body,
-                            knownAccount = account,
+                        val encoded = ScanReconciliationCodec.encode(result.snapshot)
+                        database.scanRunDao().update(
+                            scanEntity.copy(
+                                status = ScanRunStatus.COMPLETED,
+                                discoveredCount = result.snapshot.discoveredCount,
+                                sparkCount = result.snapshot.sparkCount,
+                                reconciliationJson = encoded,
+                                finishedAt = finishedAt,
+                                alertSummary = alertSummary,
+                            ),
                         )
-                    }
-                }
 
-                is ScanExecutionResult.AuthOrGateFailure -> {
-                    database.scanRunDao().update(
-                        scanEntity.copy(
-                            status = ScanRunStatus.FAILED,
-                            finishedAt = finishedAt,
-                        ),
-                    )
-                    database.accountDao().getAccount(accountId)?.let { acc ->
-                        val transition = AccountHealthReducer.onAuthProbeResult(
-                            acc,
-                            result.outcome,
-                            finishedAt,
-                        )
-                        database.accountDao().update(transition.account)
-                        if (transition.shouldNotifyUrgent) {
-                            val cat = if (result.outcome == AuthProbeOutcome.VERIFICATION_REQUIRED) {
-                                UrgentCategory.VERIFICATION_REQUIRED
-                            } else {
-                                UrgentCategory.AUTH_EXPIRED
+                        database.accountDao().getAccount(accountId)?.let { acc ->
+                            val authTransition = AccountHealthReducer.onAuthProbeResult(
+                                acc,
+                                AuthProbeOutcome.AUTHENTICATED,
+                                finishedAt,
+                            )
+                            database.accountDao().update(authTransition.account)
+                            if (result.selfUid != null || result.douyinNickname != null) {
+                                database.accountDao().updateLoginIdentity(
+                                    accountId = accountId,
+                                    selfUid = result.selfUid ?: acc.selfUid,
+                                    douyinNickname = result.douyinNickname ?: acc.douyinNickname,
+                                    verifiedAt = finishedAt,
+                                )
                             }
-                            val title = if (cat == UrgentCategory.VERIFICATION_REQUIRED) {
-                                "抖音触发身份验证"
-                            } else {
-                                "抖音登录态已失效"
-                            }
+                        }
+
+                        ExecutionRuntimeBus.update {
+                            it.copy(
+                                running = false,
+                                activeAccountId = null,
+                                currentTask = null,
+                                scanDiscoveredCount = result.snapshot.discoveredCount,
+                                latestScanSnapshotAccountId = accountId,
+                                latestScanSnapshot = result.snapshot,
+                                lastMessage = if (sparkEvaluation.alerts.isNotEmpty()) {
+                                    "自动同步完成：发现 ${sparkEvaluation.alerts.size} 位好友火花告急"
+                                } else {
+                                    "自动同步完成：共 ${result.snapshot.discoveredCount} 条会话，含官方火花 ${result.snapshot.sparkCount} 条"
+                                },
+                                lastUpdatedAtEpochMs = finishedAt,
+                            )
+                        }
+
+                        if (sparkEvaluation.alerts.isNotEmpty()) {
+                            val body = ExecutionServiceStoreOps.formatSparkDeteriorationAlertBody(
+                                sparkEvaluation.alerts,
+                            )
                             sendUrgentBoth(
                                 accountId = accountId,
-                                category = cat,
-                                title = title,
-                                body = result.detail,
-                                knownAccount = transition.account,
+                                category = UrgentCategory.SPARK_DETERIORATING,
+                                title = "好友火花告急",
+                                body = body,
+                                knownAccount = account,
                             )
                         }
                     }
-                    ExecutionRuntimeBus.update {
-                        it.copy(
-                            running = false,
-                            activeAccountId = null,
-                            currentTask = null,
-                            lastMessage = result.detail,
-                            lastUpdatedAtEpochMs = finishedAt,
-                        )
-                    }
-                }
 
-                is ScanExecutionResult.Error -> {
-                    database.scanRunDao().update(
-                        scanEntity.copy(
-                            status = ScanRunStatus.FAILED,
-                            finishedAt = finishedAt,
-                        ),
-                    )
-                    ExecutionRuntimeBus.update {
-                        it.copy(
-                            running = false,
-                            activeAccountId = null,
-                            currentTask = null,
-                            lastMessage = result.detail,
-                            lastUpdatedAtEpochMs = finishedAt,
+                    is ScanExecutionResult.AuthOrGateFailure -> {
+                        database.scanRunDao().update(
+                            scanEntity.copy(
+                                status = ScanRunStatus.FAILED,
+                                finishedAt = finishedAt,
+                            ),
                         )
+                        database.accountDao().getAccount(accountId)?.let { acc ->
+                            val transition = AccountHealthReducer.onAuthProbeResult(
+                                acc,
+                                result.outcome,
+                                finishedAt,
+                            )
+                            database.accountDao().update(transition.account)
+                            if (transition.shouldNotifyUrgent) {
+                                val cat = if (result.outcome == AuthProbeOutcome.VERIFICATION_REQUIRED) {
+                                    UrgentCategory.VERIFICATION_REQUIRED
+                                } else {
+                                    UrgentCategory.AUTH_EXPIRED
+                                }
+                                val title = if (cat == UrgentCategory.VERIFICATION_REQUIRED) {
+                                    "抖音触发身份验证"
+                                } else {
+                                    "抖音登录态已失效"
+                                }
+                                sendUrgentBoth(
+                                    accountId = accountId,
+                                    category = cat,
+                                    title = title,
+                                    body = result.detail,
+                                    knownAccount = transition.account,
+                                )
+                            }
+                        }
+                        ExecutionRuntimeBus.update {
+                            it.copy(
+                                running = false,
+                                activeAccountId = null,
+                                currentTask = null,
+                                lastMessage = result.detail,
+                                lastUpdatedAtEpochMs = finishedAt,
+                            )
+                        }
+                    }
+
+                    is ScanExecutionResult.Error -> {
+                        database.scanRunDao().update(
+                            scanEntity.copy(
+                                status = ScanRunStatus.FAILED,
+                                finishedAt = finishedAt,
+                            ),
+                        )
+                        ExecutionRuntimeBus.update {
+                            it.copy(
+                                running = false,
+                                activeAccountId = null,
+                                currentTask = null,
+                                lastMessage = result.detail,
+                                lastUpdatedAtEpochMs = finishedAt,
+                            )
+                        }
                     }
                 }
             }
@@ -1850,7 +1876,7 @@ class ExecutionForegroundService : Service() {
                 return@tryWithLock
             }
 
-            promoteForeground("正在补采目标唯一身份…")
+            updateForegroundProgress("正在补采目标唯一身份…")
             updateProgressState("正在补采目标身份…", 0, 1, accountId)
 
             executor.withOffscreenSession(accountId = accountId) { session ->
@@ -1919,7 +1945,7 @@ class ExecutionForegroundService : Service() {
             timeoutMs = MANUAL_LOCK_WAIT_MS,
             scopeKey = scopeKey,
         ) {
-            promoteForeground("正在执行只读网页结构体检…")
+            updateForegroundProgress("正在执行只读网页结构体检…")
             updateProgressState("正在执行网页结构体检…", 0, 1, accountId)
             val sampleTarget = database.targetDao().listEnabledTargets(accountId).firstOrNull()
             val report = executor.probeStructure(sampleTarget = sampleTarget, accountId = accountId)
@@ -2581,23 +2607,44 @@ class ExecutionForegroundService : Service() {
             workerJob?.cancel()
             releaseWakeLock()
             withContext(Dispatchers.Main) {
-                ServiceCompat.stopForeground(
-                    this@ExecutionForegroundService,
-                    ServiceCompat.STOP_FOREGROUND_REMOVE,
-                )
+                stopForegroundSafely()
                 stopSelf()
             }
         }
     }
 
-    private fun promoteForeground(contentText: String) {
-        val notification = buildNotification(contentText)
-        val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-        } else {
-            0
+    private fun ensureForegroundPromoted(contentText: String, action: String, accountId: String, reason: String): Boolean =
+        foregroundNotificationGuard.ensurePromoted(
+            start = {
+                val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                } else {
+                    0
+                }
+                ServiceCompat.startForeground(this, NOTIFICATION_ID, buildNotification(contentText), type)
+            },
+            notify = { notifyForegroundProgress(contentText) },
+            onDenied = { ex ->
+                DiagnosticLogStore.recordGlobal(
+                    category = "SERVICE", event = "fgs_promote_denied", level = "ERROR",
+                    detail = "action=${action.substringAfterLast('.')} reason=$reason ex=${ex.javaClass.simpleName}",
+                    accountTag = DiagnosticLogStore.safeAccountTag(accountId),
+                )
+            },
+        )
+
+    private fun updateForegroundProgress(contentText: String) {
+        foregroundNotificationGuard.update { notifyForegroundProgress(contentText) }
+    }
+
+    private fun notifyForegroundProgress(contentText: String) {
+        getSystemService(NotificationManager::class.java)?.notify(NOTIFICATION_ID, buildNotification(contentText))
+    }
+
+    private fun stopForegroundSafely() {
+        foregroundNotificationGuard.stop {
+            ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         }
-        ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, type)
     }
 
     private fun buildNotification(contentText: String): Notification =
@@ -2887,12 +2934,36 @@ internal data class AllocatedSendAttempt(
  */
 internal object ExecutionServiceStoreOps {
 
+    suspend fun runWithScanRecovery(
+        scanEntity: ScanRunEntity,
+        scanRunDao: ScanRunDao,
+        nowMillis: () -> Long = System::currentTimeMillis,
+        block: suspend () -> Unit,
+    ) {
+        try {
+            block()
+        } catch (ex: Throwable) {
+            withContext(NonCancellable) {
+                val current = scanRunDao.getById(scanEntity.id)
+                if (current?.status == ScanRunStatus.RUNNING) {
+                    scanRunDao.update(current.copy(
+                        status = if (ex is CancellationException) ScanRunStatus.INTERRUPTED else ScanRunStatus.FAILED,
+                        finishedAt = nowMillis(),
+                    ))
+                }
+            }
+            throw ex
+        }
+    }
+
+    @JvmOverloads
     suspend fun recoverInterruptedAccountAndJobs(
         accountId: String,
         accountDao: AccountDao,
         sendJobDao: SendJobDao,
         nowMs: Long,
         isMutexLocked: Boolean,
+        scanRunDao: ScanRunDao? = null,
     ): Boolean {
         val inProgress = sendJobDao.listJobsByStatuses(
             accountId = accountId,
@@ -2922,6 +2993,7 @@ internal object ExecutionServiceStoreOps {
         }
 
         if (!isMutexLocked) {
+            scanRunDao?.markRunningScansInterrupted(accountId = accountId, finishedAt = nowMs)
             val account = accountDao.getAccount(accountId)
             if (account != null && account.status == AccountStatus.RUNNING) {
                 accountDao.update(

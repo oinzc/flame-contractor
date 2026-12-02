@@ -20,6 +20,38 @@ import org.junit.Test
 
 class AutoScanPlannerTest {
 
+    @Test
+    fun accountFixedTimeIgnoresLegacyWindowButKeepsEffectiveFixedGuards() {
+        for ((time, expected) in listOf(
+            "09:00" to "09:00", "14:00" to "14:00",
+            "06:20" to "07:30", "07:00" to "07:30",
+        )) {
+            val now = instantAt("2026-12-02T$time:00")
+            val result = AutoScanPlanner.evaluate(
+                now = now,
+                account = account(sendTimeHhmm = "06:30", sendWindowStart = "08:00", sendWindowEnd = "22:00"),
+                enabledTargets = listOf(target()),
+                latestCompletedScan = null,
+                latestAnyScan = null,
+            )
+            assertEquals(time, instantAt("2026-12-02T$expected:00"), result.nextAutoScanAt)
+            assertEquals(time, time == expected, result.shouldTriggerNow)
+        }
+    }
+
+    @Test
+    fun fixedAccountStillAvoidsEnabledTargetOverrideTime() {
+        val result = AutoScanPlanner.evaluate(
+            now = instantAt("2026-12-02T14:00:00"),
+            account = account(sendTimeHhmm = "06:30", sendWindowStart = "08:00", sendWindowEnd = "22:00"),
+            enabledTargets = listOf(target(sendTimeHhmm = "14:00")),
+            latestCompletedScan = null,
+            latestAnyScan = null,
+        )
+        assertEquals(instantAt("2026-12-02T15:00:00"), result.nextAutoScanAt)
+        assertTrue(result.blockedBySendWindow)
+    }
+
     private val zoneId: ZoneId = ZoneId.of("Asia/Shanghai")
 
     private fun instantAt(dateTime: String): Instant =

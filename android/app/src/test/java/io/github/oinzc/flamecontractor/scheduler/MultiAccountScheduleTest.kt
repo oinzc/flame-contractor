@@ -30,6 +30,9 @@ import java.time.ZoneId
 import java.time.ZonedDateTime
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -39,6 +42,112 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class MultiAccountScheduleTest {
+
+    @Test
+    fun autoScanDispatchRecordsCooldownEvenWhenServiceStartIsDenied() = runTest {
+        for (denied in listOf(false, true)) {
+            val now = instantAt("2026-12-02T14:00:00")
+            val accounts = FakeAccountDao()
+            val targets = FakeTargetDao()
+            val jobs = FakeSendJobDao()
+            val scans = FakeScanRunDao()
+            accounts.upsert(account(id = "a", sendTimeHhmm = "06:30"))
+            targets.upsert(target(id = "t", accountId = "a"))
+            val before = MultiAccountSchedulePlanner.evaluateAllAccounts(accounts, targets, jobs, scans, now)
+            val plan = before.dispatchPlans.single()
+            assertEquals(ExecutionDispatchContract.ACTION_RUN_AUTO_SCAN, plan.action)
+            try {
+                MultiAccountSchedulePlanner.dispatchWithAutoScanCooldown(plan, accounts, now) {
+                    if (denied) throw IllegalStateException("denied")
+                }
+            } catch (_: IllegalStateException) {
+                assertTrue(denied)
+            }
+            assertEquals(now.toEpochMilli(), accounts.getAccount("a")?.lastAutoScanAttemptAt)
+            val after = MultiAccountSchedulePlanner.evaluateAllAccounts(accounts, targets, jobs, scans, now)
+            assertFalse(after.dispatchPlans.any { it.action == ExecutionDispatchContract.ACTION_RUN_AUTO_SCAN })
+            assertEquals(instantAt("2026-12-02T15:00:00"), after.earliestNextAutoScanAt)
+        }
+    }
+
+    @Test
+    fun coldAndServiceRecoveryInterruptOnlyRunningScansInTheirAccounts() = runTest {
+        val accounts = FakeAccountDao()
+        val jobs = FakeSendJobDao()
+        val scans = FakeScanRunDao()
+        accounts.upsert(account(id = "a"))
+        accounts.upsert(account(id = "b"))
+        val at = instantAt("2026-12-02T14:00:00")
+        val completed = scanRun("done", "a", at)
+        val failed = scanRun("failed", "a", at, ScanRunStatus.FAILED)
+        for (row in listOf(completed, failed,
+            scanRun("running-a", "a", at, ScanRunStatus.RUNNING).copy(finishedAt = null),
+            scanRun("running-b", "b", at, ScanRunStatus.RUNNING).copy(finishedAt = null),
+        )) scans.insert(row)
+        ExecutionServiceStoreOps.recoverInterruptedAccountAndJobs("a", accounts, jobs, 2000L, true, scans)
+        assertEquals(ScanRunStatus.RUNNING, scans.getById("running-a")?.status)
+        ExecutionServiceStoreOps.recoverInterruptedAccountAndJobs("a", accounts, jobs, 3000L, false, scans)
+        assertEquals(ScanRunStatus.INTERRUPTED, scans.getById("running-a")?.status)
+        assertEquals(3000L, scans.getById("running-a")?.finishedAt)
+        assertEquals(ScanRunStatus.RUNNING, scans.getById("running-b")?.status)
+        FlameApplication.performColdStartRecovery(accounts, jobs, 4000L, scans)
+        assertEquals(ScanRunStatus.INTERRUPTED, scans.getById("running-b")?.status)
+        assertEquals(4000L, scans.getById("running-b")?.finishedAt)
+        assertEquals(3000L, scans.getById("running-a")?.finishedAt)
+        assertEquals(completed, scans.getById("done"))
+        assertEquals(failed, scans.getById("failed"))
+    }
+
+    @Test
+    fun scanRecoveryCoversPreparationResultHandlingAndCancellationWithoutOverwritingTerminalRows() = runTest {
+        val scans = FakeScanRunDao()
+        val at = instantAt("2026-12-02T14:00:00")
+        for (failure in listOf(IllegalStateException(), kotlinx.coroutines.CancellationException())) {
+            for (completeFirst in listOf(false, true)) {
+                val row = scanRun("scan", "a", at, ScanRunStatus.RUNNING).copy(finishedAt = null)
+                scans.insert(row)
+                try {
+                    ExecutionServiceStoreOps.runWithScanRecovery(row, scans, { 5000L }) {
+                        if (completeFirst) scans.update(row.copy(status = ScanRunStatus.COMPLETED, finishedAt = 4500L))
+                        throw failure
+                    }
+                    org.junit.Assert.fail("Must propagate failure")
+                } catch (ex: Exception) {
+                    assertTrue(ex === failure)
+                }
+                val stored = scans.getById("scan")!!
+                assertEquals(if (completeFirst) ScanRunStatus.COMPLETED else if (failure is kotlinx.coroutines.CancellationException)
+                    ScanRunStatus.INTERRUPTED else ScanRunStatus.FAILED, stored.status)
+                assertEquals(if (completeFirst) 4500L else 5000L, stored.finishedAt)
+            }
+        }
+    }
+
+    @Test
+    fun cancelledScanCanPersistInterruptedStateFromCancelledCoroutine() = runTest {
+        val scans = FakeScanRunDao()
+        val cancellationAwareDao = object : ScanRunDao by scans {
+            override suspend fun getById(id: String): ScanRunEntity? {
+                kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                return scans.getById(id)
+            }
+            override suspend fun update(scanRun: ScanRunEntity) {
+                kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                scans.update(scanRun)
+            }
+        }
+        val row = scanRun("cancelled", "a", instantAt("2026-12-02T14:00:00"), ScanRunStatus.RUNNING)
+            .copy(finishedAt = null)
+        scans.insert(row)
+        val child = launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+            ExecutionServiceStoreOps.runWithScanRecovery(row, cancellationAwareDao, { 6000L }) {
+                kotlinx.coroutines.awaitCancellation()
+            }
+        }
+        child.cancelAndJoin()
+        assertEquals(ScanRunStatus.INTERRUPTED, scans.getById(row.id)?.status)
+        assertEquals(6000L, scans.getById(row.id)?.finishedAt)
+    }
 
     private val zoneId: ZoneId = ZoneId.of("Asia/Shanghai")
 
@@ -723,6 +832,11 @@ class MultiAccountScheduleTest {
         }
         override suspend fun update(scanRun: ScanRunEntity) {
             runs[scanRun.id] = scanRun
+        }
+        override suspend fun markRunningScansInterrupted(accountId: String, finishedAt: Long): Int {
+            val running = runs.values.filter { it.accountId == accountId && it.status == ScanRunStatus.RUNNING }
+            running.forEach { runs[it.id] = it.copy(status = ScanRunStatus.INTERRUPTED, finishedAt = finishedAt) }
+            return running.size
         }
         override suspend fun deleteAllByAccount(accountId: String) {
             runs.values.removeAll { it.accountId == accountId }

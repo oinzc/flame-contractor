@@ -13,6 +13,7 @@ import io.github.oinzc.flamecontractor.data.db.DEFAULT_ACCOUNT_ID
 import io.github.oinzc.flamecontractor.data.db.FlameDatabase
 import io.github.oinzc.flamecontractor.data.db.JobStatus
 import io.github.oinzc.flamecontractor.data.db.SendJobDao
+import io.github.oinzc.flamecontractor.data.db.ScanRunDao
 import io.github.oinzc.flamecontractor.domain.SendGuard
 import io.github.oinzc.flamecontractor.execution.ExecutionForegroundService
 import io.github.oinzc.flamecontractor.execution.ExecutionMutex
@@ -124,6 +125,7 @@ class FlameApplication : Application() {
                 accountDao = database.accountDao(),
                 sendJobDao = database.sendJobDao(),
                 nowMs = nowMs,
+                scanRunDao = database.scanRunDao(),
             )
         }
 
@@ -131,6 +133,7 @@ class FlameApplication : Application() {
             accountDao: AccountDao,
             sendJobDao: SendJobDao,
             nowMs: Long = System.currentTimeMillis(),
+            scanRunDao: ScanRunDao? = null,
         ): ColdStartRecoveryReport {
             val accounts = accountDao.listAll()
             val targets = if (accounts.isEmpty()) {
@@ -141,6 +144,7 @@ class FlameApplication : Application() {
 
             val unknownAlerts = mutableListOf<ColdStartUnknownAlert>()
             for ((accountId, displayName) in targets) {
+                scanRunDao?.markRunningScansInterrupted(accountId = accountId, finishedAt = nowMs)
                 val crashedJobs = sendJobDao.listJobsByStatuses(
                     accountId = accountId,
                     statuses = SendGuard.CRASH_IN_PROGRESS_STATUSES.toList(),

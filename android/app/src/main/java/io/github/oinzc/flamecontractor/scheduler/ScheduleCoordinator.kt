@@ -5,6 +5,7 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.os.Build
+import android.os.SystemClock
 import android.util.Log
 import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.PeriodicWorkRequestBuilder
@@ -31,6 +32,10 @@ import java.time.Duration
 import java.time.Instant
 import java.time.ZonedDateTime
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 internal object SchedulerDatabaseHolder {
 
@@ -76,6 +81,27 @@ internal data class MultiAccountScheduleAggregation(
  * 纯 JVM 多账号调度评估与聚合器（零 android.* 依赖），供 [ScheduleCoordinator] 与 JVM 单元测试共享。
  */
 internal object MultiAccountSchedulePlanner {
+
+    suspend fun dispatchWithAutoScanCooldown(
+        plan: AccountDispatchPlan,
+        accountDao: AccountDao,
+        now: Instant,
+        dispatch: suspend () -> Unit,
+    ) {
+        try {
+            dispatch()
+        } finally {
+            if (plan.action == ExecutionDispatchContract.ACTION_RUN_AUTO_SCAN) {
+                withContext(NonCancellable) {
+                    accountDao.updateLastAutoScanAttemptAt(
+                        accountId = plan.snapshot.accountId,
+                        attemptAt = now.toEpochMilli(),
+                        updatedAt = now.toEpochMilli(),
+                    )
+                }
+            }
+        }
+    }
 
     suspend fun evaluateAccount(
         account: AccountEntity,
@@ -345,13 +371,15 @@ class ScheduleCoordinator private constructor(
             templateDao = db.templateDao(),
         )
         for (plan in aggregation.dispatchPlans) {
-            ExecutionDispatchContract.dispatchEvaluationIfNeeded(
-                context = appContext,
-                accountId = plan.snapshot.accountId,
-                evaluation = plan.snapshot.evaluation,
-                triggerSource = triggerSource,
-                autoScanEvaluation = plan.snapshot.autoScanEvaluation,
-            )
+            MultiAccountSchedulePlanner.dispatchWithAutoScanCooldown(plan, db.accountDao(), now) {
+                ExecutionDispatchContract.dispatchEvaluationIfNeeded(
+                    context = appContext,
+                    accountId = plan.snapshot.accountId,
+                    evaluation = plan.snapshot.evaluation,
+                    triggerSource = triggerSource,
+                    autoScanEvaluation = plan.snapshot.autoScanEvaluation,
+                )
+            }
         }
         rescheduleAll(now)
         return aggregation.primarySnapshot
@@ -380,6 +408,10 @@ class ScheduleCoordinator private constructor(
     }
 
     private suspend fun rescheduleAllAlarms(now: Instant): Instant? {
+        return alarmRescheduleMutex.withLock { rescheduleAllAlarmsLocked(now) }
+    }
+
+    private suspend fun rescheduleAllAlarmsLocked(now: Instant): Instant? {
         val db = databaseProvider()
         val aggregation = MultiAccountSchedulePlanner.evaluateAllAccounts(
             accountDao = db.accountDao(),
@@ -409,7 +441,10 @@ class ScheduleCoordinator private constructor(
             )
             if (autoScanIntent != null) {
                 scheduleAlarmAt(
-                    triggerAtMillis = nextAutoScanAt.toEpochMilli(),
+                    triggerAtMillis = AutoScanAlarmPolicy.safeTriggerAt(
+                        nextAutoScanAt.toEpochMilli(),
+                        maxOf(now.toEpochMilli(), System.currentTimeMillis()),
+                    ),
                     pendingIntent = autoScanIntent,
                     kind = KIND_AUTO_SCAN,
                     useAlarmClock = false,
@@ -535,7 +570,8 @@ class ScheduleCoordinator private constructor(
         useAlarmClock: Boolean = false,
     ) {
         val manager = alarmManager ?: return
-        val inMin = ((triggerAtMillis - System.currentTimeMillis()) / 60_000L).coerceAtLeast(0L)
+        val remainingMs = (triggerAtMillis - System.currentTimeMillis()).coerceAtLeast(0L)
+        val inMin = if (kind == KIND_AUTO_SCAN) (remainingMs + 59_999L) / 60_000L else remainingMs / 60_000L
         val canExact = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             manager.canScheduleExactAlarms()
         } else {
@@ -544,10 +580,10 @@ class ScheduleCoordinator private constructor(
         if (useAlarmClock && canExact) {
             try {
                 val showIntent = createAlarmShowPendingIntent()
-                manager.setAlarmClock(
-                    AlarmManager.AlarmClockInfo(triggerAtMillis, showIntent),
-                    pendingIntent,
-                )
+                if (!alarmRegistrationGuard.register(kind, triggerAtMillis, "alarm_clock", SystemClock.elapsedRealtime()) {
+                        manager.setAlarmClock(AlarmManager.AlarmClockInfo(triggerAtMillis, showIntent), pendingIntent)
+                    }
+                ) return
                 DiagnosticLogStore.recordGlobal(
                     category = "SCHED",
                     event = "alarm_set",
@@ -561,11 +597,10 @@ class ScheduleCoordinator private constructor(
         }
         if (canExact) {
             try {
-                manager.setExactAndAllowWhileIdle(
-                    AlarmManager.RTC_WAKEUP,
-                    triggerAtMillis,
-                    pendingIntent,
-                )
+                if (!alarmRegistrationGuard.register(kind, triggerAtMillis, "exact", SystemClock.elapsedRealtime()) {
+                        manager.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAtMillis, pendingIntent)
+                    }
+                ) return
                 DiagnosticLogStore.recordGlobal(
                     category = "SCHED",
                     event = "alarm_set",
@@ -578,11 +613,10 @@ class ScheduleCoordinator private constructor(
             }
         }
         try {
-            manager.setAndAllowWhileIdle(
-                AlarmManager.RTC_WAKEUP,
-                triggerAtMillis,
-                pendingIntent,
-            )
+            if (!alarmRegistrationGuard.register(kind, triggerAtMillis, "inexact", SystemClock.elapsedRealtime()) {
+                    manager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAtMillis, pendingIntent)
+                }
+            ) return
             DiagnosticLogStore.recordGlobal(
                 category = "SCHED",
                 event = "alarm_set",
@@ -601,6 +635,7 @@ class ScheduleCoordinator private constructor(
     }
 
     private fun cancelAlarm(requestCode: Int, kind: String) {
+        alarmRegistrationGuard.clear(kind)
         val manager = alarmManager ?: return
         val existing = createAlarmPendingIntent(
             requestCode = requestCode,
@@ -624,6 +659,8 @@ class ScheduleCoordinator private constructor(
     }
 
     companion object {
+        private val alarmRescheduleMutex = Mutex()
+        private val alarmRegistrationGuard = AlarmRegistrationGuard()
         private const val TAG = "ScheduleCoordinator"
         const val WORK_NAME_SAFETY_NET = "flame_safety_net_periodic"
         const val SAFETY_NET_INTERVAL_MINUTES = 30L

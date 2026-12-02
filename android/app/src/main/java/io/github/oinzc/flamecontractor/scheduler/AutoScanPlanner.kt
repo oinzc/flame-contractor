@@ -23,7 +23,7 @@ data class AutoScanEvaluation(
  * 纯 JVM 自动扫描调度规划器（零 android.* 依赖）：
  * - 门禁：账号启用、开启自动扫描、HEALTHY、authFailCount == 0 且存在活跃启用好友；
  * - 首次无已完成扫描或 AUTH_EXPIRED 重登恢复后触发立即补扫（仍受 60 分钟冷却与避窗约束）；
- * - 严格避开发送窗口 [sendWindowStart - 15m, sendWindowEnd] 及启用好友有效固定时刻
+ * - 时间段模式严格避开发送窗口 [sendWindowStart - 15m, sendWindowEnd] 及启用好友有效固定时刻
  *   [max(00:00, fixed - 15m), min(23:59, fixed + 60m)] 的合并阻塞区间；顺延晚于 23:55 则跳至次日 00:05 重检。
  */
 object AutoScanPlanner {
@@ -154,14 +154,17 @@ object AutoScanPlanner {
         val dayStart = ZonedDateTime.of(date, LocalTime.MIDNIGHT, zoneId).toInstant()
         val dayLatest = ZonedDateTime.of(date, LATEST_FIXED_CUTOFF, zoneId).toInstant()
 
-        val (winStart, winEnd) = resolveClampedWindow(account.sendWindowStart, account.sendWindowEnd)
-        val winGuardStart = ZonedDateTime.of(date, winStart, zoneId)
-            .minusMinutes(SEND_WINDOW_GUARD_MINUTES)
-            .toInstant()
-            .let { if (it.isBefore(dayStart)) dayStart else it }
-        val winEndInst = ZonedDateTime.of(date, winEnd, zoneId).toInstant()
-        if (winGuardStart.isBefore(winEndInst)) {
-            raw += winGuardStart to winEndInst
+        val accountFixedTime = parseStrictHhmm(account.sendTimeHhmm)
+        if (accountFixedTime == null) {
+            val (winStart, winEnd) = resolveClampedWindow(account.sendWindowStart, account.sendWindowEnd)
+            val winGuardStart = ZonedDateTime.of(date, winStart, zoneId)
+                .minusMinutes(SEND_WINDOW_GUARD_MINUTES)
+                .toInstant()
+                .let { if (it.isBefore(dayStart)) dayStart else it }
+            val winEndInst = ZonedDateTime.of(date, winEnd, zoneId).toInstant()
+            if (winGuardStart.isBefore(winEndInst)) {
+                raw += winGuardStart to winEndInst
+            }
         }
 
         for (target in activeEnabledTargets) {

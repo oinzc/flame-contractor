@@ -20,6 +20,20 @@ import org.junit.rules.TemporaryFolder
 
 class DiagnosticLogStoreTest {
 
+    @Test
+    fun persistedEventsAndDetailsShareExceptionAndPrivacyRulesWithReportSanitizer() {
+        val file = File(tempFolder.root, "exceptions.log")
+        val store = DiagnosticLogStore(file, { 1_000L })
+        store.record("SERVICE", "ForegroundServiceStartNotAllowedException",
+            detail = "ex=SQLiteDatabaseLockedException nickname=私人昵称 SecretTokenException OpaqueTrackingTokenABCDEF123456789")
+        store.record("SERVICE", "UNKNOWN_SecretTokenABCDEF123456789")
+        val reloaded = DiagnosticLogStore(file, { 1_000L }).recentLines().joinToString("\n")
+        assertTrue(reloaded.contains("ForegroundServiceStartNotAllowedException"))
+        assertTrue(reloaded.contains("SQLiteDatabaseLockedException"))
+        for (privateValue in listOf("私人昵称", "SecretTokenException", "OpaqueTrackingTokenABCDEF123456789",
+            "UNKNOWN_SecretTokenABCDEF123456789")) assertFalse(reloaded.contains(privateValue))
+    }
+
     @get:Rule
     val tempFolder = TemporaryFolder()
 

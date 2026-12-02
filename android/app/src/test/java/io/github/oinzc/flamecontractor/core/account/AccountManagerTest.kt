@@ -790,6 +790,14 @@ class AccountManagerTest {
         override suspend fun update(scanRun: ScanRunEntity) {
             items.value = items.value.filterNot { it.id == scanRun.id } + scanRun
         }
+        override suspend fun markRunningScansInterrupted(accountId: String, finishedAt: Long): Int {
+            val count = items.value.count { it.accountId == accountId && it.status == ScanRunStatus.RUNNING }
+            items.value = items.value.map {
+                if (it.accountId == accountId && it.status == ScanRunStatus.RUNNING)
+                    it.copy(status = ScanRunStatus.INTERRUPTED, finishedAt = finishedAt) else it
+            }
+            return count
+        }
         override suspend fun deleteAllByAccount(accountId: String) {
             items.value = items.value.filterNot { it.accountId == accountId }
         }
