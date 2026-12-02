@@ -177,7 +177,7 @@ test('GET /api/release falls back to HEAD releases/latest redirect on GitHub 403
   assert.equal(data.assets['windows-portable'].name, 'FlameContractor-0.9.5-windows-x64-portable.zip')
 })
 
-test('GET /api/release falls back cleanly to baseline v0.9.4 when upstream is unreachable', async () => {
+test('GET /api/release falls back cleanly to baseline v0.9.6 when upstream is unreachable', async () => {
   const { cache } = createMemoryCache()
   const { ctx, pending } = createCtx()
 
@@ -305,7 +305,7 @@ test('download route blocks unknown platforms, disallowed methods, and redirects
   assert.equal(fallbackRedirectRes.status, 302)
   assert.equal(
     fallbackRedirectRes.headers.get('Location'),
-    'https://github.com/oinzc/flame-contractor/releases/tag/v0.9.4',
+    `https://github.com/oinzc/flame-contractor/releases/tag/${BASELINE_TAG}`,
   )
   assert.equal(fallbackRedirectRes.headers.get('Cache-Control'), 'no-store')
 })

@@ -53,7 +53,7 @@
             <strong>焰之契约者</strong>
             <span class="brand-sub">Flame Contractor</span>
           </span>
-          <span class="version-pill" id="nav-version">v0.9.4</span>
+          <span class="version-pill" id="nav-version">v0.9.6</span>
         </a>
 
         <nav class="nav-links" aria-label="主导航">
@@ -209,7 +209,7 @@
                   />
                 </svg>
                 <span>查看 GitHub</span>
-                <span class="meta-chip" id="hero-version-tag">v0.9.4</span>
+                <span class="meta-chip" id="hero-version-tag">v0.9.6</span>
                 <span class="meta-chip" id="hero-stars" hidden></span>
               </a>
             </div>
@@ -248,7 +248,7 @@
                   src="/assets/android-app.webp"
                   width="1920"
                   height="1155"
-                  alt="焰之契约者 Android 独立客户端 v0.9.4 四屏实拍"
+                  alt="焰之契约者 Android 独立客户端 v0.9.6 四屏实拍"
                   fetchpriority="high"
                 />
                 <span class="zoom-hint" aria-hidden="true">点击放大查看原图</span>
@@ -310,7 +310,7 @@
 
               <ul class="android-highlights">
                 <li>
-                  <strong>24 小时闹钟式选时</strong>：告别手输冒号出错，「时间段内自动发 / 每天固定时刻发」二选一并实时给出人话生效说明。
+                  <strong>24 小时闹钟式选时与防漏护栏</strong>：告别手输冒号出错，「时间段内自动发 / 每天固定时刻发」二选一；自动提醒未绑定模板的好友并支持一键批量绑定默认模板。
                 </li>
                 <li>
                   <strong>手机与平板双形态布局</strong>：横屏与平板自动切为黄金双栏与主从分栏工作台（支持 Xiaomi Pad 等大屏设备），单手、横屏都顺手。
@@ -326,7 +326,7 @@
                 type="button"
                 class="tablet-zoom-btn"
                 data-zoom-src="/assets/android-tablet.webp"
-                data-zoom-caption="Android 平板横屏双栏自适应实拍（Xiaomi Pad 5 Pro · v0.9.4）：左侧极简黄金双栏，右侧标准主从分栏工作台"
+                data-zoom-caption="Android 平板横屏双栏自适应实拍（Xiaomi Pad 5 Pro · v0.9.6）：左侧极简黄金双栏，右侧标准主从分栏工作台"
               >
                 <img
                   src="/assets/android-tablet.webp"
@@ -344,18 +344,18 @@
           <div class="craft-grid">
             <article class="craft-item">
               <span class="craft-tag">01 · 开箱引导</span>
-              <h3>7 步向导 &amp; 熄屏定时唤醒</h3>
+              <h3>7 步向导 &amp; 系统闹钟级唤醒</h3>
               <p>
-                逐项引导并实时检测通知、精确闹钟、电池优化与小米 / HyperOS 自启动及后台弹出界面；一次配好即可放一边熄屏运行，由
-                <code>AlarmManager</code> + <code>WorkManager</code> 静默兜底。
+                逐项引导并实时检测通知、精确闹钟、电池优化与小米 / HyperOS 自启动及后台弹出界面；主定时升级为系统闹钟级
+                <code>setAlarmClock</code> + <code>WorkManager</code> 兜底，深度息屏也能准点唤醒。
               </p>
             </article>
 
             <article class="craft-item">
               <span class="craft-tag">02 · 扫码登录</span>
-              <h3>一键跳抖音确认 · 极速回跳</h3>
+              <h3>跳抖音确认 · 短信验证两步接管</h3>
               <p>
-                原生扫码页自动提取授权码一键跳转本机抖音确认，确认后最快 <strong>35ms</strong> 自动回跳同步登录态与真实昵称；多账号按独立 WebView Profile 完全隔离。
+                一键跳转本机抖音确认登录，最快 <strong>35ms</strong> 回跳同步昵称；遇风控自动接管「接收短信验证码」与重发倒计时，滑块或刷脸则安全降级网页人工处理。
               </p>
             </article>
 
@@ -369,9 +369,9 @@
 
             <article class="craft-item">
               <span class="craft-tag">04 · 免登录反馈</span>
-              <h3>顶栏 1 步直连带图反馈</h3>
+              <h3>顶栏 1 步直连 · 「我的反馈」对话</h3>
               <p>
-                任意主页面顶栏右上角一键提交 Bug 或建议，支持附带最多 3 张自动剥离 EXIF 的截图与脱敏型号/ROM 摘要，无需代理也无需登录 GitHub。
+                顶栏右上角一键提交带图反馈（自动去 EXIF、脱敏型号与 ROM 日志），无需登录 GitHub；提交后可在「我的反馈」直接查看作者回复、带图追评并接收未读红点提醒。
               </p>
             </article>
           </div>
@@ -386,7 +386,7 @@
               <div class="section-eyebrow">5 款多尺寸原生桌面小组件</div>
               <h2>不用打开 App，桌面一眼看清今日进度</h2>
               <p class="section-desc">
-                涵盖 <code>2×2</code> 进度圆环、<code>4×1</code> 极简状态条与 <code>4×2</code> 圆环全景 / 7 日连胜 / 好友火花榜，零新增依赖原生绘制。支持手点 60fps 旋转刷新回执与好友首字隐私脱敏。
+                涵盖 <code>2×2</code> 进度圆环、<code>4×1</code> 极简状态条与 <code>4×2</code> 圆环全景 / 7 日连胜 / 好友火花榜，零新增依赖原生绘制。在「设置 → 桌面小组件」顶层入口一键防重复上桌，支持 60fps 旋转刷新回执与好友首字隐私脱敏。
               </p>
 
               <div class="surface-switcher" role="tablist" aria-label="切换桌面小组件外观预览">
@@ -430,7 +430,7 @@
                   type="button"
                   class="text-action-btn"
                   data-zoom-src="/assets/android-widgets.webp"
-                  data-zoom-caption="Android 5 款多尺寸原生桌面小组件 v0.9.4 全景实机渲染"
+                  data-zoom-caption="Android 5 款多尺寸原生桌面小组件 v0.9.6 全景实机渲染"
                 >
                   查看三套壁纸全景图 ↗
                 </button>
@@ -600,7 +600,7 @@
             <div class="section-eyebrow">下载与获取</div>
             <h2>立即安装 焰之契约者</h2>
             <p class="section-desc">
-              始终指向最新发布版本（当前 <code id="dl-version-text">v0.9.4</code>），支持国内直连流式下载，所有安装包均附带官方 SHA-256 校验清单。
+              始终指向最新发布版本（当前 <code id="dl-version-text">v0.9.6</code>），支持国内直连流式下载，所有安装包均附带官方 SHA-256 校验清单。
             </p>
           </div>
 
@@ -619,7 +619,7 @@
               </div>
 
               <div class="dl-file-row">
-                <p class="dl-file" data-asset-name="android">FlameContractor-0.9.4-android-universal-release.apk</p>
+                <p class="dl-file" data-asset-name="android">FlameContractor-0.9.6-android-universal-release.apk</p>
                 <span class="meta-size" data-asset-size="android" hidden></span>
               </div>
 
@@ -628,7 +628,7 @@
                   <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                     <path d="M10 3v9.5M6.2 9.2 10 13l3.8-3.8M3.5 15.8h13" />
                   </svg>
-                  <span id="dl-android-btn-label">国内直连下载 APK（v0.9.4）</span>
+                  <span id="dl-android-btn-label">国内直连下载 APK（v0.9.6）</span>
                 </button>
                 <a
                   class="btn btn-secondary"
@@ -653,8 +653,8 @@
               <h4>3 步完成首次上手</h4>
               <ol class="dl-steps">
                 <li>下载安装后跟随 <strong>7 步新手向导</strong>，一次性放行通知、精确闹钟与品牌后台保活权限；</li>
-                <li>点击<strong>一键跳转本机抖音确认登录</strong>，自动回跳同步账号昵称（支持多账号隔离）；</li>
-                <li>扫描对账导入好友即可默认极简模式运行，或在设置中一键添加 <strong>5 款原生桌面小组件</strong>。</li>
+                <li>点击<strong>一键跳转本机抖音确认登录</strong>（遇风控自动接管短信验证码），自动回跳同步账号昵称；</li>
+                <li>扫描对账导入好友（未绑模板支持一键批量绑定），或在「设置 → 桌面小组件」一键添加 <strong>5 款原生桌面小组件</strong>。</li>
               </ol>
               <p class="android-dl-footnote">
                 建议保持系统 <code>Android System WebView</code> 为较新版本；后续版本可直接在 App 内免代理检查并校验 SHA-256 更新。
@@ -676,9 +676,9 @@
                 </div>
                 <p class="dl-arch">Windows 10 / 11 x64 · 免 Docker，自动复用本机 Edge / Chrome</p>
                 <p class="dl-file">
-                  <span data-asset-name="windows">Flame.Contractor_0.9.4_x64-setup.exe</span>
+                  <span data-asset-name="windows">Flame.Contractor_0.9.6_x64-setup.exe</span>
                   <span class="meta-size" data-asset-size="windows" hidden></span><br />
-                  <span data-asset-name="windows-portable">FlameContractor-0.9.4-windows-x64-portable.zip</span>
+                  <span data-asset-name="windows-portable">FlameContractor-0.9.6-windows-x64-portable.zip</span>
                   <span class="meta-size" data-asset-size="windows-portable" hidden></span>
                 </p>
               </div>
@@ -715,8 +715,8 @@
 
               <ol class="dl-steps">
                 <li>标准版免管理员权限双击安装；便携版解压即用，删目录即卸载；</li>
-                <li>关闭窗口自动缩入右下角系统托盘准点保活，支持开机自启与 Bark；</li>
-                <li>数据默认留在同目录 <code>data/</code> 下，覆盖升级不丢配置与登录态。</li>
+                <li>扫码支持两步自动接管短信验证码，关闭窗口缩入系统托盘保活，支持开机自启与 Bark；</li>
+                <li>数据默认留在同目录 <code>data/</code> 下，覆盖升级不丢配置，内置「我的反馈」双向对话与未读同步。</li>
               </ol>
             </article>
 
@@ -782,7 +782,7 @@ docker compose up -d</code></pre>
               <summary>Android 手机熄屏或划掉后台后，到点还能准点续火吗？</summary>
               <div class="faq-body">
                 <p>
-                  可以。首次打开 App 会进入 7 步新手向导，逐项引导并实时核查通知、精确闹钟、电池优化、全品牌自启动与后台弹出界面（含小米 / HyperOS 权限检测）。放行后由 <code>AlarmManager</code> + 30 分钟 <code>WorkManager</code> 兜底静默唤醒执行，日常无需常亮屏幕或一直挂在前台。
+                  可以。首次打开 App 会进入 7 步新手向导，逐项引导并实时核查通知、精确闹钟、电池优化、全品牌自启动与后台弹出界面（含小米 / HyperOS 权限检测）。放行后主定时采用系统闹钟级 <code>AlarmManager.setAlarmClock</code> + 30 分钟 <code>WorkManager</code> 兜底静默唤醒，日常无需常亮屏幕或一直挂在前台。
                 </p>
               </div>
             </details>
@@ -809,11 +809,11 @@ docker compose up -d</code></pre>
               <summary>遇到 Bug、抖音页面改版或有新想法怎么反馈？</summary>
               <div class="faq-body">
                 <p>
-                  最推荐直接在 Android App 顶栏右上角、桌面端侧边栏，或点下方按钮打开免代理网页反馈表单，无需注册/登录 GitHub 即可附带最多 3 张自动去 EXIF 截图提交。长期想法与使用技巧交流也可以前往
+                  最推荐直接在 Android App 顶栏右上角、桌面端侧边栏，或点下方按钮打开免代理网页反馈窗口——无需注册/登录 GitHub 即可附带最多 3 张自动去 EXIF 截图提交，并可在「我的反馈」里持续查看作者回复、带图追评或按编号关注历史工单。长期想法与使用技巧交流也可以前往
                   <a class="inline-link" href="https://github.com/oinzc/flame-contractor/discussions" target="_blank" rel="noopener noreferrer">GitHub Discussions ↗</a>。
                 </p>
                 <button class="btn btn-secondary faq-feedback-btn" type="button" data-open-feedback>
-                  打开免代理问题反馈表单 →
+                  打开免代理问题反馈与我的反馈 →
                 </button>
               </div>
             </details>
@@ -909,65 +909,138 @@ docker compose up -d</code></pre>
 
     <!-- FEEDBACK MODAL -->
     <div class="modal-backdrop" id="feedback-modal" role="dialog" aria-modal="true" aria-labelledby="feedback-modal-title" hidden>
-      <div class="dialog-card dialog-card-wide">
+      <div class="dialog-card dialog-card-wide dialog-card-feedback">
         <div class="dialog-head">
           <div>
-            <h3 id="feedback-modal-title">问题反馈与建议</h3>
-            <p class="dialog-sub">直连 <code>feedback.20190415.cloud</code> · 国内免代理、无需登录 GitHub</p>
+            <h3 id="feedback-modal-title">问题反馈与我的反馈</h3>
+            <p class="dialog-sub">直连 <code>feedback.20190415.cloud</code> · 免代理、免登录双向对话</p>
           </div>
           <button class="modal-close" type="button" data-close-modal aria-label="关闭反馈窗口">✕</button>
         </div>
 
-        <form class="feedback-form" id="feedback-form" novalidate>
-          <input type="text" id="fb-website" name="website" tabindex="-1" autocomplete="off" hidden />
+        <div class="fb-tabs" role="tablist" aria-label="反馈窗口视图切换">
+          <button class="fb-tab is-active" id="fb-tab-compose" type="button" role="tab" aria-selected="true" data-fb-tab="compose">
+            <span>提交反馈</span>
+          </button>
+          <button class="fb-tab" id="fb-tab-threads" type="button" role="tab" aria-selected="false" data-fb-tab="threads">
+            <span>我的反馈</span>
+            <span class="fb-tab-count" id="fb-threads-count" hidden>0</span>
+            <span class="fb-unread-dot" id="fb-unread-badge" hidden></span>
+          </button>
+        </div>
 
-          <div class="kind-row" role="radiogroup" aria-label="反馈类型">
-            <button class="kind-pill is-active" type="button" data-kind="bug">Bug 反馈</button>
-            <button class="kind-pill" type="button" data-kind="feature">功能建议</button>
-            <button class="kind-pill" type="button" data-kind="question">使用疑问</button>
-          </div>
+        <div class="fb-modal-body">
+          <!-- Panel 1: Compose -->
+          <form class="feedback-form" id="feedback-form" novalidate>
+            <input type="text" id="fb-website" name="website" tabindex="-1" autocomplete="off" hidden />
 
-          <label class="field">
-            <span>简短标题（可选）</span>
-            <input type="text" id="fb-title" maxlength="100" placeholder="例如：Android 息屏定时权限核查 / 小组件刷新建议" />
-          </label>
-
-          <label class="field">
-            <span class="field-label-row">
-              <span>详细描述（必填，至少 5 字）</span>
-              <span class="char-hint" id="fb-char-hint">还差 5 字</span>
-            </span>
-            <textarea
-              id="fb-content"
-              rows="4"
-              maxlength="2000"
-              placeholder="描述遇到的问题、手机品牌/系统版本或希望优化的场景（请勿填写好友隐私、手机号、Cookie 或密钥）…"
-            ></textarea>
-          </label>
-
-          <div class="field">
-            <span class="field-label-row">
-              <span>问题截图（可选，最多 3 张，自动去 EXIF 压缩）</span>
-              <span class="char-hint" id="fb-img-count">0 / 3</span>
-            </span>
-            <div class="fb-upload-zone" id="fb-dropzone" tabindex="0" role="button" aria-label="选择、拖拽或粘贴问题截图">
-              <input id="fb-file-input" type="file" accept="image/jpeg,image/png,image/webp" multiple hidden />
-              <span>点击选择图片、拖拽到此处，或直接 <code>Ctrl+V</code> 粘贴截图</span>
+            <div class="kind-row" role="radiogroup" aria-label="反馈类型">
+              <button class="kind-pill is-active" type="button" data-kind="bug">Bug 反馈</button>
+              <button class="kind-pill" type="button" data-kind="feature">功能建议</button>
+              <button class="kind-pill" type="button" data-kind="question">使用疑问</button>
             </div>
-            <div class="fb-thumbs" id="fb-thumbs" hidden></div>
+
+            <label class="field">
+              <span>简短标题（可选）</span>
+              <input type="text" id="fb-title" maxlength="100" placeholder="例如：Android 息屏定时权限核查 / 小组件刷新建议" />
+            </label>
+
+            <label class="field">
+              <span class="field-label-row">
+                <span>详细描述（必填，至少 5 字）</span>
+                <span class="char-hint" id="fb-char-hint">还差 5 字</span>
+              </span>
+              <textarea
+                id="fb-content"
+                rows="4"
+                maxlength="2000"
+                placeholder="描述遇到的问题、手机品牌/系统版本或希望优化的场景（请勿填写好友隐私、手机号、Cookie 或密钥）…"
+              ></textarea>
+            </label>
+
+            <div class="field">
+              <span class="field-label-row">
+                <span>问题截图（可选，最多 3 张，自动去 EXIF 压缩）</span>
+                <span class="char-hint" id="fb-img-count">0 / 3</span>
+              </span>
+              <div class="fb-upload-zone" id="fb-dropzone" tabindex="0" role="button" aria-label="选择、拖拽或粘贴问题截图">
+                <input id="fb-file-input" type="file" accept="image/jpeg,image/png,image/webp" multiple hidden />
+                <span>点击选择图片、拖拽到此处，或直接 <code>Ctrl+V</code> 粘贴截图</span>
+              </div>
+              <div class="fb-thumbs" id="fb-thumbs" hidden></div>
+            </div>
+
+            <p class="fb-privacy-note">
+              提交后将在 GitHub 公开仓库自动生成匿名 Issue，并在当前浏览器本地保存匿名会话凭证，方便你在「我的反馈」中随时查看作者回复与带图追评；刻意不收集邮箱、微信号或手机号。
+            </p>
+
+            <div class="fb-notice" id="fb-result" hidden></div>
+
+            <div class="dialog-actions dialog-actions-row">
+              <a class="fb-proto-hint inline-link" href="https://github.com/oinzc/flame-contractor/issues" target="_blank" rel="noopener noreferrer">查看已有公开 Issue ↗</a>
+              <button class="btn btn-primary" id="fb-submit-btn" type="submit">提交反馈</button>
+            </div>
+          </form>
+
+          <!-- Panel 2: My Feedback Threads -->
+          <div class="fb-threads-panel" id="fb-panel-threads" hidden>
+            <!-- List View -->
+            <div class="fb-threads-list-view" id="fb-threads-list-view">
+              <div class="fb-threads-toolbar">
+                <form class="fb-follow-form" id="fb-follow-form" novalidate>
+                  <input
+                    type="text"
+                    id="fb-follow-input"
+                    placeholder="输入工单编号如 #29 只读关注…"
+                    aria-label="输入历史工单编号进行只读关注"
+                  />
+                  <button class="btn btn-secondary fb-sm-btn" id="fb-follow-btn" type="submit">关注</button>
+                </form>
+                <button class="btn btn-secondary fb-sm-btn" id="fb-sync-btn" type="button">刷新同步</button>
+              </div>
+
+              <div class="fb-notice" id="fb-threads-notice" hidden></div>
+              <div class="fb-threads-list" id="fb-threads-list"></div>
+            </div>
+
+            <!-- Detail View -->
+            <div class="fb-thread-detail-view" id="fb-thread-detail-view" hidden>
+              <div class="fb-detail-bar">
+                <button class="btn btn-secondary fb-sm-btn" id="fb-detail-back" type="button">← 返回列表</button>
+                <div class="fb-detail-actions">
+                  <button class="btn btn-secondary fb-sm-btn" id="fb-detail-refresh" type="button">刷新</button>
+                  <a class="fb-proto-hint inline-link" id="fb-detail-github" href="https://github.com/oinzc/flame-contractor/issues" target="_blank" rel="noopener noreferrer">GitHub ↗</a>
+                </div>
+              </div>
+
+              <div class="fb-detail-head">
+                <div class="fb-detail-meta" id="fb-detail-meta"></div>
+                <h4 id="fb-detail-title"></h4>
+              </div>
+
+              <div class="fb-notice" id="fb-detail-notice" hidden></div>
+              <div class="fb-timeline" id="fb-detail-timeline"></div>
+
+              <form class="fb-reply-form" id="fb-reply-form" hidden novalidate>
+                <textarea
+                  id="fb-reply-content"
+                  rows="3"
+                  maxlength="2000"
+                  placeholder="补充细节、复现步骤或回复作者（至少 2 字，支持 Ctrl+V 粘贴截图）…"
+                ></textarea>
+                <div class="fb-thumbs" id="fb-reply-thumbs" hidden></div>
+                <div class="fb-reply-footer">
+                  <div class="fb-reply-tools">
+                    <input id="fb-reply-file-input" type="file" accept="image/jpeg,image/png,image/webp" multiple hidden />
+                    <button class="btn btn-secondary fb-sm-btn" id="fb-reply-add-img" type="button">添加截图 (0/3)</button>
+                  </div>
+                  <button class="btn btn-primary fb-sm-btn" id="fb-reply-submit" type="submit">发送追评</button>
+                </div>
+              </form>
+              <p class="fb-readonly-hint" id="fb-readonly-hint" hidden></p>
+            </div>
           </div>
-
-          <p class="fb-privacy-note">
-            提交后将在 GitHub 公开仓库自动生成匿名 Issue；为保护你的隐私，本表单刻意不收集邮箱、微信号或手机号等联系方式。
-          </p>
-
-          <div class="fb-notice" id="fb-result" hidden></div>
-
-          <div class="dialog-actions dialog-actions-row">
-            <a class="fb-proto-hint inline-link" href="https://github.com/oinzc/flame-contractor/issues" target="_blank" rel="noopener noreferrer">查看已有公开 Issue ↗</a>
-            <button class="btn btn-primary" id="fb-submit-btn" type="submit">提交反馈</button>
-          </div>
-        </form>
+        </div>
       </div>
     </div>
 

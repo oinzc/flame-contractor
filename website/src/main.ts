@@ -9,13 +9,29 @@ import {
 } from './release.ts'
 import {
   FEEDBACK_LIMITS,
+  FEEDBACK_SYNC_THROTTLE_MS,
+  applySyncSummariesToThreads,
   buildWebEnvironmentSummary,
+  fetchFeedbackThreadDetail,
+  getUnreadThreadCount,
+  hasUnreadReplies,
+  isSafeHttpUrl,
+  loadLocalThreads,
+  markThreadDetailSeen,
+  parseIssueNumberInput,
+  postFeedbackReply,
   prepareFeedbackImage,
   resolveFeedbackEndpoint,
+  saveLocalThreads,
   submitFeedback,
+  syncFeedbackThreads,
+  upsertLocalThread,
   validateFeedbackInput,
+  validateReplyInput,
   type FeedbackImagePayload,
   type FeedbackKind,
+  type FeedbackThreadDetail,
+  type LocalFeedbackThread,
 } from './feedback.ts'
 
 declare global {
@@ -359,8 +375,12 @@ void fetchLatestRelease().then((release) => {
   applyReleaseToDom(release)
 })
 
-// 10. Real Feedback Modal (No contact field; EXIF-stripped screenshots)
+// 10. Real Two-Way Feedback Modal (Compose + My Feedback Threads)
 const fbModal = document.getElementById('feedback-modal')
+const fbTabBtns = [...document.querySelectorAll<HTMLButtonElement>('[data-fb-tab]')]
+const fbThreadsCountEl = document.getElementById('fb-threads-count')
+const fbUnreadBadgeEl = document.getElementById('fb-unread-badge')
+
 const fbForm = document.getElementById('feedback-form') as HTMLFormElement | null
 const fbTitle = document.getElementById('fb-title') as HTMLInputElement | null
 const fbContent = document.getElementById('fb-content') as HTMLTextAreaElement | null
@@ -374,11 +394,74 @@ const fbResult = document.getElementById('fb-result')
 const fbSubmitBtn = document.getElementById('fb-submit-btn') as HTMLButtonElement | null
 const kindBtns = [...document.querySelectorAll<HTMLButtonElement>('[data-kind]')]
 
+const fbPanelThreads = document.getElementById('fb-panel-threads')
+const fbThreadsListView = document.getElementById('fb-threads-list-view')
+const fbThreadsList = document.getElementById('fb-threads-list')
+const fbThreadsNotice = document.getElementById('fb-threads-notice')
+const fbFollowForm = document.getElementById('fb-follow-form') as HTMLFormElement | null
+const fbFollowInput = document.getElementById('fb-follow-input') as HTMLInputElement | null
+const fbFollowBtn = document.getElementById('fb-follow-btn') as HTMLButtonElement | null
+const fbSyncBtn = document.getElementById('fb-sync-btn') as HTMLButtonElement | null
+
+const fbDetailView = document.getElementById('fb-thread-detail-view')
+const fbDetailBack = document.getElementById('fb-detail-back') as HTMLButtonElement | null
+const fbDetailRefresh = document.getElementById('fb-detail-refresh') as HTMLButtonElement | null
+const fbDetailGithub = document.getElementById('fb-detail-github') as HTMLAnchorElement | null
+const fbDetailMeta = document.getElementById('fb-detail-meta')
+const fbDetailTitle = document.getElementById('fb-detail-title')
+const fbDetailNotice = document.getElementById('fb-detail-notice')
+const fbDetailTimeline = document.getElementById('fb-detail-timeline')
+const fbReplyForm = document.getElementById('fb-reply-form') as HTMLFormElement | null
+const fbReplyContent = document.getElementById('fb-reply-content') as HTMLTextAreaElement | null
+const fbReplyFileInput = document.getElementById('fb-reply-file-input') as HTMLInputElement | null
+const fbReplyAddImgBtn = document.getElementById('fb-reply-add-img') as HTMLButtonElement | null
+const fbReplyThumbs = document.getElementById('fb-reply-thumbs')
+const fbReplySubmitBtn = document.getElementById('fb-reply-submit') as HTMLButtonElement | null
+const fbReadonlyHint = document.getElementById('fb-readonly-hint')
+
+type FeedbackModalTab = 'compose' | 'threads'
+
+let activeFbTab: FeedbackModalTab = 'compose'
 let activeKind: FeedbackKind = 'bug'
 let selectedImages: FeedbackImagePayload[] = []
 let submittingFeedback = false
 
-function setFeedbackNotice(message: string, isError: boolean, issueUrl?: string): void {
+let localThreads: LocalFeedbackThread[] = loadLocalThreads()
+let activeDetailIssueNumber: number | null = null
+let activeDetailData: FeedbackThreadDetail | null = null
+let replyImages: FeedbackImagePayload[] = []
+let syncingThreads = false
+let submittingReply = false
+let lastAutoSyncAtMs = 0
+
+function formatFeedbackTime(iso: string | null | undefined): string {
+  if (!iso) return ''
+  const ts = Date.parse(iso)
+  if (!Number.isFinite(ts)) return ''
+  const d = new Date(ts)
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
+}
+
+function getKindLabel(kind: FeedbackKind): string {
+  if (kind === 'feature') return '功能建议'
+  if (kind === 'question') return '使用疑问'
+  return 'Bug 反馈'
+}
+
+function setBannerNotice(el: HTMLElement | null, message: string | null, isError = false): void {
+  if (!el) return
+  if (!message) {
+    el.hidden = true
+    el.textContent = ''
+    return
+  }
+  el.hidden = false
+  el.classList.toggle('is-err', isError)
+  el.textContent = message
+}
+
+function setFeedbackNotice(message: string, isError: boolean, issueUrl?: string, issueNumber?: number): void {
   if (!fbResult) return
   fbResult.hidden = false
   fbResult.classList.toggle('is-err', isError)
@@ -386,28 +469,384 @@ function setFeedbackNotice(message: string, isError: boolean, issueUrl?: string)
   const span = document.createElement('span')
   span.textContent = message
   fbResult.appendChild(span)
-  if (!isError && issueUrl) {
+  if (!isError && typeof issueNumber === 'number' && issueNumber > 0) {
+    const viewBtn = document.createElement('button')
+    viewBtn.type = 'button'
+    viewBtn.className = 'fb-notice-action'
+    viewBtn.textContent = '在「我的反馈」中查看对话 →'
+    viewBtn.addEventListener('click', () => {
+      switchFeedbackTab('threads')
+      void openThreadDetail(issueNumber)
+    })
+    fbResult.appendChild(viewBtn)
+  }
+  if (!isError && isSafeHttpUrl(issueUrl)) {
     fbResult.appendChild(document.createTextNode(' '))
     const a = document.createElement('a')
     a.href = issueUrl
     a.target = '_blank'
     a.rel = 'noopener noreferrer'
     a.className = 'inline-link'
-    a.textContent = '查看公开 Issue ↗'
+    a.textContent = 'GitHub ↗'
     fbResult.appendChild(a)
   }
 }
 
-function renderThumbs(): void {
-  if (!fbThumbs || !fbImgCount) return
-  fbImgCount.textContent = `${selectedImages.length} / ${FEEDBACK_LIMITS.maxImages}`
-  fbThumbs.innerHTML = ''
-  if (!selectedImages.length) {
-    fbThumbs.hidden = true
+function updateThreadsBadges(): void {
+  const count = localThreads.length
+  const unread = getUnreadThreadCount(localThreads)
+  if (fbThreadsCountEl) {
+    fbThreadsCountEl.textContent = String(count)
+    fbThreadsCountEl.hidden = count === 0 || unread > 0
+  }
+  if (fbUnreadBadgeEl) {
+    fbUnreadBadgeEl.textContent = unread > 9 ? '9+' : String(unread)
+    fbUnreadBadgeEl.hidden = unread === 0
+  }
+}
+
+function switchFeedbackTab(tab: FeedbackModalTab): void {
+  activeFbTab = tab
+  fbTabBtns.forEach((btn) => {
+    const selected = btn.getAttribute('data-fb-tab') === tab
+    btn.classList.toggle('is-active', selected)
+    btn.setAttribute('aria-selected', String(selected))
+  })
+  if (fbForm) fbForm.hidden = tab !== 'compose'
+  if (fbPanelThreads) fbPanelThreads.hidden = tab !== 'threads'
+  if (tab === 'threads') {
+    if (activeDetailIssueNumber === null) {
+      showThreadsListView()
+    }
+    void maybeAutoSyncThreads(false)
+  }
+}
+
+function showThreadsListView(): void {
+  activeDetailIssueNumber = null
+  activeDetailData = null
+  replyImages = []
+  renderReplyThumbs()
+  if (fbThreadsListView) fbThreadsListView.hidden = false
+  if (fbDetailView) fbDetailView.hidden = true
+  renderThreadsList()
+}
+
+function renderThreadsList(): void {
+  updateThreadsBadges()
+  if (!fbThreadsList) return
+  fbThreadsList.textContent = ''
+
+  if (!localThreads.length) {
+    const empty = document.createElement('div')
+    empty.className = 'fb-empty-state'
+    const strong = document.createElement('strong')
+    strong.textContent = '暂无本地反馈记录'
+    empty.appendChild(strong)
+    empty.appendChild(
+      document.createTextNode(
+        '在本浏览器提交反馈后会自动保存匿名凭证，方便随时查看作者回复与带图追评；也可以在上方输入历史工单编号（如 #29）进行只读关注。',
+      ),
+    )
+    fbThreadsList.appendChild(empty)
     return
   }
-  fbThumbs.hidden = false
-  selectedImages.forEach((img, index) => {
+
+  for (const thread of localThreads) {
+    const unread = hasUnreadReplies(thread)
+    const card = document.createElement('div')
+    card.className = `fb-thread-card${unread ? ' has-unread' : ''}`
+    card.setAttribute('role', 'button')
+    card.tabIndex = 0
+
+    const openHandler = () => {
+      void openThreadDetail(thread.issueNumber)
+    }
+    card.addEventListener('click', openHandler)
+    card.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault()
+        openHandler()
+      }
+    })
+
+    const top = document.createElement('div')
+    top.className = 'fb-thread-card-top'
+
+    const badges = document.createElement('div')
+    badges.className = 'fb-thread-badges'
+
+    const numPill = document.createElement('span')
+    numPill.className = 'fb-pill fb-pill-num'
+    numPill.textContent = `#${thread.issueNumber}`
+    badges.appendChild(numPill)
+
+    const statePill = document.createElement('span')
+    statePill.className = `fb-pill${thread.state === 'open' ? ' fb-pill-open' : ''}`
+    statePill.textContent = thread.state === 'open' ? '处理中' : '已关闭'
+    badges.appendChild(statePill)
+
+    const kindPill = document.createElement('span')
+    kindPill.className = 'fb-pill'
+    kindPill.textContent = getKindLabel(thread.kind)
+    badges.appendChild(kindPill)
+
+    if (!thread.threadToken) {
+      const roPill = document.createElement('span')
+      roPill.className = 'fb-pill'
+      roPill.textContent = '只读关注'
+      badges.appendChild(roPill)
+    }
+
+    if (unread) {
+      const unreadPill = document.createElement('span')
+      unreadPill.className = 'fb-pill fb-pill-unread'
+      unreadPill.textContent = '有新回复'
+      badges.appendChild(unreadPill)
+    }
+
+    top.appendChild(badges)
+
+    const removeBtn = document.createElement('button')
+    removeBtn.type = 'button'
+    removeBtn.className = 'fb-thread-remove'
+    removeBtn.textContent = '移除'
+    removeBtn.setAttribute('aria-label', `从本地列表移除反馈 #${thread.issueNumber}`)
+    removeBtn.addEventListener('click', (e) => {
+      e.stopPropagation()
+      localThreads = saveLocalThreads(localThreads.filter((item) => item.issueNumber !== thread.issueNumber))
+      renderThreadsList()
+    })
+    top.appendChild(removeBtn)
+    card.appendChild(top)
+
+    const titleEl = document.createElement('div')
+    titleEl.className = 'fb-thread-title'
+    titleEl.textContent = thread.title
+    card.appendChild(titleEl)
+
+    if (thread.latestOtherCommentPreview) {
+      const previewEl = document.createElement('div')
+      previewEl.className = 'fb-thread-preview'
+      const rolePrefix = thread.latestOtherCommentRole === 'maintainer' ? '作者回复：' : '最新评论：'
+      previewEl.textContent = `${rolePrefix}${thread.latestOtherCommentPreview}`
+      card.appendChild(previewEl)
+    }
+
+    const foot = document.createElement('div')
+    foot.className = 'fb-thread-foot'
+    const replySummary = document.createElement('span')
+    replySummary.textContent = `${thread.commentCount} 条讨论`
+    foot.appendChild(replySummary)
+    const timeSpan = document.createElement('span')
+    timeSpan.textContent = formatFeedbackTime(thread.latestOtherCommentAt || thread.updatedAt || thread.createdAt)
+    foot.appendChild(timeSpan)
+    card.appendChild(foot)
+
+    fbThreadsList.appendChild(card)
+  }
+}
+
+function renderMessageCard(opts: {
+  authorLabel: string
+  authorRole: 'user' | 'maintainer' | 'community'
+  createdAt: string
+  bodyText: string
+  images: string[]
+}): HTMLElement {
+  const item = document.createElement('article')
+  item.className = `fb-msg${opts.authorRole === 'maintainer' ? ' fb-msg-maintainer' : ''}`
+
+  const head = document.createElement('div')
+  head.className = 'fb-msg-head'
+  const author = document.createElement('span')
+  author.className = 'fb-msg-author'
+  author.textContent = opts.authorLabel
+  head.appendChild(author)
+  const time = document.createElement('span')
+  time.textContent = formatFeedbackTime(opts.createdAt)
+  head.appendChild(time)
+  item.appendChild(head)
+
+  if (opts.bodyText) {
+    const body = document.createElement('div')
+    body.className = 'fb-msg-body'
+    body.textContent = opts.bodyText
+    item.appendChild(body)
+  }
+
+  const safeImgs = opts.images.filter((url) => isSafeHttpUrl(url))
+  if (safeImgs.length) {
+    const grid = document.createElement('div')
+    grid.className = 'fb-msg-images'
+    safeImgs.forEach((url, idx) => {
+      const a = document.createElement('a')
+      a.href = url
+      a.target = '_blank'
+      a.rel = 'noopener noreferrer'
+      const img = document.createElement('img')
+      img.src = url
+      img.alt = `反馈附图 ${idx + 1}`
+      img.loading = 'lazy'
+      a.appendChild(img)
+      grid.appendChild(a)
+    })
+    item.appendChild(grid)
+  }
+
+  return item
+}
+
+function renderThreadDetail(detail: FeedbackThreadDetail, hasToken: boolean): void {
+  activeDetailData = detail
+  if (fbDetailTitle) fbDetailTitle.textContent = detail.issue.title || `反馈 #${detail.issue.issueNumber}`
+  if (fbDetailGithub) {
+    fbDetailGithub.href = isSafeHttpUrl(detail.issue.issueUrl)
+      ? detail.issue.issueUrl
+      : `https://github.com/oinzc/flame-contractor/issues/${detail.issue.issueNumber}`
+  }
+
+  if (fbDetailMeta) {
+    fbDetailMeta.textContent = ''
+    const num = document.createElement('span')
+    num.className = 'fb-pill fb-pill-num'
+    num.textContent = `#${detail.issue.issueNumber}`
+    fbDetailMeta.appendChild(num)
+
+    const st = document.createElement('span')
+    st.className = `fb-pill${detail.issue.state === 'open' ? ' fb-pill-open' : ''}`
+    st.textContent = detail.issue.state === 'open' ? '处理中' : '已关闭'
+    fbDetailMeta.appendChild(st)
+
+    const kd = document.createElement('span')
+    kd.className = 'fb-pill'
+    kd.textContent = getKindLabel(detail.issue.kind)
+    fbDetailMeta.appendChild(kd)
+
+    if (!hasToken) {
+      const ro = document.createElement('span')
+      ro.className = 'fb-pill'
+      ro.textContent = '只读关注'
+      fbDetailMeta.appendChild(ro)
+    }
+  }
+
+  if (fbDetailTimeline) {
+    fbDetailTimeline.textContent = ''
+    fbDetailTimeline.appendChild(
+      renderMessageCard({
+        authorLabel: hasToken ? '我（原反馈）' : '反馈正文',
+        authorRole: 'user',
+        createdAt: detail.issue.createdAt,
+        bodyText: detail.issue.bodyText || '（无正文）',
+        images: detail.issue.images,
+      }),
+    )
+
+    for (const c of detail.comments) {
+      fbDetailTimeline.appendChild(
+        renderMessageCard({
+          authorLabel: c.authorLabel || (c.authorRole === 'maintainer' ? '作者' : c.authorRole === 'user' ? '我' : '社区用户'),
+          authorRole: c.authorRole,
+          createdAt: c.createdAt,
+          bodyText: c.bodyText,
+          images: c.images,
+        }),
+      )
+    }
+  }
+
+  const canReply = detail.issue.canReply && hasToken
+  if (fbReplyForm) fbReplyForm.hidden = !canReply
+  if (fbReadonlyHint) {
+    if (canReply) {
+      fbReadonlyHint.hidden = true
+      fbReadonlyHint.textContent = ''
+    } else if (detail.issue.state !== 'open' || detail.issue.locked) {
+      fbReadonlyHint.hidden = false
+      fbReadonlyHint.textContent = '该反馈已关闭或锁定；如有新问题，请切回「提交反馈」新建工单。'
+    } else {
+      fbReadonlyHint.hidden = false
+      fbReadonlyHint.textContent = '当前为按编号只读关注模式（无本浏览器提交凭证），仅支持查看讨论进展。'
+    }
+  }
+}
+
+async function openThreadDetail(issueNumber: number): Promise<void> {
+  activeDetailIssueNumber = issueNumber
+  if (fbThreadsListView) fbThreadsListView.hidden = true
+  if (fbDetailView) fbDetailView.hidden = false
+  setBannerNotice(fbDetailNotice, null)
+  if (fbDetailTitle) fbDetailTitle.textContent = `正在加载反馈 #${issueNumber}…`
+  if (fbDetailTimeline) fbDetailTimeline.textContent = ''
+  if (fbReplyForm) fbReplyForm.hidden = true
+  if (fbReadonlyHint) fbReadonlyHint.hidden = true
+
+  const existing = localThreads.find((t) => t.issueNumber === issueNumber)
+  const token = existing?.threadToken ?? null
+  const res = await fetchFeedbackThreadDetail(resolveFeedbackEndpoint(), issueNumber, token)
+  if (activeDetailIssueNumber !== issueNumber) return
+
+  if (!res.ok) {
+    setBannerNotice(fbDetailNotice, res.error, true)
+    if (fbDetailTitle) fbDetailTitle.textContent = existing?.title || `反馈 #${issueNumber}`
+    return
+  }
+
+  localThreads = saveLocalThreads(markThreadDetailSeen(localThreads, res.detail, token))
+  updateThreadsBadges()
+  renderThreadDetail(res.detail, Boolean(token))
+}
+
+async function maybeAutoSyncThreads(force: boolean): Promise<void> {
+  if (syncingThreads) return
+  const hasSyncable = localThreads.some((t) => Boolean(t.threadToken))
+  if (!hasSyncable) {
+    if (force) setBannerNotice(fbThreadsNotice, '仅本浏览器提交的反馈支持批量未读同步；只读关注工单可点开刷新查看。', false)
+    return
+  }
+  const now = Date.now()
+  if (!force && now - lastAutoSyncAtMs < FEEDBACK_SYNC_THROTTLE_MS) return
+
+  syncingThreads = true
+  if (fbSyncBtn) {
+    fbSyncBtn.disabled = true
+    fbSyncBtn.textContent = '同步中…'
+  }
+  setBannerNotice(fbThreadsNotice, null)
+
+  const res = await syncFeedbackThreads(resolveFeedbackEndpoint(), localThreads)
+  syncingThreads = false
+  if (fbSyncBtn) {
+    fbSyncBtn.disabled = false
+    fbSyncBtn.textContent = '刷新同步'
+  }
+
+  if (res.ok) {
+    lastAutoSyncAtMs = Date.now()
+    localThreads = saveLocalThreads(applySyncSummariesToThreads(localThreads, res.items))
+    renderThreadsList()
+    if (force) {
+      setBannerNotice(fbThreadsNotice, `已同步 ${res.items.length} 条反馈的最新回复状态。`, false)
+    }
+  } else if (force) {
+    setBannerNotice(fbThreadsNotice, res.error, true)
+  }
+}
+
+function renderThumbsTo(
+  container: HTMLElement | null,
+  images: FeedbackImagePayload[],
+  onChange: () => void,
+): void {
+  if (!container) return
+  container.textContent = ''
+  if (!images.length) {
+    container.hidden = true
+    return
+  }
+  container.hidden = false
+  images.forEach((img, index) => {
     const item = document.createElement('div')
     item.className = 'fb-thumb'
 
@@ -427,43 +866,203 @@ function renderThumbs(): void {
     removeBtn.setAttribute('aria-label', `移除 ${img.name}`)
     removeBtn.textContent = '✕'
     removeBtn.addEventListener('click', () => {
-      selectedImages.splice(index, 1)
-      renderThumbs()
+      images.splice(index, 1)
+      onChange()
     })
     item.appendChild(removeBtn)
 
-    fbThumbs.appendChild(item)
+    container.appendChild(item)
   })
 }
 
-async function addFilesToFeedback(files: FileList | File[]): Promise<void> {
+function renderThumbs(): void {
+  if (fbImgCount) fbImgCount.textContent = `${selectedImages.length} / ${FEEDBACK_LIMITS.maxImages}`
+  renderThumbsTo(fbThumbs, selectedImages, renderThumbs)
+}
+
+function renderReplyThumbs(): void {
+  if (fbReplyAddImgBtn) {
+    fbReplyAddImgBtn.textContent = `添加截图 (${replyImages.length}/${FEEDBACK_LIMITS.maxImages})`
+  }
+  renderThumbsTo(fbReplyThumbs, replyImages, renderReplyThumbs)
+}
+
+async function addFilesToList(
+  files: FileList | File[],
+  target: FeedbackImagePayload[],
+  onSuccess: () => void,
+  onError: (msg: string) => void,
+  onClearError: () => void,
+): Promise<void> {
   const incoming = [...files].filter((f) => f.type.startsWith('image/'))
   if (!incoming.length) return
-  if (selectedImages.length >= FEEDBACK_LIMITS.maxImages) {
-    setFeedbackNotice(`最多只能附带 ${FEEDBACK_LIMITS.maxImages} 张截图。`, true)
+  if (target.length >= FEEDBACK_LIMITS.maxImages) {
+    onError(`最多只能附带 ${FEEDBACK_LIMITS.maxImages} 张截图。`)
     return
   }
   for (const file of incoming) {
-    if (selectedImages.length >= FEEDBACK_LIMITS.maxImages) break
+    if (target.length >= FEEDBACK_LIMITS.maxImages) break
     try {
       const prepared = await prepareFeedbackImage(file)
-      selectedImages.push(prepared)
-      if (fbResult && !fbResult.hidden && fbResult.classList.contains('is-err')) {
-        fbResult.hidden = true
-      }
+      target.push(prepared)
+      onClearError()
     } catch (err) {
-      setFeedbackNotice(err instanceof Error ? err.message : '图片处理失败。', true)
+      onError(err instanceof Error ? err.message : '图片处理失败。')
       break
     }
   }
-  renderThumbs()
+  onSuccess()
+}
+
+async function addFilesToFeedback(files: FileList | File[]): Promise<void> {
+  await addFilesToList(
+    files,
+    selectedImages,
+    renderThumbs,
+    (msg) => setFeedbackNotice(msg, true),
+    () => {
+      if (fbResult && !fbResult.hidden && fbResult.classList.contains('is-err')) {
+        fbResult.hidden = true
+      }
+    },
+  )
+}
+
+async function addFilesToReply(files: FileList | File[]): Promise<void> {
+  await addFilesToList(
+    files,
+    replyImages,
+    renderReplyThumbs,
+    (msg) => setBannerNotice(fbDetailNotice, msg, true),
+    () => setBannerNotice(fbDetailNotice, null),
+  )
 }
 
 document.querySelectorAll<HTMLElement>('[data-open-feedback]').forEach((btn) => {
   btn.addEventListener('click', (e) => {
     if (fbResult) fbResult.hidden = true
+    setBannerNotice(fbThreadsNotice, null)
+    const defaultTab: FeedbackModalTab = getUnreadThreadCount(localThreads) > 0 ? 'threads' : 'compose'
+    switchFeedbackTab(defaultTab)
     openModal(fbModal, e.currentTarget as HTMLElement)
   })
+})
+
+fbTabBtns.forEach((btn) => {
+  btn.addEventListener('click', () => {
+    const target = btn.getAttribute('data-fb-tab') as FeedbackModalTab | null
+    if (target) switchFeedbackTab(target)
+  })
+})
+
+fbDetailBack?.addEventListener('click', showThreadsListView)
+fbDetailRefresh?.addEventListener('click', () => {
+  if (activeDetailIssueNumber !== null) {
+    void openThreadDetail(activeDetailIssueNumber)
+  }
+})
+fbSyncBtn?.addEventListener('click', () => {
+  void maybeAutoSyncThreads(true)
+})
+
+fbFollowForm?.addEventListener('submit', async (e) => {
+  e.preventDefault()
+  if (!fbFollowInput) return
+  const parsed = parseIssueNumberInput(fbFollowInput.value)
+  if (!parsed) {
+    setBannerNotice(fbThreadsNotice, '请输入有效的工单编号（如 29 或 #29）或 GitHub Issue 链接。', true)
+    fbFollowInput.focus()
+    return
+  }
+  setBannerNotice(fbThreadsNotice, null)
+  if (fbFollowBtn) {
+    fbFollowBtn.disabled = true
+    fbFollowBtn.textContent = '查询中…'
+  }
+  const existing = localThreads.find((t) => t.issueNumber === parsed)
+  const token = existing?.threadToken ?? null
+  const res = await fetchFeedbackThreadDetail(resolveFeedbackEndpoint(), parsed, token)
+  if (fbFollowBtn) {
+    fbFollowBtn.disabled = false
+    fbFollowBtn.textContent = '关注'
+  }
+  if (!res.ok) {
+    setBannerNotice(fbThreadsNotice, res.error, true)
+    return
+  }
+  localThreads = saveLocalThreads(markThreadDetailSeen(localThreads, res.detail, token))
+  fbFollowInput.value = ''
+  renderThreadsList()
+  activeDetailIssueNumber = parsed
+  if (fbThreadsListView) fbThreadsListView.hidden = true
+  if (fbDetailView) fbDetailView.hidden = false
+  renderThreadDetail(res.detail, Boolean(token))
+})
+
+fbReplyAddImgBtn?.addEventListener('click', () => fbReplyFileInput?.click())
+fbReplyFileInput?.addEventListener('change', () => {
+  if (fbReplyFileInput.files?.length) {
+    void addFilesToReply(fbReplyFileInput.files)
+    fbReplyFileInput.value = ''
+  }
+})
+
+fbReplyForm?.addEventListener('submit', async (e) => {
+  e.preventDefault()
+  if (!fbReplyContent || submittingReply || activeDetailIssueNumber === null) return
+  const thread = localThreads.find((t) => t.issueNumber === activeDetailIssueNumber)
+  if (!thread?.threadToken) {
+    setBannerNotice(fbDetailNotice, '缺少匿名会话凭证，无法发送追评。', true)
+    return
+  }
+
+  const content = fbReplyContent.value.trim()
+  const errMsg = validateReplyInput(content, replyImages.length)
+  if (errMsg) {
+    setBannerNotice(fbDetailNotice, errMsg, true)
+    fbReplyContent.focus()
+    return
+  }
+
+  submittingReply = true
+  if (fbReplySubmitBtn) {
+    fbReplySubmitBtn.disabled = true
+    fbReplySubmitBtn.textContent = '发送中…'
+  }
+  setBannerNotice(fbDetailNotice, null)
+
+  const res = await postFeedbackReply(resolveFeedbackEndpoint(), activeDetailIssueNumber, thread.threadToken, {
+    content,
+    images: replyImages.map(({ name, mimeType, dataBase64 }) => ({ name, mimeType, dataBase64 })),
+    website: fbWebsite?.value || '',
+  })
+
+  submittingReply = false
+  if (fbReplySubmitBtn) {
+    fbReplySubmitBtn.disabled = false
+    fbReplySubmitBtn.textContent = '发送追评'
+  }
+
+  if (!res.ok) {
+    setBannerNotice(fbDetailNotice, res.error, true)
+    return
+  }
+
+  fbReplyContent.value = ''
+  replyImages = []
+  renderReplyThumbs()
+  if (activeDetailData) {
+    const nextDetail: FeedbackThreadDetail = {
+      issue: {
+        ...activeDetailData.issue,
+        updatedAt: res.comment.createdAt || new Date().toISOString(),
+      },
+      comments: [...activeDetailData.comments, res.comment],
+    }
+    localThreads = saveLocalThreads(markThreadDetailSeen(localThreads, nextDetail, thread.threadToken))
+    renderThreadDetail(nextDetail, true)
+  }
+  setBannerNotice(fbDetailNotice, res.message || '回复已发送。', false)
 })
 
 kindBtns.forEach((btn) => {
@@ -492,6 +1091,11 @@ function updateCharHint(): void {
 fbContent?.addEventListener('input', updateCharHint)
 updateCharHint()
 renderThumbs()
+renderReplyThumbs()
+renderThreadsList()
+if (localThreads.some((t) => Boolean(t.threadToken))) {
+  void maybeAutoSyncThreads(false)
+}
 
 fbDropzone?.addEventListener('click', () => fbFileInput?.click())
 fbDropzone?.addEventListener('keydown', (e) => {
@@ -531,7 +1135,10 @@ fbModal?.addEventListener('paste', (e) => {
       if (f) files.push(f)
     }
   }
-  if (files.length) {
+  if (!files.length) return
+  if (activeFbTab === 'threads' && activeDetailIssueNumber !== null && fbReplyForm && !fbReplyForm.hidden) {
+    void addFilesToReply(files)
+  } else if (activeFbTab === 'compose') {
     void addFilesToFeedback(files)
   }
 })
@@ -586,10 +1193,27 @@ fbForm?.addEventListener('submit', async (e) => {
   }
 
   if (res.ok) {
+    if (typeof res.data.issueNumber === 'number' && res.data.issueNumber > 0) {
+      localThreads = saveLocalThreads(
+        upsertLocalThread(localThreads, {
+          issueNumber: res.data.issueNumber,
+          threadToken: res.data.threadToken ?? null,
+          title: title || content.slice(0, 48),
+          kind: activeKind,
+          issueUrl: res.data.issueUrl ?? null,
+          state: 'open',
+          locked: false,
+          createdAt: res.data.createdAt || new Date().toISOString(),
+          updatedAt: res.data.createdAt || new Date().toISOString(),
+        }),
+      )
+      updateThreadsBadges()
+    }
     setFeedbackNotice(
       res.data.message || `反馈已提交（#${res.data.issueNumber ?? ''}），感谢你的帮助！`,
       false,
       res.data.issueUrl,
+      res.data.issueNumber,
     )
     if (fbTitle) fbTitle.value = ''
     fbContent.value = ''
