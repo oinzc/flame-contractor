@@ -24,46 +24,46 @@ export interface ReleaseData {
 }
 
 export const DEFAULT_RELEASE: ReleaseData = {
-  tag: 'v0.9.6',
-  version: '0.9.6',
-  publishedAt: '2026-11-30T14:23:56Z',
-  releaseUrl: 'https://github.com/oinzc/flame-contractor/releases/tag/v0.9.6',
+  tag: 'v0.9.7',
+  version: '0.9.7',
+  publishedAt: '2026-12-02T12:00:00Z',
+  releaseUrl: 'https://github.com/oinzc/flame-contractor/releases/tag/v0.9.7',
   stars: null,
   source: 'fallback',
   assets: {
     android: {
-      name: 'FlameContractor-0.9.6-android-universal-release.apk',
+      name: 'FlameContractor-0.9.7-android-universal-release.apk',
       size: null,
       githubUrl:
-        'https://github.com/oinzc/flame-contractor/releases/download/v0.9.6/FlameContractor-0.9.6-android-universal-release.apk',
+        'https://github.com/oinzc/flame-contractor/releases/download/v0.9.7/FlameContractor-0.9.7-android-universal-release.apk',
       proxyUrl: '/download/android',
     },
     windows: {
-      name: 'Flame.Contractor_0.9.6_x64-setup.exe',
+      name: 'Flame.Contractor_0.9.7_x64-setup.exe',
       size: null,
       githubUrl:
-        'https://github.com/oinzc/flame-contractor/releases/download/v0.9.6/Flame.Contractor_0.9.6_x64-setup.exe',
+        'https://github.com/oinzc/flame-contractor/releases/download/v0.9.7/Flame.Contractor_0.9.7_x64-setup.exe',
       proxyUrl: '/download/windows',
     },
     'windows-portable': {
-      name: 'FlameContractor-0.9.6-windows-x64-portable.zip',
+      name: 'FlameContractor-0.9.7-windows-x64-portable.zip',
       size: null,
       githubUrl:
-        'https://github.com/oinzc/flame-contractor/releases/download/v0.9.6/FlameContractor-0.9.6-windows-x64-portable.zip',
+        'https://github.com/oinzc/flame-contractor/releases/download/v0.9.7/FlameContractor-0.9.7-windows-x64-portable.zip',
       proxyUrl: '/download/windows-portable',
     },
     'sha256-android': {
       name: 'SHA256SUMS-android.txt',
       size: null,
       githubUrl:
-        'https://github.com/oinzc/flame-contractor/releases/download/v0.9.6/SHA256SUMS-android.txt',
+        'https://github.com/oinzc/flame-contractor/releases/download/v0.9.7/SHA256SUMS-android.txt',
       proxyUrl: '/download/sha256-android',
     },
     'sha256-windows': {
       name: 'SHA256SUMS-windows.txt',
       size: null,
       githubUrl:
-        'https://github.com/oinzc/flame-contractor/releases/download/v0.9.6/SHA256SUMS-windows.txt',
+        'https://github.com/oinzc/flame-contractor/releases/download/v0.9.7/SHA256SUMS-windows.txt',
       proxyUrl: '/download/sha256-windows',
     },
   },

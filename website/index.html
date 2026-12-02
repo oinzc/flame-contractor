@@ -53,7 +53,7 @@
             <strong>焰之契约者</strong>
             <span class="brand-sub">Flame Contractor</span>
           </span>
-          <span class="version-pill" id="nav-version">v0.9.6</span>
+          <span class="version-pill" id="nav-version">v0.9.7</span>
         </a>
 
         <nav class="nav-links" aria-label="主导航">
@@ -209,7 +209,7 @@
                   />
                 </svg>
                 <span>查看 GitHub</span>
-                <span class="meta-chip" id="hero-version-tag">v0.9.6</span>
+                <span class="meta-chip" id="hero-version-tag">v0.9.7</span>
                 <span class="meta-chip" id="hero-stars" hidden></span>
               </a>
             </div>
@@ -248,7 +248,7 @@
                   src="/assets/android-app.webp"
                   width="1920"
                   height="1155"
-                  alt="焰之契约者 Android 独立客户端 v0.9.6 四屏实拍"
+                  alt="焰之契约者 Android 独立客户端 v0.9.7 四屏实拍"
                   fetchpriority="high"
                 />
                 <span class="zoom-hint" aria-hidden="true">点击放大查看原图</span>
@@ -326,7 +326,7 @@
                 type="button"
                 class="tablet-zoom-btn"
                 data-zoom-src="/assets/android-tablet.webp"
-                data-zoom-caption="Android 平板横屏双栏自适应实拍（Xiaomi Pad 5 Pro · v0.9.6）：左侧极简黄金双栏，右侧标准主从分栏工作台"
+                data-zoom-caption="Android 平板横屏双栏自适应实拍（Xiaomi Pad 5 Pro · v0.9.7）：左侧极简黄金双栏，右侧标准主从分栏工作台"
               >
                 <img
                   src="/assets/android-tablet.webp"
@@ -430,7 +430,7 @@
                   type="button"
                   class="text-action-btn"
                   data-zoom-src="/assets/android-widgets.webp"
-                  data-zoom-caption="Android 5 款多尺寸原生桌面小组件 v0.9.6 全景实机渲染"
+                  data-zoom-caption="Android 5 款多尺寸原生桌面小组件 v0.9.7 全景实机渲染"
                 >
                   查看三套壁纸全景图 ↗
                 </button>
@@ -600,7 +600,7 @@
             <div class="section-eyebrow">下载与获取</div>
             <h2>立即安装 焰之契约者</h2>
             <p class="section-desc">
-              始终指向最新发布版本（当前 <code id="dl-version-text">v0.9.6</code>），支持国内直连流式下载，所有安装包均附带官方 SHA-256 校验清单。
+              始终指向最新发布版本（当前 <code id="dl-version-text">v0.9.7</code>），支持国内直连流式下载，所有安装包均附带官方 SHA-256 校验清单。
             </p>
           </div>
 
@@ -619,7 +619,7 @@
               </div>
 
               <div class="dl-file-row">
-                <p class="dl-file" data-asset-name="android">FlameContractor-0.9.6-android-universal-release.apk</p>
+                <p class="dl-file" data-asset-name="android">FlameContractor-0.9.7-android-universal-release.apk</p>
                 <span class="meta-size" data-asset-size="android" hidden></span>
               </div>
 
@@ -628,7 +628,7 @@
                   <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                     <path d="M10 3v9.5M6.2 9.2 10 13l3.8-3.8M3.5 15.8h13" />
                   </svg>
-                  <span id="dl-android-btn-label">国内直连下载 APK（v0.9.6）</span>
+                  <span id="dl-android-btn-label">国内直连下载 APK（v0.9.7）</span>
                 </button>
                 <a
                   class="btn btn-secondary"
@@ -676,9 +676,9 @@
                 </div>
                 <p class="dl-arch">Windows 10 / 11 x64 · 免 Docker，自动复用本机 Edge / Chrome</p>
                 <p class="dl-file">
-                  <span data-asset-name="windows">Flame.Contractor_0.9.6_x64-setup.exe</span>
+                  <span data-asset-name="windows">Flame.Contractor_0.9.7_x64-setup.exe</span>
                   <span class="meta-size" data-asset-size="windows" hidden></span><br />
-                  <span data-asset-name="windows-portable">FlameContractor-0.9.6-windows-x64-portable.zip</span>
+                  <span data-asset-name="windows-portable">FlameContractor-0.9.7-windows-x64-portable.zip</span>
                   <span class="meta-size" data-asset-size="windows-portable" hidden></span>
                 </p>
               </div>
@@ -782,7 +782,7 @@ docker compose up -d</code></pre>
               <summary>Android 手机熄屏或划掉后台后，到点还能准点续火吗？</summary>
               <div class="faq-body">
                 <p>
-                  可以。首次打开 App 会进入 7 步新手向导，逐项引导并实时核查通知、精确闹钟、电池优化、全品牌自启动与后台弹出界面（含小米 / HyperOS 权限检测）。放行后主定时采用系统闹钟级 <code>AlarmManager.setAlarmClock</code> + 30 分钟 <code>WorkManager</code> 兜底静默唤醒，日常无需常亮屏幕或一直挂在前台。
+                  可以。首次打开 App 会进入 7 步新手向导，逐项引导并实时核查通知、精确闹钟、电池优化、全品牌自启动与后台弹出界面（含小米 / HyperOS 权限检测）。放行后主定时采用系统闹钟级 <code>AlarmManager.setAlarmClock</code> + 30 分钟 <code>WorkManager</code> 兜底静默唤醒，并对 Android 15/16 后台前台服务提权与超时收敛做了防崩溃守护，日常无需常亮屏幕或一直挂在前台。
                 </p>
               </div>
             </details>
