@@ -42,6 +42,11 @@ internal object SchedulerDatabaseHolder {
     @Volatile
     private var instance: FlameDatabase? = null
 
+    fun attach(database: FlameDatabase) = synchronized(this) {
+        if (instance == null) instance = database
+        // The first live instance owns Room resources. Never replace or close it here.
+    }
+
     fun getInstance(context: Context): FlameDatabase {
         val existing = instance
         if (existing != null) return existing
@@ -60,6 +65,7 @@ internal data class ScheduleReadSnapshot(
     val crashInProgressCount: Int,
     val evaluation: ScheduleEvaluation,
     val autoScanEvaluation: AutoScanEvaluation? = null,
+    val timezone: String? = null,
 )
 
 internal data class AccountDispatchPlan(
@@ -75,12 +81,15 @@ internal data class MultiAccountScheduleAggregation(
     val earliestNextAutoScanAt: Instant?,
     val dispatchPlans: List<AccountDispatchPlan>,
     val primarySnapshot: ScheduleReadSnapshot?,
+    val earliestWindowRecoveryAt: Instant? = null,
+    val hasRunningAccount: Boolean = false,
 )
 
 /**
  * 纯 JVM 多账号调度评估与聚合器（零 android.* 依赖），供 [ScheduleCoordinator] 与 JVM 单元测试共享。
  */
 internal object MultiAccountSchedulePlanner {
+    private val autoScanClaimMutex = Mutex()
 
     suspend fun dispatchWithAutoScanCooldown(
         plan: AccountDispatchPlan,
@@ -88,19 +97,68 @@ internal object MultiAccountSchedulePlanner {
         now: Instant,
         dispatch: suspend () -> Unit,
     ) {
-        try {
-            dispatch()
-        } finally {
-            if (plan.action == ExecutionDispatchContract.ACTION_RUN_AUTO_SCAN) {
-                withContext(NonCancellable) {
-                    accountDao.updateLastAutoScanAttemptAt(
-                        accountId = plan.snapshot.accountId,
-                        attemptAt = now.toEpochMilli(),
-                        updatedAt = now.toEpochMilli(),
-                    )
-                }
+        if (plan.action == ExecutionDispatchContract.ACTION_RUN_AUTO_SCAN) {
+            claimAndDispatchAutoScan(plan, accountDao, now, dispatch)
+        } else dispatch()
+    }
+
+    suspend fun claimAndDispatchAutoScan(
+        plan: AccountDispatchPlan, accountDao: AccountDao, now: Instant, dispatch: suspend () -> Unit,
+    ): Boolean {
+        val claimed = autoScanClaimMutex.withLock {
+            val account = accountDao.getAccount(plan.snapshot.accountId) ?: return@withLock false
+            if (!account.enabled || !account.autoScanEnabled || account.status != AccountStatus.HEALTHY || account.authFailCount != 0) return@withLock false
+            val last = account.lastAutoScanAttemptAt
+            if (last != null && now.toEpochMilli() - last < AutoScanPlanner.AUTO_SCAN_COOLDOWN_MINUTES * 60_000L) return@withLock false
+            // Complete the durable claim before any cancellable dispatch, denial or exception.
+            withContext(NonCancellable) {
+                accountDao.updateLastAutoScanAttemptAt(account.id, now.toEpochMilli(), now.toEpochMilli())
+            }
+            true
+        }
+        if (claimed) dispatch()
+        return claimed
+    }
+
+    /**
+     * When an alarm/FGS handoff fails before reaching [ExecutionForegroundService], record per-account
+     * auto-scan cooldown for any account whose auto-scan is currently due so rescheduling backs off
+     * by [AutoScanPlanner.AUTO_SCAN_COOLDOWN_MINUTES] instead of looping every 60 seconds.
+     * Send-window recovery budgets are intentionally untouched.
+     */
+    suspend fun recordAutoScanHandoffFailureCooldown(
+        accountDao: AccountDao,
+        targetDao: TargetDao,
+        sendJobDao: SendJobDao,
+        scanRunDao: ScanRunDao,
+        now: Instant = Instant.now(),
+        officialSparkLitStore: OfficialSparkLitStore? = null,
+        schedulePreferencesStore: SchedulePreferencesStore? = null,
+        templateDao: TemplateDao? = null,
+    ): List<String> {
+        val aggregation = evaluateAllAccounts(
+            accountDao = accountDao,
+            targetDao = targetDao,
+            sendJobDao = sendJobDao,
+            scanRunDao = scanRunDao,
+            now = now,
+            staleCrashRecoveryMillis = null,
+            officialSparkLitStore = officialSparkLitStore,
+            schedulePreferencesStore = schedulePreferencesStore,
+            templateDao = templateDao,
+        )
+        val cooledAccountIds = mutableListOf<String>()
+        for (snapshot in aggregation.schedulableSnapshots) {
+            if (snapshot.autoScanEvaluation?.shouldTriggerNow == true) {
+                val claimed = claimAndDispatchAutoScan(
+                    plan = AccountDispatchPlan(snapshot, ExecutionDispatchContract.ACTION_RUN_AUTO_SCAN),
+                    accountDao = accountDao,
+                    now = now,
+                ) {}
+                if (claimed) cooledAccountIds += snapshot.accountId
             }
         }
+        return cooledAccountIds
     }
 
     suspend fun evaluateAccount(
@@ -186,6 +244,7 @@ internal object MultiAccountSchedulePlanner {
             crashInProgressCount = crashInProgressCount,
             evaluation = evaluation,
             autoScanEvaluation = autoScanEvaluation,
+            timezone = account.timezone,
         )
     }
 
@@ -279,6 +338,14 @@ internal object MultiAccountSchedulePlanner {
             earliestNextAutoScanAt = earliestNextAutoScanAt,
             dispatchPlans = dispatchPlans,
             primarySnapshot = primarySnapshot,
+            hasRunningAccount = snapshots.any { it.accountStatus == AccountStatus.RUNNING },
+            earliestWindowRecoveryAt = schedulableSnapshots.mapNotNull { snapshot ->
+                val e = snapshot.evaluation
+                listOfNotNull(
+                    if (e.dueTargets.isNotEmpty()) WindowRecoveryPolicy.nextRecoveryAt(e.evaluatedAt, e.earliestDueCutoffAt) else null,
+                    WindowRecoveryPolicy.prearmedRecoveryAt(e.nextWakeAt, e.nextWakeCutoffAt),
+                ).minOrNull()
+            }.minOrNull(),
         )
     }
 
@@ -381,7 +448,7 @@ class ScheduleCoordinator private constructor(
                 )
             }
         }
-        rescheduleAll(now)
+        rescheduleAll(now, source = triggerSource)
         return aggregation.primarySnapshot
     }
 
@@ -401,17 +468,35 @@ class ScheduleCoordinator private constructor(
         )
     }
 
-    suspend fun rescheduleAll(now: Instant = Instant.now()): Instant? {
-        val nextWakeAt = rescheduleAllAlarms(now)
+    suspend fun rescheduleAll(now: Instant = Instant.now(), source: String = "unspecified"): Instant? {
+        val nextWakeAt = rescheduleAllAlarms(now, WindowRecoveryPolicy.safeSource(source))
         FlameStatusWidgetUpdater.requestUpdate(appContext)
         return nextWakeAt
     }
 
-    private suspend fun rescheduleAllAlarms(now: Instant): Instant? {
-        return alarmRescheduleMutex.withLock { rescheduleAllAlarmsLocked(now) }
+    suspend fun rescheduleAfterHandoffFailure(
+        now: Instant = Instant.now(),
+        source: String = "handoff_retry",
+    ): Instant? {
+        val db = databaseProvider()
+        MultiAccountSchedulePlanner.recordAutoScanHandoffFailureCooldown(
+            accountDao = db.accountDao(),
+            targetDao = db.targetDao(),
+            sendJobDao = db.sendJobDao(),
+            scanRunDao = db.scanRunDao(),
+            now = now,
+            officialSparkLitStore = resolveOfficialSparkLitStore(),
+            schedulePreferencesStore = resolveSchedulePreferencesStore(),
+            templateDao = db.templateDao(),
+        )
+        return rescheduleAll(now = now, source = source)
     }
 
-    private suspend fun rescheduleAllAlarmsLocked(now: Instant): Instant? {
+    private suspend fun rescheduleAllAlarms(now: Instant, source: String): Instant? {
+        return alarmRescheduleMutex.withLock { rescheduleAllAlarmsLocked(now, source) }
+    }
+
+    private suspend fun rescheduleAllAlarmsLocked(now: Instant, source: String): Instant? {
         val db = databaseProvider()
         val aggregation = MultiAccountSchedulePlanner.evaluateAllAccounts(
             accountDao = db.accountDao(),
@@ -425,13 +510,16 @@ class ScheduleCoordinator private constructor(
             templateDao = db.templateDao(),
         )
         if (!aggregation.hasAnySchedulableAccount) {
-            cancelAllAlarms()
+            if (!aggregation.hasRunningAccount) cancelAllAlarms()
             return null
         }
 
         ensureSafetyNetPeriodicWork()
-        cancelAlarm(REQUEST_CODE_AUTH_RECHECK, KIND_AUTH_RECHECK)
-        cancelAlarm(REQUEST_CODE_RETRY_BACKOFF, KIND_RETRY_BACKOFF)
+        scheduleWindowRecovery(aggregation, now, source)
+        if (!aggregation.hasRunningAccount) {
+            cancelAlarm(REQUEST_CODE_AUTH_RECHECK, KIND_AUTH_RECHECK)
+            cancelAlarm(REQUEST_CODE_RETRY_BACKOFF, KIND_RETRY_BACKOFF)
+        }
 
         val nextAutoScanAt = aggregation.earliestNextAutoScanAt
         if (nextAutoScanAt != null) {
@@ -448,15 +536,16 @@ class ScheduleCoordinator private constructor(
                     pendingIntent = autoScanIntent,
                     kind = KIND_AUTO_SCAN,
                     useAlarmClock = false,
+                    source = source,
                 )
             }
         } else {
-            cancelAlarm(REQUEST_CODE_AUTO_SCAN, KIND_AUTO_SCAN)
+            if (!aggregation.hasRunningAccount) cancelAlarm(REQUEST_CODE_AUTO_SCAN, KIND_AUTO_SCAN)
         }
 
         val nextWakeAt = aggregation.earliestNextWakeAt
         if (nextWakeAt == null) {
-            cancelAlarm(REQUEST_CODE_MAIN_WAKE, KIND_SCHEDULED_WAKE)
+            if (!aggregation.hasRunningAccount) cancelAlarm(REQUEST_CODE_MAIN_WAKE, KIND_SCHEDULED_WAKE)
             return null
         }
 
@@ -470,8 +559,40 @@ class ScheduleCoordinator private constructor(
             pendingIntent = pendingIntent,
             kind = KIND_SCHEDULED_WAKE,
             useAlarmClock = true,
+            source = source,
         )
         return nextWakeAt
+    }
+
+    private fun scheduleWindowRecovery(aggregation: MultiAccountScheduleAggregation, now: Instant, source: String) {
+        // The running account is intentionally absent from planner candidates. Preserve its
+        // prearmed insurance until service_done evaluates its final healthy state.
+        if (aggregation.hasRunningAccount) return
+        val store = WindowRecoveryBudgetStore.resolve(appContext)
+        val candidates = aggregation.schedulableSnapshots.flatMap { snapshot ->
+            WindowRecoveryPolicy.candidates(snapshot, now, store)
+        }
+        val earliest = candidates.minOfOrNull { it.second }
+        if (earliest == null) {
+            if (!aggregation.hasRunningAccount) {
+                cancelAlarm(REQUEST_CODE_WINDOW_RECOVERY, KIND_WINDOW_RECOVERY)
+                store.arm(emptySet())
+            }
+            return
+        }
+        // Record only the accounts covered by this alarm, not unrelated later account windows.
+        val armedKeys = candidates.filter { it.second == earliest }.map { it.first }.toSet()
+        val generation = store.arm(armedKeys, earliest.toEpochMilli())
+        val pending = createAlarmPendingIntent(
+            requestCode = REQUEST_CODE_WINDOW_RECOVERY,
+            kind = KIND_WINDOW_RECOVERY,
+            recoveryGeneration = generation,
+        )
+        if (pending == null) {
+            store.arm(emptySet())
+            return
+        }
+        scheduleAlarmAt(earliest.toEpochMilli(), pending, KIND_WINDOW_RECOVERY, source = source)
     }
 
     fun scheduleAuthRecheckIn10Minutes(now: Instant = Instant.now()): Instant {
@@ -524,6 +645,8 @@ class ScheduleCoordinator private constructor(
         cancelAlarm(REQUEST_CODE_AUTH_RECHECK, KIND_AUTH_RECHECK)
         cancelAlarm(REQUEST_CODE_RETRY_BACKOFF, KIND_RETRY_BACKOFF)
         cancelAlarm(REQUEST_CODE_AUTO_SCAN, KIND_AUTO_SCAN)
+        cancelAlarm(REQUEST_CODE_WINDOW_RECOVERY, KIND_WINDOW_RECOVERY)
+        WindowRecoveryBudgetStore.resolve(appContext).arm(emptySet())
     }
 
     fun ensureSafetyNetPeriodicWork() {
@@ -568,6 +691,7 @@ class ScheduleCoordinator private constructor(
         pendingIntent: PendingIntent,
         kind: String,
         useAlarmClock: Boolean = false,
+        source: String = "unspecified",
     ) {
         val manager = alarmManager ?: return
         val remainingMs = (triggerAtMillis - System.currentTimeMillis()).coerceAtLeast(0L)
@@ -588,7 +712,7 @@ class ScheduleCoordinator private constructor(
                     category = "SCHED",
                     event = "alarm_set",
                     level = "INFO",
-                    detail = "kind=$kind mode=alarm_clock inMin=$inMin",
+                    detail = "kind=$kind mode=alarm_clock inMin=$inMin src=${WindowRecoveryPolicy.safeSource(source)}",
                 )
                 return
             } catch (ex: SecurityException) {
@@ -605,7 +729,7 @@ class ScheduleCoordinator private constructor(
                     category = "SCHED",
                     event = "alarm_set",
                     level = "INFO",
-                    detail = "kind=$kind mode=exact inMin=$inMin",
+                    detail = "kind=$kind mode=exact inMin=$inMin src=${WindowRecoveryPolicy.safeSource(source)}",
                 )
                 return
             } catch (ex: SecurityException) {
@@ -621,14 +745,14 @@ class ScheduleCoordinator private constructor(
                 category = "SCHED",
                 event = "alarm_set",
                 level = "INFO",
-                detail = "kind=$kind mode=inexact inMin=$inMin",
+                detail = "kind=$kind mode=inexact inMin=$inMin src=${WindowRecoveryPolicy.safeSource(source)}",
             )
         } catch (ex: SecurityException) {
             DiagnosticLogStore.recordGlobal(
                 category = "SCHED",
                 event = "alarm_set",
                 level = "WARN",
-                detail = "kind=$kind mode=denied ex=${ex.javaClass.simpleName}",
+                detail = "kind=$kind mode=denied ex=${ex.javaClass.simpleName} src=${WindowRecoveryPolicy.safeSource(source)}",
             )
             Log.w(TAG, "Inexact alarm denied: ${ex.javaClass.simpleName}")
         }
@@ -650,10 +774,14 @@ class ScheduleCoordinator private constructor(
         requestCode: Int,
         kind: String,
         flags: Int = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        recoveryGeneration: Long? = null,
     ): PendingIntent? {
         val intent = Intent(appContext, AlarmWakeReceiver::class.java).apply {
             action = ACTION_ALARM_WAKE
             putExtra(EXTRA_ALARM_KIND, kind)
+            if (recoveryGeneration != null && recoveryGeneration > 0L) {
+                putExtra(ExecutionDispatchContract.EXTRA_RECOVERY_GENERATION, recoveryGeneration)
+            }
         }
         return PendingIntent.getBroadcast(appContext, requestCode, intent, flags)
     }
@@ -670,11 +798,15 @@ class ScheduleCoordinator private constructor(
         const val KIND_AUTH_RECHECK = "auth_recheck"
         const val KIND_RETRY_BACKOFF = "retry_backoff"
         const val KIND_AUTO_SCAN = "auto_scan"
+        const val KIND_WINDOW_RECOVERY = "window_recovery"
+        const val KIND_WAKE_SELF_TEST = "wake_self_test"
 
         private const val REQUEST_CODE_ALARM_SHOW = 4100
         const val REQUEST_CODE_MAIN_WAKE = 4101
         private const val REQUEST_CODE_AUTH_RECHECK = 4102
         private const val REQUEST_CODE_RETRY_BACKOFF = 4103
         const val REQUEST_CODE_AUTO_SCAN = 4104
+        const val REQUEST_CODE_WINDOW_RECOVERY = 4105
+        const val REQUEST_CODE_WAKE_SELF_TEST = 4106
     }
 }

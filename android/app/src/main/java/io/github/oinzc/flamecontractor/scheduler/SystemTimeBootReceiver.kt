@@ -3,9 +3,7 @@ package io.github.oinzc.flamecontractor.scheduler
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import android.util.Log
 import io.github.oinzc.flamecontractor.core.diagnostics.DiagnosticLogStore
-import java.time.Instant
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -13,57 +11,57 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 
-/**
- * 系统开机、应用更新、手动改时与时区变更广播接收器。
- *
- * 仅触发纯 SQLite 重算闹钟（ScheduleCoordinator.rescheduleAll）并确保 30 分钟兜底任务注册，
- * 绝不在系统时间事件中盲发过期单据或绕过 DailySchedulePlanner.evaluateNow 检查。
- */
+/** System events ONLY rebuild alarms/work; BOOT_COMPLETED never starts a dataSync FGS. */
 class SystemTimeBootReceiver : BroadcastReceiver() {
-
     override fun onReceive(context: Context, intent: Intent?) {
-        val action = intent?.action ?: return
-        if (action !in SUPPORTED_ACTIONS) return
-
-        val appContext = context.applicationContext ?: context
-        val pendingResult = goAsync()
-
-        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
-            try {
-                withTimeoutOrNull(RECEIVER_TIMEOUT_MS) {
-                    val coordinator = ScheduleCoordinator(appContext)
-                    coordinator.ensureSafetyNetPeriodicWork()
-                    val nextWakeAt = coordinator.rescheduleAll(Instant.now())
-                    DiagnosticLogStore.recordGlobal(
-                        category = "SCHED",
-                        event = "sys_resched",
-                        level = "INFO",
-                        detail = "action=${action.substringAfterLast('.')} hasWake=${nextWakeAt != null}",
-                    )
-                    Log.i(
-                        TAG,
-                        "Rescheduled after system event action=$action hasNextWake=${nextWakeAt != null}",
-                    )
-                }
-            } catch (ex: CancellationException) {
-                throw ex
-            } catch (ex: Throwable) {
-                Log.w(TAG, "System event reschedule failed action=$action type=${ex.javaClass.simpleName}")
-            } finally {
-                pendingResult.finish()
+        val action = intent?.action?.takeIf { it in SUPPORTED_ACTIONS } ?: return
+        val app = context.applicationContext ?: context
+        val release = ReceiverWakeLock.acquire(app, "FlameContractor::SystemReschedLock")
+        val pending = try { goAsync() } catch (_: Throwable) { release(); return }
+        val lifetime = ReceiverHandoffLifetime(release) { pending.finish() }
+        try {
+            val job = CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+                try {
+                    val completed = withTimeoutOrNull(8_000L) {
+                        val coordinator = ScheduleCoordinator(app)
+                        executeSystemRescheduleWork(
+                            action = action,
+                            onEnvironmentChanged = { act ->
+                                WakeSelfTestManager.resolve(app).onEnvironmentChanged(act)
+                            },
+                            ensureSafetyNet = coordinator::ensureSafetyNetPeriodicWork,
+                            rescheduleAll = { src -> coordinator.rescheduleAll(source = src) != null },
+                            recordLog = { cat, event, level, detail ->
+                                DiagnosticLogStore.recordGlobal(cat, event, level, detail)
+                            },
+                        )
+                        true
+                    }
+                    if (completed == null) DiagnosticLogStore.recordGlobal("SCHED", "sys_resched_timeout", "WARN")
+                } catch (ce: CancellationException) { throw ce }
+                catch (ex: Throwable) {
+                    DiagnosticLogStore.recordGlobal("SCHED", "sys_resched_error", "ERROR", "ex=${ex.javaClass.simpleName}")
+                } finally { lifetime.close() }
             }
-        }
+            job.invokeOnCompletion { lifetime.close() }
+        } catch (_: Throwable) { lifetime.close() }
     }
-
     companion object {
-        private const val TAG = "SystemTimeBootReceiver"
-        private const val RECEIVER_TIMEOUT_MS = 8_000L
-
-        private val SUPPORTED_ACTIONS: Set<String> = setOf(
-            Intent.ACTION_BOOT_COMPLETED,
-            Intent.ACTION_TIME_CHANGED,
-            Intent.ACTION_TIMEZONE_CHANGED,
-            Intent.ACTION_MY_PACKAGE_REPLACED,
-        )
+        private val SUPPORTED_ACTIONS = setOf(Intent.ACTION_BOOT_COMPLETED, Intent.ACTION_TIME_CHANGED,
+            Intent.ACTION_TIMEZONE_CHANGED, Intent.ACTION_MY_PACKAGE_REPLACED)
     }
+}
+
+internal suspend fun executeSystemRescheduleWork(
+    action: String,
+    onEnvironmentChanged: (String) -> Unit,
+    ensureSafetyNet: () -> Unit,
+    rescheduleAll: suspend (source: String) -> Boolean,
+    recordLog: (category: String, event: String, level: String, detail: String) -> Unit,
+) {
+    runCatching { onEnvironmentChanged(action) }
+    ensureSafetyNet()
+    val suffix = action.substringAfterLast('.')
+    val hasWake = rescheduleAll("sys_${suffix.lowercase()}")
+    recordLog("SCHED", "sys_resched", "INFO", "action=$suffix hasWake=$hasWake")
 }

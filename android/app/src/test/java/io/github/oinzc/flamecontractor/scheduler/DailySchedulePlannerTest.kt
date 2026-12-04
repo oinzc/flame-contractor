@@ -26,6 +26,37 @@ class DailySchedulePlannerTest {
 
     private val zoneId: ZoneId = ZoneId.of("Asia/Shanghai")
 
+    @Test fun recoveryAggregationFallsBackToFutureInsuranceWhenCurrentCutoffIsTooClose() {
+        val now = instantAt("2026-12-03T20:58:00")
+        val evaluation = DailySchedulePlanner.evaluateNow(now, account(sendTimeHhmm = "20:00"),
+            listOf(target()), emptyList(), zoneId)
+        val snapshot = ScheduleReadSnapshot(DEFAULT_ACCOUNT_ID, true, AccountStatus.HEALTHY, 0, evaluation, timezone = zoneId.id)
+        assertEquals(instantAt("2026-12-04T20:10:00"), MultiAccountSchedulePlanner.aggregate(listOf(snapshot)).earliestWindowRecoveryAt)
+    }
+
+    @Test fun exhaustedTodaysRecoveryBudgetStillPrearmsTomorrowsIndependentWindow() {
+        val now = instantAt("2026-12-03T20:10:00")
+        val evaluation = DailySchedulePlanner.evaluateNow(now, account(sendTimeHhmm = "20:00"),
+            listOf(target()), emptyList(), zoneId)
+        val snapshot = ScheduleReadSnapshot(DEFAULT_ACCOUNT_ID, true, AccountStatus.HEALTHY, 0, evaluation, timezone = zoneId.id)
+        val budget = WindowRecoveryBudgetStore(mapOf("2026-12-03/$DEFAULT_ACCOUNT_ID" to WindowRecoveryBudget(attempts = 3)))
+        val candidates = WindowRecoveryPolicy.candidates(snapshot, now, budget)
+        assertEquals(listOf("2026-12-04/$DEFAULT_ACCOUNT_ID" to instantAt("2026-12-04T20:10:00")), candidates)
+    }
+
+    @Test fun exposesDueAndNextWakeBatchCutoffsIncludingTomorrow() {
+        val account = account(sendTimeHhmm = "20:00")
+        val targets = listOf(target("first"), target("later", sendTimeHhmm = "21:00"))
+        val before = DailySchedulePlanner.evaluateNow(instantAt("2026-12-03T19:00:00"), account, targets, emptyList(), zoneId)
+        assertEquals(instantAt("2026-12-03T21:00:00"), before.nextWakeCutoffAt)
+        assertNull(before.earliestDueCutoffAt)
+        val due = DailySchedulePlanner.evaluateNow(instantAt("2026-12-03T20:10:00"), account, targets, emptyList(), zoneId)
+        assertEquals(instantAt("2026-12-03T21:00:00"), due.earliestDueCutoffAt)
+        assertEquals(instantAt("2026-12-03T22:00:00"), due.nextWakeCutoffAt)
+        val tomorrow = DailySchedulePlanner.evaluateNow(instantAt("2026-12-03T23:30:00"), account, targets, emptyList(), zoneId)
+        assertEquals(instantAt("2026-12-04T21:00:00"), tomorrow.nextWakeCutoffAt)
+    }
+
     private fun instantAt(date: LocalDate, time: LocalTime): Instant =
         ZonedDateTime.of(date, time, zoneId).toInstant()
 

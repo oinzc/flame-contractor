@@ -33,6 +33,9 @@ import io.github.oinzc.flamecontractor.execution.DouyinWebExecutor
 import io.github.oinzc.flamecontractor.execution.ExecutionForegroundService
 import io.github.oinzc.flamecontractor.execution.ExecutionRuntimeBus
 import io.github.oinzc.flamecontractor.scheduler.ScheduleCoordinator
+import io.github.oinzc.flamecontractor.scheduler.SchedulerDatabaseHolder
+import io.github.oinzc.flamecontractor.scheduler.WakeSelfTestManager
+import io.github.oinzc.flamecontractor.core.diagnostics.SafetyNetHeartbeatStore
 import kotlin.coroutines.resume
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -49,7 +52,13 @@ class AppContainer(context: Context) {
 
     val appContext: Context = context.applicationContext ?: context
 
-    val database: FlameDatabase = FlameDatabase.create(appContext)
+    val database: FlameDatabase = SchedulerDatabaseHolder.getInstance(appContext)
+    init {
+        SchedulerDatabaseHolder.attach(database)
+        ExecutionForegroundService.attachDatabase(database)
+    }
+    val wakeSelfTestManager: WakeSelfTestManager = WakeSelfTestManager.resolve(appContext)
+    val safetyNetHeartbeatStore: SafetyNetHeartbeatStore = SafetyNetHeartbeatStore.resolve(appContext)
     val selectorBundleStore: SelectorBundleStore = SelectorBundleStore(appContext)
     val secretStore: EncryptedSecretStore = EncryptedSecretStore(appContext)
     val barkNotifier: BarkNotifier = BarkNotifier(baseUrlProvider = { secretStore.readBarkUrl() })

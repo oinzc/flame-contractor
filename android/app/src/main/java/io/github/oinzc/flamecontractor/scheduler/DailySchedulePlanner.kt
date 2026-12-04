@@ -44,6 +44,8 @@ data class ScheduleEvaluation(
     val pendingTargets: List<ScheduledTarget> = emptyList(),
     val expiredTargets: List<ScheduledTarget> = emptyList(),
     val nextWakeAt: Instant? = null,
+    val earliestDueCutoffAt: Instant? = null,
+    val nextWakeCutoffAt: Instant? = null,
 )
 
 /**
@@ -280,6 +282,15 @@ object DailySchedulePlanner {
             pendingTargets = pendingTargets,
             expiredTargets = expiredTargets,
             nextWakeAt = nextWakeAt,
+            earliestDueCutoffAt = dueTargets.minOfOrNull { it.cutoffAt },
+            nextWakeCutoffAt = if (pendingTargets.isNotEmpty()) {
+                pendingTargets.filter { !it.effectiveDueAt.isAfter(nextWakeAt!!.plusSeconds(BATCH_COALESCE_WINDOW_MINUTES * 60)) }
+                    .minOfOrNull { it.cutoffAt }
+            } else if (nextWakeAt != null) {
+                activeTargets.map { computeTargetDueTime(today.plusDays(1), account, it, zoneId) }
+                    .filter { !it.dueAt.isAfter(nextWakeAt.plusSeconds(BATCH_COALESCE_WINDOW_MINUTES * 60)) }
+                    .minOfOrNull { it.cutoffAt }
+            } else null,
         )
     }
 

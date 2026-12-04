@@ -315,7 +315,7 @@ class SetupReadinessModelsTest {
     }
 
     @Test
-    fun xiaomiSystemDetectedAutostartReplacesManualCheckboxAndHidesRedundantBatteryAction() {
+    fun xiaomiSystemDetectedAutostartReplacesManualCheckboxAndKeepsPowerStrategyShortcut() {
         val deniedSnapshot = RomSurvivalChecker.buildSnapshot(
             checkedAtEpochMs = 6_000L,
             isXiaomiOrHyperOs = true,
@@ -327,8 +327,12 @@ class SetupReadinessModelsTest {
             overlayAutoReturnAllowed = true,
             backgroundPopupAllowed = true,
             autostartDetectedBySystem = false,
+            backgroundPopupDetectedBySystem = null,
             vendorFamily = OemVendorFamily.XIAOMI,
         )
+        assertEquals("system", deniedSnapshot.autostartDetectionSource)
+        assertNull(deniedSnapshot.backgroundPopupDetectedBySystem)
+
         val deniedReadiness = SetupReadinessBuilder.build(
             survivalSnapshot = deniedSnapshot,
             accountStatus = AccountStatus.PENDING_LOGIN,
@@ -338,7 +342,9 @@ class SetupReadinessModelsTest {
         assertFalse(deniedOem.completed)
         assertFalse(deniedOem.needsManualConfirmation)
         assertNull(deniedOem.confirmCheckboxLabel)
-        assertNull(deniedOem.secondaryActionLabel)
+        // 小米机型即使电池优化白名单为 true，仍必须保留独立「省电 / 神隐策略」直达入口
+        assertEquals("省电 / 神隐策略", deniedOem.secondaryActionLabel)
+        assertFalse(deniedOem.howToHint.contains("无需重复设置省电策略"))
         assertEquals("未开启", deniedOem.statusLabel)
         assertEquals(3, OnboardingGatePolicy.maxUnlockedStepIndex(deniedReadiness))
         assertTrue(OnboardingGatePolicy.missingCorePermissionTitles(deniedReadiness).contains("厂商自启动与后台"))
@@ -354,8 +360,11 @@ class SetupReadinessModelsTest {
             overlayAutoReturnAllowed = true,
             backgroundPopupAllowed = true,
             autostartDetectedBySystem = true,
+            backgroundPopupDetectedBySystem = true,
             vendorFamily = OemVendorFamily.XIAOMI,
         )
+        assertEquals("system", allowedSnapshot.autostartDetectionSource)
+        assertEquals(true, allowedSnapshot.backgroundPopupDetectedBySystem)
         val allowedReadiness = SetupReadinessBuilder.build(
             survivalSnapshot = allowedSnapshot,
             accountStatus = AccountStatus.PENDING_LOGIN,
@@ -364,6 +373,8 @@ class SetupReadinessModelsTest {
         val allowedOem = allowedReadiness.itemById(SetupItemId.OEM_BACKGROUND_AUTOSTART)
         assertTrue(allowedOem.completed)
         assertFalse(allowedOem.needsManualConfirmation)
+        assertEquals("省电 / 神隐策略", allowedOem.secondaryActionLabel)
+        assertFalse(allowedOem.howToHint.contains("无需重复设置省电策略"))
         assertEquals("已开启", allowedOem.statusLabel)
         assertEquals(OnboardingStep.entries.lastIndex, OnboardingGatePolicy.maxUnlockedStepIndex(allowedReadiness))
         assertTrue(OnboardingGatePolicy.missingCorePermissionTitles(allowedReadiness).isEmpty())

@@ -188,6 +188,25 @@ class LocalNotifier(context: Context) {
         )
     }
 
+    @SuppressLint("MissingPermission")
+    fun notifyWakeSelfTestResult(coldStart: Boolean, delaySeconds: Long): Boolean {
+        return runCatching {
+            ensureChannels()
+            if (!canPostNotifications()) return false
+            val manager = appContext.getSystemService(NotificationManager::class.java) ?: return false
+            if (manager.getNotificationChannel(CHANNEL_DAILY_SUMMARY)?.importance == NotificationManager.IMPORTANCE_NONE) return false
+            val body = "${if (coldStart) "冷启动唤醒" else "温进程唤醒"}已完成，触发延迟 ${delaySeconds.coerceAtLeast(0)} 秒。"
+            val builder = NotificationCompat.Builder(appContext, CHANNEL_DAILY_SUMMARY)
+                .setSmallIcon(android.R.drawable.ic_dialog_info).setContentTitle("唤醒自测完成")
+                .setContentText(body).setStyle(NotificationCompat.BigTextStyle().bigText(body))
+                .setCategory(NotificationCompat.CATEGORY_STATUS).setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+                .setAutoCancel(true)
+            createLaunchPendingIntent(null, DEFAULT_ACCOUNT_ID)?.let { builder.setContentIntent(it) }
+            NotificationManagerCompat.from(appContext).notify(NOTIFICATION_ID_WAKE_SELF_TEST, builder.build())
+            true
+        }.getOrDefault(false)
+    }
+
     private fun canPostNotifications(): Boolean {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             val granted = ContextCompat.checkSelfPermission(
@@ -234,6 +253,7 @@ class LocalNotifier(context: Context) {
         const val EXTRA_FEEDBACK_ISSUE_NUMBER = "extra_feedback_issue_number"
         const val CATEGORY_FEEDBACK_REPLY = "feedback_reply"
         const val NOTIFICATION_ID_DAILY_SUMMARY = 3001
+        const val NOTIFICATION_ID_WAKE_SELF_TEST = 3099
         private const val NOTIFICATION_ID_FEEDBACK_BASE = 3200
 
         fun feedbackNotificationIdFor(issueNumber: Int): Int =

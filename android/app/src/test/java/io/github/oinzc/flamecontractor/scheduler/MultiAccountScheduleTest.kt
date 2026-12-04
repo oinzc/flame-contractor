@@ -43,6 +43,130 @@ import org.junit.Test
 
 class MultiAccountScheduleTest {
 
+    @Test fun runningAccountAndRecoveryWakeAreVisibleEvenAlongsideHealthyAccounts() {
+        val now = Instant.parse("2026-12-03T12:10:00Z")
+        val due = ScheduleEvaluation(java.time.LocalDate.parse("2026-12-03"), now,
+            earliestDueCutoffAt = now.plusSeconds(3600))
+        val running = ScheduleReadSnapshot("running", true, AccountStatus.RUNNING, 0, due)
+        val aggregation = MultiAccountSchedulePlanner.aggregate(listOf(running))
+        assertTrue(aggregation.hasRunningAccount)
+        assertFalse(aggregation.hasAnySchedulableAccount)
+        assertTrue(aggregation.dispatchPlans.isEmpty())
+    }
+
+    @Test
+    fun autoScanClaimIsWrittenBeforeDispatchAndRejectsConcurrentStalePlans() = runTest {
+        val now = instantAt("2026-12-02T14:00:00")
+        val accounts = FakeAccountDao()
+        val targets = FakeTargetDao()
+        accounts.upsert(account(id = "a", sendTimeHhmm = "06:30"))
+        targets.upsert(target(id = "t", accountId = "a"))
+        val plan = MultiAccountSchedulePlanner.evaluateAllAccounts(
+            accounts, targets, FakeSendJobDao(), FakeScanRunDao(), now,
+        ).dispatchPlans.single()
+        var dispatchCount = 0
+        val tasks = List(8) {
+            launch {
+                MultiAccountSchedulePlanner.dispatchWithAutoScanCooldown(plan, accounts, now) {
+                    assertEquals(now.toEpochMilli(), accounts.getAccount("a")!!.lastAutoScanAttemptAt)
+                    dispatchCount++
+                    kotlinx.coroutines.yield()
+                }
+            }
+        }
+        tasks.forEach { it.join() }
+        assertEquals(1, dispatchCount)
+    }
+
+    @Test
+    fun repeatedAutoScanHandoffDenialsBackOffByCooldownPerAccountWithoutAffectingSendWindowRecovery() = runTest {
+        val accounts = FakeAccountDao()
+        val targets = FakeTargetDao()
+        val jobs = FakeSendJobDao()
+        val scans = FakeScanRunDao()
+        val recoveryStore = WindowRecoveryBudgetStore()
+
+        // acct-scan: overdue auto-scan outside send window (20:00-22:00)
+        accounts.upsert(account(id = "acct-scan", sendTimeHhmm = null, autoScanEnabled = true))
+        targets.upsert(target(id = "t-scan", accountId = "acct-scan"))
+
+        // acct-send: active send window (13:30-14:30) with due target at 14:00; auto-scan is blocked by window
+        accounts.upsert(
+            account(id = "acct-send", sendTimeHhmm = "13:50", autoScanEnabled = true)
+                .copy(sendWindowStart = "13:30", sendWindowEnd = "14:30"),
+        )
+        targets.upsert(target(id = "t-send", accountId = "acct-send", sendTimeHhmm = "13:50"))
+
+        val refusals = listOf(
+            Triple(instantAt("2026-12-02T14:00:00"), DispatchStartResult.DENIED, WakeHandoffResult.CONFIRMED),
+            Triple(instantAt("2026-12-02T15:00:00"), DispatchStartResult.SUBMITTED, WakeHandoffResult.FAILED),
+            Triple(instantAt("2026-12-02T16:00:00"), DispatchStartResult.SUBMITTED, WakeHandoffResult.TIMED_OUT),
+        )
+        val expectedNextScans = listOf(
+            instantAt("2026-12-02T15:00:00"),
+            instantAt("2026-12-02T16:00:00"),
+            instantAt("2026-12-02T17:00:00"),
+        )
+
+        refusals.forEachIndexed { idx, (now, startResult, handoffResult) ->
+            var cooledAccounts = emptyList<String>()
+            handleAlarmWakeHandoff(
+                kind = ScheduleCoordinator.KIND_AUTO_SCAN,
+                receivedAt = now.toEpochMilli(),
+                selfTestGeneration = -1L,
+                recoveryGeneration = null,
+                nowMillis = { now.toEpochMilli() },
+                recordLog = { _, _, _, _ -> },
+                recordWindowRecoveryReceived = { _, _ -> false },
+                registerHandoff = { "h-$idx" },
+                startFgs = { _, _ -> startResult },
+                awaitHandoff = { handoffResult },
+                removeHandoff = {},
+                onSelfTestReceiverArrived = { _, _ -> },
+                onSelfTestFgsDenied = {},
+                rescheduleOnHandoffFailure = {
+                    cooledAccounts = MultiAccountSchedulePlanner.recordAutoScanHandoffFailureCooldown(
+                        accountDao = accounts,
+                        targetDao = targets,
+                        sendJobDao = jobs,
+                        scanRunDao = scans,
+                        now = now,
+                    )
+                },
+            )
+            // Only accounts with a due auto-scan get cooled down (per-account isolation).
+            assertTrue("acct-scan" in cooledAccounts)
+            assertEquals(now.toEpochMilli(), accounts.getAccount("acct-scan")?.lastAutoScanAttemptAt)
+            if (idx == 0) {
+                assertFalse("acct-send" in cooledAccounts)
+                assertNull(accounts.getAccount("acct-send")?.lastAutoScanAttemptAt)
+            }
+
+            val after = MultiAccountSchedulePlanner.evaluateAllAccounts(accounts, targets, jobs, scans, now)
+            assertFalse(after.dispatchPlans.any {
+                it.snapshot.accountId == "acct-scan" && it.action == ExecutionDispatchContract.ACTION_RUN_AUTO_SCAN
+            })
+            val scanSnapshot = after.schedulableSnapshots.first { it.accountId == "acct-scan" }
+            val nextAutoScanAt = scanSnapshot.autoScanEvaluation!!.nextAutoScanAt!!
+            assertEquals(expectedNextScans[idx], nextAutoScanAt)
+            // Must NOT collapse into the 1-minute safeTriggerAt loop.
+            assertEquals(
+                expectedNextScans[idx].toEpochMilli(),
+                AutoScanAlarmPolicy.safeTriggerAt(nextAutoScanAt.toEpochMilli(), now.toEpochMilli()),
+            )
+
+            // At 14:00, acct-send's active send window still keeps its independent 5-minute window recovery candidate.
+            if (idx == 0) {
+                val sendSnapshot = after.schedulableSnapshots.first { it.accountId == "acct-send" }
+                val recoveryCandidates = WindowRecoveryPolicy.candidates(sendSnapshot, now, recoveryStore)
+                assertEquals(
+                    "2026-12-02/acct-send" to now.plusSeconds(300),
+                    recoveryCandidates.minBy { it.second },
+                )
+            }
+        }
+    }
+
     @Test
     fun autoScanDispatchRecordsCooldownEvenWhenServiceStartIsDenied() = runTest {
         for (denied in listOf(false, true)) {

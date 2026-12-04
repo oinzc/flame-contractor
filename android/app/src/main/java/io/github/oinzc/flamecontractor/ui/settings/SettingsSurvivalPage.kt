@@ -2,6 +2,7 @@ package io.github.oinzc.flamecontractor.ui.settings
 
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -16,6 +17,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Alarm
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.PlayCircleOutline
 import androidx.compose.material.icons.outlined.Refresh
@@ -26,15 +28,22 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import io.github.oinzc.flamecontractor.scheduler.WakeSelfTestRecord
+import io.github.oinzc.flamecontractor.scheduler.WakeSelfTestStatus
 import io.github.oinzc.flamecontractor.ui.components.FlameCard
 import io.github.oinzc.flamecontractor.ui.components.FlameGroupedSection
 import io.github.oinzc.flamecontractor.ui.components.FlameMiniTag
@@ -52,6 +61,8 @@ import io.github.oinzc.flamecontractor.ui.setup.SetupItemImportance
 import io.github.oinzc.flamecontractor.ui.setup.SetupReadinessBuilder
 import io.github.oinzc.flamecontractor.ui.shell.SettingsSection
 import io.github.oinzc.flamecontractor.ui.theme.FlameThemeTokens
+import java.util.Locale
+import kotlinx.coroutines.delay
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -62,6 +73,9 @@ internal fun SettingsSurvivalPage(
     onOpenOemPowerSettings: () -> Unit,
     onAutostartConfirmedChanged: (Boolean) -> Unit,
     onRefreshSurvivalChecks: () -> Unit,
+    onStartWakeSelfTest: () -> Unit = {},
+    onCancelWakeSelfTest: () -> Unit = {},
+    onReconcileWakeSelfTest: () -> Unit = {},
     onOpenLogin: () -> Unit,
     onOpenTargets: () -> Unit,
     onStartOnboardingWizard: () -> Unit,
@@ -248,6 +262,8 @@ internal fun SettingsSurvivalPage(
                     SetupChecklistItemRow(
                         item = item,
                         showDivider = index < systemItems.lastIndex,
+                        alwaysShowHint = item.id == SetupItemId.OEM_BACKGROUND_AUTOSTART &&
+                            readiness.vendorFamily == OemVendorFamily.XIAOMI,
                         onPrimaryAction = { triggerPrimaryAction(item.id) },
                         onSecondaryAction = item.secondaryActionLabel?.let { triggerSecondaryAction(item.id) },
                         onManualConfirmChanged = if (item.needsManualConfirmation) {
@@ -259,7 +275,21 @@ internal fun SettingsSurvivalPage(
                 }
             }
 
-            // 3. 账号与续火业务就绪清单（2 项）
+            // 3. 上滑清后台唤醒自测（2 分钟真机验活）
+            WakeSelfTestSection(
+                record = uiState.wakeSelfTestRecord,
+                isBusy = uiState.isWakeSelfTestBusy,
+                actionError = uiState.wakeSelfTestError,
+                isXiaomi = readiness.vendorFamily == OemVendorFamily.XIAOMI,
+                onStartTest = onStartWakeSelfTest,
+                onCancelTest = onCancelWakeSelfTest,
+                onReconcile = onReconcileWakeSelfTest,
+                onOpenOemPowerSettings = onOpenOemPowerSettings,
+                onOpenNotificationSettings = { onOpenSurvivalAction(SurvivalCheckId.NOTIFICATIONS) },
+                onOpenExactAlarmSettings = { onOpenSurvivalAction(SurvivalCheckId.EXACT_ALARM) },
+            )
+
+            // 4. 账号与续火业务就绪清单（2 项）
             FlameGroupedSection(
                 title = "账号与续火就绪（$workflowCompleted/${workflowItems.size}）",
             ) {
@@ -279,9 +309,330 @@ internal fun SettingsSurvivalPage(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
+private fun WakeSelfTestSection(
+    record: WakeSelfTestRecord?,
+    isBusy: Boolean,
+    actionError: String?,
+    isXiaomi: Boolean,
+    onStartTest: () -> Unit,
+    onCancelTest: () -> Unit,
+    onReconcile: () -> Unit,
+    onOpenOemPowerSettings: () -> Unit,
+    onOpenNotificationSettings: () -> Unit,
+    onOpenExactAlarmSettings: () -> Unit,
+) {
+    val palette = FlameThemeTokens.palette
+    val status = record?.status
+    var nowMs by remember(record?.generationId, status, record?.receiverArrivedAtEpochMs) {
+        mutableLongStateOf(System.currentTimeMillis())
+    }
+
+    LaunchedEffect(record?.generationId, status, record?.receiverArrivedAtEpochMs) {
+        val activeRecord = record ?: return@LaunchedEffect
+        if (activeRecord.status != WakeSelfTestStatus.SCHEDULED) return@LaunchedEffect
+        val deadlineMs = wakeSelfTestReconcileDeadlineMs(activeRecord)
+        var lastReconcileAttemptMs = 0L
+        while (true) {
+            val current = System.currentTimeMillis()
+            nowMs = current
+            if (current > deadlineMs && current - lastReconcileAttemptMs >= WAKE_SELF_TEST_RECONCILE_RETRY_MS) {
+                lastReconcileAttemptMs = current
+                onReconcile()
+            }
+            delay(1_000L)
+        }
+    }
+
+    val (pillLabel, pillTone) = when (status) {
+        null -> "未验证" to FlameTone.NEUTRAL
+        WakeSelfTestStatus.SCHEDULED -> "等待触发" to FlameTone.WARNING
+        WakeSelfTestStatus.PASSED_COLD_START -> "冷启动通过" to FlameTone.HEALTHY
+        WakeSelfTestStatus.PASSED_WARM_PROCESS -> "温进程通过" to FlameTone.NEUTRAL
+        WakeSelfTestStatus.FAILED_FORCE_STOPPED -> "被系统强停" to FlameTone.DANGER
+        WakeSelfTestStatus.FAILED_NOT_TRIGGERED -> "未按时唤醒" to FlameTone.WARNING
+        WakeSelfTestStatus.FAILED_FGS_DENIED -> "服务提权受限" to FlameTone.DANGER
+        WakeSelfTestStatus.FAILED_HANDOFF_INCOMPLETE -> "服务交接超时" to FlameTone.WARNING
+        WakeSelfTestStatus.FAILED_ALARM_DENIED -> "闹钟权限受限" to FlameTone.WARNING
+        WakeSelfTestStatus.INVALIDATED_ENV_CHANGE -> "环境变更作废" to FlameTone.NEUTRAL
+        WakeSelfTestStatus.CANCELLED -> "已取消" to FlameTone.NEUTRAL
+    }
+
+    FlameGroupedSection(
+        title = "上滑清后台唤醒自测（2 分钟）",
+        trailingHeader = {
+            FlameStatusPill(
+                text = pillLabel,
+                tone = pillTone,
+                showDot = status == WakeSelfTestStatus.SCHEDULED,
+            )
+        },
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Text(
+                text = "复用与每日自动续火完全一致的系统闹钟与服务交接链路，2 分钟后仅弹出一条测试通知，绝不向任何好友发送消息。",
+                style = MaterialTheme.typography.bodySmall,
+                color = palette.inkSecondary,
+            )
+
+            actionError?.let { err ->
+                SettingsFeedbackBanner(message = err, tone = FlameTone.DANGER)
+            }
+
+            if (record != null) {
+                Surface(
+                    color = palette.surfaceSubtle,
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, palette.hairline),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        when (record.status) {
+                            WakeSelfTestStatus.SCHEDULED -> {
+                                val arrivedAt = record.receiverArrivedAtEpochMs
+                                if (arrivedAt != null) {
+                                    Text(
+                                        text = "已收到闹钟入口，等待后台服务完成确认…",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = palette.ink,
+                                    )
+                                    Text(
+                                        text = "闹钟广播已到达（${formatSettingsEpochMs(arrivedAt)}），若超过 2 分钟仍未完成确认，本页将自动归因为服务交接超时。",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = palette.inkSecondary,
+                                    )
+                                } else {
+                                    val remainingSec = ((record.targetTriggerAtEpochMs - nowMs).coerceAtLeast(0L) + 999L) / 1_000L
+                                    val countdown = if (remainingSec > 0L) {
+                                        String.format(Locale.ROOT, "%02d:%02d", remainingSec / 60L, remainingSec % 60L)
+                                    } else {
+                                        "00:00（等待确认…）"
+                                    }
+                                    Text(
+                                        text = "目标唤醒：${formatSettingsEpochMs(record.targetTriggerAtEpochMs)} · 剩余 $countdown",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = palette.ink,
+                                    )
+                                    Text(
+                                        text = "现在请直接按平时习惯上滑清掉本应用卡片并锁屏（期间请勿提前重新打开本应用），到点后观察是否收到测试通知；若超出 3 分钟未收到，重新打开本页即可查看归因。",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = palette.inkSecondary,
+                                    )
+                                }
+                            }
+
+                            WakeSelfTestStatus.PASSED_COLD_START -> {
+                                val promotedAt = record.servicePromotedAtEpochMs ?: record.targetTriggerAtEpochMs
+                                Text(
+                                    text = "本次划卡后的冷启动唤醒实测通过（${formatSettingsEpochMs(promotedAt)}）",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = palette.ink,
+                                )
+                                Text(
+                                    text = "系统在进程重启后成功拉起定时闹钟与执行服务。2 分钟验证通过不代表可替代整晚长锁屏，首次跨夜自动续火后可再复核一次记录。",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = palette.inkSecondary,
+                                )
+                            }
+
+                            WakeSelfTestStatus.PASSED_WARM_PROCESS -> {
+                                val promotedAt = record.servicePromotedAtEpochMs ?: record.targetTriggerAtEpochMs
+                                Text(
+                                    text = "本次闹钟唤醒成功，但进程未退出（${formatSettingsEpochMs(promotedAt)}）",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = palette.ink,
+                                )
+                                Text(
+                                    text = "当前结果仅说明温进程状态触发正常；如需确认划卡杀进程后也能唤醒，请重新自测并彻底上滑清掉最近任务卡片。",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = palette.inkSecondary,
+                                )
+                            }
+
+                            WakeSelfTestStatus.FAILED_FORCE_STOPPED -> {
+                                Text(
+                                    text = "检测到上次退出被系统标记为「强行停止」",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = palette.ink,
+                                )
+                                Text(
+                                    text = "当前系统将上滑或清理行为视为强行停止应用，并撤销了已预约的定时闹钟，纯应用代码无法自主解除。请核对厂商独立「省电策略 = 无限制」、关闭锁屏清理内存；若本机固件始终如此，可在最近任务加锁或改用 Windows / Docker 端运行。",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = palette.inkSecondary,
+                                )
+                            }
+
+                            WakeSelfTestStatus.FAILED_FGS_DENIED -> {
+                                Text(
+                                    text = "已收到闹钟入口，但后台执行服务提权被系统拒绝",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = palette.ink,
+                                )
+                                Text(
+                                    text = "请核对上方「电池优化白名单」与厂商独立「省电策略 = 无限制」，完成后可重新自测。",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = palette.inkSecondary,
+                                )
+                            }
+
+                            WakeSelfTestStatus.FAILED_HANDOFF_INCOMPLETE -> {
+                                Text(
+                                    text = "已收到闹钟入口，但后台执行服务未在规定时间内完成交接",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = palette.ink,
+                                )
+                                Text(
+                                    text = "系统已触发定时广播，但服务启动或确认超时（未记录到明确提权拒绝）。建议核对「电池优化白名单」与厂商独立「省电策略 = 无限制」，完成后重新发起 2 分钟自测。",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = palette.inkSecondary,
+                                )
+                            }
+
+                            WakeSelfTestStatus.FAILED_ALARM_DENIED -> {
+                                Text(
+                                    text = "系统拒绝注册精确闹钟",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = palette.ink,
+                                )
+                                Text(
+                                    text = "请前往系统设置确认已允许「闹钟和提醒」权限后再试。",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = palette.inkSecondary,
+                                )
+                            }
+
+                            WakeSelfTestStatus.FAILED_NOT_TRIGGERED -> {
+                                Text(
+                                    text = "超过约定时间仍未收到唤醒入口（原因未确认）",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = palette.ink,
+                                )
+                                Text(
+                                    text = "建议核对厂商自启动、独立省电策略「无限制」及锁屏清理/夜间省电设置；如需协助排查，可前往「诊断与定位器」导出脱敏诊断包反馈。",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = palette.inkSecondary,
+                                )
+                            }
+
+                            WakeSelfTestStatus.INVALIDATED_ENV_CHANGE -> {
+                                Text(
+                                    text = "期间发生重启、改时或应用升级，上次自测已作废",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = palette.ink,
+                                )
+                                Text(
+                                    text = "直接点击下方按钮重新发起一次 2 分钟自测即可。",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = palette.inkSecondary,
+                                )
+                            }
+
+                            WakeSelfTestStatus.CANCELLED -> {
+                                Text(
+                                    text = "已取消上次唤醒自测",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = palette.inkSecondary,
+                                )
+                            }
+                        }
+
+                        if ((status == WakeSelfTestStatus.PASSED_COLD_START ||
+                                status == WakeSelfTestStatus.PASSED_WARM_PROCESS) &&
+                            record.notificationPosted == false
+                        ) {
+                            Text(
+                                text = "提醒：唤醒链路已成功，但测试通知未能发出，请检查系统通知权限与通知通道是否开启。",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = resolveFlameToneColors(FlameTone.WARNING).fg,
+                            )
+                        }
+                    }
+                }
+            }
+
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                if (status == WakeSelfTestStatus.SCHEDULED) {
+                    SettingsSecondaryButton(
+                        text = if (isBusy) "正在取消…" else "取消自测",
+                        enabled = !isBusy,
+                        onClick = onCancelTest,
+                    )
+                } else {
+                    SettingsPrimaryButton(
+                        text = when {
+                            isBusy -> "正在预约…"
+                            record == null -> "开始 2 分钟上滑自测"
+                            else -> "重新自测（2 分钟）"
+                        },
+                        leadingIcon = Icons.Outlined.Alarm,
+                        loading = isBusy,
+                        enabled = !isBusy,
+                        onClick = onStartTest,
+                    )
+                }
+
+                if (isXiaomi && status in setOf(
+                        WakeSelfTestStatus.FAILED_FORCE_STOPPED,
+                        WakeSelfTestStatus.FAILED_NOT_TRIGGERED,
+                        WakeSelfTestStatus.FAILED_FGS_DENIED,
+                        WakeSelfTestStatus.FAILED_HANDOFF_INCOMPLETE,
+                    )
+                ) {
+                    SettingsSecondaryButton(
+                        text = "核对小米省电策略",
+                        onClick = onOpenOemPowerSettings,
+                    )
+                }
+
+                if (status == WakeSelfTestStatus.FAILED_ALARM_DENIED) {
+                    SettingsSecondaryButton(
+                        text = "查看精确闹钟权限",
+                        onClick = onOpenExactAlarmSettings,
+                    )
+                }
+
+                if ((status == WakeSelfTestStatus.PASSED_COLD_START ||
+                        status == WakeSelfTestStatus.PASSED_WARM_PROCESS) &&
+                    record?.notificationPosted == false
+                ) {
+                    SettingsSecondaryButton(
+                        text = "核对通知设置",
+                        onClick = onOpenNotificationSettings,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
 private fun SetupChecklistItemRow(
     item: SetupChecklistItem,
     showDivider: Boolean,
+    alwaysShowHint: Boolean = false,
     onPrimaryAction: () -> Unit,
     onSecondaryAction: (() -> Unit)?,
     onManualConfirmChanged: ((Boolean) -> Unit)?,
@@ -352,7 +703,7 @@ private fun SetupChecklistItemRow(
             color = palette.inkSecondary,
         )
 
-        if (!item.completed) {
+        if (!item.completed || alwaysShowHint) {
             Text(
                 text = item.howToHint,
                 style = MaterialTheme.typography.bodySmall,
@@ -421,3 +772,9 @@ private fun SetupChecklistItemRow(
         )
     }
 }
+
+private const val WAKE_SELF_TEST_RECONCILE_RETRY_MS = 5_000L
+
+internal fun wakeSelfTestReconcileDeadlineMs(record: WakeSelfTestRecord): Long =
+    record.receiverArrivedAtEpochMs?.let { it + 120_000L }
+        ?: (record.targetTriggerAtEpochMs + 60_000L)

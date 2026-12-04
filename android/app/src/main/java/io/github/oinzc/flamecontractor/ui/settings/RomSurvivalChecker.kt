@@ -99,6 +99,12 @@ data class RomSurvivalSnapshot(
     val overlayAutoReturnAllowed: Boolean = false,
     val backgroundPopupAllowed: Boolean = true,
     val autostartDetectedBySystem: Boolean? = null,
+    val backgroundPopupDetectedBySystem: Boolean? = null,
+    val autostartDetectionSource: String = when {
+        autostartDetectedBySystem != null -> "system"
+        autostartGuidanceConfirmed -> "manual"
+        else -> "none"
+    },
     val vendorFamily: OemVendorFamily = if (isXiaomiOrHyperOs) {
         OemVendorFamily.XIAOMI
     } else {
@@ -198,11 +204,12 @@ object RomSurvivalChecker {
         val batteryIgnored = isIgnoringBatteryOptimizations(appContext)
         val exactAlarmAllowed = canScheduleExactAlarms(appContext)
         val vendor = detectVendorFamily()
-        val backgroundPopupAllowed = if (vendor == OemVendorFamily.XIAOMI) {
-            isXiaomiBackgroundPopupAllowed(appContext) ?: true
+        val detectedBackgroundPopup = if (vendor == OemVendorFamily.XIAOMI) {
+            isXiaomiBackgroundPopupAllowed(appContext)
         } else {
-            true
+            null
         }
+        val backgroundPopupAllowed = detectedBackgroundPopup ?: true
         val detectedAutoStart = if (vendor == OemVendorFamily.XIAOMI) {
             isXiaomiAutoStartAllowed(appContext)
         } else {
@@ -214,6 +221,11 @@ object RomSurvivalChecker {
             detectedAutoStart != null -> detectedAutoStart
             vendor.requiresManualAutostartConfirmation -> userConfirmedAutostart
             else -> true
+        }
+        val autostartDetectionSource = when {
+            detectedAutoStart != null -> "system"
+            userConfirmedAutostart -> "manual"
+            else -> "none"
         }
 
         val dailyEnabled = isNotificationChannelEnabled(appContext, LocalNotifier.CHANNEL_DAILY_SUMMARY)
@@ -233,6 +245,8 @@ object RomSurvivalChecker {
             overlayAutoReturnAllowed = overlayAllowed,
             backgroundPopupAllowed = backgroundPopupAllowed,
             autostartDetectedBySystem = detectedAutoStart,
+            backgroundPopupDetectedBySystem = detectedBackgroundPopup,
+            autostartDetectionSource = autostartDetectionSource,
             vendorFamily = vendor,
         )
     }
@@ -251,6 +265,12 @@ object RomSurvivalChecker {
         overlayAutoReturnAllowed: Boolean = false,
         backgroundPopupAllowed: Boolean = true,
         autostartDetectedBySystem: Boolean? = null,
+        backgroundPopupDetectedBySystem: Boolean? = null,
+        autostartDetectionSource: String = when {
+            autostartDetectedBySystem != null -> "system"
+            userConfirmedFlag -> "manual"
+            else -> "none"
+        },
         vendorFamily: OemVendorFamily = if (isXiaomiOrHyperOs) {
             OemVendorFamily.XIAOMI
         } else {
@@ -337,9 +357,9 @@ object RomSurvivalChecker {
                 passed = exactAlarmAllowed,
                 statusLabel = if (exactAlarmAllowed) "已允许" else "受限（已降级）",
                 detail = if (exactAlarmAllowed) {
-                    "已允许按设定的发火窗口精准注册闹钟唤醒，准点执行自动续火。"
+                    "已具备精确闹钟调度资格（Android 13+ 安装即自动授予），可按设定时刻注册系统闹钟唤醒；实际锁屏/上滑唤醒效果可通过下方 2 分钟自测核验。"
                 } else {
-                    "Android 12+ 未授予精确闹钟时系统会推迟定时任务，可能延后几十分钟甚至错过当天窗口。"
+                    "Android 12 未授予精确闹钟时系统会推迟定时任务，可能延后几十分钟甚至错过当天窗口。"
                 },
                 actionLabel = if (exactAlarmAllowed) "查看权限" else "去授权",
             ),
@@ -373,6 +393,8 @@ object RomSurvivalChecker {
             overlayAutoReturnAllowed = overlayAutoReturnAllowed,
             backgroundPopupAllowed = backgroundPopupAllowed,
             autostartDetectedBySystem = autostartDetectedBySystem,
+            backgroundPopupDetectedBySystem = backgroundPopupDetectedBySystem,
+            autostartDetectionSource = autostartDetectionSource,
             vendorFamily = vendorFamily,
             dailySummaryChannelEnabled = dailySummaryChannelEnabled,
             urgentAlertsChannelEnabled = urgentAlertsChannelEnabled,
@@ -400,34 +422,30 @@ object RomSurvivalChecker {
                 title = "小米 / HyperOS 允许自启动",
                 detail = if (autostartAllowed) {
                     if (batteryOptimizationIgnored) {
-                        "系统已实时检测到「允许自启动」已开启，且电池「无限制」已放行，定时续火可在锁屏与重启后稳定唤醒。"
+                        "系统已实时检测到「允许自启动」已开启，系统电池优化白名单也已放行；但小米 / HyperOS 独立的「省电策略」仍需点击右侧单独核对设为「无限制」（若开启了锁屏清理内存或夜间睡眠省电也请排查）。"
                     } else {
-                        "系统已实时检测到「允许自启动」已开启；建议同时在电池设置保持「无限制」以防锁屏断网。"
+                        "系统已实时检测到「允许自启动」已开启；请同时放行电池优化白名单，并点击右侧将小米「省电 / 神隐策略」设为「无限制」。"
                     }
                 } else if (batteryOptimizationIgnored) {
-                    "请点击下方前往开启「允许自启动」，返回本应用后将自动实时亮绿勾（上一步电池「无限制」已自动生效，无需重复设置省电策略）。"
+                    "请点击下方前往开启「允许自启动」，返回本应用后将自动实时亮绿勾；系统电池优化已放行，但小米独立「省电策略」仍需点击右侧单独核对设为「无限制」。"
                 } else {
-                    "请点击下方前往开启「允许自启动」，返回本应用后将自动实时亮绿勾；若电池优化尚未设为「无限制」，可点右侧补充放行。"
+                    "请点击下方前往开启「允许自启动」，返回本应用后将自动实时亮绿勾；同时点击右侧将小米「省电 / 神隐策略」设为「无限制」。"
                 },
                 confirmCheckboxLabel = "我已在系统设置开启「允许自启动」",
                 primaryActionLabel = if (autostartAllowed) "查看自启动" else "去开自启动",
-                secondaryActionLabel = if (batteryOptimizationIgnored) null else "省电 / 神隐策略",
+                secondaryActionLabel = "省电 / 神隐策略",
             )
         } else {
             OemBackgroundGuidance(
                 title = "小米 / HyperOS 允许自启动",
                 detail = if (batteryOptimizationIgnored) {
-                    "当前系统未开放自启动状态读取，请开启「允许自启动」后勾选确认（上一步电池「无限制」已放行，无需重复设置省电策略）。"
+                    "当前系统未开放自启动状态读取，请开启「允许自启动」后勾选确认；系统电池优化白名单已放行，但小米独立「省电策略」仍需点击右侧单独核对设为「无限制」。"
                 } else {
-                    "请开启「允许自启动」并在「省电策略」保持「无限制」（勿选智能限制后台运行），防止手机重启或夜间被清理后无法自动发火。"
+                    "请开启「允许自启动」并点击右侧在「省电策略」中设为「无限制」（勿选智能限制后台运行），防止清理后台或夜间待机后定时闹钟被拦截。"
                 },
-                confirmCheckboxLabel = if (batteryOptimizationIgnored) {
-                    "我已在系统设置开启「允许自启动」"
-                } else {
-                    "我已在系统设置开启「自启动」并设为省电「无限制」"
-                },
+                confirmCheckboxLabel = "我已在系统设置开启「自启动」并核对省电「无限制」",
                 primaryActionLabel = "去开自启动",
-                secondaryActionLabel = if (batteryOptimizationIgnored) null else "省电 / 神隐策略",
+                secondaryActionLabel = "省电 / 神隐策略",
             )
         }
 

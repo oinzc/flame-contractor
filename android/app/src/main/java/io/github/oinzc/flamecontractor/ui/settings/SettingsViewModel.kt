@@ -16,6 +16,10 @@ import io.github.oinzc.flamecontractor.core.backup.BackupManager
 import io.github.oinzc.flamecontractor.core.backup.BackupZipExportResult
 import io.github.oinzc.flamecontractor.core.backup.RoomBackupStore
 import io.github.oinzc.flamecontractor.core.diagnostics.DiagnosticLogStore
+import io.github.oinzc.flamecontractor.core.diagnostics.SafetyNetHeartbeatSnapshot
+import io.github.oinzc.flamecontractor.core.diagnostics.SafetyNetHeartbeatStore
+import io.github.oinzc.flamecontractor.core.diagnostics.SystemBackgroundDiagnostics
+import io.github.oinzc.flamecontractor.core.diagnostics.SystemBackgroundDiagnosticsCollector
 import io.github.oinzc.flamecontractor.core.notify.BarkNotifier
 import io.github.oinzc.flamecontractor.core.notify.BarkProbeResult
 import io.github.oinzc.flamecontractor.core.notify.BarkUrlNormalizer
@@ -39,6 +43,8 @@ import io.github.oinzc.flamecontractor.execution.ExecutionRuntimeBus
 import io.github.oinzc.flamecontractor.execution.StructureProbeReport
 import io.github.oinzc.flamecontractor.scheduler.DailySchedulePlanner
 import io.github.oinzc.flamecontractor.scheduler.ScheduleCoordinator
+import io.github.oinzc.flamecontractor.scheduler.WakeSelfTestManager
+import io.github.oinzc.flamecontractor.scheduler.WakeSelfTestRecord
 import io.github.oinzc.flamecontractor.ui.components.FlameClockTime
 import io.github.oinzc.flamecontractor.ui.components.ScheduleTriggerMode
 import io.github.oinzc.flamecontractor.ui.components.normalizeWindowPairAfterEndChange
@@ -234,6 +240,10 @@ data class SettingsUiState(
     val showDiagnosticsDialog: Boolean = false,
     val diagnosticsReport: SanitizedDiagnosticsReport? = null,
     val diagnosticsError: String? = null,
+
+    val wakeSelfTestRecord: WakeSelfTestRecord? = null,
+    val isWakeSelfTestBusy: Boolean = false,
+    val wakeSelfTestError: String? = null,
 )
 
 class SettingsViewModel(
@@ -256,6 +266,12 @@ class SettingsViewModel(
         ExecutionRuntimeBus.state.value.lastSkipSummary
     },
     private val schedulePreferencesStore: SchedulePreferencesStore? = SchedulePreferencesStore.globalOrNull(),
+    private val wakeSelfTestManager: WakeSelfTestManager? = null,
+    private val systemDiagnosticsProvider: () -> SystemBackgroundDiagnostics? = { null },
+    private val safetyNetHeartbeatProvider: () -> SafetyNetHeartbeatSnapshot? = { null },
+    private val wasForceStoppedProvider: () -> Boolean? = {
+        SystemBackgroundDiagnosticsCollector.wasForceStoppedOnLastStart
+    },
 ) : ViewModel() {
 
     private val scope: CoroutineScope = coroutineScope ?: viewModelScope
@@ -277,12 +293,31 @@ class SettingsViewModel(
         observeEnabledTargetCount()
         observeLatestAutoScanRun()
         observeProbeStream()
+        observeWakeSelfTest()
+    }
+
+    private fun observeWakeSelfTest() {
+        val manager = wakeSelfTestManager ?: return
+        scope.launch {
+            manager.record.collect { record ->
+                _uiState.update { it.copy(wakeSelfTestRecord = record) }
+            }
+        }
     }
 
     private fun loadInitialSnapshot() {
         scope.launch {
             val loaded = withContext(ioDispatcher) {
                 val survival = survivalGateway.inspect()
+                val wakeRecord = runCatching {
+                    wakeSelfTestManager?.inspectAndReconcile(
+                        nowEpochMs = clockMillis(),
+                        wasForceStopped = wasForceStoppedProvider(),
+                        observedInForeground = true,
+                    )
+                }.getOrElse {
+                    runCatching { wakeSelfTestManager?.snapshot() }.getOrNull()
+                }
                 val digest = selectorGateway.digest()
                 val hasOverrides = selectorGateway.hasOverrides()
                 val baseRef = selectorGateway.basePrettyJson()
@@ -290,6 +325,7 @@ class SettingsViewModel(
                 val hasBark = barkGateway.hasBarkUrl()
                 InitialSnapshot(
                     survival = survival,
+                    wakeSelfTestRecord = wakeRecord,
                     digest = digest,
                     hasOverrides = hasOverrides,
                     baseReferenceJson = baseRef,
@@ -301,6 +337,7 @@ class SettingsViewModel(
                 state.copy(
                     isLoading = false,
                     survivalSnapshot = loaded.survival,
+                    wakeSelfTestRecord = loaded.wakeSelfTestRecord ?: state.wakeSelfTestRecord,
                     selectorDigest = loaded.digest,
                     hasSelectorOverrides = loaded.hasOverrides,
                     overrideBaselineReferenceJson = loaded.baseReferenceJson,
@@ -1379,8 +1416,102 @@ class SettingsViewModel(
 
     fun refreshSurvivalChecks() {
         scope.launch {
-            val snapshot = withContext(ioDispatcher) { survivalGateway.inspect() }
-            _uiState.update { it.copy(survivalSnapshot = snapshot) }
+            val (snapshot, wakeRecord) = withContext(ioDispatcher) {
+                val survival = survivalGateway.inspect()
+                val reconciled = runCatching {
+                    wakeSelfTestManager?.inspectAndReconcile(
+                        nowEpochMs = clockMillis(),
+                        wasForceStopped = wasForceStoppedProvider(),
+                        observedInForeground = true,
+                    )
+                }.getOrElse {
+                    runCatching { wakeSelfTestManager?.snapshot() }.getOrNull()
+                }
+                survival to reconciled
+            }
+            _uiState.update { state ->
+                state.copy(
+                    survivalSnapshot = snapshot,
+                    wakeSelfTestRecord = wakeRecord ?: state.wakeSelfTestRecord,
+                )
+            }
+        }
+    }
+
+    fun startWakeSelfTest(delaySeconds: Long = 120L) {
+        val manager = wakeSelfTestManager ?: return
+        _uiState.update { it.copy(isWakeSelfTestBusy = true, wakeSelfTestError = null) }
+        scope.launch {
+            try {
+                val record = withContext(ioDispatcher) {
+                    manager.scheduleTwoMinuteTest(delaySeconds = delaySeconds)
+                }
+                _uiState.update {
+                    it.copy(
+                        isWakeSelfTestBusy = false,
+                        wakeSelfTestRecord = record,
+                        wakeSelfTestError = null,
+                    )
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (exc: Throwable) {
+                _uiState.update {
+                    it.copy(
+                        isWakeSelfTestBusy = false,
+                        wakeSelfTestError = "启动唤醒自测失败（${exc.javaClass.simpleName}）",
+                    )
+                }
+            }
+        }
+    }
+
+    fun cancelWakeSelfTest() {
+        val manager = wakeSelfTestManager ?: return
+        _uiState.update { it.copy(isWakeSelfTestBusy = true, wakeSelfTestError = null) }
+        scope.launch {
+            try {
+                val record = withContext(ioDispatcher) {
+                    manager.cancelActiveTest()
+                    manager.snapshot()
+                }
+                _uiState.update {
+                    it.copy(
+                        isWakeSelfTestBusy = false,
+                        wakeSelfTestRecord = record,
+                        wakeSelfTestError = null,
+                    )
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (exc: Throwable) {
+                _uiState.update {
+                    it.copy(
+                        isWakeSelfTestBusy = false,
+                        wakeSelfTestError = "取消唤醒自测失败（${exc.javaClass.simpleName}）",
+                    )
+                }
+            }
+        }
+    }
+
+    fun reconcileWakeSelfTest() {
+        val manager = wakeSelfTestManager ?: return
+        scope.launch {
+            val record = withContext(ioDispatcher) {
+                runCatching {
+                    manager.inspectAndReconcile(
+                        nowEpochMs = clockMillis(),
+                        wasForceStopped = wasForceStoppedProvider(),
+                        observedInForeground = true,
+                    )
+                }.getOrElse {
+                    runCatching { manager.snapshot() }.getOrNull()
+                }
+            }
+            _uiState.update { state ->
+                state.copy(wakeSelfTestRecord = record ?: state.wakeSelfTestRecord)
+            }
         }
     }
 
@@ -1562,6 +1693,17 @@ class SettingsViewModel(
         val unboundTemplateTargetCount = targets.count {
             it.enabled && it.deletedAt == null && it.templateId.isNullOrBlank()
         }
+        val systemDiagnostics = runCatching { systemDiagnosticsProvider() }.getOrNull()
+        val safetyNetHeartbeat = runCatching { safetyNetHeartbeatProvider() }.getOrNull()
+        val wakeRecord = runCatching {
+            wakeSelfTestManager?.inspectAndReconcile(
+                nowEpochMs = nowMs,
+                wasForceStopped = systemDiagnostics?.wasForceStoppedOnLastStart ?: wasForceStoppedProvider(),
+                observedInForeground = true,
+            )
+        }.getOrElse {
+            runCatching { wakeSelfTestManager?.snapshot() }.getOrNull()
+        } ?: runCatching { wakeSelfTestManager?.snapshot() }.getOrNull()
 
         SanitizedDiagnosticsBuilder.build(
             RawDiagnosticsContext(
@@ -1590,6 +1732,11 @@ class SettingsViewModel(
                 deviceBrand = envProvider.deviceBrand().takeIf { it.isNotBlank() },
                 deviceModel = envProvider.deviceModel().takeIf { it.isNotBlank() },
                 romDisplay = envProvider.romDisplay()?.takeIf { it.isNotBlank() },
+                systemDiagnostics = systemDiagnostics,
+                safetyNetHeartbeat = safetyNetHeartbeat,
+                wakeSelfTestSummary = wakeRecord?.diagnosticSummary(),
+                autostartDetectionSource = survival.autostartDetectionSource,
+                backgroundPopupDetectedBySystem = survival.backgroundPopupDetectedBySystem,
             ),
         )
     }
@@ -1686,6 +1833,7 @@ class SettingsViewModel(
 
     private data class InitialSnapshot(
         val survival: RomSurvivalSnapshot,
+        val wakeSelfTestRecord: WakeSelfTestRecord?,
         val digest: String,
         val hasOverrides: Boolean,
         val baseReferenceJson: String,
@@ -1742,6 +1890,13 @@ class SettingsViewModel(
                                 ExecutionRuntimeBus.state.value.lastSkipSummary
                             },
                             schedulePreferencesStore = SchedulePreferencesStore.resolve(appContext),
+                            wakeSelfTestManager = WakeSelfTestManager.resolve(appContext),
+                            systemDiagnosticsProvider = {
+                                SystemBackgroundDiagnosticsCollector.collect(appContext)
+                            },
+                            safetyNetHeartbeatProvider = {
+                                SafetyNetHeartbeatStore.resolve(appContext).snapshot()
+                            },
                         ) as T
                     }
                     throw IllegalArgumentException("Unknown ViewModel class: ${modelClass.name}")
@@ -1784,6 +1939,22 @@ class SettingsViewModel(
             val unboundTemplateTargetCount = targets.count {
                 it.enabled && it.deletedAt == null && it.templateId.isNullOrBlank()
             }
+            val systemDiagnostics = runCatching {
+                SystemBackgroundDiagnosticsCollector.collect(appContext)
+            }.getOrNull()
+            val safetyNetHeartbeat = runCatching {
+                SafetyNetHeartbeatStore.resolve(appContext).snapshot()
+            }.getOrNull()
+            val wakeRecord = runCatching {
+                WakeSelfTestManager.resolve(appContext).inspectAndReconcile(
+                    nowEpochMs = nowMs,
+                    wasForceStopped = systemDiagnostics?.wasForceStoppedOnLastStart
+                        ?: SystemBackgroundDiagnosticsCollector.wasForceStoppedOnLastStart,
+                    observedInForeground = true,
+                )
+            }.getOrElse {
+                runCatching { WakeSelfTestManager.resolve(appContext).snapshot() }.getOrNull()
+            }
 
             SanitizedDiagnosticsBuilder.build(
                 RawDiagnosticsContext(
@@ -1812,6 +1983,11 @@ class SettingsViewModel(
                     deviceBrand = envProvider.deviceBrand().takeIf { it.isNotBlank() },
                     deviceModel = envProvider.deviceModel().takeIf { it.isNotBlank() },
                     romDisplay = envProvider.romDisplay()?.takeIf { it.isNotBlank() },
+                    systemDiagnostics = systemDiagnostics,
+                    safetyNetHeartbeat = safetyNetHeartbeat,
+                    wakeSelfTestSummary = wakeRecord?.diagnosticSummary(),
+                    autostartDetectionSource = survival.autostartDetectionSource,
+                    backgroundPopupDetectedBySystem = survival.backgroundPopupDetectedBySystem,
                 ),
             ).textReport
         }

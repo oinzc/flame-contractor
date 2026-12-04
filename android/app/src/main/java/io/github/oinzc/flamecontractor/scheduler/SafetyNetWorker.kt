@@ -2,6 +2,9 @@ package io.github.oinzc.flamecontractor.scheduler
 
 import android.content.Context
 import android.util.Log
+import android.os.SystemClock
+import io.github.oinzc.flamecontractor.BuildConfig
+import io.github.oinzc.flamecontractor.core.diagnostics.SafetyNetHeartbeatStore
 import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
 import io.github.oinzc.flamecontractor.core.diagnostics.DiagnosticLogStore
@@ -21,41 +24,45 @@ class SafetyNetWorker(
 ) : CoroutineWorker(appContext, workerParams) {
 
     override suspend fun doWork(): Result {
+        val heartbeat = SafetyNetHeartbeatStore.resolve(applicationContext)
         return try {
-            val snapshot = ScheduleCoordinator(applicationContext).evaluateAndDispatchIfNeeded(
-                triggerSource = "safety_net",
-                now = Instant.now(),
-                staleCrashRecoveryMillis = STALE_CRASH_THRESHOLD_MS,
-            )
-            if (snapshot != null) {
-                val evaluation = snapshot.evaluation
-                if (evaluation.dueTargets.isNotEmpty() ||
-                    evaluation.shouldTriggerAuthRecheck ||
-                    snapshot.crashInProgressCount > 0 ||
-                    evaluation.expiredTargets.isNotEmpty()
-                ) {
-                    DiagnosticLogStore.recordGlobal(
-                        category = "SCHED",
-                        event = "safety_net_tick",
-                        level = "INFO",
-                        detail = "due=${evaluation.dueTargets.size} " +
+            heartbeat.trackRun(BuildConfig.VERSION_CODE.toLong(), System::currentTimeMillis, SystemClock::elapsedRealtime) {
+                val snapshot = ScheduleCoordinator(applicationContext).evaluateAndDispatchIfNeeded(
+                    triggerSource = "safety_net",
+                    now = Instant.now(),
+                    staleCrashRecoveryMillis = STALE_CRASH_THRESHOLD_MS,
+                )
+                if (snapshot != null) {
+                    val evaluation = snapshot.evaluation
+                    if (evaluation.dueTargets.isNotEmpty() ||
+                        evaluation.shouldTriggerAuthRecheck ||
+                        snapshot.crashInProgressCount > 0 ||
+                        evaluation.expiredTargets.isNotEmpty()
+                    ) {
+                        DiagnosticLogStore.recordGlobal(
+                            category = "SCHED",
+                            event = "safety_net_tick",
+                            level = "INFO",
+                            detail = "due=${evaluation.dueTargets.size} " +
+                                "authRecheck=${evaluation.shouldTriggerAuthRecheck} " +
+                                "expired=${evaluation.expiredTargets.size} " +
+                                "crash=${snapshot.crashInProgressCount}",
+                        )
+                    }
+                    Log.i(
+                        TAG,
+                        "SafetyNet checked due=${evaluation.dueTargets.size} " +
                             "authRecheck=${evaluation.shouldTriggerAuthRecheck} " +
                             "expired=${evaluation.expiredTargets.size} " +
-                            "crash=${snapshot.crashInProgressCount}",
+                            "crashInProgress=${snapshot.crashInProgressCount}",
                     )
                 }
-                Log.i(
-                    TAG,
-                    "SafetyNet checked due=${evaluation.dueTargets.size} " +
-                        "authRecheck=${evaluation.shouldTriggerAuthRecheck} " +
-                        "expired=${evaluation.expiredTargets.size} " +
-                        "crashInProgress=${snapshot.crashInProgressCount}",
-                )
+                Result.success()
             }
-            Result.success()
         } catch (ex: CancellationException) {
             throw ex
         } catch (ex: Throwable) {
+            DiagnosticLogStore.recordGlobal("SCHED", "safety_net_error", "ERROR", "ex=${ex.javaClass.simpleName}")
             Log.w(TAG, "SafetyNet check failed: ${ex.javaClass.simpleName}")
             Result.success()
         }

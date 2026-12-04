@@ -74,6 +74,7 @@ import io.github.oinzc.flamecontractor.ui.today.TodayRoute
 import io.github.oinzc.flamecontractor.ui.update.AppUpdateSheet
 import io.github.oinzc.flamecontractor.widget.FlameStatusWidgetUpdater
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flatMapLatest
@@ -193,6 +194,9 @@ class MainActivity : AppCompatActivity() {
                                 refreshSurvivalSnapshot()
                                 appCoroutineScope.launch {
                                     runCatching { container.feedbackThreadManager.syncIfDue(force = false) }
+                                }
+                                appCoroutineScope.launch(Dispatchers.IO) {
+                                    runCatching { container.wakeSelfTestManager.onForegroundObserved() }
                                 }
                                 val resumeOutcome = container.appUpdateManager.onHostResumed(this@MainActivity)
                                 if (resumeOutcome is AppUpdateInstallOutcome.Failed) {

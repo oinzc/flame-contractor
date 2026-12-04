@@ -1,6 +1,10 @@
 package io.github.oinzc.flamecontractor.ui.settings
 
 import io.github.oinzc.flamecontractor.core.notify.BarkUrlNormalizer
+import io.github.oinzc.flamecontractor.core.diagnostics.SystemBackgroundDiagnostics
+import io.github.oinzc.flamecontractor.core.diagnostics.SystemBackgroundDiagnosticsCollector
+import io.github.oinzc.flamecontractor.core.diagnostics.SafetyNetHeartbeatSnapshot
+import io.github.oinzc.flamecontractor.scheduler.WakeSelfTestStatus
 import io.github.oinzc.flamecontractor.data.db.AccountEntity
 import io.github.oinzc.flamecontractor.data.db.AccountStatus
 import io.github.oinzc.flamecontractor.data.db.AttemptStatus
@@ -11,6 +15,7 @@ import io.github.oinzc.flamecontractor.data.db.ScanRunEntity
 import io.github.oinzc.flamecontractor.data.db.SendAttemptEntity
 import io.github.oinzc.flamecontractor.data.db.SendJobEntity
 import io.github.oinzc.flamecontractor.execution.StructureProbeReport
+import io.github.oinzc.flamecontractor.execution.ExecJson
 import java.time.Instant
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
@@ -46,6 +51,11 @@ data class RawDiagnosticsContext(
     val deviceBrand: String? = null,
     val deviceModel: String? = null,
     val romDisplay: String? = null,
+    val systemDiagnostics: SystemBackgroundDiagnostics? = null,
+    val safetyNetHeartbeat: SafetyNetHeartbeatSnapshot? = null,
+    val wakeSelfTestSummary: String? = null,
+    val autostartDetectionSource: String? = null,
+    val backgroundPopupDetectedBySystem: Boolean? = null,
 )
 
 data class SanitizedSurvivalSummary(
@@ -157,6 +167,10 @@ object SanitizedDiagnosticsBuilder {
         Regex("""^https?://[^/?#\s]+/(?:[^/?#\s]+/)*\*{4}[A-Za-z0-9_-]{0,4}(?:/push)?$""", RegexOption.IGNORE_CASE)
 
     private val SAFE_SCHEMA_IDENTIFIERS = setOf(
+        "wasForceStoppedOnLastStart", "previousStartedAtEpochMs", "lastStartedAtEpochMs",
+        "lastFinishedAtEpochMs", "timestampEpochMs", "collectedAtEpochMs", "backgroundRestricted",
+        "systemDiagnostics", "recentProcessExits", "safetyNetHeartbeat", "wakeSelfTestSummary",
+        "autostartDetectionSource", "backgroundPopupDetectedBySystem",
         "batteryOptimizationIgnored",
         "autostartGuidanceConfirmed",
         "overlayAutoReturnAllowed",
@@ -169,7 +183,12 @@ object SanitizedDiagnosticsBuilder {
         "VERIFICATION_REQUIRED",
         "unknown_requires_review",
         "verification_required",
-    )
+        "EXCESSIVE_RESOURCE_USAGE",
+        "FAILED_HANDOFF_INCOMPLETE",
+    ) + WakeSelfTestStatus.entries.map { it.name } +
+        SystemBackgroundDiagnosticsCollector.VALID_EXIT_REASONS +
+        SystemBackgroundDiagnosticsCollector.VALID_IMPORTANCES +
+        SystemBackgroundDiagnosticsCollector.VALID_STANDBY_BUCKETS
 
     private val SENSITIVE_WORD_REGEX =
         Regex("""(cookie|session|ttwid|sid_tt|odin|csrf|device_key|secret|token|bearer|sec_uid|password|image_path|template_images)""", RegexOption.IGNORE_CASE)
@@ -360,8 +379,9 @@ object SanitizedDiagnosticsBuilder {
             runtimeLogLines = sanitizedRuntimeLogLines,
         )
 
-        val finalSafeText = redactSensitiveText(rawText, sensitiveTokens)
-        val finalSafeJson = redactSensitiveText(rawJson, sensitiveTokens)
+        val backgroundJson = renderBackgroundJson(input)
+        val finalSafeText = redactSensitiveText(rawText + "\n[系统态与保活心跳]\n" + backgroundJson.replace("\"", ""), sensitiveTokens)
+        val finalSafeJson = redactJsonValues(rawJson.dropLast(1).trimEnd() + ",\n" + backgroundJson + "\n}", sensitiveTokens)
 
         return SanitizedDiagnosticsReport(
             generatedAtIso = generatedAtIso,
@@ -402,6 +422,75 @@ object SanitizedDiagnosticsBuilder {
             deviceModel = safeDeviceModel,
             romDisplay = safeRomDisplay,
         )
+    }
+
+    /** Redact values structurally: replacing an unquoted number/boolean in JSON corrupts its syntax. */
+    private fun redactJsonValues(raw: String, sensitiveTokens: Set<String>): String {
+        fun sanitize(value: Any?): Any? = when (value) {
+            is Map<*, *> -> value.entries.associate { (key, item) ->
+                redactSensitiveText(key.toString()) to sanitize(item)
+            }
+            is List<*> -> value.map(::sanitize)
+            is String -> redactSensitiveText(value, sensitiveTokens)
+            is Number -> value.takeIf { redactSensitiveText(it.toString(), sensitiveTokens) == it.toString() }
+            else -> value // boolean/null are schema values, never personal identity strings
+        }
+        return ExecJson.encode(sanitize(ExecJson.parseObject(raw)))
+    }
+
+    /** Re-whitelist even typed input: callers can construct these models from arbitrary strings. */
+    private fun renderBackgroundJson(input: RawDiagnosticsContext): String = buildString {
+        val system = input.systemDiagnostics
+        append("  \"systemDiagnostics\": ")
+        if (system == null) append("null,\n") else {
+            append("{\n")
+            appendNumberField(this, 2, "collectedAtEpochMs", safeDiagnosticNumber(system.collectedAtEpochMs), true)
+            appendNullableBoolField(this, 2, "backgroundRestricted", system.isBackgroundRestricted, true)
+            appendNullableStringField(this, 2, "appStandbyBucket", SystemBackgroundDiagnosticsCollector.safeStandbyBucket(system.appStandbyBucket), true)
+            appendNullableBoolField(this, 2, "wasForceStoppedOnLastStart", system.wasForceStoppedOnLastStart, true)
+            append("    \"recentProcessExits\": [")
+            system.recentProcessExits.sortedByDescending { it.timestampEpochMs }.take(5).forEachIndexed { i, exit ->
+                if (i > 0) append(',')
+                append("\n      {\n")
+                appendNumberField(this, 4, "timestampEpochMs", safeDiagnosticNumber(exit.timestampEpochMs), true)
+                appendField(this, 4, "reason", SystemBackgroundDiagnosticsCollector.safeExitReason(exit.reason), true)
+                appendField(this, 4, "importance", SystemBackgroundDiagnosticsCollector.safeImportance(exit.importance), false)
+                append("      }")
+            }
+            append("\n    ]\n  },\n")
+        }
+        val heartbeat = input.safetyNetHeartbeat
+        append("  \"safetyNetHeartbeat\": ")
+        if (heartbeat == null) append("null,\n") else {
+            append("{\n")
+            listOf("previousStartedAtEpochMs" to heartbeat.previousStartedAtEpochMs,
+                "lastStartedAtEpochMs" to heartbeat.lastStartedAtEpochMs,
+                "lastFinishedAtEpochMs" to heartbeat.lastFinishedAtEpochMs,
+                "totalRunCount" to heartbeat.totalRunCount,
+                "lastVersionCode" to heartbeat.lastVersionCode,
+                "lastDurationMs" to heartbeat.lastDurationMs).forEach { (key, value) ->
+                if (value == null) append("    \"$key\": null,\n")
+                else appendNumberField(this, 2, key, safeDiagnosticNumber(value), true)
+            }
+            appendNullableStringField(this, 2, "lastOutcome", heartbeat.lastOutcome?.let {
+                it.takeIf { it in setOf("ok", "error", "cancelled") } ?: "error"
+            }, false)
+            append("  },\n")
+        }
+        appendNullableStringField(this, 1, "wakeSelfTestSummary", input.wakeSelfTestSummary?.let { raw ->
+            raw.takeIf { candidate -> WakeSelfTestStatus.entries.any { it.name == candidate } } ?: "UNKNOWN"
+        }, true)
+        appendNullableStringField(this, 1, "autostartDetectionSource", input.autostartDetectionSource
+            ?.takeIf { it in setOf("system", "manual", "none") } ?: "none", true)
+        appendNullableBoolField(this, 1, "backgroundPopupDetectedBySystem", input.backgroundPopupDetectedBySystem, false)
+    }
+
+    private fun safeDiagnosticNumber(value: Long): Long = value.coerceIn(0, 9_999_999_999_999L)
+    private fun appendNullableBoolField(sb: StringBuilder, indent: Int, key: String, value: Boolean?, comma: Boolean) {
+        appendIndent(sb, indent)
+        sb.append('"').append(key).append("\": ").append(value?.toString() ?: "null")
+        if (comma) sb.append(',')
+        sb.append('\n')
     }
 
     fun redactSensitiveText(

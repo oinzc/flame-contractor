@@ -5,6 +5,9 @@ import io.github.oinzc.flamecontractor.core.backup.BackupImportReport
 import io.github.oinzc.flamecontractor.core.backup.BackupInspection
 import io.github.oinzc.flamecontractor.core.backup.BackupManager
 import io.github.oinzc.flamecontractor.core.backup.BackupStore
+import io.github.oinzc.flamecontractor.core.diagnostics.SafetyNetHeartbeatSnapshot
+import io.github.oinzc.flamecontractor.core.diagnostics.SanitizedProcessExitRecord
+import io.github.oinzc.flamecontractor.core.diagnostics.SystemBackgroundDiagnostics
 import io.github.oinzc.flamecontractor.core.notify.BarkNotifier
 import io.github.oinzc.flamecontractor.core.notify.BarkProbeResult
 import io.github.oinzc.flamecontractor.core.notify.EncryptedSecretStore
@@ -27,6 +30,9 @@ import io.github.oinzc.flamecontractor.execution.ExecutionLiveState
 import io.github.oinzc.flamecontractor.execution.ExecutionRuntimeBus
 import io.github.oinzc.flamecontractor.execution.StructureProbeItem
 import io.github.oinzc.flamecontractor.execution.StructureProbeReport
+import io.github.oinzc.flamecontractor.scheduler.WakeSelfTestAlarm
+import io.github.oinzc.flamecontractor.scheduler.WakeSelfTestManager
+import io.github.oinzc.flamecontractor.scheduler.WakeSelfTestStatus
 import io.github.oinzc.flamecontractor.ui.components.FlameClockTime
 import io.github.oinzc.flamecontractor.ui.components.ScheduleTriggerMode
 import java.io.File
@@ -1285,6 +1291,153 @@ class SettingsViewModelTest {
             assertEquals("30", vm.uiState.value.autoScanIntervalHoursInput)
             vm.stepAutoScanIntervalHours(-100)
             assertEquals("1", vm.uiState.value.autoScanIntervalHoursInput)
+        } finally {
+            vmScope.cancel()
+        }
+    }
+
+    @Test
+    fun wakeSelfTestLifecycleAndSystemDiagnosticsFlowIntoSettingsReport() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        var nowMs = 1_763_740_500_000L
+        val registeredAlarms = mutableListOf<Pair<Long, Long>>()
+        var cancelCount = 0
+        var currentSession = "session-init"
+        var failPersist = false
+        val selfTestManager = WakeSelfTestManager(
+            alarm = object : WakeSelfTestAlarm {
+                override fun schedule(targetAtEpochMs: Long, generationId: Long) {
+                    registeredAlarms += targetAtEpochMs to generationId
+                }
+
+                override fun cancel() {
+                    cancelCount += 1
+                }
+            },
+            clockMillis = { nowMs },
+            sessionId = { currentSession },
+            onPersist = {
+                if (failPersist) throw IllegalStateException("disk full")
+            },
+        )
+        val systemDiag = SystemBackgroundDiagnostics(
+            collectedAtEpochMs = nowMs,
+            isBackgroundRestricted = false,
+            appStandbyBucket = "WORKING_SET",
+            wasForceStoppedOnLastStart = true,
+            recentProcessExits = listOf(
+                SanitizedProcessExitRecord(
+                    timestampEpochMs = nowMs - 60_000L,
+                    reason = "USER_REQUESTED",
+                    importance = "CACHED",
+                ),
+            ),
+        )
+        val heartbeat = SafetyNetHeartbeatSnapshot(
+            previousStartedAtEpochMs = nowMs - 3_600_000L,
+            lastStartedAtEpochMs = nowMs - 1_800_000L,
+            lastFinishedAtEpochMs = nowMs - 1_799_800L,
+            totalRunCount = 12L,
+            lastVersionCode = 908L,
+            lastOutcome = "ok",
+            lastDurationMs = 200L,
+        )
+        val survivalGateway = object : SettingsSurvivalGateway {
+            override fun inspect(): RomSurvivalSnapshot = RomSurvivalChecker.buildSnapshot(
+                checkedAtEpochMs = nowMs,
+                isXiaomiOrHyperOs = true,
+                manufacturer = "Xiaomi",
+                notificationsGranted = true,
+                batteryOptimizationIgnored = true,
+                exactAlarmAllowed = true,
+                autostartGuidanceConfirmed = true,
+                overlayAutoReturnAllowed = true,
+                backgroundPopupAllowed = true,
+                autostartDetectedBySystem = true,
+                backgroundPopupDetectedBySystem = null,
+                vendorFamily = OemVendorFamily.XIAOMI,
+            )
+
+            override fun setAutostartConfirmed(confirmed: Boolean) = Unit
+        }
+
+        val vmScope = CoroutineScope(dispatcher + SupervisorJob())
+        try {
+            val vm = SettingsViewModel(
+                accountRepo = FakeSettingsAccountRepository(),
+                scheduleGateway = FakeScheduleGateway(),
+                selectorGateway = StoreSettingsSelectorGateway(createRealSelectorStore("wake-test-${System.nanoTime()}")),
+                barkGateway = FakeBarkGateway(),
+                probeGateway = FakeProbeGateway(),
+                survivalGateway = survivalGateway,
+                envProvider = FakeDiagnosticsEnvProvider(),
+                backupGateway = FakeBackupGateway(),
+                ioDispatcher = dispatcher,
+                clockMillis = { nowMs },
+                accountId = DEFAULT_ACCOUNT_ID,
+                coroutineScope = vmScope,
+                wakeSelfTestManager = selfTestManager,
+                systemDiagnosticsProvider = { systemDiag },
+                safetyNetHeartbeatProvider = { heartbeat },
+                wasForceStoppedProvider = { true },
+            )
+            advanceUntilIdle()
+            assertNull(vm.uiState.value.wakeSelfTestRecord)
+
+            // 1. 启动 2 分钟自测
+            vm.startWakeSelfTest(120L)
+            advanceUntilIdle()
+            val scheduled = vm.uiState.value.wakeSelfTestRecord!!
+            assertEquals(WakeSelfTestStatus.SCHEDULED, scheduled.status)
+            assertEquals(1, registeredAlarms.size)
+
+            // 2. 模拟进程被系统强停后重启至新会话并返回前台核对（wasForceStopped=true + 跨会话 -> FAILED_FORCE_STOPPED）
+            currentSession = "session-restarted"
+            nowMs += 181_000L
+            vm.refreshSurvivalChecks()
+            advanceUntilIdle()
+            assertEquals(WakeSelfTestStatus.FAILED_FORCE_STOPPED, vm.uiState.value.wakeSelfTestRecord?.status)
+
+            // 3. 诊断报告包含完整系统态、心跳、自测摘要与检测来源，且不泄露任何 sessionId
+            val report = vm.buildDiagnosticsReport()
+            val parsed = ExecJson.parseObject(report.jsonReport)
+            assertEquals("FAILED_FORCE_STOPPED", parsed["wakeSelfTestSummary"])
+            assertEquals("system", parsed["autostartDetectionSource"])
+            assertNull(parsed["backgroundPopupDetectedBySystem"])
+            @Suppress("UNCHECKED_CAST")
+            val sysJson = parsed["systemDiagnostics"] as Map<String, Any?>
+            assertEquals("WORKING_SET", sysJson["appStandbyBucket"])
+            assertEquals(true, sysJson["wasForceStoppedOnLastStart"])
+            @Suppress("UNCHECKED_CAST")
+            val hbJson = parsed["safetyNetHeartbeat"] as Map<String, Any?>
+            assertEquals(12, (hbJson["totalRunCount"] as Number).toInt())
+            assertFalse(report.textReport.contains("session-init"))
+            assertFalse(report.jsonReport.contains("session-init"))
+            assertFalse(report.textReport.contains("session-restarted"))
+            assertFalse(report.jsonReport.contains("session-restarted"))
+
+            // 4. 同一进程内即使 wasForceStopped=true，过期也归因为 FAILED_NOT_TRIGGERED；且持久化异常时诊断构建优雅降级
+            vm.startWakeSelfTest(120L)
+            advanceUntilIdle()
+            assertEquals(WakeSelfTestStatus.SCHEDULED, vm.uiState.value.wakeSelfTestRecord?.status)
+            nowMs += 181_000L
+            failPersist = true
+            val degradedReport = vm.buildDiagnosticsReport()
+            val degradedParsed = ExecJson.parseObject(degradedReport.jsonReport)
+            assertEquals("SCHEDULED", degradedParsed["wakeSelfTestSummary"])
+            failPersist = false
+            vm.reconcileWakeSelfTest()
+            advanceUntilIdle()
+            assertEquals(WakeSelfTestStatus.FAILED_NOT_TRIGGERED, vm.uiState.value.wakeSelfTestRecord?.status)
+
+            // 5. 再次启动并取消
+            vm.startWakeSelfTest(120L)
+            advanceUntilIdle()
+            assertEquals(WakeSelfTestStatus.SCHEDULED, vm.uiState.value.wakeSelfTestRecord?.status)
+            vm.cancelWakeSelfTest()
+            advanceUntilIdle()
+            assertEquals(WakeSelfTestStatus.CANCELLED, vm.uiState.value.wakeSelfTestRecord?.status)
+            assertTrue(cancelCount >= 3)
         } finally {
             vmScope.cancel()
         }

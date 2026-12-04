@@ -4,6 +4,7 @@ import android.app.Application
 import android.util.Log
 import androidx.room.withTransaction
 import io.github.oinzc.flamecontractor.core.account.PendingProfileCleanupStore
+import io.github.oinzc.flamecontractor.core.diagnostics.SystemBackgroundDiagnosticsCollector
 import io.github.oinzc.flamecontractor.core.notify.LocalNotifier
 import io.github.oinzc.flamecontractor.core.notify.UrgentCategory
 import io.github.oinzc.flamecontractor.data.db.AccountDao
@@ -53,21 +54,26 @@ class FlameApplication : Application() {
         appContainer.localNotifier.ensureChannels()
 
         appScope.launch {
+            var recoverySucceeded = false
             try {
-                val recoveryReport = if (!ExecutionMutex.isAnyLocked()) {
-                    val token = ExecutionMutex.tryAcquireGlobalSession(COLD_START_OWNER)
-                    if (token != null) {
-                        try {
-                            performColdStartRecovery(database = appContainer.database)
-                        } finally {
-                            ExecutionMutex.releaseSession(token)
-                        }
-                    } else {
-                        ColdStartRecoveryReport()
+                SystemBackgroundDiagnosticsCollector.captureProcessStartSnapshot(applicationContext)
+                val token = ExecutionMutex.acquireSession(COLD_START_OWNER, timeoutMs = 60_000L)
+                val recoveryReport = if (token != null) {
+                    try {
+                        performColdStartRecovery(database = appContainer.database).also { recoverySucceeded = true }
+                    } finally {
+                        ExecutionMutex.releaseSession(token)
                     }
                 } else {
+                    // Fail closed rather than treating a skipped recovery as successful.
                     ColdStartRecoveryReport()
                 }
+
+                // Release before optional notifications/rescheduling; failure stays closed to business execution.
+                ProcessSessionRuntime.coldStartRecoveryGate.complete(recoverySucceeded)
+                appContainer.wakeSelfTestManager.inspectAndReconcile(
+                    wasForceStopped = SystemBackgroundDiagnosticsCollector.wasForceStoppedOnLastStart,
+                )
 
                 for (alert in recoveryReport.unknownAlerts) {
                     val isMultiAccount = recoveryReport.totalAccountCount > 1 ||
@@ -91,11 +97,13 @@ class FlameApplication : Application() {
                 }
 
                 appContainer.scheduleCoordinator.ensureSafetyNetPeriodicWork()
-                appContainer.scheduleCoordinator.rescheduleAll()
+                appContainer.scheduleCoordinator.rescheduleAll(source = "app_cold_start")
             } catch (ce: CancellationException) {
                 throw ce
             } catch (exc: Throwable) {
                 Log.w(TAG, "Cold-start recovery failed: ${exc.javaClass.simpleName}")
+            } finally {
+                ProcessSessionRuntime.coldStartRecoveryGate.complete(recoverySucceeded)
             }
         }
     }

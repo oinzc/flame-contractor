@@ -18,6 +18,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import io.github.oinzc.flamecontractor.app.FlameApplication
+import io.github.oinzc.flamecontractor.app.ProcessSessionRuntime
 import io.github.oinzc.flamecontractor.core.diagnostics.DiagnosticLogStore
 import io.github.oinzc.flamecontractor.core.identity.MatchStatus
 import io.github.oinzc.flamecontractor.core.notify.BarkNotifier
@@ -58,6 +59,11 @@ import io.github.oinzc.flamecontractor.domain.TemplatePoolPicker
 import io.github.oinzc.flamecontractor.scheduler.DailySchedulePlanner
 import io.github.oinzc.flamecontractor.scheduler.ExecutionDispatchContract
 import io.github.oinzc.flamecontractor.scheduler.ScheduleCoordinator
+import io.github.oinzc.flamecontractor.scheduler.SchedulerDatabaseHolder
+import io.github.oinzc.flamecontractor.scheduler.MultiAccountSchedulePlanner
+import io.github.oinzc.flamecontractor.scheduler.WakeHandoffRegistry
+import io.github.oinzc.flamecontractor.scheduler.WakeSelfTestManager
+import io.github.oinzc.flamecontractor.scheduler.safeAlarmKind
 import java.io.File
 import java.time.Instant
 import java.time.ZoneId
@@ -97,6 +103,7 @@ class ExecutionForegroundService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
     private var hardTimeoutJob: Job? = null
     private var workerJob: Job? = null
+    private var latestStartId: Int = 0
     private val foregroundNotificationGuard = ForegroundNotificationGuard()
 
     private lateinit var database: FlameDatabase
@@ -157,19 +164,37 @@ class ExecutionForegroundService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        latestStartId = startId
         val action = intent?.action ?: ExecutionDispatchContract.ACTION_RUN_SCHEDULED
         val accountId = intent?.getStringExtra(ExecutionDispatchContract.EXTRA_ACCOUNT_ID)
             ?.trim()?.takeIf { it.isNotEmpty() } ?: DEFAULT_ACCOUNT_ID
         val reason = intent?.getStringExtra(ExecutionDispatchContract.EXTRA_TRIGGER_REASON) ?: action
-        if (!ensureForegroundPromoted("正在准备执行任务…", action, accountId, reason)) {
-            if (action == ExecutionDispatchContract.ACTION_RUN_AUTO_SCAN) {
+        val handoffId = intent?.getStringExtra(ExecutionDispatchContract.EXTRA_WAKE_HANDOFF_ID)
+        val receivedAt = System.currentTimeMillis()
+        val promoted = ensureForegroundPromoted("正在准备执行任务…", action, accountId, reason)
+        if (!promoted) {
+            handoffId?.let(WakeHandoffRegistry::failHandoff)
+            if (action == ExecutionDispatchContract.ACTION_RUN_WAKE_SELF_TEST) {
+                val generation = intent?.getLongExtra(ExecutionDispatchContract.EXTRA_SELF_TEST_GENERATION, -1) ?: -1
+                CoroutineScope(Dispatchers.IO).launch {
+                    runCatching { WakeSelfTestManager.resolve(applicationContext).onFgsDenied(generation) }
+                }
+            }
+            if (action == ExecutionDispatchContract.ACTION_RUN_AUTO_SCAN ||
+                action == ExecutionDispatchContract.ACTION_EVALUATE_SCHEDULE ||
+                action == ExecutionDispatchContract.ACTION_RUN_SCHEDULED ||
+                action == ExecutionDispatchContract.ACTION_AUTH_RECHECK
+            ) {
                 // This bounded DB-only recovery must survive immediate service destruction.
                 CoroutineScope(Dispatchers.IO).launch {
                     try {
                         withTimeoutOrNull(8_000L) {
-                            val nowMs = System.currentTimeMillis()
-                            database.accountDao().updateLastAutoScanAttemptAt(accountId, nowMs, nowMs)
-                            ScheduleCoordinator(applicationContext, database).rescheduleAll()
+                            if (action == ExecutionDispatchContract.ACTION_RUN_AUTO_SCAN) {
+                                val nowMs = System.currentTimeMillis()
+                                database.accountDao().updateLastAutoScanAttemptAt(accountId, nowMs, nowMs)
+                            }
+                            ScheduleCoordinator(applicationContext, database)
+                                .rescheduleAfterHandoffFailure(source = "fgs_denied")
                         }
                     } catch (ce: CancellationException) {
                         throw ce
@@ -186,7 +211,18 @@ class ExecutionForegroundService : Service() {
             stopSelf(startId)
             return START_NOT_STICKY
         }
-        acquireWakeLock()
+        val hasWakeLock = acquireWakeLock()
+        val promotedAt = System.currentTimeMillis()
+        intent?.putExtra(EXTRA_SERVICE_PROMOTED_AT_MS, promotedAt)
+        reportPromotedHandoff(handoffId = handoffId, hasWakeLock = hasWakeLock)
+        CoroutineScope(Dispatchers.IO).launch {
+            DiagnosticLogStore.recordGlobal("SERVICE", "fgs_received", "INFO",
+                "action=${action.substringAfterLast('.')} lagMs=${(receivedAt - (intent?.getLongExtra(ExecutionDispatchContract.EXTRA_RECEIVED_AT_MS, receivedAt) ?: receivedAt)).coerceAtLeast(0)}")
+            DiagnosticLogStore.recordGlobal("SERVICE", "fgs_promoted", "INFO", "action=${action.substringAfterLast('.')}")
+            if (!hasWakeLock) {
+                DiagnosticLogStore.recordGlobal("SERVICE", "fgs_wakelock_unavailable", "WARN", "action=${action.substringAfterLast('.')}")
+            }
+        }
         armHardTimeout()
         synchronized(queueLock) {
             if (intent != null) {
@@ -200,7 +236,7 @@ class ExecutionForegroundService : Service() {
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
-        convergeInterruptState(includeRunningAccount = false)
+        DiagnosticLogStore.recordGlobal(category = "SERVICE", event = "task_removed", level = "INFO")
         super.onTaskRemoved(rootIntent)
     }
 
@@ -258,46 +294,36 @@ class ExecutionForegroundService : Service() {
 
     private fun startWorkerLoopLocked() {
         workerJob = serviceScope.launch {
-            while (isActive) {
-                val nextIntent = synchronized(queueLock) {
-                    pendingIntents.dequeue()
-                } ?: break
-                handleCommandSafely(nextIntent)
-            }
-            withContext(NonCancellable) {
-                val shouldContinue = synchronized(queueLock) {
-                    if (pendingIntents.isNotEmpty() && isActive) {
-                        startWorkerLoopLocked()
-                        true
-                    } else {
-                        workerJob = null
-                        false
-                    }
-                }
-                if (!shouldContinue) {
+            drainCommandQueue(
+                dequeue = { synchronized(queueLock) { pendingIntents.dequeue() } },
+                handle = ::handleCommandSafely,
+                reschedule = {
                     try {
-                        ScheduleCoordinator(this@ExecutionForegroundService, database).rescheduleAll()
-                    } catch (_: Throwable) {
+                        withContext(Dispatchers.IO) {
+                            ScheduleCoordinator(this@ExecutionForegroundService, database).rescheduleAll(source = "service_done")
+                        }
+                    } catch (ce: CancellationException) { throw ce }
+                    catch (ex: Throwable) {
+                        DiagnosticLogStore.recordGlobal("SERVICE", "service_resched_error", "ERROR", "ex=${ex.javaClass.simpleName}")
                     }
-                    withContext(Dispatchers.Main) {
-                        val restartWorker = synchronized(queueLock) {
-                            if (pendingIntents.isNotEmpty()) {
-                                if (workerJob?.isActive != true) {
-                                    startWorkerLoopLocked()
-                                }
+                },
+                finishIfEmpty = {
+                    // onStartCommand is on Main. Keep this worker alive during rescheduling and
+                    // recheck the queue there before stopping this specific service start.
+                    withContext(Dispatchers.Main.immediate) {
+                        synchronized(queueLock) {
+                            if (pendingIntents.isNotEmpty()) false else {
+                                workerJob = null
+                                hardTimeoutJob?.cancel()
+                                releaseWakeLock()
+                                stopForegroundSafely()
+                                stopSelfResult(latestStartId)
                                 true
-                            } else {
-                                false
                             }
                         }
-                        if (!restartWorker) {
-                            releaseWakeLock()
-                            stopForegroundSafely()
-                            stopSelf()
-                        }
                     }
-                }
-            }
+                },
+            )
         }
     }
 
@@ -311,6 +337,26 @@ class ExecutionForegroundService : Service() {
             ?: action
 
         try {
+            // Self-test must branch before recovery, account access or any business/WebView logic.
+            if (action == ExecutionDispatchContract.ACTION_RUN_WAKE_SELF_TEST) {
+                withContext(Dispatchers.IO) {
+                    WakeSelfTestManager.resolve(applicationContext).executeAndNotify(
+                        intent.getLongExtra(ExecutionDispatchContract.EXTRA_SELF_TEST_GENERATION, -1),
+                        intent.getLongExtra(ExecutionDispatchContract.EXTRA_RECEIVED_AT_MS, System.currentTimeMillis()),
+                        intent.getLongExtra(EXTRA_SERVICE_PROMOTED_AT_MS, System.currentTimeMillis()),
+                        ProcessSessionRuntime.processSessionId,
+                    ) { cold, delay -> localNotifier.notifyWakeSelfTestResult(cold, delay) }
+                }
+                return
+            }
+            if (!ProcessSessionRuntime.awaitColdStartRecovery()) {
+                DiagnosticLogStore.recordGlobal("SERVICE", "cold_recovery_not_ready", "WARN")
+                return // fail closed: do not evaluate or send after a recovery timeout/failure
+            }
+            if (action == ExecutionDispatchContract.ACTION_EVALUATE_SCHEDULE) {
+                evaluateScheduleInService(intent)
+                return
+            }
             recoverCrashedJobsOnStartup(accountId)
 
             when (action) {
@@ -373,6 +419,35 @@ class ExecutionForegroundService : Service() {
                 )
             }
         }
+    }
+
+    private suspend fun evaluateScheduleInService(intent: Intent) = withContext(Dispatchers.IO) {
+        val kind = safeAlarmKind(intent.getStringExtra(ExecutionDispatchContract.EXTRA_ALARM_KIND))
+        DiagnosticLogStore.recordGlobal("SERVICE", "task_started", "INFO", "kind=$kind")
+        val now = Instant.now()
+        val aggregation = MultiAccountSchedulePlanner.evaluateAllAccounts(
+            accountDao = database.accountDao(), targetDao = database.targetDao(),
+            sendJobDao = database.sendJobDao(), scanRunDao = database.scanRunDao(), now = now,
+            officialSparkLitStore = officialSparkLitStore,
+            schedulePreferencesStore = SchedulePreferencesStore.resolve(applicationContext),
+            templateDao = database.templateDao(),
+        )
+        for (plan in aggregation.dispatchPlans) {
+            val accountId = plan.snapshot.accountId
+            recoverCrashedJobsOnStartup(accountId)
+            when (plan.action) {
+                ExecutionDispatchContract.ACTION_AUTH_RECHECK -> runAuthRecheckCommand(accountId)
+                ExecutionDispatchContract.ACTION_RUN_SCHEDULED -> runBatchCommand(accountId,
+                    scheduledOnly = true, forceAll = false, reason = "alarm_$kind")
+                ExecutionDispatchContract.ACTION_RUN_AUTO_SCAN -> MultiAccountSchedulePlanner.claimAndDispatchAutoScan(
+                    plan, database.accountDao(), now,
+                ) { runAutoScanCommand(accountId) }
+            }
+        }
+        DiagnosticLogStore.recordGlobal("SCHED", "alarm_fire", "INFO",
+            "kind=$kind due=${aggregation.snapshots.sumOf { it.evaluation.dueTargets.size }} " +
+                "expired=${aggregation.snapshots.sumOf { it.evaluation.expiredTargets.size }} " +
+                "authRecheck=${aggregation.snapshots.any { it.evaluation.shouldTriggerAuthRecheck }}")
     }
 
     private suspend fun recoverCrashedJobsOnStartup(accountId: String) {
@@ -2672,14 +2747,18 @@ class ExecutionForegroundService : Service() {
         }
     }
 
-    private fun acquireWakeLock() {
-        if (wakeLock?.isHeld == true) return
-        val pm = getSystemService(PowerManager::class.java) ?: return
-        val lock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, WAKE_LOCK_TAG)
-        lock.setReferenceCounted(false)
-        lock.acquire(HARD_TIMEOUT_MS)
-        wakeLock = lock
-    }
+    private fun acquireWakeLock(): Boolean = acquireManagedWakeLock(
+        currentLock = wakeLock,
+        isHeld = { it.isHeld },
+        createAndAcquire = {
+            val pm = getSystemService(PowerManager::class.java) ?: return@acquireManagedWakeLock null
+            val lock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, WAKE_LOCK_TAG)
+            lock.setReferenceCounted(false)
+            lock.acquire(HARD_TIMEOUT_MS)
+            lock
+        },
+        onLockUpdated = { wakeLock = it },
+    )
 
     private fun releaseWakeLock() {
         try {
@@ -2713,6 +2792,7 @@ class ExecutionForegroundService : Service() {
     }
 
     companion object {
+        private const val EXTRA_SERVICE_PROMOTED_AT_MS = "service_promoted_at_ms"
         private const val TAG = "ExecutionFgService"
         private const val CHANNEL_ID = "flame_execution_progress"
         private const val NOTIFICATION_ID = 2002
@@ -2868,12 +2948,16 @@ class ExecutionForegroundService : Service() {
                 ?.trim()
                 ?.takeIf { it.isNotEmpty() }
                 ?: ""
-            return PendingCommandKey(
-                action = action,
-                accountId = accountId,
-                targetId = targetId,
-            )
+            return commandKey(action, accountId, targetId,
+                intent.getLongExtra(ExecutionDispatchContract.EXTRA_SELF_TEST_GENERATION, -1))
         }
+
+        internal fun commandKey(action: String, accountId: String, targetId: String = "", generationId: Long = -1): PendingCommandKey =
+            when (action) {
+                ExecutionDispatchContract.ACTION_EVALUATE_SCHEDULE -> PendingCommandKey(action, "__all_accounts__")
+                ExecutionDispatchContract.ACTION_RUN_WAKE_SELF_TEST -> PendingCommandKey(action, "__self_test__", generationId.toString())
+                else -> PendingCommandKey(action, accountId, targetId)
+            }
     }
 }
 
@@ -3406,21 +3490,48 @@ internal object ExecutionServiceStoreOps {
     )
 }
 
+internal fun <T> acquireManagedWakeLock(
+    currentLock: T?,
+    isHeld: (T) -> Boolean,
+    createAndAcquire: () -> T?,
+    onLockUpdated: (T?) -> Unit,
+): Boolean {
+    if (currentLock != null && runCatching { isHeld(currentLock) }.getOrDefault(false)) {
+        return true
+    }
+    val acquired = runCatching { createAndAcquire() }.getOrNull()
+    if (acquired == null) {
+        onLockUpdated(null)
+        return false
+    }
+    val held = runCatching { isHeld(acquired) }.getOrDefault(false)
+    onLockUpdated(if (held) acquired else null)
+    return held
+}
+
+internal fun reportPromotedHandoff(
+    handoffId: String?,
+    hasWakeLock: Boolean,
+    onConfirmed: (String) -> Unit = WakeHandoffRegistry::confirmHandoff,
+    onConfirmedWithoutWakeLock: (String) -> Unit = WakeHandoffRegistry::confirmWithoutWakeLock,
+) {
+    if (handoffId == null) return
+    if (hasWakeLock) onConfirmed(handoffId) else onConfirmedWithoutWakeLock(handoffId)
+}
+
 internal object ServiceDatabaseHolder {
     @Volatile
     private var instance: FlameDatabase? = null
 
-    fun attach(db: FlameDatabase) {
-        instance = db
+    fun attach(db: FlameDatabase) = synchronized(this) {
+        if (instance == null) instance = db
     }
 
     fun getInstance(context: Context): FlameDatabase {
         val existing = instance
         if (existing != null) return existing
         return synchronized(this) {
-            instance ?: FlameDatabase.create(context.applicationContext ?: context).also {
-                instance = it
-            }
+            instance ?: SchedulerDatabaseHolder.getInstance(context).also { instance = it }
         }
     }
 }
