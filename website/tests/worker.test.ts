@@ -177,7 +177,7 @@ test('GET /api/release falls back to HEAD releases/latest redirect on GitHub 403
   assert.equal(data.assets['windows-portable'].name, 'FlameContractor-0.9.5-windows-x64-portable.zip')
 })
 
-test('GET /api/release falls back cleanly to baseline v0.9.8 when upstream is unreachable', async () => {
+test('GET /api/release falls back cleanly to baseline v0.9.9 when upstream is unreachable', async () => {
   const { cache } = createMemoryCache()
   const { ctx, pending } = createCtx()
 
@@ -195,7 +195,7 @@ test('GET /api/release falls back cleanly to baseline v0.9.8 when upstream is un
   assert.equal(res.headers.get('Cache-Control'), 'public, max-age=120')
   const data = (await res.json()) as any
   assert.equal(data.tag, BASELINE_TAG)
-  assert.equal(data.tag, 'v0.9.8')
+  assert.equal(data.tag, 'v0.9.9')
   assert.equal(data.source, 'fallback')
   assert.equal(isAllowedDownloadUrl(data.assets.android.githubUrl), true)
 })
