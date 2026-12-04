@@ -42,6 +42,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
+import io.github.oinzc.flamecontractor.scheduler.WakeSelfTestManager
 import io.github.oinzc.flamecontractor.scheduler.WakeSelfTestRecord
 import io.github.oinzc.flamecontractor.scheduler.WakeSelfTestStatus
 import io.github.oinzc.flamecontractor.ui.components.FlameCard
@@ -223,21 +227,20 @@ internal fun SettingsSurvivalPage(
                     strokeCap = StrokeCap.Round,
                 )
 
-                Spacer(modifier = Modifier.height(12.dp))
-
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    if (readiness.allCompleted) {
-                        SettingsSecondaryButton(
-                            text = "按步骤重新引导",
-                            leadingIcon = Icons.Outlined.PlayCircleOutline,
-                            onClick = onStartOnboardingWizard,
-                        )
+                if (!readiness.allCompleted) {
+                    val remaining = (readiness.totalCount - readiness.completedCount).coerceAtLeast(1)
+                    val guideButtonText = if (readiness.allRequiredCompleted) {
+                        "完善推荐设置（还差 $remaining 项）"
                     } else {
+                        "继续未完成引导（还差 $remaining 项）"
+                    }
+                    Spacer(modifier = Modifier.height(12.dp))
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
                         SettingsPrimaryButton(
-                            text = "按步骤重新引导",
+                            text = guideButtonText,
                             leadingIcon = Icons.Outlined.PlayCircleOutline,
                             onClick = onStartOnboardingWizard,
                         )
@@ -254,7 +257,21 @@ internal fun SettingsSurvivalPage(
                 }
             }
 
-            // 2. 系统权限与自动回跳清单（5 项）
+            // 2. 上滑清后台唤醒自测（30 秒真机验活，紧跟总览卡，手机/平板首屏即可见）
+            WakeSelfTestSection(
+                record = uiState.wakeSelfTestRecord,
+                isBusy = uiState.isWakeSelfTestBusy,
+                actionError = uiState.wakeSelfTestError,
+                isXiaomi = readiness.vendorFamily == OemVendorFamily.XIAOMI,
+                onStartTest = onStartWakeSelfTest,
+                onCancelTest = onCancelWakeSelfTest,
+                onReconcile = onReconcileWakeSelfTest,
+                onOpenOemPowerSettings = onOpenOemPowerSettings,
+                onOpenNotificationSettings = { onOpenSurvivalAction(SurvivalCheckId.NOTIFICATIONS) },
+                onOpenExactAlarmSettings = { onOpenSurvivalAction(SurvivalCheckId.EXACT_ALARM) },
+            )
+
+            // 3. 系统权限与自动回跳清单（5 项）
             FlameGroupedSection(
                 title = "系统权限与自动回跳（$systemCompleted/${systemItems.size}）",
             ) {
@@ -274,20 +291,6 @@ internal fun SettingsSurvivalPage(
                     )
                 }
             }
-
-            // 3. 上滑清后台唤醒自测（2 分钟真机验活）
-            WakeSelfTestSection(
-                record = uiState.wakeSelfTestRecord,
-                isBusy = uiState.isWakeSelfTestBusy,
-                actionError = uiState.wakeSelfTestError,
-                isXiaomi = readiness.vendorFamily == OemVendorFamily.XIAOMI,
-                onStartTest = onStartWakeSelfTest,
-                onCancelTest = onCancelWakeSelfTest,
-                onReconcile = onReconcileWakeSelfTest,
-                onOpenOemPowerSettings = onOpenOemPowerSettings,
-                onOpenNotificationSettings = { onOpenSurvivalAction(SurvivalCheckId.NOTIFICATIONS) },
-                onOpenExactAlarmSettings = { onOpenSurvivalAction(SurvivalCheckId.EXACT_ALARM) },
-            )
 
             // 4. 账号与续火业务就绪清单（2 项）
             FlameGroupedSection(
@@ -322,26 +325,36 @@ private fun WakeSelfTestSection(
     onOpenExactAlarmSettings: () -> Unit,
 ) {
     val palette = FlameThemeTokens.palette
+    val lifecycleOwner = LocalLifecycleOwner.current
     val status = record?.status
     var nowMs by remember(record?.generationId, status, record?.receiverArrivedAtEpochMs) {
         mutableLongStateOf(System.currentTimeMillis())
     }
 
-    LaunchedEffect(record?.generationId, status, record?.receiverArrivedAtEpochMs) {
+    LaunchedEffect(lifecycleOwner, record?.generationId, status, record?.receiverArrivedAtEpochMs) {
         val activeRecord = record ?: return@LaunchedEffect
         if (activeRecord.status != WakeSelfTestStatus.SCHEDULED) return@LaunchedEffect
         val deadlineMs = wakeSelfTestReconcileDeadlineMs(activeRecord)
         var lastReconcileAttemptMs = 0L
-        while (true) {
-            val current = System.currentTimeMillis()
-            nowMs = current
-            if (current > deadlineMs && current - lastReconcileAttemptMs >= WAKE_SELF_TEST_RECONCILE_RETRY_MS) {
-                lastReconcileAttemptMs = current
-                onReconcile()
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                val current = System.currentTimeMillis()
+                nowMs = current
+                if (current > deadlineMs && current - lastReconcileAttemptMs >= WAKE_SELF_TEST_RECONCILE_RETRY_MS) {
+                    lastReconcileAttemptMs = current
+                    onReconcile()
+                }
+                delay(1_000L)
             }
-            delay(1_000L)
         }
     }
+
+    val configuredDelaySec = record?.let(::wakeSelfTestConfiguredDelaySeconds)
+        ?: WakeSelfTestManager.DEFAULT_DELAY_SECONDS
+    val configuredDelayLabel = formatWakeSelfTestDurationLabel(configuredDelaySec)
+    val missedAlarmWaitLabel = formatWakeSelfTestDurationLabel(
+        configuredDelaySec + WakeSelfTestManager.UNRECEIVED_GRACE_MS / 1_000L,
+    )
 
     val (pillLabel, pillTone) = when (status) {
         null -> "未验证" to FlameTone.NEUTRAL
@@ -357,8 +370,15 @@ private fun WakeSelfTestSection(
         WakeSelfTestStatus.CANCELLED -> "已取消" to FlameTone.NEUTRAL
     }
 
+    val defaultDelayLabel = formatWakeSelfTestDurationLabel(WakeSelfTestManager.DEFAULT_DELAY_SECONDS)
+    val activeTitleDelayLabel = if (status == WakeSelfTestStatus.SCHEDULED) {
+        configuredDelayLabel
+    } else {
+        defaultDelayLabel
+    }
+
     FlameGroupedSection(
-        title = "上滑清后台唤醒自测（2 分钟）",
+        title = "上滑清后台唤醒自测（$activeTitleDelayLabel）",
         trailingHeader = {
             FlameStatusPill(
                 text = pillLabel,
@@ -374,7 +394,7 @@ private fun WakeSelfTestSection(
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Text(
-                text = "复用与每日自动续火完全一致的系统闹钟与服务交接链路，2 分钟后仅弹出一条测试通知，绝不向任何好友发送消息。",
+                text = "复用与每日自动续火完全一致的系统闹钟与服务交接链路，${activeTitleDelayLabel}后仅弹出一条测试通知，绝不向任何好友发送消息。",
                 style = MaterialTheme.typography.bodySmall,
                 color = palette.inkSecondary,
             )
@@ -425,7 +445,7 @@ private fun WakeSelfTestSection(
                                         color = palette.ink,
                                     )
                                     Text(
-                                        text = "现在请直接按平时习惯上滑清掉本应用卡片并锁屏（期间请勿提前重新打开本应用），到点后观察是否收到测试通知；若超出 3 分钟未收到，重新打开本页即可查看归因。",
+                                        text = "现在请直接按平时习惯上滑清掉本应用卡片并锁屏（期间请勿提前重新打开本应用），到点后观察是否收到测试通知；若超出 $missedAlarmWaitLabel 未收到，重新打开本页即可查看归因。",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = palette.inkSecondary,
                                     )
@@ -441,7 +461,7 @@ private fun WakeSelfTestSection(
                                     color = palette.ink,
                                 )
                                 Text(
-                                    text = "系统在进程重启后成功拉起定时闹钟与执行服务。2 分钟验证通过不代表可替代整晚长锁屏，首次跨夜自动续火后可再复核一次记录。",
+                                    text = "系统在进程重启后成功拉起定时闹钟与执行服务。${configuredDelayLabel}验证通过不代表可替代整晚长锁屏，首次跨夜自动续火后可再复核一次记录。",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = palette.inkSecondary,
                                 )
@@ -484,7 +504,7 @@ private fun WakeSelfTestSection(
                                     color = palette.ink,
                                 )
                                 Text(
-                                    text = "请核对上方「电池优化白名单」与厂商独立「省电策略 = 无限制」，完成后可重新自测。",
+                                    text = "请核对下方「电池优化白名单」与厂商独立「省电策略 = 无限制」，完成后可重新自测。",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = palette.inkSecondary,
                                 )
@@ -498,7 +518,7 @@ private fun WakeSelfTestSection(
                                     color = palette.ink,
                                 )
                                 Text(
-                                    text = "系统已触发定时广播，但服务启动或确认超时（未记录到明确提权拒绝）。建议核对「电池优化白名单」与厂商独立「省电策略 = 无限制」，完成后重新发起 2 分钟自测。",
+                                    text = "系统已触发定时广播，但服务启动或确认超时（未记录到明确提权拒绝）。建议核对「电池优化白名单」与厂商独立「省电策略 = 无限制」，完成后重新发起 30 秒自测。",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = palette.inkSecondary,
                                 )
@@ -540,7 +560,7 @@ private fun WakeSelfTestSection(
                                     color = palette.ink,
                                 )
                                 Text(
-                                    text = "直接点击下方按钮重新发起一次 2 分钟自测即可。",
+                                    text = "直接点击下方按钮重新发起一次 30 秒自测即可。",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = palette.inkSecondary,
                                 )
@@ -583,8 +603,8 @@ private fun WakeSelfTestSection(
                     SettingsPrimaryButton(
                         text = when {
                             isBusy -> "正在预约…"
-                            record == null -> "开始 2 分钟上滑自测"
-                            else -> "重新自测（2 分钟）"
+                            record == null -> "开始 30 秒上滑自测"
+                            else -> "重新自测（30 秒）"
                         },
                         leadingIcon = Icons.Outlined.Alarm,
                         loading = isBusy,
@@ -776,5 +796,17 @@ private fun SetupChecklistItemRow(
 private const val WAKE_SELF_TEST_RECONCILE_RETRY_MS = 5_000L
 
 internal fun wakeSelfTestReconcileDeadlineMs(record: WakeSelfTestRecord): Long =
-    record.receiverArrivedAtEpochMs?.let { it + 120_000L }
-        ?: (record.targetTriggerAtEpochMs + 60_000L)
+    record.receiverArrivedAtEpochMs?.let { it + WakeSelfTestManager.HANDOFF_GRACE_MS }
+        ?: (record.targetTriggerAtEpochMs + WakeSelfTestManager.UNRECEIVED_GRACE_MS)
+
+internal fun wakeSelfTestConfiguredDelaySeconds(record: WakeSelfTestRecord): Long =
+    ((record.targetTriggerAtEpochMs - record.scheduledAtEpochMs).coerceAtLeast(1_000L) + 999L) / 1_000L
+
+internal fun formatWakeSelfTestDurationLabel(seconds: Long): String {
+    val safeSec = seconds.coerceAtLeast(1L)
+    return if (safeSec >= 60L && safeSec % 60L == 0L) {
+        "${safeSec / 60L} 分钟"
+    } else {
+        "$safeSec 秒"
+    }
+}

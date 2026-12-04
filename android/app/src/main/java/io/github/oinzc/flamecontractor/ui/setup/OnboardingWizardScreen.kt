@@ -131,6 +131,11 @@ import io.github.oinzc.flamecontractor.ui.components.resolveFlameToneColors
 import io.github.oinzc.flamecontractor.ui.settings.RomSurvivalChecker
 import io.github.oinzc.flamecontractor.ui.theme.FlameThemeTokens
 
+enum class OnboardingEntryMode {
+    FIRST_RUN,
+    RESUME_INCOMPLETE,
+}
+
 internal enum class OnboardingStep(
     val shortTitle: String,
     val headline: String,
@@ -147,7 +152,7 @@ internal enum class OnboardingStep(
         shortTitle = "自动跳回",
         headline = "抖音点确认后自动跳回",
         icon = Icons.AutoMirrored.Outlined.OpenInNew,
-        isCorePermissionGate = true,
+        isCorePermissionGate = false,
     ),
     BATTERY_AND_ALARM(
         shortTitle = "省电与闹钟",
@@ -183,32 +188,57 @@ internal enum class OnboardingStep(
 
 internal object OnboardingGatePolicy {
 
-    fun isStepCompleted(step: OnboardingStep, readiness: SetupReadinessSnapshot): Boolean = when (step) {
-        OnboardingStep.NOTIFICATIONS -> readiness.itemById(SetupItemId.NOTIFICATIONS).completed
-        OnboardingStep.AUTO_RETURN -> readiness.itemById(SetupItemId.AUTO_RETURN_OVERLAY).completed
-        OnboardingStep.BATTERY_AND_ALARM ->
-            readiness.itemById(SetupItemId.BATTERY_OPTIMIZATION).completed &&
-                readiness.itemById(SetupItemId.EXACT_ALARM).completed
-
-        OnboardingStep.OEM_BACKGROUND -> readiness.itemById(SetupItemId.OEM_BACKGROUND_AUTOSTART).completed
-        OnboardingStep.DOUYIN_LOGIN -> readiness.itemById(SetupItemId.DOUYIN_LOGIN).completed
-        OnboardingStep.SELECT_TARGETS -> readiness.itemById(SetupItemId.SELECT_TARGETS).completed
-        OnboardingStep.CHOOSE_MODE -> true
+    fun itemIdsForStep(step: OnboardingStep): List<SetupItemId> = when (step) {
+        OnboardingStep.NOTIFICATIONS -> listOf(SetupItemId.NOTIFICATIONS)
+        OnboardingStep.AUTO_RETURN -> listOf(SetupItemId.AUTO_RETURN_OVERLAY)
+        OnboardingStep.BATTERY_AND_ALARM -> listOf(SetupItemId.BATTERY_OPTIMIZATION, SetupItemId.EXACT_ALARM)
+        OnboardingStep.OEM_BACKGROUND -> listOf(SetupItemId.OEM_BACKGROUND_AUTOSTART)
+        OnboardingStep.DOUYIN_LOGIN -> listOf(SetupItemId.DOUYIN_LOGIN)
+        OnboardingStep.SELECT_TARGETS -> listOf(SetupItemId.SELECT_TARGETS)
+        OnboardingStep.CHOOSE_MODE -> emptyList()
     }
 
     /**
-     * 核心权限分步门禁：返回第一个尚未完成的核心权限步索引；若前 4 步核心权限均已就绪，返回全步骤末索引。
+     * 以 SetupReadinessSnapshot 各项 importance 为单一事实源判定是否为必选系统权限门禁。
+     * - AUTO_RETURN（悬浮窗/后台弹出）为 RECOMMENDED，不再卡死后续步骤；
+     * - OEM_BACKGROUND 在无需手动确认的原生 Android 机型上为 RECOMMENDED 且自动满足。
+     */
+    fun isRequiredPermissionGate(step: OnboardingStep, readiness: SetupReadinessSnapshot): Boolean {
+        val ids = itemIdsForStep(step)
+        if (ids.isEmpty()) return false
+        return ids.any { id ->
+            val item = readiness.itemById(id)
+            item.category == SetupItemCategory.SYSTEM_PERMISSION &&
+                item.importance == SetupItemImportance.REQUIRED
+        }
+    }
+
+    fun isRequiredStep(step: OnboardingStep, readiness: SetupReadinessSnapshot): Boolean {
+        val ids = itemIdsForStep(step)
+        if (ids.isEmpty()) return false
+        return ids.any { readiness.itemById(it).importance == SetupItemImportance.REQUIRED }
+    }
+
+    fun isStepCompleted(step: OnboardingStep, readiness: SetupReadinessSnapshot): Boolean {
+        val ids = itemIdsForStep(step)
+        if (ids.isEmpty()) return true
+        return ids.all { readiness.itemById(it).completed }
+    }
+
+    /**
+     * 核心权限分步门禁：返回第一个尚未完成的必选系统权限步骤索引；
+     * 若全部必选系统权限均已就绪，返回全步骤末索引。
      */
     fun maxUnlockedStepIndex(readiness: SetupReadinessSnapshot): Int {
         val steps = OnboardingStep.entries
         val firstIncompleteCore = steps.indexOfFirst { step ->
-            step.isCorePermissionGate && !isStepCompleted(step, readiness)
+            isRequiredPermissionGate(step, readiness) && !isStepCompleted(step, readiness)
         }
         return if (firstIncompleteCore >= 0) firstIncompleteCore else steps.lastIndex
     }
 
     /**
-     * 已解锁步骤或已完成步骤（未越过前面未完成的核心门禁）允许点击切换回看；禁止直接跳到未解锁的后续步骤。
+     * 已解锁步骤或已完成步骤（未越过前面未完成的必选门禁）允许点击切换回看；禁止直接跳到未解锁的后续步骤。
      */
     fun canSelectStep(targetIndex: Int, readiness: SetupReadinessSnapshot): Boolean {
         val steps = OnboardingStep.entries
@@ -221,22 +251,110 @@ internal object OnboardingGatePolicy {
         return requestedIndex.coerceIn(0, maxUnlocked)
     }
 
-    fun completedCoreStepCount(readiness: SetupReadinessSnapshot): Int =
-        OnboardingStep.entries.count { it.isCorePermissionGate && isStepCompleted(it, readiness) }
+    /**
+     * 解析进入引导时的起始步骤索引：
+     * - RESUME_INCOMPLETE：全部配置完成时返回 null（禁止再进入引导）；否则优先定位到第一个未完成的必选步骤，
+     *   再定位到第一个未完成的推荐步骤（绝不落到 CHOOSE_MODE）。
+     * - FIRST_RUN：若存在未完成的已保存步骤进度则恢复到该步（受门禁限制），否则定位到首个未完成配置步骤；
+     *   若全部配置步骤已完成则落到 CHOOSE_MODE。
+     */
+    fun resolveInitialStepIndex(
+        readiness: SetupReadinessSnapshot,
+        entryMode: OnboardingEntryMode,
+        savedStepIndex: Int? = null,
+    ): Int? {
+        val steps = OnboardingStep.entries
+        val setupSteps = steps.filter { it != OnboardingStep.CHOOSE_MODE }
+        val maxUnlocked = maxUnlockedStepIndex(readiness)
 
-    fun totalCoreStepCount(): Int =
-        OnboardingStep.entries.count { it.isCorePermissionGate }
+        if (entryMode == OnboardingEntryMode.RESUME_INCOMPLETE) {
+            if (readiness.allCompleted) return null
+            val firstRequired = setupSteps.indexOfFirst { step ->
+                isRequiredStep(step, readiness) && !isStepCompleted(step, readiness)
+            }
+            if (firstRequired >= 0) return firstRequired.coerceAtMost(maxUnlocked)
+            val firstRecommended = setupSteps.indexOfFirst { step ->
+                !isStepCompleted(step, readiness)
+            }
+            return if (firstRecommended >= 0) firstRecommended.coerceAtMost(maxUnlocked) else null
+        }
 
-    fun missingCorePermissionTitles(readiness: SetupReadinessSnapshot): List<String> = buildList {
-        if (!readiness.itemById(SetupItemId.NOTIFICATIONS).completed) add("系统通知权限")
-        if (!readiness.itemById(SetupItemId.AUTO_RETURN_OVERLAY).completed) add("悬浮窗自动跳回")
-        if (!readiness.itemById(SetupItemId.BATTERY_OPTIMIZATION).completed) add("忽略电池优化")
-        if (!readiness.itemById(SetupItemId.EXACT_ALARM).completed) add("精确闹钟调度")
-        val oem = readiness.itemById(SetupItemId.OEM_BACKGROUND_AUTOSTART)
-        if ((oem.importance == SetupItemImportance.REQUIRED || oem.needsManualConfirmation) && !oem.completed) {
-            add("厂商自启动与后台")
+        if (savedStepIndex != null && savedStepIndex > 0 && savedStepIndex in steps.indices) {
+            val clamped = clampInitialStepIndex(savedStepIndex, readiness)
+            if (clamped == OnboardingStep.CHOOSE_MODE.ordinal || !isStepCompleted(steps[clamped], readiness)) {
+                return clamped
+            }
+        }
+        val firstIncompleteLinear = setupSteps.indexOfFirst { step ->
+            !isStepCompleted(step, readiness)
+        }
+        return if (firstIncompleteLinear >= 0) {
+            firstIncompleteLinear.coerceAtMost(maxUnlocked)
+        } else {
+            OnboardingStep.CHOOSE_MODE.ordinal
         }
     }
+
+    /**
+     * 解析点击「下一步 / 暂不配置继续」后应前往的步骤索引：
+     * - FIRST_RUN：单调向前跳过已完成或已跳过步骤，全部配置走完后落到 CHOOSE_MODE；
+     * - RESUME_INCOMPLETE：按必选优先、推荐其次跳过已完成与已跳过步骤，无剩余未完成项时返回 null 直接结束返回。
+     */
+    fun resolveNextStepIndex(
+        readiness: SetupReadinessSnapshot,
+        currentIndex: Int,
+        entryMode: OnboardingEntryMode,
+        skippedIndices: Set<Int> = emptySet(),
+    ): Int? {
+        val steps = OnboardingStep.entries
+        val setupIndices = steps.indices.filter { steps[it] != OnboardingStep.CHOOSE_MODE }
+        val maxUnlocked = maxUnlockedStepIndex(readiness)
+
+        if (entryMode == OnboardingEntryMode.FIRST_RUN) {
+            if (currentIndex >= OnboardingStep.CHOOSE_MODE.ordinal) return null
+            val nextLinear = setupIndices.firstOrNull { idx ->
+                idx > currentIndex &&
+                    idx <= maxUnlocked &&
+                    idx !in skippedIndices &&
+                    !isStepCompleted(steps[idx], readiness)
+            }
+            if (nextLinear != null) return nextLinear
+            if (maxUnlocked < OnboardingStep.CHOOSE_MODE.ordinal && maxUnlocked != currentIndex) {
+                return maxUnlocked
+            }
+            return OnboardingStep.CHOOSE_MODE.ordinal
+        }
+
+        val candidates = setupIndices.filter { idx ->
+            idx != currentIndex &&
+                idx <= maxUnlocked &&
+                idx !in skippedIndices &&
+                !isStepCompleted(steps[idx], readiness)
+        }
+        return candidates.firstOrNull { it > currentIndex && isRequiredStep(steps[it], readiness) }
+            ?: candidates.firstOrNull { it < currentIndex && isRequiredStep(steps[it], readiness) }
+            ?: candidates.firstOrNull { it > currentIndex }
+            ?: candidates.firstOrNull { it < currentIndex }
+    }
+
+    fun completedCoreStepCount(readiness: SetupReadinessSnapshot): Int =
+        OnboardingStep.entries.count { isRequiredPermissionGate(it, readiness) && isStepCompleted(it, readiness) }
+
+    fun totalCoreStepCount(readiness: SetupReadinessSnapshot): Int =
+        OnboardingStep.entries.count { isRequiredPermissionGate(it, readiness) }
+
+    fun missingCorePermissionTitles(readiness: SetupReadinessSnapshot): List<String> =
+        readiness.systemItems
+            .filter { it.importance == SetupItemImportance.REQUIRED && !it.completed }
+            .map { item ->
+                when (item.id) {
+                    SetupItemId.NOTIFICATIONS -> "系统通知权限"
+                    SetupItemId.BATTERY_OPTIMIZATION -> "忽略电池优化"
+                    SetupItemId.EXACT_ALARM -> "精确闹钟调度"
+                    SetupItemId.OEM_BACKGROUND_AUTOSTART -> "厂商自启动与后台"
+                    else -> item.title
+                }
+            }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -245,6 +363,8 @@ fun OnboardingWizardScreen(
     readiness: SetupReadinessSnapshot,
     activeAccountDisplayName: String,
     initialStepIndex: Int = 0,
+    entryMode: OnboardingEntryMode = OnboardingEntryMode.FIRST_RUN,
+    launchNonce: Long = 0L,
     onStepChanged: (Int) -> Unit = {},
     onRefreshSurvival: () -> Unit,
     onSetAutostartConfirmed: (Boolean) -> Unit,
@@ -252,6 +372,8 @@ fun OnboardingWizardScreen(
     onFinishAndOpenTargets: () -> Unit,
     onFinishToToday: () -> Unit,
     onSkip: () -> Unit,
+    onClose: () -> Unit = onSkip,
+    onCloseAndOpenTargets: () -> Unit = onFinishAndOpenTargets,
     modifier: Modifier = Modifier,
     selectedDisplayMode: UiDisplayMode = UiDisplayMode.SIMPLE,
     onSelectDisplayMode: (UiDisplayMode) -> Unit = {},
@@ -263,27 +385,48 @@ fun OnboardingWizardScreen(
     val semantics = FlameThemeTokens.semanticColors
     val reducedMotion = rememberReducedMotion()
 
-    val steps = OnboardingStep.entries
-    val maxUnlockedIndex = OnboardingGatePolicy.maxUnlockedStepIndex(readiness)
-    var currentIndex by rememberSaveable(initialStepIndex) {
-        mutableIntStateOf(OnboardingGatePolicy.clampInitialStepIndex(initialStepIndex, readiness))
+    val isResumeMode = entryMode == OnboardingEntryMode.RESUME_INCOMPLETE
+    val visibleSteps = remember(entryMode) {
+        if (isResumeMode) {
+            OnboardingStep.entries.filter { it != OnboardingStep.CHOOSE_MODE }
+        } else {
+            OnboardingStep.entries
+        }
     }
-    var hasOpenedOemSettings by rememberSaveable {
+    val maxUnlockedIndex = OnboardingGatePolicy.maxUnlockedStepIndex(readiness)
+    var currentIndex by rememberSaveable(launchNonce, initialStepIndex, entryMode) {
+        mutableIntStateOf(
+            OnboardingGatePolicy.clampInitialStepIndex(initialStepIndex, readiness)
+                .coerceAtMost(visibleSteps.lastIndex),
+        )
+    }
+    var stepHistoryArray by rememberSaveable(launchNonce, entryMode) {
+        mutableStateOf(IntArray(0))
+    }
+    var skippedIndicesArray by rememberSaveable(launchNonce, entryMode) {
+        mutableStateOf(IntArray(0))
+    }
+    var hasOpenedOemSettings by rememberSaveable(launchNonce) {
         mutableStateOf(readiness.itemById(SetupItemId.OEM_BACKGROUND_AUTOSTART).completed)
     }
-    var showSkipConfirmSheet by rememberSaveable { mutableStateOf(false) }
+    var showSkipConfirmSheet by rememberSaveable(launchNonce) { mutableStateOf(false) }
 
-    // 若用户切到后台撤销了前置核心权限，确保不会停留在尚未解锁的后续步骤
-    LaunchedEffect(maxUnlockedIndex) {
-        if (currentIndex > maxUnlockedIndex) {
-            currentIndex = maxUnlockedIndex
+    val skippedSet = remember(skippedIndicesArray) { skippedIndicesArray.toSet() }
+
+    // 若用户切到后台撤销了前置必选核心权限，确保不会停留在尚未解锁的后续步骤
+    LaunchedEffect(maxUnlockedIndex, visibleSteps.size) {
+        val upperBound = minOf(maxUnlockedIndex, visibleSteps.lastIndex)
+        if (currentIndex > upperBound) {
+            currentIndex = upperBound
         }
     }
 
-    val currentStep = steps[currentIndex]
+    val currentStep = visibleSteps[currentIndex.coerceIn(0, visibleSteps.lastIndex)]
 
-    LaunchedEffect(currentIndex) {
-        onStepChanged(currentIndex)
+    LaunchedEffect(currentIndex, entryMode) {
+        if (!isResumeMode) {
+            onStepChanged(currentIndex)
+        }
     }
 
     DisposableEffect(lifecycleOwner) {
@@ -296,10 +439,20 @@ fun OnboardingWizardScreen(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    // 第 1 步禁用系统返回键直接关闭引导；非第 1 步返回上一步
-    BackHandler {
+    val navigateBackStep: () -> Unit = {
         when {
-            showSkipConfirmSheet -> showSkipConfirmSheet = false
+            stepHistoryArray.isNotEmpty() -> {
+                haptics.performFlameLightTick()
+                val prev = stepHistoryArray.last()
+                stepHistoryArray = stepHistoryArray.copyOf(stepHistoryArray.size - 1)
+                currentIndex = prev.coerceIn(0, minOf(maxUnlockedIndex, visibleSteps.lastIndex))
+            }
+
+            isResumeMode -> {
+                haptics.performFlameLightTick()
+                onClose()
+            }
+
             currentIndex > 0 -> {
                 haptics.performFlameLightTick()
                 currentIndex -= 1
@@ -312,6 +465,36 @@ fun OnboardingWizardScreen(
                     Toast.LENGTH_SHORT,
                 ).show()
             }
+        }
+    }
+
+    val navigateForward: (Boolean) -> Unit = { markSkipped ->
+        haptics.performFlameLightTick()
+        val nextSkipped = if (markSkipped) skippedSet + currentIndex else skippedSet
+        if (markSkipped) {
+            skippedIndicesArray = nextSkipped.toIntArray()
+        }
+        val nextIdx = OnboardingGatePolicy.resolveNextStepIndex(
+            readiness = readiness,
+            currentIndex = currentIndex,
+            entryMode = entryMode,
+            skippedIndices = nextSkipped,
+        )
+        if (nextIdx != null && nextIdx in visibleSteps.indices) {
+            stepHistoryArray = (stepHistoryArray.toList() + currentIndex).toIntArray()
+            currentIndex = nextIdx
+        } else if (isResumeMode) {
+            onClose()
+        } else {
+            onFinishToToday()
+        }
+    }
+
+    BackHandler {
+        if (showSkipConfirmSheet) {
+            showSkipConfirmSheet = false
+        } else {
+            navigateBackStep()
         }
     }
 
@@ -416,9 +599,14 @@ fun OnboardingWizardScreen(
     }
 
     val stepCompleted = OnboardingGatePolicy.isStepCompleted(currentStep, readiness)
+    val isCurrentRequiredGate = OnboardingGatePolicy.isRequiredPermissionGate(currentStep, readiness)
     val completedCoreCount = OnboardingGatePolicy.completedCoreStepCount(readiness)
-    val totalCoreCount = OnboardingGatePolicy.totalCoreStepCount()
-    val targetProgress = (currentIndex + 1).toFloat() / steps.size.toFloat()
+    val totalCoreCount = OnboardingGatePolicy.totalCoreStepCount(readiness)
+    val targetProgress = if (isResumeMode) {
+        readiness.completedCount.toFloat() / readiness.totalCount.coerceAtLeast(1).toFloat()
+    } else {
+        (currentIndex + 1).toFloat() / visibleSteps.size.toFloat()
+    }
     val animatedProgress by animateFloatAsState(
         targetValue = targetProgress.coerceIn(0f, 1f),
         animationSpec = tween(
@@ -435,7 +623,7 @@ fun OnboardingWizardScreen(
         contentColor = palette.ink,
     ) {
         Column(modifier = Modifier.fillMaxSize()) {
-            // 顶部步骤进度条（移除右上角「稍后设置」退出入口，防止误点跳过核心权限）
+            // 顶部步骤进度条（首次引导防止误跳过核心权限；手动续做模式提供右上角「关闭」随时返回）
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -460,18 +648,42 @@ fun OnboardingWizardScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     FlameMiniTag(
-                        text = "第 ${currentIndex + 1} / ${steps.size} 步",
-                        tone = FlameTone.EMBER,
+                        text = if (isResumeMode) {
+                            "补齐引导 · ${readiness.completedCount}/${readiness.totalCount}"
+                        } else {
+                            "第 ${currentIndex + 1} / ${visibleSteps.size} 步"
+                        },
+                        tone = if (isResumeMode && readiness.allCompleted) FlameTone.HEALTHY else FlameTone.EMBER,
                     )
                     FlameMiniTag(
                         text = readiness.vendorFamily.displayName,
                         tone = FlameTone.NEUTRAL,
                     )
                     Spacer(modifier = Modifier.weight(1f))
-                    FlameMiniTag(
-                        text = "核心权限 $completedCoreCount/$totalCoreCount",
-                        tone = if (completedCoreCount >= totalCoreCount) FlameTone.HEALTHY else FlameTone.WARNING,
-                    )
+                    if (isResumeMode) {
+                        Surface(
+                            onClick = {
+                                haptics.performFlameLightTick()
+                                onClose()
+                            },
+                            shape = RoundedCornerShape(999.dp),
+                            color = palette.surfaceSubtle,
+                            contentColor = palette.inkSecondary,
+                            border = BorderStroke(1.dp, palette.hairline),
+                        ) {
+                            Text(
+                                text = "关闭",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Medium,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                            )
+                        }
+                    } else {
+                        FlameMiniTag(
+                            text = "核心权限 $completedCoreCount/$totalCoreCount",
+                            tone = if (completedCoreCount >= totalCoreCount) FlameTone.HEALTHY else FlameTone.WARNING,
+                        )
+                    }
                 }
 
                 LinearProgressIndicator(
@@ -489,7 +701,7 @@ fun OnboardingWizardScreen(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
-                    steps.forEachIndexed { idx, step ->
+                    visibleSteps.forEachIndexed { idx, step ->
                         val isCurrent = idx == currentIndex
                         val done = if (step == OnboardingStep.CHOOSE_MODE) {
                             false
@@ -510,12 +722,15 @@ fun OnboardingWizardScreen(
                                 .alpha(if (unlocked || isCurrent) 1f else 0.48f)
                                 .clickable {
                                     if (unlocked) {
-                                        haptics.performFlameLightTick()
-                                        currentIndex = idx
+                                        if (idx != currentIndex) {
+                                            haptics.performFlameLightTick()
+                                            stepHistoryArray = (stepHistoryArray.toList() + currentIndex).toIntArray()
+                                            currentIndex = idx
+                                        }
                                     } else {
                                         Toast.makeText(
                                             context,
-                                            "请先完成当前核心权限步骤后再继续",
+                                            "请先完成当前必选核心权限步骤后再继续",
                                             Toast.LENGTH_SHORT,
                                         ).show()
                                     }
@@ -592,7 +807,7 @@ fun OnboardingWizardScreen(
                     },
                     label = "onboarding_step_body",
                 ) { stepIdx ->
-                    val step = steps[stepIdx]
+                    val step = visibleSteps[stepIdx.coerceIn(0, visibleSteps.lastIndex)]
                     val scrollState = rememberScrollState()
                     LaunchedEffect(step, hasOpenedOemSettings) {
                         if (step == OnboardingStep.OEM_BACKGROUND && hasOpenedOemSettings) {
@@ -782,7 +997,32 @@ fun OnboardingWizardScreen(
                                             }
                                         }
                                     }
-                                    Spacer(modifier = Modifier.height(10.dp))
+                                    Spacer(modifier = Modifier.height(12.dp))
+                                    if (!item.completed) {
+                                        Button(
+                                            onClick = {
+                                                haptics.performFlameLightTick()
+                                                if (isResumeMode) {
+                                                    onCloseAndOpenTargets()
+                                                } else {
+                                                    onFinishAndOpenTargets()
+                                                }
+                                            },
+                                            modifier = Modifier.heightIn(min = 42.dp),
+                                            shape = RoundedCornerShape(12.dp),
+                                            colors = ButtonDefaults.buttonColors(
+                                                containerColor = palette.monoCtaContainer,
+                                                contentColor = palette.monoCtaContent,
+                                            ),
+                                        ) {
+                                            Text(
+                                                text = item.primaryActionLabel,
+                                                style = MaterialTheme.typography.labelLarge,
+                                                fontWeight = FontWeight.SemiBold,
+                                            )
+                                        }
+                                        Spacer(modifier = Modifier.height(10.dp))
+                                    }
                                     Text(
                                         text = "未完成的设置随时可在「设置 → 初始化与权限清单」继续查看和一键补齐。",
                                         style = MaterialTheme.typography.labelSmall,
@@ -836,12 +1076,10 @@ fun OnboardingWizardScreen(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        if (currentIndex > 0) {
+                        val canGoPrevious = stepHistoryArray.isNotEmpty() || (!isResumeMode && currentIndex > 0)
+                        if (canGoPrevious) {
                             OutlinedButton(
-                                onClick = {
-                                    haptics.performFlameLightTick()
-                                    currentIndex -= 1
-                                },
+                                onClick = navigateBackStep,
                                 modifier = Modifier.heightIn(min = 46.dp),
                                 shape = RoundedCornerShape(12.dp),
                                 border = BorderStroke(1.dp, palette.hairlineStrong),
@@ -860,31 +1098,28 @@ fun OnboardingWizardScreen(
                             }
                         }
 
+                        val nextStepIfSkipped = OnboardingGatePolicy.resolveNextStepIndex(
+                            readiness = readiness,
+                            currentIndex = currentIndex,
+                            entryMode = entryMode,
+                            skippedIndices = skippedSet + currentIndex,
+                        )
+                        val nextStepIfCompleted = OnboardingGatePolicy.resolveNextStepIndex(
+                            readiness = readiness,
+                            currentIndex = currentIndex,
+                            entryMode = entryMode,
+                            skippedIndices = skippedSet,
+                        )
+
                         when {
-                            currentStep.isCorePermissionGate && !stepCompleted -> {
-                                // 核心权限尚未完成：主按钮直接聚焦「立即授权 / 前往开启」，不提供「下一步」
+                            isCurrentRequiredGate && !stepCompleted -> {
+                                // 必选核心权限尚未完成：主按钮直接聚焦「立即授权 / 前往开启」，不提供「下一步」
                                 val (ctaText, ctaEnabled, onCtaClick) = when (currentStep) {
                                     OnboardingStep.NOTIFICATIONS -> Triple(
                                         "立即授权通知权限",
                                         true,
                                         requestNotifications,
                                     )
-
-                                    OnboardingStep.AUTO_RETURN -> {
-                                        if (!readiness.overlayAutoReturnAllowed) {
-                                            Triple(
-                                                "前往开启悬浮窗权限",
-                                                true,
-                                                requestOverlayPermission,
-                                            )
-                                        } else {
-                                            Triple(
-                                                "开启「后台弹出界面」",
-                                                true,
-                                                openBackgroundPopupPermission,
-                                            )
-                                        }
-                                    }
 
                                     OnboardingStep.BATTERY_AND_ALARM -> {
                                         val batteryDone = readiness.itemById(SetupItemId.BATTERY_OPTIMIZATION).completed
@@ -935,12 +1170,10 @@ fun OnboardingWizardScreen(
                                 }
                             }
 
-                            currentStep == OnboardingStep.DOUYIN_LOGIN && !stepCompleted -> {
+                            currentStep == OnboardingStep.AUTO_RETURN && !stepCompleted -> {
+                                // 推荐项（悬浮窗/后台弹出）：优先引导开启，但允许「暂不配置，继续」不卡死后续步骤
                                 OutlinedButton(
-                                    onClick = {
-                                        haptics.performFlameLightTick()
-                                        currentIndex += 1
-                                    },
+                                    onClick = { navigateForward(true) },
                                     modifier = Modifier.heightIn(min = 46.dp),
                                     shape = RoundedCornerShape(12.dp),
                                     border = BorderStroke(1.dp, palette.hairlineStrong),
@@ -950,7 +1183,56 @@ fun OnboardingWizardScreen(
                                     ),
                                 ) {
                                     Text(
-                                        text = "下一步",
+                                        text = if (isResumeMode && nextStepIfSkipped == null) {
+                                            "暂不配置，返回"
+                                        } else {
+                                            "暂不配置，继续"
+                                        },
+                                        style = MaterialTheme.typography.labelLarge,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                    )
+                                }
+                                val (ctaText, onCtaClick) = if (!readiness.overlayAutoReturnAllowed) {
+                                    "前往开启悬浮窗" to requestOverlayPermission
+                                } else {
+                                    "开启后台弹出" to openBackgroundPopupPermission
+                                }
+                                Button(
+                                    onClick = onCtaClick,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 46.dp),
+                                    shape = RoundedCornerShape(12.dp),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = palette.monoCtaContainer,
+                                        contentColor = palette.monoCtaContent,
+                                    ),
+                                ) {
+                                    Text(
+                                        text = ctaText,
+                                        style = MaterialTheme.typography.labelLarge,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+
+                            currentStep == OnboardingStep.DOUYIN_LOGIN && !stepCompleted -> {
+                                OutlinedButton(
+                                    onClick = { navigateForward(true) },
+                                    modifier = Modifier.heightIn(min = 46.dp),
+                                    shape = RoundedCornerShape(12.dp),
+                                    border = BorderStroke(1.dp, palette.hairlineStrong),
+                                    colors = ButtonDefaults.outlinedButtonColors(
+                                        containerColor = palette.surface,
+                                        contentColor = palette.ink,
+                                    ),
+                                ) {
+                                    Text(
+                                        text = if (isResumeMode && nextStepIfSkipped == null) "稍后登录" else "下一步",
                                         style = MaterialTheme.typography.labelLarge,
                                         fontWeight = FontWeight.Medium,
                                         maxLines = 1,
@@ -981,69 +1263,99 @@ fun OnboardingWizardScreen(
                                 }
                             }
 
-                            currentStep == OnboardingStep.SELECT_TARGETS -> {
-                                Button(
-                                    onClick = {
-                                        haptics.performFlameLightTick()
-                                        currentIndex += 1
-                                    },
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .heightIn(min = 46.dp),
-                                    shape = RoundedCornerShape(12.dp),
-                                    colors = ButtonDefaults.buttonColors(
-                                        containerColor = palette.monoCtaContainer,
-                                        contentColor = palette.monoCtaContent,
-                                    ),
-                                ) {
-                                    Text(
-                                        text = if (stepCompleted) "已就绪，下一步" else "下一步：选择界面模式",
-                                        style = MaterialTheme.typography.labelLarge,
-                                        fontWeight = FontWeight.SemiBold,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Icon(
-                                        imageVector = Icons.AutoMirrored.Outlined.ArrowForward,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(16.dp),
-                                    )
+                            currentStep == OnboardingStep.SELECT_TARGETS && !stepCompleted -> {
+                                if (isResumeMode) {
+                                    OutlinedButton(
+                                        onClick = { navigateForward(true) },
+                                        modifier = Modifier.heightIn(min = 46.dp),
+                                        shape = RoundedCornerShape(12.dp),
+                                        border = BorderStroke(1.dp, palette.hairlineStrong),
+                                        colors = ButtonDefaults.outlinedButtonColors(
+                                            containerColor = palette.surface,
+                                            contentColor = palette.ink,
+                                        ),
+                                    ) {
+                                        Text(
+                                            text = if (nextStepIfSkipped != null) "下一步" else "稍后再选",
+                                            style = MaterialTheme.typography.labelLarge,
+                                            fontWeight = FontWeight.Medium,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                        )
+                                    }
+                                    Button(
+                                        onClick = {
+                                            haptics.performFlameLightTick()
+                                            onCloseAndOpenTargets()
+                                        },
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .heightIn(min = 46.dp),
+                                        shape = RoundedCornerShape(12.dp),
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = palette.monoCtaContainer,
+                                            contentColor = palette.monoCtaContent,
+                                        ),
+                                    ) {
+                                        Text(
+                                            text = "去扫描选择好友",
+                                            style = MaterialTheme.typography.labelLarge,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                } else {
+                                    OutlinedButton(
+                                        onClick = {
+                                            haptics.performFlameLightTick()
+                                            onFinishAndOpenTargets()
+                                        },
+                                        modifier = Modifier.heightIn(min = 46.dp),
+                                        shape = RoundedCornerShape(12.dp),
+                                        border = BorderStroke(1.dp, palette.hairlineStrong),
+                                        colors = ButtonDefaults.outlinedButtonColors(
+                                            containerColor = palette.surface,
+                                            contentColor = palette.ink,
+                                        ),
+                                    ) {
+                                        Text(
+                                            text = "去选好友",
+                                            style = MaterialTheme.typography.labelLarge,
+                                            fontWeight = FontWeight.Medium,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                        )
+                                    }
+                                    Button(
+                                        onClick = { navigateForward(true) },
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .heightIn(min = 46.dp),
+                                        shape = RoundedCornerShape(12.dp),
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = palette.monoCtaContainer,
+                                            contentColor = palette.monoCtaContent,
+                                        ),
+                                    ) {
+                                        Text(
+                                            text = "下一步：选择界面模式",
+                                            style = MaterialTheme.typography.labelLarge,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Icon(
+                                            imageVector = Icons.AutoMirrored.Outlined.ArrowForward,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                    }
                                 }
                             }
 
-                            currentIndex < steps.lastIndex -> {
-                                Button(
-                                    onClick = {
-                                        haptics.performFlameLightTick()
-                                        currentIndex += 1
-                                    },
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .heightIn(min = 46.dp),
-                                    shape = RoundedCornerShape(12.dp),
-                                    colors = ButtonDefaults.buttonColors(
-                                        containerColor = palette.monoCtaContainer,
-                                        contentColor = palette.monoCtaContent,
-                                    ),
-                                ) {
-                                    Text(
-                                        text = "已就绪，下一步",
-                                        style = MaterialTheme.typography.labelLarge,
-                                        fontWeight = FontWeight.SemiBold,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Icon(
-                                        imageVector = Icons.AutoMirrored.Outlined.ArrowForward,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(16.dp),
-                                    )
-                                }
-                            }
-
-                            else -> {
+                            currentStep == OnboardingStep.CHOOSE_MODE -> {
                                 Button(
                                     onClick = {
                                         haptics.performFlameLightTick()
@@ -1067,11 +1379,70 @@ fun OnboardingWizardScreen(
                                     )
                                 }
                             }
+
+                            isResumeMode && nextStepIfCompleted == null -> {
+                                Button(
+                                    onClick = {
+                                        haptics.performFlameLightTick()
+                                        onClose()
+                                    },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 46.dp),
+                                    shape = RoundedCornerShape(12.dp),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = palette.monoCtaContainer,
+                                        contentColor = palette.monoCtaContent,
+                                    ),
+                                ) {
+                                    Text(
+                                        text = if (readiness.allCompleted) "全部已就绪，返回" else "已处理完毕，返回",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+
+                            else -> {
+                                Button(
+                                    onClick = { navigateForward(false) },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 46.dp),
+                                    shape = RoundedCornerShape(12.dp),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = palette.monoCtaContainer,
+                                        contentColor = palette.monoCtaContent,
+                                    ),
+                                ) {
+                                    Text(
+                                        text = if (!isResumeMode &&
+                                            nextStepIfCompleted == OnboardingStep.CHOOSE_MODE.ordinal
+                                        ) {
+                                            "下一步：选择界面模式"
+                                        } else {
+                                            "已就绪，下一步"
+                                        },
+                                        style = MaterialTheme.typography.labelLarge,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Outlined.ArrowForward,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                }
+                            }
                         }
                     }
 
-                    // 极低权重防卡死安全阀：防止少数魔改系统无法识别权限状态导致用户永久进不去 App
-                    if (currentIndex < steps.lastIndex) {
+                    // 极低权重防卡死安全阀：仅在首次引导期间保留，防止少数魔改系统无法识别权限状态导致永久进不去 App
+                    if (!isResumeMode && currentStep != OnboardingStep.CHOOSE_MODE) {
                         Text(
                             text = "特殊机型无法开启？先仅浏览",
                             style = MaterialTheme.typography.labelSmall,
@@ -1080,11 +1451,15 @@ fun OnboardingWizardScreen(
                                 .clip(RoundedCornerShape(6.dp))
                                 .clickable {
                                     haptics.performFlameLightTick()
-                                    showSkipConfirmSheet = true
+                                    if (OnboardingGatePolicy.missingCorePermissionTitles(readiness).isEmpty()) {
+                                        onSkip()
+                                    } else {
+                                        showSkipConfirmSheet = true
+                                    }
                                 }
                                 .padding(horizontal = 10.dp, vertical = 4.dp),
                         )
-                    } else if (!readiness.itemById(SetupItemId.SELECT_TARGETS).completed) {
+                    } else if (!isResumeMode && !readiness.itemById(SetupItemId.SELECT_TARGETS).completed) {
                         Text(
                             text = "完成并直接前往选择续火好友 ›",
                             style = MaterialTheme.typography.labelMedium,

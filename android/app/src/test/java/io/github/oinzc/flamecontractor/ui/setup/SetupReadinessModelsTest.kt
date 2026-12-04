@@ -4,9 +4,16 @@ import android.content.SharedPreferences
 import io.github.oinzc.flamecontractor.core.setup.SetupOnboardingState
 import io.github.oinzc.flamecontractor.core.setup.SetupOnboardingStore
 import io.github.oinzc.flamecontractor.data.db.AccountStatus
+import io.github.oinzc.flamecontractor.scheduler.WakeSelfTestRecord
+import io.github.oinzc.flamecontractor.scheduler.WakeSelfTestStatus
 import io.github.oinzc.flamecontractor.ui.settings.OemVendorFamily
 import io.github.oinzc.flamecontractor.ui.settings.RomSurvivalChecker
 import io.github.oinzc.flamecontractor.ui.settings.SurvivalCheckId
+import io.github.oinzc.flamecontractor.ui.settings.formatOnboardingEntryCopy
+import io.github.oinzc.flamecontractor.ui.settings.formatSurvivalHubSubtitle
+import io.github.oinzc.flamecontractor.ui.settings.formatWakeSelfTestDurationLabel
+import io.github.oinzc.flamecontractor.ui.settings.wakeSelfTestConfiguredDelaySeconds
+import io.github.oinzc.flamecontractor.ui.today.resolveSimpleSetupHint
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -213,7 +220,7 @@ class SetupReadinessModelsTest {
         assertEquals(0, OnboardingGatePolicy.completedCoreStepCount(noneReady))
         assertTrue(OnboardingGatePolicy.missingCorePermissionTitles(noneReady).contains("系统通知权限"))
 
-        // 通知与悬浮窗完成后解锁到第 2 步（电池+闹钟），可回看第 0/1 步，不能跳到第 3 步
+        // 通知完成后，AUTO_RETURN 为推荐项不卡死，直接解锁到第 2 步（电池+闹钟），不能跳到第 3 步
         val firstTwoReady = SetupReadinessBuilder.build(
             survivalSnapshot = RomSurvivalChecker.buildSnapshot(
                 checkedAtEpochMs = 2_000L,
@@ -223,7 +230,7 @@ class SetupReadinessModelsTest {
                 batteryOptimizationIgnored = true,
                 exactAlarmAllowed = false,
                 autostartGuidanceConfirmed = false,
-                overlayAutoReturnAllowed = true,
+                overlayAutoReturnAllowed = false,
                 vendorFamily = OemVendorFamily.XIAOMI,
             ),
             accountStatus = AccountStatus.PENDING_LOGIN,
@@ -234,9 +241,11 @@ class SetupReadinessModelsTest {
         assertTrue(OnboardingGatePolicy.canSelectStep(1, firstTwoReady))
         assertTrue(OnboardingGatePolicy.canSelectStep(2, firstTwoReady))
         assertFalse(OnboardingGatePolicy.canSelectStep(3, firstTwoReady))
-        assertEquals(2, OnboardingGatePolicy.completedCoreStepCount(firstTwoReady))
+        assertEquals(1, OnboardingGatePolicy.completedCoreStepCount(firstTwoReady))
+        assertEquals(3, OnboardingGatePolicy.totalCoreStepCount(firstTwoReady))
+        assertFalse(OnboardingGatePolicy.missingCorePermissionTitles(firstTwoReady).contains("悬浮窗自动跳回"))
 
-        // 前 4 步核心权限全部就绪后，解锁登录、选择好友与界面模式（索引 6）
+        // 必选核心权限全部就绪后，即使推荐悬浮窗未开，也解锁登录、选择好友与界面模式（索引 6）
         val allCoreReady = SetupReadinessBuilder.build(
             survivalSnapshot = RomSurvivalChecker.buildSnapshot(
                 checkedAtEpochMs = 3_000L,
@@ -246,7 +255,7 @@ class SetupReadinessModelsTest {
                 batteryOptimizationIgnored = true,
                 exactAlarmAllowed = true,
                 autostartGuidanceConfirmed = true,
-                overlayAutoReturnAllowed = true,
+                overlayAutoReturnAllowed = false,
                 vendorFamily = OemVendorFamily.XIAOMI,
             ),
             accountStatus = AccountStatus.PENDING_LOGIN,
@@ -257,19 +266,19 @@ class SetupReadinessModelsTest {
         assertEquals("界面模式", OnboardingStep.CHOOSE_MODE.shortTitle)
         assertEquals("选择适合你的界面模式", OnboardingStep.CHOOSE_MODE.headline)
         assertFalse(OnboardingStep.CHOOSE_MODE.isCorePermissionGate)
-        assertEquals(4, OnboardingGatePolicy.totalCoreStepCount())
+        assertEquals(3, OnboardingGatePolicy.totalCoreStepCount(allCoreReady))
         assertEquals(OnboardingStep.entries.lastIndex, OnboardingGatePolicy.maxUnlockedStepIndex(allCoreReady))
         assertTrue(OnboardingGatePolicy.canSelectStep(4, allCoreReady))
         assertTrue(OnboardingGatePolicy.canSelectStep(5, allCoreReady))
         assertTrue(OnboardingGatePolicy.canSelectStep(6, allCoreReady))
         assertFalse(OnboardingGatePolicy.canSelectStep(6, noneReady))
         assertTrue(OnboardingGatePolicy.isStepCompleted(OnboardingStep.CHOOSE_MODE, allCoreReady))
-        assertEquals(4, OnboardingGatePolicy.completedCoreStepCount(allCoreReady))
+        assertEquals(3, OnboardingGatePolicy.completedCoreStepCount(allCoreReady))
         assertTrue(OnboardingGatePolicy.missingCorePermissionTitles(allCoreReady).isEmpty())
     }
 
     @Test
-    fun xiaomiRequiresBothOverlayAndBackgroundPopupBeforeUnlockingNextStep() {
+    fun xiaomiTracksOverlayAndBackgroundPopupWithoutHardBlockingRequiredSteps() {
         val overlayOnly = SetupReadinessBuilder.build(
             survivalSnapshot = RomSurvivalChecker.buildSnapshot(
                 checkedAtEpochMs = 4_000L,
@@ -291,8 +300,10 @@ class SetupReadinessModelsTest {
         assertEquals("还差后台弹出", autoReturnItem.statusLabel)
         assertEquals("开启后台弹出界面", autoReturnItem.primaryActionLabel)
         assertEquals("查看悬浮窗权限", autoReturnItem.secondaryActionLabel)
-        assertEquals(1, OnboardingGatePolicy.maxUnlockedStepIndex(overlayOnly))
-        assertFalse(OnboardingGatePolicy.canSelectStep(2, overlayOnly))
+        // AUTO_RETURN_OVERLAY 属于推荐项（RECOMMENDED），不应卡死后续必选步骤
+        assertFalse(OnboardingGatePolicy.isRequiredPermissionGate(OnboardingStep.AUTO_RETURN, overlayOnly))
+        assertEquals(OnboardingStep.entries.lastIndex, OnboardingGatePolicy.maxUnlockedStepIndex(overlayOnly))
+        assertTrue(OnboardingGatePolicy.canSelectStep(2, overlayOnly))
 
         val bothReady = SetupReadinessBuilder.build(
             survivalSnapshot = RomSurvivalChecker.buildSnapshot(
@@ -378,6 +389,222 @@ class SetupReadinessModelsTest {
         assertEquals("已开启", allowedOem.statusLabel)
         assertEquals(OnboardingStep.entries.lastIndex, OnboardingGatePolicy.maxUnlockedStepIndex(allowedReadiness))
         assertTrue(OnboardingGatePolicy.missingCorePermissionTitles(allowedReadiness).isEmpty())
+    }
+
+    @Test
+    fun genericAndroidExplicitlySatisfiesAutostartAndUsesUnifiedCoreCount() {
+        val rawSnapshot = RomSurvivalChecker.buildSnapshot(
+            checkedAtEpochMs = 8_000L,
+            isXiaomiOrHyperOs = false,
+            manufacturer = "Google",
+            notificationsGranted = true,
+            batteryOptimizationIgnored = true,
+            exactAlarmAllowed = true,
+            autostartGuidanceConfirmed = false,
+            overlayAutoReturnAllowed = true,
+            vendorFamily = OemVendorFamily.GENERIC_ANDROID,
+        ).copy(autostartGuidanceConfirmed = false)
+
+        val readiness = SetupReadinessBuilder.build(
+            survivalSnapshot = rawSnapshot,
+            accountStatus = AccountStatus.HEALTHY,
+            enabledTargetCount = 2,
+        )
+        val oemItem = readiness.itemById(SetupItemId.OEM_BACKGROUND_AUTOSTART)
+        assertTrue(oemItem.completed)
+        assertEquals(SetupItemImportance.RECOMMENDED, oemItem.importance)
+        assertEquals("无需额外配置", oemItem.statusLabel)
+        assertTrue(readiness.allCompleted)
+        assertEquals(2, OnboardingGatePolicy.totalCoreStepCount(readiness))
+        assertEquals(2, OnboardingGatePolicy.completedCoreStepCount(readiness))
+        assertNull(OnboardingGatePolicy.resolveInitialStepIndex(readiness, OnboardingEntryMode.RESUME_INCOMPLETE))
+    }
+
+    @Test
+    fun smartResumePrioritizesRequiredStepsSkipsCompletedAndBlocksWhenAllCompleted() {
+        // 1. 全部完成 -> RESUME_INCOMPLETE 禁止进入（返回 null），Hub/极简页提示均隐藏
+        val allDone = SetupReadinessBuilder.build(
+            survivalSnapshot = RomSurvivalChecker.buildSnapshot(
+                checkedAtEpochMs = 9_000L,
+                isXiaomiOrHyperOs = true,
+                manufacturer = "Xiaomi",
+                notificationsGranted = true,
+                batteryOptimizationIgnored = true,
+                exactAlarmAllowed = true,
+                autostartGuidanceConfirmed = true,
+                overlayAutoReturnAllowed = true,
+                backgroundPopupAllowed = true,
+                vendorFamily = OemVendorFamily.XIAOMI,
+            ),
+            accountStatus = AccountStatus.HEALTHY,
+            enabledTargetCount = 3,
+        )
+        assertNull(OnboardingGatePolicy.resolveInitialStepIndex(allDone, OnboardingEntryMode.RESUME_INCOMPLETE))
+        assertNull(formatOnboardingEntryCopy(allDone))
+        assertNull(resolveSimpleSetupHint(allDone))
+        assertFalse(SetupOnboardingStore.shouldAutoLaunchOnboarding(onboardingCompleted = false, readiness = allDone))
+
+        // 2. 同时缺少推荐项（AUTO_RETURN）和必选项（SELECT_TARGETS）时，RESUME_INCOMPLETE 优先落到 SELECT_TARGETS
+        val targetAndOverlayMissing = SetupReadinessBuilder.build(
+            survivalSnapshot = RomSurvivalChecker.buildSnapshot(
+                checkedAtEpochMs = 10_000L,
+                isXiaomiOrHyperOs = true,
+                manufacturer = "Xiaomi",
+                notificationsGranted = true,
+                batteryOptimizationIgnored = true,
+                exactAlarmAllowed = true,
+                autostartGuidanceConfirmed = true,
+                overlayAutoReturnAllowed = false,
+                vendorFamily = OemVendorFamily.XIAOMI,
+            ),
+            accountStatus = AccountStatus.HEALTHY,
+            enabledTargetCount = 0,
+        )
+        assertEquals(
+            OnboardingStep.SELECT_TARGETS.ordinal,
+            OnboardingGatePolicy.resolveInitialStepIndex(targetAndOverlayMissing, OnboardingEntryMode.RESUME_INCOMPLETE),
+        )
+        // 从 SELECT_TARGETS 跳过后，会前往剩余推荐项 AUTO_RETURN；若两者均已跳过则直接返回 null（绝不强落 CHOOSE_MODE）
+        assertEquals(
+            OnboardingStep.AUTO_RETURN.ordinal,
+            OnboardingGatePolicy.resolveNextStepIndex(
+                readiness = targetAndOverlayMissing,
+                currentIndex = OnboardingStep.SELECT_TARGETS.ordinal,
+                entryMode = OnboardingEntryMode.RESUME_INCOMPLETE,
+                skippedIndices = setOf(OnboardingStep.SELECT_TARGETS.ordinal),
+            ),
+        )
+        assertNull(
+            OnboardingGatePolicy.resolveNextStepIndex(
+                readiness = targetAndOverlayMissing,
+                currentIndex = OnboardingStep.AUTO_RETURN.ordinal,
+                entryMode = OnboardingEntryMode.RESUME_INCOMPLETE,
+                skippedIndices = setOf(
+                    OnboardingStep.SELECT_TARGETS.ordinal,
+                    OnboardingStep.AUTO_RETURN.ordinal,
+                ),
+            ),
+        )
+        val requiredHint = resolveSimpleSetupHint(targetAndOverlayMissing)
+        assertEquals("初始化待补齐 · 还差 2 项", requiredHint?.text)
+        assertEquals(true, requiredHint?.isRequiredPending)
+        assertTrue(SetupOnboardingStore.shouldAutoLaunchOnboarding(onboardingCompleted = false, readiness = targetAndOverlayMissing))
+
+        // 3. 仅缺少推荐项（AUTO_RETURN）时：RESUME_INCOMPLETE 落到 AUTO_RETURN，且 FIRST_RUN 自动弹出不打扰
+        val onlyOverlayMissing = SetupReadinessBuilder.build(
+            survivalSnapshot = RomSurvivalChecker.buildSnapshot(
+                checkedAtEpochMs = 11_000L,
+                isXiaomiOrHyperOs = true,
+                manufacturer = "Xiaomi",
+                notificationsGranted = true,
+                batteryOptimizationIgnored = true,
+                exactAlarmAllowed = true,
+                autostartGuidanceConfirmed = true,
+                overlayAutoReturnAllowed = false,
+                vendorFamily = OemVendorFamily.XIAOMI,
+            ),
+            accountStatus = AccountStatus.HEALTHY,
+            enabledTargetCount = 2,
+        )
+        assertEquals(
+            OnboardingStep.AUTO_RETURN.ordinal,
+            OnboardingGatePolicy.resolveInitialStepIndex(onlyOverlayMissing, OnboardingEntryMode.RESUME_INCOMPLETE),
+        )
+        assertNull(
+            OnboardingGatePolicy.resolveNextStepIndex(
+                readiness = onlyOverlayMissing,
+                currentIndex = OnboardingStep.AUTO_RETURN.ordinal,
+                entryMode = OnboardingEntryMode.RESUME_INCOMPLETE,
+                skippedIndices = setOf(OnboardingStep.AUTO_RETURN.ordinal),
+            ),
+        )
+        val recommendedHint = resolveSimpleSetupHint(onlyOverlayMissing)
+        assertEquals("推荐设置未开启 · 1 项", recommendedHint?.text)
+        assertEquals(false, recommendedHint?.isRequiredPending)
+        val recommendedEntry = formatOnboardingEntryCopy(onlyOverlayMissing)
+        assertEquals("完善推荐设置（还差 1 项）", recommendedEntry?.title)
+        assertFalse(SetupOnboardingStore.shouldAutoLaunchOnboarding(onboardingCompleted = false, readiness = onlyOverlayMissing))
+
+        // 4. FIRST_RUN 模式下在原生 Android 跳过已自动满足的 OEM_BACKGROUND，最终落到 CHOOSE_MODE
+        val genericFirstRun = SetupReadinessBuilder.build(
+            survivalSnapshot = RomSurvivalChecker.buildSnapshot(
+                checkedAtEpochMs = 12_000L,
+                isXiaomiOrHyperOs = false,
+                manufacturer = "Google",
+                notificationsGranted = true,
+                batteryOptimizationIgnored = true,
+                exactAlarmAllowed = true,
+                autostartGuidanceConfirmed = false,
+                overlayAutoReturnAllowed = true,
+                vendorFamily = OemVendorFamily.GENERIC_ANDROID,
+            ),
+            accountStatus = AccountStatus.PENDING_LOGIN,
+            enabledTargetCount = 0,
+        )
+        assertEquals(
+            OnboardingStep.DOUYIN_LOGIN.ordinal,
+            OnboardingGatePolicy.resolveInitialStepIndex(genericFirstRun, OnboardingEntryMode.FIRST_RUN),
+        )
+        assertEquals(
+            OnboardingStep.CHOOSE_MODE.ordinal,
+            OnboardingGatePolicy.resolveNextStepIndex(
+                readiness = genericFirstRun,
+                currentIndex = OnboardingStep.SELECT_TARGETS.ordinal,
+                entryMode = OnboardingEntryMode.FIRST_RUN,
+                skippedIndices = setOf(OnboardingStep.SELECT_TARGETS.ordinal),
+            ),
+        )
+    }
+
+    @Test
+    fun hubSubtitleAndSelfTestDurationFormattersReflectStatusAndConfiguredDelay() {
+        val allDone = SetupReadinessBuilder.build(
+            survivalSnapshot = RomSurvivalChecker.buildSnapshot(
+                checkedAtEpochMs = 13_000L,
+                isXiaomiOrHyperOs = true,
+                manufacturer = "Xiaomi",
+                notificationsGranted = true,
+                batteryOptimizationIgnored = true,
+                exactAlarmAllowed = true,
+                autostartGuidanceConfirmed = true,
+                overlayAutoReturnAllowed = true,
+                backgroundPopupAllowed = true,
+                vendorFamily = OemVendorFamily.XIAOMI,
+            ),
+            accountStatus = AccountStatus.HEALTHY,
+            enabledTargetCount = 2,
+        )
+        assertTrue(formatSurvivalHubSubtitle(allDone, null, compact = false).contains("可做 30 秒唤醒自测"))
+        assertTrue(formatSurvivalHubSubtitle(allDone, null, compact = true).contains("7/7 项已完成 · 可做 30 秒唤醒自测"))
+
+        val coldPassed = WakeSelfTestRecord(
+            generationId = 1L,
+            status = WakeSelfTestStatus.PASSED_COLD_START,
+            scheduledAtEpochMs = 1_000L,
+            targetTriggerAtEpochMs = 31_000L,
+            scheduledProcessSessionId = "s1",
+            receiverArrivedAtEpochMs = 31_050L,
+            servicePromotedAtEpochMs = 31_200L,
+            notificationPosted = true,
+        )
+        assertTrue(formatSurvivalHubSubtitle(allDone, coldPassed, compact = false).contains("上滑冷启自测通过"))
+        assertTrue(formatSurvivalHubSubtitle(allDone, coldPassed, compact = true).contains("上滑冷启自测通过"))
+        assertEquals(30L, wakeSelfTestConfiguredDelaySeconds(coldPassed))
+        assertEquals("30 秒", formatWakeSelfTestDurationLabel(30L))
+        assertEquals("90 秒", formatWakeSelfTestDurationLabel(90L))
+        assertEquals("2 分钟", formatWakeSelfTestDurationLabel(120L))
+        assertEquals("3 分钟", formatWakeSelfTestDurationLabel(180L))
+
+        val scheduled30s = WakeSelfTestRecord(
+            generationId = 2L,
+            status = WakeSelfTestStatus.SCHEDULED,
+            scheduledAtEpochMs = 1_000L,
+            targetTriggerAtEpochMs = 31_000L,
+            scheduledProcessSessionId = "s2",
+        )
+        assertTrue(formatSurvivalHubSubtitle(allDone, scheduled30s, compact = false).contains("30 秒唤醒自测等待中"))
+        val legacyScheduled120s = scheduled30s.copy(targetTriggerAtEpochMs = 121_000L)
+        assertTrue(formatSurvivalHubSubtitle(allDone, legacyScheduled120s, compact = false).contains("2 分钟唤醒自测等待中"))
     }
 
     private class InMemorySharedPreferences : SharedPreferences {

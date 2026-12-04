@@ -395,6 +395,7 @@ fun TodayRoute(
                     onOpenAccountSwitcher = onOpenAccountSwitcher,
                     onSwitchToStandardMode = onSwitchToStandardMode,
                     otherAccountAlertBadge = otherAccountAlertBadge,
+                    setupReadiness = setupReadiness,
                     resolveJobScreenshotFile = { jobId ->
                         container.diagnosticScreenshotStore.resolveJobLatestFile(jobId)
                     },
@@ -1457,7 +1458,7 @@ private fun TodaySetupReadinessCard(
                 border = BorderStroke(1.dp, palette.hairline),
             ) {
                 Text(
-                    text = "分步引导",
+                    text = if (readiness.allRequiredCompleted) "完善推荐" else "继续引导",
                     style = MaterialTheme.typography.labelSmall,
                     fontWeight = FontWeight.SemiBold,
                     maxLines = 1,

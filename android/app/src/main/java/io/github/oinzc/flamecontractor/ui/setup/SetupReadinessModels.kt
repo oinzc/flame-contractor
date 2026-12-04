@@ -100,8 +100,12 @@ object SetupReadinessBuilder {
         val vendor = survivalSnapshot.vendorFamily
         val manufacturer = survivalSnapshot.manufacturer.ifBlank { "Android" }
         val isSystemVerifiedAutostart = survivalSnapshot.autostartDetectedBySystem != null
-        val autostartPassed = survivalSnapshot.autostartDetectedBySystem
-            ?: survivalSnapshot.autostartGuidanceConfirmed
+        val autostartPassed = if (!vendor.requiresManualAutostartConfirmation) {
+            true
+        } else {
+            survivalSnapshot.autostartDetectedBySystem
+                ?: survivalSnapshot.autostartGuidanceConfirmed
+        }
         val needsManualAutostart = vendor.requiresManualAutostartConfirmation && !isSystemVerifiedAutostart
         val oemMeta = RomSurvivalChecker.resolveOemBackgroundGuidance(
             vendorFamily = vendor,
@@ -251,7 +255,7 @@ object SetupReadinessBuilder {
                     isSystemVerifiedAutostart -> "未开启"
                     vendor.requiresManualAutostartConfirmation && autostartPassed -> "已确认开启"
                     vendor.requiresManualAutostartConfirmation -> "待手动确认"
-                    else -> "按需核对"
+                    else -> "无需额外配置"
                 },
                 primaryActionLabel = oemMeta.primaryActionLabel,
                 secondaryActionLabel = oemMeta.secondaryActionLabel,

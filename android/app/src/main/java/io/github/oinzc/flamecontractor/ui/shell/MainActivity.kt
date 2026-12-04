@@ -64,6 +64,8 @@ import io.github.oinzc.flamecontractor.ui.history.HistoryRoute
 import io.github.oinzc.flamecontractor.ui.settings.RomSurvivalChecker
 import io.github.oinzc.flamecontractor.ui.settings.SettingsRoute
 import io.github.oinzc.flamecontractor.ui.settings.SettingsViewModel
+import io.github.oinzc.flamecontractor.ui.setup.OnboardingEntryMode
+import io.github.oinzc.flamecontractor.ui.setup.OnboardingGatePolicy
 import io.github.oinzc.flamecontractor.ui.setup.OnboardingWizardScreen
 import io.github.oinzc.flamecontractor.ui.setup.SetupReadinessBuilder
 import io.github.oinzc.flamecontractor.ui.targets.TargetsRoute
@@ -147,6 +149,8 @@ class MainActivity : AppCompatActivity() {
                     var showOnboardingWizard by rememberSaveable { mutableStateOf(false) }
                     var hasEvaluatedAutoOnboarding by rememberSaveable { mutableStateOf(false) }
                     var onboardingInitialStep by rememberSaveable { mutableStateOf(0) }
+                    var onboardingEntryMode by rememberSaveable { mutableStateOf(OnboardingEntryMode.FIRST_RUN) }
+                    var onboardingLaunchNonce by rememberSaveable { mutableStateOf(0L) }
                     var lastHandledLaunchNonce by rememberSaveable { mutableStateOf(0L) }
                     var pendingFeedbackDraft by remember { mutableStateOf<FeedbackPreFillDraft?>(null) }
                     var pendingFeedbackIssueNumber by rememberSaveable { mutableStateOf<Int?>(null) }
@@ -274,6 +278,17 @@ class MainActivity : AppCompatActivity() {
                             ) {
                                 pendingFeedbackIssueNumber = launchSignal.feedbackIssueNumber
                             }
+                            if (shouldDismissOnboardingForLaunchIntent(
+                                    showOnboardingWizard = showOnboardingWizard,
+                                    entryMode = onboardingEntryMode,
+                                    category = launchSignal.category,
+                                    hasAccountTarget = targetAccountId != null,
+                                    feedbackIssueNumber = launchSignal.feedbackIssueNumber,
+                                )
+                            ) {
+                                // 保留当前进度，不调用 markCompleted()，确保通知目标页不被引导层遮挡
+                                showOnboardingWizard = false
+                            }
                             isFullscreenEditorOpen = false
                             showAccountManagerSheet = false
                             lastHandledLaunchNonce = launchSignal.nonce
@@ -321,12 +336,16 @@ class MainActivity : AppCompatActivity() {
                         hasEvaluatedAutoOnboarding = true
                         val shouldAutoLaunch = SetupOnboardingStore.shouldAutoLaunchOnboarding(
                             onboardingCompleted = onboardingState.onboardingCompleted,
-                            accountStatus = currentAccount?.status ?: AccountStatus.PENDING_LOGIN,
-                            enabledTargetCount = activeEnabledTargetCount,
-                            allCoreSystemReady = survivalSnapshot.coreAllPassed,
+                            readiness = setupReadiness,
                         )
                         if (shouldAutoLaunch) {
-                            onboardingInitialStep = onboardingState.lastStepIndex
+                            onboardingEntryMode = OnboardingEntryMode.FIRST_RUN
+                            onboardingInitialStep = OnboardingGatePolicy.resolveInitialStepIndex(
+                                readiness = setupReadiness,
+                                entryMode = OnboardingEntryMode.FIRST_RUN,
+                                savedStepIndex = onboardingState.lastStepIndex,
+                            ) ?: 0
+                            onboardingLaunchNonce += 1L
                             showOnboardingWizard = true
                         }
                     }
@@ -365,9 +384,38 @@ class MainActivity : AppCompatActivity() {
                     }
 
                     val startOnboardingWizard: () -> Unit = {
-                        refreshSurvivalSnapshot()
-                        onboardingInitialStep = 0
-                        showOnboardingWizard = true
+                        if (activeEnabledTargetCount < 0) {
+                            Toast.makeText(
+                                this@MainActivity,
+                                "正在读取账号与好友状态，请稍后再试",
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                        } else {
+                            val freshSurvival = RomSurvivalChecker.inspect(applicationContext)
+                            survivalSnapshot = freshSurvival
+                            survivalRefreshNonce += 1L
+                            val freshReadiness = SetupReadinessBuilder.build(
+                                survivalSnapshot = freshSurvival,
+                                accountStatus = currentAccount?.status ?: AccountStatus.PENDING_LOGIN,
+                                enabledTargetCount = activeEnabledTargetCount,
+                            )
+                            val targetStep = OnboardingGatePolicy.resolveInitialStepIndex(
+                                readiness = freshReadiness,
+                                entryMode = OnboardingEntryMode.RESUME_INCOMPLETE,
+                            )
+                            if (targetStep == null) {
+                                Toast.makeText(
+                                    this@MainActivity,
+                                    "全部初始化项已完成",
+                                    Toast.LENGTH_SHORT,
+                                ).show()
+                            } else {
+                                onboardingEntryMode = OnboardingEntryMode.RESUME_INCOMPLETE
+                                onboardingInitialStep = targetStep
+                                onboardingLaunchNonce += 1L
+                                showOnboardingWizard = true
+                            }
+                        }
                     }
                     val hasTodayAlert = currentAccount?.let {
                         hasAccountAttention(it, unknownCountsByAccount[it.id] ?: 0)
@@ -662,8 +710,12 @@ class MainActivity : AppCompatActivity() {
                                 readiness = setupReadiness,
                                 activeAccountDisplayName = currentAccount?.displayName.orEmpty(),
                                 initialStepIndex = onboardingInitialStep,
+                                entryMode = onboardingEntryMode,
+                                launchNonce = onboardingLaunchNonce,
                                 onStepChanged = { stepIdx ->
-                                    container.setupOnboardingStore.setLastStepIndex(stepIdx)
+                                    if (onboardingEntryMode == OnboardingEntryMode.FIRST_RUN) {
+                                        container.setupOnboardingStore.setLastStepIndex(stepIdx)
+                                    }
                                 },
                                 onRefreshSurvival = refreshSurvivalSnapshot,
                                 onSetAutostartConfirmed = { confirmed ->
@@ -686,6 +738,14 @@ class MainActivity : AppCompatActivity() {
                                 onSkip = {
                                     container.setupOnboardingStore.markCompleted()
                                     showOnboardingWizard = false
+                                },
+                                onClose = {
+                                    showOnboardingWizard = false
+                                },
+                                onCloseAndOpenTargets = {
+                                    showOnboardingWizard = false
+                                    isFullscreenEditorOpen = false
+                                    navState = navState.selectTab(MainTab.TARGETS, themePreference.displayMode)
                                 },
                                 selectedDisplayMode = themePreference.displayMode,
                                 onSelectDisplayMode = container.themePreferencesStore::setDisplayMode,
@@ -764,4 +824,20 @@ private fun formatSidebarVersionShortLabel(rawVersionName: String): String {
         .substringBefore('-')
         .trim()
     return if (core.isEmpty()) "" else "v$core"
+}
+
+internal fun shouldDismissOnboardingForLaunchIntent(
+    showOnboardingWizard: Boolean,
+    entryMode: OnboardingEntryMode,
+    category: String?,
+    hasAccountTarget: Boolean,
+    feedbackIssueNumber: Int?,
+): Boolean {
+    if (!showOnboardingWizard) return false
+    val cleanCategory = category?.trim()?.takeIf { it.isNotEmpty() }
+    val hasExplicitTarget = cleanCategory != null || hasAccountTarget || feedbackIssueNumber != null
+    return when (entryMode) {
+        OnboardingEntryMode.RESUME_INCOMPLETE -> hasExplicitTarget
+        OnboardingEntryMode.FIRST_RUN -> hasExplicitTarget
+    }
 }

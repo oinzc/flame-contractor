@@ -20,12 +20,20 @@ class WakeSelfTestManagerTest {
         val alarm = Alarm()
         var saved: WakeSelfTestRecord? = null
         val manager = WakeSelfTestManager(alarm, clockMillis = { 1_000 }, sessionId = { "first" }, onPersist = { saved = it })
-        val record = manager.scheduleTwoMinuteTest()
-        assertEquals(121_000, record.targetTriggerAtEpochMs)
-        assertEquals(listOf(121_000L to 1L), alarm.registered)
+        val record = manager.scheduleWakeSelfTest()
+        assertEquals(31_000L, record.targetTriggerAtEpochMs)
+        assertEquals(listOf(31_000L to 1L), alarm.registered)
         assertEquals(WakeSelfTestStatus.SCHEDULED, saved!!.status)
         val restored = WakeSelfTestManager(alarm, initialRecord = saved, clockMillis = { 2_000 })
-        assertEquals(2L, restored.scheduleTwoMinuteTest().generationId)
+        val compatible = restored.scheduleTwoMinuteTest()
+        assertEquals(2L, compatible.generationId)
+        assertEquals(32_000L, compatible.targetTriggerAtEpochMs)
+    }
+
+    @Test fun supportsCustomDelayThroughBothSchedulingEntryPoints() {
+        val manager = WakeSelfTestManager(Alarm(), clockMillis = { 1_000 })
+        assertEquals(121_000L, manager.scheduleWakeSelfTest(120L).targetTriggerAtEpochMs)
+        assertEquals(121_000L, manager.scheduleTwoMinuteTest(120L).targetTriggerAtEpochMs)
     }
 
     @Test fun oldGenerationsCancellationAndEnvironmentChangesCannotBecomePasses() {
@@ -68,8 +76,8 @@ class WakeSelfTestManagerTest {
             manager.scheduleTwoMinuteTest()
             // Simulate process death & restart into a new process session before reconcile
             currentSession = "session-2"
-            assertEquals(WakeSelfTestStatus.SCHEDULED, manager.inspectAndReconcile(180_000, forceStopped)!!.status)
-            assertEquals(status, manager.inspectAndReconcile(180_001, forceStopped)!!.status)
+            assertEquals(WakeSelfTestStatus.SCHEDULED, manager.inspectAndReconcile(90_000, forceStopped)!!.status)
+            assertEquals(status, manager.inspectAndReconcile(90_001, forceStopped)!!.status)
             assertEquals(1, alarm.registered.size)
         }
 
@@ -79,7 +87,7 @@ class WakeSelfTestManagerTest {
         sameProcessManager.scheduleTwoMinuteTest()
         assertEquals(
             WakeSelfTestStatus.FAILED_NOT_TRIGGERED,
-            sameProcessManager.inspectAndReconcile(180_001, wasForceStopped = true)!!.status,
+            sameProcessManager.inspectAndReconcile(90_001, wasForceStopped = true)!!.status,
         )
     }
 
@@ -121,21 +129,22 @@ class WakeSelfTestManagerTest {
     @Test fun receivedAlarmIsNotMisclassifiedAsMissingAndTimeoutIsDistinctFromFgsDenied() {
         val manager = WakeSelfTestManager(Alarm(), clockMillis = { 0 })
         val record = manager.scheduleTwoMinuteTest()
-        assertEquals(180_000L, wakeSelfTestReconcileDeadlineMs(record))
-        manager.onReceiverArrived(record.generationId, 120_001)
-        assertEquals(240_001L, wakeSelfTestReconcileDeadlineMs(manager.snapshot()!!))
-        assertEquals(WakeSelfTestStatus.SCHEDULED, manager.inspectAndReconcile(200_000)!!.status)
+        assertEquals(90_000L, wakeSelfTestReconcileDeadlineMs(record))
+        manager.onReceiverArrived(record.generationId, 30_001)
+        assertEquals(150_001L, wakeSelfTestReconcileDeadlineMs(manager.snapshot()!!))
+        assertEquals(WakeSelfTestStatus.SCHEDULED, manager.inspectAndReconcile(100_000)!!.status)
         manager.onFgsDenied(record.generationId)
         assertEquals(WakeSelfTestStatus.FAILED_FGS_DENIED, manager.snapshot()!!.status)
-        assertFalse(manager.onSelfTestExecuted(record.generationId, 120_001, 120_002, "cold", true))
+        assertFalse(manager.onSelfTestExecuted(record.generationId, 30_001, 30_002, "cold", true))
 
         // If receiver arrived but service never completed past the 120s handoff grace period,
         // reconcile converges to FAILED_HANDOFF_INCOMPLETE (distinct from explicit FAILED_FGS_DENIED).
         val stalled = WakeSelfTestManager(Alarm(), clockMillis = { 0 })
         val r2 = stalled.scheduleTwoMinuteTest()
-        stalled.onReceiverArrived(r2.generationId, 120_000)
-        assertEquals(WakeSelfTestStatus.SCHEDULED, stalled.inspectAndReconcile(240_000)!!.status)
-        assertEquals(WakeSelfTestStatus.FAILED_HANDOFF_INCOMPLETE, stalled.inspectAndReconcile(240_001)!!.status)
+        stalled.onReceiverArrived(r2.generationId, 30_000)
+        assertEquals(150_000L, wakeSelfTestReconcileDeadlineMs(stalled.snapshot()!!))
+        assertEquals(WakeSelfTestStatus.SCHEDULED, stalled.inspectAndReconcile(150_000)!!.status)
+        assertEquals(WakeSelfTestStatus.FAILED_HANDOFF_INCOMPLETE, stalled.inspectAndReconcile(150_001)!!.status)
     }
 
     @Test fun alarmPermissionFailureAndStaleNotificationHaveNoBusinessSideEffects() {
@@ -151,13 +160,13 @@ class WakeSelfTestManagerTest {
         val manager = WakeSelfTestManager(Alarm(), clockMillis = { 0 }, sessionId = { "first" })
         val record = manager.scheduleTwoMinuteTest()
         var count = 0
-        assertTrue(manager.executeAndNotify(record.generationId, 120_000, 123_000, "second") { cold, delay ->
+        assertTrue(manager.executeAndNotify(record.generationId, 30_000, 33_000, "second") { cold, delay ->
             assertTrue(cold)
             assertEquals(3L, delay)
             count++
             false
         })
-        assertFalse(manager.executeAndNotify(record.generationId, 120_000, 123_000, "second") { _, _ -> count++; true })
+        assertFalse(manager.executeAndNotify(record.generationId, 30_000, 33_000, "second") { _, _ -> count++; true })
         assertEquals(1, count)
         assertEquals(false, manager.snapshot()!!.notificationPosted)
         assertEquals("PASSED_COLD_START", manager.snapshot()!!.diagnosticSummary())

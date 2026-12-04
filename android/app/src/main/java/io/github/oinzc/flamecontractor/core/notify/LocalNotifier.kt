@@ -201,10 +201,28 @@ class LocalNotifier(context: Context) {
                 .setContentText(body).setStyle(NotificationCompat.BigTextStyle().bigText(body))
                 .setCategory(NotificationCompat.CATEGORY_STATUS).setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
                 .setAutoCancel(true)
-            createLaunchPendingIntent(null, DEFAULT_ACCOUNT_ID)?.let { builder.setContentIntent(it) }
+            createWakeSelfTestPendingIntent()?.let { builder.setContentIntent(it) }
             NotificationManagerCompat.from(appContext).notify(NOTIFICATION_ID_WAKE_SELF_TEST, builder.build())
             true
         }.getOrDefault(false)
+    }
+
+    private fun createWakeSelfTestPendingIntent(): PendingIntent? {
+        val launchIntent = appContext.packageManager
+            ?.getLaunchIntentForPackage(appContext.packageName)
+            ?: return null
+        launchIntent.addFlags(
+            Intent.FLAG_ACTIVITY_NEW_TASK or
+                Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                Intent.FLAG_ACTIVITY_CLEAR_TOP,
+        )
+        launchIntent.putExtra(EXTRA_URGENT_CATEGORY, CATEGORY_WAKE_SELF_TEST)
+        return PendingIntent.getActivity(
+            appContext,
+            NOTIFICATION_ID_WAKE_SELF_TEST,
+            launchIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
     }
 
     private fun canPostNotifications(): Boolean {
@@ -252,6 +270,7 @@ class LocalNotifier(context: Context) {
         const val EXTRA_ACCOUNT_ID = "extra_account_id"
         const val EXTRA_FEEDBACK_ISSUE_NUMBER = "extra_feedback_issue_number"
         const val CATEGORY_FEEDBACK_REPLY = "feedback_reply"
+        const val CATEGORY_WAKE_SELF_TEST = "wake_self_test"
         const val NOTIFICATION_ID_DAILY_SUMMARY = 3001
         const val NOTIFICATION_ID_WAKE_SELF_TEST = 3099
         private const val NOTIFICATION_ID_FEEDBACK_BASE = 3200

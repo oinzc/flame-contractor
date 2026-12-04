@@ -54,6 +54,8 @@ import io.github.oinzc.flamecontractor.core.theme.UiDisplayMode
 import io.github.oinzc.flamecontractor.core.update.AppUpdateStatus
 import io.github.oinzc.flamecontractor.core.update.AppUpdateUiState
 import io.github.oinzc.flamecontractor.data.db.AccountStatus
+import io.github.oinzc.flamecontractor.scheduler.WakeSelfTestRecord
+import io.github.oinzc.flamecontractor.scheduler.WakeSelfTestStatus
 import io.github.oinzc.flamecontractor.ui.components.FlameAlertStrip
 import io.github.oinzc.flamecontractor.ui.components.FlameCard
 import io.github.oinzc.flamecontractor.ui.components.FlameGroupedSection
@@ -66,6 +68,7 @@ import io.github.oinzc.flamecontractor.ui.components.FlameTone
 import io.github.oinzc.flamecontractor.ui.components.LocalFlameChromeHandlesGlobalNav
 import io.github.oinzc.flamecontractor.ui.components.performFlameLightTick
 import io.github.oinzc.flamecontractor.ui.setup.SetupReadinessBuilder
+import io.github.oinzc.flamecontractor.ui.setup.SetupReadinessSnapshot
 import io.github.oinzc.flamecontractor.ui.shell.SettingsSection
 import io.github.oinzc.flamecontractor.ui.theme.FlameThemeTokens
 import io.github.oinzc.flamecontractor.ui.update.formatPrefixedVersion
@@ -135,12 +138,12 @@ internal fun SettingsHubScreen(
                 !readiness.allRequiredCompleted -> FlameTone.WARNING
                 else -> FlameTone.NEUTRAL
             }
-            val readinessSummary = if (readiness.allCompleted) {
-                "${readiness.vendorFamily.displayName} · 全部 ${readiness.totalCount} 项系统权限与账号配置已就绪"
-            } else {
-                val pendingName = readiness.nextPendingItem?.title ?: "查看未完成项"
-                "${readiness.vendorFamily.displayName} · 下一项：$pendingName"
-            }
+            val readinessSummary = formatSurvivalHubSubtitle(
+                readiness = readiness,
+                wakeSelfTestRecord = uiState.wakeSelfTestRecord,
+                compact = false,
+            )
+            val onboardingEntry = formatOnboardingEntryCopy(readiness)
 
             FlameGroupedSection(title = "上手与配置状态") {
                 FlameListRow(
@@ -172,29 +175,31 @@ internal fun SettingsHubScreen(
                             HubChevron()
                         }
                     },
-                    showDivider = true,
+                    showDivider = onboardingEntry != null,
                     onClick = { onSelectSection(SettingsSection.SURVIVAL) },
                 )
 
-                FlameListRow(
-                    title = "新手分步设置引导",
-                    subtitle = "逐项说明每项权限的作用并一步步完成设置（全品牌安卓适用）",
-                    leading = {
-                        FlameRowAvatar(tone = FlameTone.EMBER) {
-                            Icon(
-                                imageVector = Icons.Outlined.PlayCircleOutline,
-                                contentDescription = null,
-                                modifier = Modifier.size(18.dp),
-                            )
-                        }
-                    },
-                    trailing = { HubChevron() },
-                    showDivider = false,
-                    onClick = {
-                        haptics.performFlameLightTick()
-                        onStartOnboardingWizard()
-                    },
-                )
+                if (onboardingEntry != null) {
+                    FlameListRow(
+                        title = onboardingEntry.title,
+                        subtitle = onboardingEntry.subtitle,
+                        leading = {
+                            FlameRowAvatar(tone = FlameTone.EMBER) {
+                                Icon(
+                                    imageVector = Icons.Outlined.PlayCircleOutline,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                        },
+                        trailing = { HubChevron() },
+                        showDivider = false,
+                        onClick = {
+                            haptics.performFlameLightTick()
+                            onStartOnboardingWizard()
+                        },
+                    )
+                }
             }
 
             // 快捷醒目入口：问题反馈与建议（紧跟上手清单，首屏可见）
@@ -627,10 +632,15 @@ internal fun SettingsMasterDirectoryPane(
             }
         }
 
+        val directoryOnboardingEntry = formatOnboardingEntryCopy(readiness)
         SettingsDirectoryGroupLabel("上手与配置")
         SettingsDirectoryItem(
             title = SettingsSection.SURVIVAL.title,
-            subtitle = "${readiness.completedCount}/${readiness.totalCount} 项已完成",
+            subtitle = formatSurvivalHubSubtitle(
+                readiness = readiness,
+                wakeSelfTestRecord = uiState.wakeSelfTestRecord,
+                compact = true,
+            ),
             icon = if (readiness.allCompleted) Icons.Outlined.CheckCircle else Icons.Outlined.Security,
             selected = selectedSection == SettingsSection.SURVIVAL,
             onClick = {
@@ -638,16 +648,18 @@ internal fun SettingsMasterDirectoryPane(
                 onSelectSection(SettingsSection.SURVIVAL)
             },
         )
-        SettingsDirectoryItem(
-            title = "新手分步设置引导",
-            subtitle = "全品牌权限逐项引导",
-            icon = Icons.Outlined.PlayCircleOutline,
-            selected = false,
-            onClick = {
-                haptics.performFlameLightTick()
-                onStartOnboardingWizard()
-            },
-        )
+        if (directoryOnboardingEntry != null) {
+            SettingsDirectoryItem(
+                title = directoryOnboardingEntry.compactTitle,
+                subtitle = directoryOnboardingEntry.compactSubtitle,
+                icon = Icons.Outlined.PlayCircleOutline,
+                selected = false,
+                onClick = {
+                    haptics.performFlameLightTick()
+                    onStartOnboardingWizard()
+                },
+            )
+        }
 
         SettingsDirectoryGroupLabel("个性化与执行")
         SettingsDirectoryItem(
@@ -837,4 +849,81 @@ private fun HubChevron() {
         tint = FlameThemeTokens.palette.inkTertiary,
         modifier = Modifier.size(20.dp),
     )
+}
+
+internal data class OnboardingEntryCopy(
+    val title: String,
+    val subtitle: String,
+    val compactTitle: String,
+    val compactSubtitle: String,
+)
+
+internal fun formatOnboardingEntryCopy(readiness: SetupReadinessSnapshot): OnboardingEntryCopy? {
+    if (readiness.allCompleted) return null
+    val remaining = (readiness.totalCount - readiness.completedCount).coerceAtLeast(1)
+    return if (readiness.allRequiredCompleted) {
+        OnboardingEntryCopy(
+            title = "完善推荐设置（还差 $remaining 项）",
+            subtitle = "必选项均已就绪，点击直接从推荐项继续",
+            compactTitle = "完善推荐设置",
+            compactSubtitle = "还差 $remaining 项 · 从未完成处继续",
+        )
+    } else {
+        OnboardingEntryCopy(
+            title = "继续未完成引导（还差 $remaining 项）",
+            subtitle = "跳过已就绪项，直接从未完成步骤继续配置",
+            compactTitle = "继续未完成引导",
+            compactSubtitle = "还差 $remaining 项 · 从未完成处继续",
+        )
+    }
+}
+
+internal fun formatSurvivalHubSubtitle(
+    readiness: SetupReadinessSnapshot,
+    wakeSelfTestRecord: WakeSelfTestRecord?,
+    compact: Boolean,
+): String {
+    val selfTestLabel = when (wakeSelfTestRecord?.status) {
+        WakeSelfTestStatus.SCHEDULED -> if (compact) {
+            "唤醒自测等待中"
+        } else {
+            val activeDelayLabel = formatWakeSelfTestDurationLabel(
+                wakeSelfTestConfiguredDelaySeconds(wakeSelfTestRecord),
+            )
+            "${activeDelayLabel}唤醒自测等待中"
+        }
+        WakeSelfTestStatus.PASSED_COLD_START -> "上滑冷启自测通过"
+        WakeSelfTestStatus.PASSED_WARM_PROCESS -> if (compact) "温进程自测通过" else "温进程自测通过（可补测冷启）"
+        WakeSelfTestStatus.FAILED_FORCE_STOPPED,
+        WakeSelfTestStatus.FAILED_NOT_TRIGGERED,
+        WakeSelfTestStatus.FAILED_FGS_DENIED,
+        WakeSelfTestStatus.FAILED_HANDOFF_INCOMPLETE,
+        WakeSelfTestStatus.FAILED_ALARM_DENIED,
+        -> if (compact) "上次自测未通过" else "上次唤醒自测未通过"
+
+        WakeSelfTestStatus.INVALIDATED_ENV_CHANGE,
+        WakeSelfTestStatus.CANCELLED,
+        null,
+        -> "可做 30 秒唤醒自测"
+    }
+
+    return if (readiness.allCompleted) {
+        if (compact) {
+            "${readiness.completedCount}/${readiness.totalCount} 项已完成 · $selfTestLabel"
+        } else {
+            "${readiness.vendorFamily.displayName} · 全部就绪 · $selfTestLabel"
+        }
+    } else {
+        if (compact) {
+            if (wakeSelfTestRecord?.status == WakeSelfTestStatus.SCHEDULED) {
+                "${readiness.completedCount}/${readiness.totalCount} 项 · 唤醒自测等待中"
+            } else {
+                val pending = readiness.totalCount - readiness.completedCount
+                "${readiness.completedCount}/${readiness.totalCount} 项 · 待补齐 $pending 项"
+            }
+        } else {
+            val pendingName = readiness.nextPendingItem?.title ?: "查看未完成项"
+            "${readiness.vendorFamily.displayName} · 下一项：$pendingName"
+        }
+    }
 }

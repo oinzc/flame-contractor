@@ -41,6 +41,7 @@ import java.time.Instant
 import javax.crypto.KeyGenerator
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.Flow
@@ -1351,6 +1352,7 @@ class SettingsViewModelTest {
                 batteryOptimizationIgnored = true,
                 exactAlarmAllowed = true,
                 autostartGuidanceConfirmed = true,
+                dailySummaryChannelEnabled = true,
                 overlayAutoReturnAllowed = true,
                 backgroundPopupAllowed = true,
                 autostartDetectedBySystem = true,
@@ -1380,6 +1382,7 @@ class SettingsViewModelTest {
                 systemDiagnosticsProvider = { systemDiag },
                 safetyNetHeartbeatProvider = { heartbeat },
                 wasForceStoppedProvider = { true },
+                isExecutionRunningProvider = { false },
             )
             advanceUntilIdle()
             assertNull(vm.uiState.value.wakeSelfTestRecord)
@@ -1443,6 +1446,199 @@ class SettingsViewModelTest {
         }
     }
 
+    @Test
+    fun wakeSelfTestDefaultsToThirtySecondsAndIgnoresUnrelatedSetupRequirements() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val vmScope = CoroutineScope(dispatcher + SupervisorJob())
+        val registeredAlarms = mutableListOf<Pair<Long, Long>>()
+        val manager = createWakeSelfTestManager(registeredAlarms)
+        val survival = MutableWakeSelfTestSurvivalGateway(wakeSelfTestSnapshot())
+        try {
+            val vm = createViewModel(
+                vmScope, dispatcher,
+                accountRepo = FakeSettingsAccountRepository(
+                    initialAccount = AccountEntity(id = DEFAULT_ACCOUNT_ID, status = AccountStatus.PENDING_LOGIN),
+                ),
+                survivalGateway = survival,
+                wakeSelfTestManager = manager,
+            )
+            advanceUntilIdle()
+            survival.snapshot = survival.snapshot.copy(checkedAtEpochMs = 2_000L)
+            // Matches SettingsScreen's no-argument callback and also checks rapid taps.
+            val start: () -> Unit = vm::startWakeSelfTest
+            start()
+            assertTrue(vm.uiState.value.isWakeSelfTestBusy)
+            start()
+            advanceUntilIdle()
+
+            val record = vm.uiState.value.wakeSelfTestRecord!!
+            assertEquals(30_000L, record.targetTriggerAtEpochMs - record.scheduledAtEpochMs)
+            assertEquals(WakeSelfTestStatus.SCHEDULED, record.status)
+            assertEquals(listOf(31_000L to 1L), registeredAlarms)
+            assertEquals(survival.snapshot, vm.uiState.value.survivalSnapshot)
+            assertFalse(vm.uiState.value.isWakeSelfTestBusy)
+            assertNull(vm.uiState.value.wakeSelfTestError)
+        } finally {
+            vmScope.cancel()
+        }
+    }
+
+    @Test
+    fun wakeSelfTestBlocksWhenFreshNotificationPermissionIsMissing() = assertWakeSelfTestBlocked(
+        freshSnapshot = wakeSelfTestSnapshot(notificationsGranted = false),
+        expectedError = "请先开启系统通知权限，否则到点后无法看到测试通知",
+    )
+
+    @Test
+    fun wakeSelfTestBlocksWhenFreshSummaryChannelIsDisabled() = assertWakeSelfTestBlocked(
+        freshSnapshot = wakeSelfTestSnapshot(dailySummaryChannelEnabled = false),
+        expectedError = "「每日续火摘要」通知通道已关闭，请先开启后再开始唤醒自测",
+    )
+
+    @Test
+    fun wakeSelfTestBlocksWhenFreshExactAlarmPermissionIsMissing() = assertWakeSelfTestBlocked(
+        freshSnapshot = wakeSelfTestSnapshot(exactAlarmAllowed = false),
+        expectedError = "请先允许「精确闹钟」权限后再开始唤醒自测",
+    )
+
+    @Test
+    fun wakeSelfTestBlocksWhileExecutionIsRunning() = assertWakeSelfTestBlocked(
+        freshSnapshot = wakeSelfTestSnapshot(),
+        executionRunning = true,
+        expectedError = "当前正在执行续火或扫描任务，请等待完成后再发起唤醒自测",
+    )
+
+    @Test
+    fun reconcileWakeSelfTestCoalescesConcurrentCallsAndReleasesAfterFailure() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val vmScope = CoroutineScope(dispatcher + SupervisorJob())
+        var inspections = 0
+        var failInspection = false
+        try {
+            val vm = createViewModel(
+                vmScope, dispatcher,
+                wakeSelfTestManager = createWakeSelfTestManager(mutableListOf()),
+                wasForceStoppedProvider = {
+                    inspections++
+                    if (failInspection) throw IllegalStateException("diagnostics unavailable")
+                    false
+                },
+            )
+            advanceUntilIdle()
+            inspections = 0
+            repeat(5) { vm.reconcileWakeSelfTest() }
+            advanceUntilIdle()
+            assertEquals(1, inspections)
+
+            failInspection = true
+            repeat(5) { vm.reconcileWakeSelfTest() }
+            advanceUntilIdle()
+            assertEquals(2, inspections)
+
+            failInspection = false
+            repeat(5) { vm.reconcileWakeSelfTest() }
+            advanceUntilIdle()
+            assertEquals(3, inspections)
+        } finally {
+            vmScope.cancel()
+        }
+    }
+
+    @Test
+    fun reconcileWakeSelfTestReleasesWhenCancelledBeforeCoroutineStarts() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val vmScope = CoroutineScope(dispatcher + SupervisorJob())
+        var inspections = 0
+        try {
+            val vm = createViewModel(
+                vmScope, dispatcher,
+                wakeSelfTestManager = createWakeSelfTestManager(mutableListOf()),
+                wasForceStoppedProvider = { inspections++; false },
+            )
+            advanceUntilIdle()
+            inspections = 0
+            val parent = vmScope.coroutineContext[Job]!!
+            val observers = parent.children.toSet()
+            vm.reconcileWakeSelfTest()
+            val pendingReconcile = (parent.children.toSet() - observers).single()
+            pendingReconcile.cancel()
+            advanceUntilIdle()
+            assertEquals(0, inspections)
+
+            repeat(5) { vm.reconcileWakeSelfTest() }
+            advanceUntilIdle()
+            assertEquals(1, inspections)
+        } finally {
+            vmScope.cancel()
+        }
+    }
+
+    private fun assertWakeSelfTestBlocked(
+        freshSnapshot: RomSurvivalSnapshot,
+        expectedError: String,
+        executionRunning: Boolean = false,
+    ) = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val vmScope = CoroutineScope(dispatcher + SupervisorJob())
+        val registeredAlarms = mutableListOf<Pair<Long, Long>>()
+        val manager = createWakeSelfTestManager(registeredAlarms)
+        val survival = MutableWakeSelfTestSurvivalGateway(wakeSelfTestSnapshot())
+        try {
+            val vm = createViewModel(
+                vmScope, dispatcher,
+                survivalGateway = survival,
+                wakeSelfTestManager = manager,
+                isExecutionRunningProvider = { executionRunning },
+            )
+            advanceUntilIdle()
+            // Revoke permission after the UI's initial snapshot to require a fresh inspection.
+            survival.snapshot = freshSnapshot.copy(checkedAtEpochMs = 2_000L)
+            vm.startWakeSelfTest()
+            advanceUntilIdle()
+
+            assertTrue(registeredAlarms.isEmpty())
+            assertNull(manager.snapshot())
+            assertNull(vm.uiState.value.wakeSelfTestRecord)
+            assertFalse(vm.uiState.value.isWakeSelfTestBusy)
+            assertEquals(expectedError, vm.uiState.value.wakeSelfTestError)
+            assertEquals(survival.snapshot, vm.uiState.value.survivalSnapshot)
+        } finally {
+            vmScope.cancel()
+        }
+    }
+
+    private fun createWakeSelfTestManager(registeredAlarms: MutableList<Pair<Long, Long>>) = WakeSelfTestManager(
+        alarm = object : WakeSelfTestAlarm {
+            override fun schedule(targetAtEpochMs: Long, generationId: Long) {
+                registeredAlarms += targetAtEpochMs to generationId
+            }
+            override fun cancel() = Unit
+        },
+        clockMillis = { 1_000L },
+        sessionId = { "test-session" },
+    )
+
+    private fun wakeSelfTestSnapshot(
+        notificationsGranted: Boolean = true,
+        dailySummaryChannelEnabled: Boolean = true,
+        exactAlarmAllowed: Boolean = true,
+    ): RomSurvivalSnapshot = RomSurvivalChecker.buildSnapshot(
+        checkedAtEpochMs = 1_000L,
+        isXiaomiOrHyperOs = false,
+        manufacturer = "Google",
+        notificationsGranted = notificationsGranted,
+        dailySummaryChannelEnabled = dailySummaryChannelEnabled,
+        exactAlarmAllowed = exactAlarmAllowed,
+        batteryOptimizationIgnored = false,
+        autostartGuidanceConfirmed = false,
+        overlayAutoReturnAllowed = false,
+    )
+
+    private class MutableWakeSelfTestSurvivalGateway(var snapshot: RomSurvivalSnapshot) : SettingsSurvivalGateway {
+        override fun inspect(): RomSurvivalSnapshot = snapshot
+        override fun setAutostartConfirmed(confirmed: Boolean) = Unit
+    }
+
     private fun createRealSelectorStore(subDir: String): SelectorBundleStore {
         val assetCandidates = listOf(
             File("src/main/assets/selectors_bundle.json"),
@@ -1470,6 +1666,9 @@ class SettingsViewModelTest {
         envProvider: SettingsDiagnosticsEnvProvider = FakeDiagnosticsEnvProvider(),
         backupGateway: SettingsBackupGateway = FakeBackupGateway(),
         accountId: String = DEFAULT_ACCOUNT_ID,
+        wakeSelfTestManager: WakeSelfTestManager? = null,
+        wasForceStoppedProvider: () -> Boolean? = { false },
+        isExecutionRunningProvider: () -> Boolean = { false },
     ): SettingsViewModel = SettingsViewModel(
         accountRepo = accountRepo,
         scheduleGateway = scheduleGateway,
@@ -1483,6 +1682,9 @@ class SettingsViewModelTest {
         clockMillis = { 1_763_740_500_000L },
         accountId = accountId,
         coroutineScope = vmScope,
+        wakeSelfTestManager = wakeSelfTestManager,
+        wasForceStoppedProvider = wasForceStoppedProvider,
+        isExecutionRunningProvider = isExecutionRunningProvider,
     )
 
     private class FakeSettingsAccountRepository(

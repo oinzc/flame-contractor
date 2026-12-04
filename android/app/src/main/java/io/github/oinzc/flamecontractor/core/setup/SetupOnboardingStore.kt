@@ -3,6 +3,7 @@ package io.github.oinzc.flamecontractor.core.setup
 import android.content.Context
 import android.content.SharedPreferences
 import io.github.oinzc.flamecontractor.data.db.AccountStatus
+import io.github.oinzc.flamecontractor.ui.setup.SetupReadinessSnapshot
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -94,6 +95,18 @@ class SetupOnboardingStore(
             return accountStatus == AccountStatus.PENDING_LOGIN ||
                 enabledTargetCount <= 0 ||
                 !allCoreSystemReady
+        }
+
+        /**
+         * 基于统一的 SetupReadinessSnapshot 判定冷启动后是否应自动弹出新手引导。
+         * 当且仅当未完成引导且仍存在未完成的必选（REQUIRED）初始化项时自动弹出。
+         */
+        fun shouldAutoLaunchOnboarding(
+            onboardingCompleted: Boolean,
+            readiness: SetupReadinessSnapshot,
+        ): Boolean {
+            if (onboardingCompleted) return false
+            return !readiness.allRequiredCompleted
         }
     }
 }

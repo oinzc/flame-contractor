@@ -48,7 +48,7 @@ class WakeSelfTestManager(
     val record: StateFlow<WakeSelfTestRecord?> = mutableRecord.asStateFlow()
     @Synchronized fun snapshot(): WakeSelfTestRecord? = mutableRecord.value
 
-    @Synchronized fun scheduleTwoMinuteTest(delaySeconds: Long = 120L): WakeSelfTestRecord {
+    @Synchronized fun scheduleWakeSelfTest(delaySeconds: Long = DEFAULT_DELAY_SECONDS): WakeSelfTestRecord {
         require(delaySeconds in 1..3_600) { "Self-test delay out of range" }
         runCatching { alarm.cancel() }
         val now = clockMillis()
@@ -66,6 +66,9 @@ class WakeSelfTestManager(
             next.copy(status = WakeSelfTestStatus.FAILED_ALARM_DENIED).also { save(it) }
         }
     }
+
+    @Synchronized fun scheduleTwoMinuteTest(delaySeconds: Long = DEFAULT_DELAY_SECONDS): WakeSelfTestRecord =
+        scheduleWakeSelfTest(delaySeconds)
 
     @Synchronized fun cancelActiveTest() {
         try { alarm.cancel() } finally {
@@ -110,13 +113,13 @@ class WakeSelfTestManager(
             val arrivedAt = current.receiverArrivedAtEpochMs
             val restartedAfterSchedule = currentProcessSessionId != current.scheduledProcessSessionId
             val nextStatus = when {
-                arrivedAt == null && nowEpochMs > current.targetTriggerAtEpochMs + 60_000L ->
+                arrivedAt == null && nowEpochMs > current.targetTriggerAtEpochMs + UNRECEIVED_GRACE_MS ->
                     if (wasForceStopped == true && restartedAfterSchedule) {
                         WakeSelfTestStatus.FAILED_FORCE_STOPPED
                     } else {
                         WakeSelfTestStatus.FAILED_NOT_TRIGGERED
                     }
-                arrivedAt != null && nowEpochMs > arrivedAt + 120_000L ->
+                arrivedAt != null && nowEpochMs > arrivedAt + HANDOFF_GRACE_MS ->
                     WakeSelfTestStatus.FAILED_HANDOFF_INCOMPLETE
                 else -> null
             }
@@ -199,6 +202,9 @@ class WakeSelfTestManager(
     )
 
     companion object {
+        const val DEFAULT_DELAY_SECONDS: Long = 30L
+        const val UNRECEIVED_GRACE_MS: Long = 60_000L
+        const val HANDOFF_GRACE_MS: Long = 120_000L
         const val PREFS_NAME = "flame_wake_self_test"
         const val REQUEST_CODE_WAKE_SELF_TEST = 4106
         private val ENVIRONMENT_ACTIONS = setOf("android.intent.action.BOOT_COMPLETED", "android.intent.action.TIME_SET",

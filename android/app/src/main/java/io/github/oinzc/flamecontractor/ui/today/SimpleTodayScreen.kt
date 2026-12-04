@@ -103,6 +103,7 @@ import io.github.oinzc.flamecontractor.ui.components.flamePressScale
 import io.github.oinzc.flamecontractor.ui.components.performFlameLightTick
 import io.github.oinzc.flamecontractor.ui.components.rememberReducedMotion
 import io.github.oinzc.flamecontractor.ui.components.resolveFlameToneColors
+import io.github.oinzc.flamecontractor.ui.setup.SetupReadinessSnapshot
 import io.github.oinzc.flamecontractor.ui.shell.MainTab
 import io.github.oinzc.flamecontractor.ui.shell.SettingsSection
 import io.github.oinzc.flamecontractor.ui.shell.accountStatusStyle
@@ -546,6 +547,7 @@ fun SimpleTodayScreen(
     onOpenAccountSwitcher: () -> Unit = {},
     onSwitchToStandardMode: () -> Unit = { onOpenSettings(SettingsSection.APPEARANCE) },
     otherAccountAlertBadge: Boolean = false,
+    setupReadiness: SetupReadinessSnapshot? = null,
     resolveJobScreenshotFile: (String) -> File? = { null },
     showTopBar: Boolean = true,
     showSnackbarHost: Boolean = true,
@@ -568,6 +570,9 @@ fun SimpleTodayScreen(
         formatSimpleScheduleLine(state)
     }
     val isInitialLoading = state.isLoading && state.account == null
+    val setupHint = remember(setupReadiness) {
+        resolveSimpleSetupHint(setupReadiness)
+    }
     val showReloginHint = state.account?.status in setOf(
         AccountStatus.AUTH_EXPIRED,
         AccountStatus.VERIFICATION_REQUIRED,
@@ -663,6 +668,7 @@ fun SimpleTodayScreen(
                                 state = state,
                                 actionState = actionState,
                                 scheduleLine = scheduleLine,
+                                setupHint = setupHint,
                                 isInitialLoading = false,
                                 metrics = metrics,
                                 leftAligned = true,
@@ -670,6 +676,7 @@ fun SimpleTodayScreen(
                                 compactVertical = isShortLandscape,
                                 onOpenTargets = { onOpenTab(MainTab.TARGETS) },
                                 onOpenSchedule = { onOpenSettings(SettingsSection.SCHEDULE) },
+                                onOpenSurvival = { onOpenSettings(SettingsSection.SURVIVAL) },
                                 onBindDefaultTemplateToUnbound = onBindDefaultTemplateToUnbound,
                             )
                         }
@@ -712,6 +719,7 @@ fun SimpleTodayScreen(
                         state = state,
                         actionState = actionState,
                         scheduleLine = scheduleLine,
+                        setupHint = setupHint,
                         isInitialLoading = isInitialLoading,
                         metrics = metrics,
                         leftAligned = false,
@@ -719,6 +727,7 @@ fun SimpleTodayScreen(
                         compactVertical = false,
                         onOpenTargets = { onOpenTab(MainTab.TARGETS) },
                         onOpenSchedule = { onOpenSettings(SettingsSection.SCHEDULE) },
+                        onOpenSurvival = { onOpenSettings(SettingsSection.SURVIVAL) },
                         onBindDefaultTemplateToUnbound = onBindDefaultTemplateToUnbound,
                     )
 
@@ -1296,6 +1305,7 @@ private fun SimpleHeroEditorialSection(
     state: TodayUiState,
     actionState: SimpleActionState,
     scheduleLine: String,
+    setupHint: SimpleSetupHint?,
     isInitialLoading: Boolean,
     metrics: SimpleLayoutMetrics,
     leftAligned: Boolean,
@@ -1303,6 +1313,7 @@ private fun SimpleHeroEditorialSection(
     compactVertical: Boolean,
     onOpenTargets: () -> Unit,
     onOpenSchedule: () -> Unit,
+    onOpenSurvival: () -> Unit,
     onBindDefaultTemplateToUnbound: () -> Unit = {},
 ) {
     val palette = FlameThemeTokens.palette
@@ -1557,6 +1568,13 @@ private fun SimpleHeroEditorialSection(
                         state.account.status in setOf(AccountStatus.HEALTHY, AccountStatus.RUNNING),
                     onClick = onOpenSchedule,
                 )
+                if (setupHint != null) {
+                    Spacer(modifier = Modifier.height(2.dp))
+                    SimpleQuietSetupHintRow(
+                        hint = setupHint,
+                        onClick = onOpenSurvival,
+                    )
+                }
             }
 
             if (state.unboundEnabledTargetCount > 0 && state.boundEnabledTargetCount > 0) {
@@ -1576,6 +1594,13 @@ private fun SimpleHeroEditorialSection(
                     state.account.status in setOf(AccountStatus.HEALTHY, AccountStatus.RUNNING),
                 onClick = onOpenSchedule,
             )
+            if (setupHint != null) {
+                Spacer(modifier = Modifier.height(if (compactVertical) 0.dp else 2.dp))
+                SimpleQuietSetupHintRow(
+                    hint = setupHint,
+                    onClick = onOpenSurvival,
+                )
+            }
         }
     }
 }
@@ -1930,6 +1955,79 @@ private fun SimpleQuietScheduleRow(
             contentDescription = "调整定时设置",
             tint = palette.inkTertiary,
             modifier = Modifier.size(15.dp),
+        )
+    }
+}
+
+internal data class SimpleSetupHint(
+    val text: String,
+    val isRequiredPending: Boolean,
+)
+
+internal fun resolveSimpleSetupHint(readiness: SetupReadinessSnapshot?): SimpleSetupHint? {
+    if (readiness == null || readiness.allCompleted) return null
+    val remaining = (readiness.totalCount - readiness.completedCount).coerceAtLeast(1)
+    return if (!readiness.allRequiredCompleted) {
+        SimpleSetupHint(
+            text = "初始化待补齐 · 还差 $remaining 项",
+            isRequiredPending = true,
+        )
+    } else {
+        SimpleSetupHint(
+            text = "推荐设置未开启 · $remaining 项",
+            isRequiredPending = false,
+        )
+    }
+}
+
+@Composable
+private fun SimpleQuietSetupHintRow(
+    hint: SimpleSetupHint,
+    onClick: () -> Unit,
+) {
+    val palette = FlameThemeTokens.palette
+    val semantics = FlameThemeTokens.semanticColors
+    val haptics = LocalHapticFeedback.current
+    val interaction = remember { MutableInteractionSource() }
+
+    Row(
+        modifier = Modifier
+            .flamePressScale(interactionSource = interaction)
+            .clip(RoundedCornerShape(999.dp))
+            .clickable(
+                interactionSource = interaction,
+                indication = null,
+                role = Role.Button,
+                onClick = {
+                    haptics.performFlameLightTick()
+                    onClick()
+                },
+            )
+            .heightIn(min = 34.dp)
+            .padding(horizontal = 12.dp, vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .size(6.dp)
+                .clip(CircleShape)
+                .background(if (hint.isRequiredPending) semantics.warning else palette.inkTertiary),
+        )
+        Text(
+            text = hint.text,
+            style = MaterialTheme.typography.labelMedium,
+            fontWeight = FontWeight.Medium,
+            color = if (hint.isRequiredPending) palette.inkSecondary else palette.inkTertiary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f, fill = false),
+        )
+        Icon(
+            imageVector = Icons.AutoMirrored.Outlined.KeyboardArrowRight,
+            contentDescription = "查看初始化与权限清单",
+            tint = palette.inkTertiary,
+            modifier = Modifier.size(14.dp),
         )
     }
 }

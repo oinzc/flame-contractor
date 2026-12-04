@@ -5,6 +5,7 @@ import io.github.oinzc.flamecontractor.core.notify.UrgentCategory
 import io.github.oinzc.flamecontractor.core.theme.UiDisplayMode
 import io.github.oinzc.flamecontractor.data.db.AccountStatus
 import io.github.oinzc.flamecontractor.data.db.DEFAULT_ACCOUNT_ID
+import io.github.oinzc.flamecontractor.ui.setup.OnboardingEntryMode
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -325,6 +326,61 @@ class MainNavigationStateTest {
         assertFalse(afterTabClick.isSettingsOpen)
         assertNull(afterTabClick.activeSettingsSection)
         assertEquals(MainTab.TARGETS, afterTabClick.selectedTab)
+    }
+
+    @Test
+    fun `wake self test notification opens survival in both modes and returns to originating tab`() {
+        for (mode in listOf(UiDisplayMode.STANDARD, UiDisplayMode.SIMPLE)) {
+            for (tab in MainTab.entries) {
+                val origin = MainNavState(selectedTab = tab)
+                val next = origin.openSettings(SettingsSection.BACKUP).applyLaunchIntent(
+                    category = LocalNotifier.CATEGORY_WAKE_SELF_TEST,
+                    hasAccountTarget = false,
+                    displayMode = mode,
+                )
+                assertEquals(tab, next.selectedTab)
+                assertTrue(next.isSettingsOpen)
+                assertEquals(SettingsSection.SURVIVAL, next.activeSettingsSection)
+                assertTrue(next.returnToTabOnBack)
+
+                val (returned, consumed) = next.navigateBack(displayMode = mode)
+                assertTrue(consumed)
+                assertEquals(origin, returned)
+            }
+        }
+    }
+
+    @Test
+    fun `launch intent dismisses onboarding overlay in both first run and resume modes`() {
+        for (entryMode in OnboardingEntryMode.entries) {
+            assertTrue(
+                shouldDismissOnboardingForLaunchIntent(
+                    showOnboardingWizard = true,
+                    entryMode = entryMode,
+                    category = LocalNotifier.CATEGORY_WAKE_SELF_TEST,
+                    hasAccountTarget = false,
+                    feedbackIssueNumber = null,
+                ),
+            )
+            assertFalse(
+                shouldDismissOnboardingForLaunchIntent(
+                    showOnboardingWizard = false,
+                    entryMode = entryMode,
+                    category = LocalNotifier.CATEGORY_WAKE_SELF_TEST,
+                    hasAccountTarget = false,
+                    feedbackIssueNumber = null,
+                ),
+            )
+            assertFalse(
+                shouldDismissOnboardingForLaunchIntent(
+                    showOnboardingWizard = true,
+                    entryMode = entryMode,
+                    category = "   ",
+                    hasAccountTarget = false,
+                    feedbackIssueNumber = null,
+                ),
+            )
+        }
     }
 
     @Test

@@ -56,6 +56,7 @@ import java.time.Instant
 import java.time.LocalTime
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -272,9 +273,11 @@ class SettingsViewModel(
     private val wasForceStoppedProvider: () -> Boolean? = {
         SystemBackgroundDiagnosticsCollector.wasForceStoppedOnLastStart
     },
+    private val isExecutionRunningProvider: () -> Boolean = { ExecutionRuntimeBus.state.value.running },
 ) : ViewModel() {
 
     private val scope: CoroutineScope = coroutineScope ?: viewModelScope
+    private val reconcileWakeSelfTestInFlight = AtomicBoolean(false)
 
     private val _uiState = MutableStateFlow(SettingsUiState())
     val uiState: StateFlow<SettingsUiState> = _uiState.asStateFlow()
@@ -1438,19 +1441,38 @@ class SettingsViewModel(
         }
     }
 
-    fun startWakeSelfTest(delaySeconds: Long = 120L) {
+    fun startWakeSelfTest(delaySeconds: Long = WakeSelfTestManager.DEFAULT_DELAY_SECONDS) {
         val manager = wakeSelfTestManager ?: return
+        if (_uiState.value.isWakeSelfTestBusy) return
         _uiState.update { it.copy(isWakeSelfTestBusy = true, wakeSelfTestError = null) }
         scope.launch {
             try {
-                val record = withContext(ioDispatcher) {
-                    manager.scheduleTwoMinuteTest(delaySeconds = delaySeconds)
+                val (freshSurvival, record, blockReason) = withContext(ioDispatcher) {
+                    val freshSurvival = survivalGateway.inspect()
+                    val blockReason = when {
+                        !freshSurvival.notificationsGranted ->
+                            "请先开启系统通知权限，否则到点后无法看到测试通知"
+                        !freshSurvival.dailySummaryChannelEnabled ->
+                            "「每日续火摘要」通知通道已关闭，请先开启后再开始唤醒自测"
+                        !freshSurvival.exactAlarmAllowed ->
+                            "请先允许「精确闹钟」权限后再开始唤醒自测"
+                        isExecutionRunningProvider() ->
+                            "当前正在执行续火或扫描任务，请等待完成后再发起唤醒自测"
+                        else -> null
+                    }
+                    val record = if (blockReason == null) {
+                        manager.scheduleWakeSelfTest(delaySeconds = delaySeconds)
+                    } else {
+                        null
+                    }
+                    Triple(freshSurvival, record, blockReason)
                 }
                 _uiState.update {
                     it.copy(
+                        survivalSnapshot = freshSurvival,
                         isWakeSelfTestBusy = false,
-                        wakeSelfTestRecord = record,
-                        wakeSelfTestError = null,
+                        wakeSelfTestRecord = record ?: it.wakeSelfTestRecord,
+                        wakeSelfTestError = blockReason,
                     )
                 }
             } catch (ce: CancellationException) {
@@ -1497,22 +1519,35 @@ class SettingsViewModel(
 
     fun reconcileWakeSelfTest() {
         val manager = wakeSelfTestManager ?: return
-        scope.launch {
-            val record = withContext(ioDispatcher) {
-                runCatching {
-                    manager.inspectAndReconcile(
-                        nowEpochMs = clockMillis(),
-                        wasForceStopped = wasForceStoppedProvider(),
-                        observedInForeground = true,
-                    )
-                }.getOrElse {
-                    runCatching { manager.snapshot() }.getOrNull()
+        if (!reconcileWakeSelfTestInFlight.compareAndSet(false, true)) return
+        // Completion can run after finally; an older job must not unlock a newer reconcile.
+        val released = AtomicBoolean(false)
+        val releaseInFlight = {
+            if (released.compareAndSet(false, true)) reconcileWakeSelfTestInFlight.set(false)
+        }
+        val job = scope.launch {
+            try {
+                val record = withContext(ioDispatcher) {
+                    runCatching {
+                        manager.inspectAndReconcile(
+                            nowEpochMs = clockMillis(),
+                            wasForceStopped = wasForceStoppedProvider(),
+                            observedInForeground = true,
+                        )
+                    }.getOrElse {
+                        runCatching { manager.snapshot() }.getOrNull()
+                    }
                 }
-            }
-            _uiState.update { state ->
-                state.copy(wakeSelfTestRecord = record ?: state.wakeSelfTestRecord)
+                _uiState.update { state ->
+                    state.copy(wakeSelfTestRecord = record ?: state.wakeSelfTestRecord)
+                }
+            } finally {
+                releaseInFlight()
             }
         }
+        // Also release when cancelled before the coroutine body ever starts.
+        job.invokeOnCompletion { releaseInFlight() }
+        if (job.isCompleted) releaseInFlight()
     }
 
     fun setAutostartGuidanceConfirmed(confirmed: Boolean) {

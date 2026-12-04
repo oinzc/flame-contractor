@@ -357,7 +357,7 @@ object RomSurvivalChecker {
                 passed = exactAlarmAllowed,
                 statusLabel = if (exactAlarmAllowed) "已允许" else "受限（已降级）",
                 detail = if (exactAlarmAllowed) {
-                    "已具备精确闹钟调度资格（Android 13+ 安装即自动授予），可按设定时刻注册系统闹钟唤醒；实际锁屏/上滑唤醒效果可通过下方 2 分钟自测核验。"
+                    "已具备精确闹钟调度资格（Android 13+ 安装即自动授予），可按设定时刻注册系统闹钟唤醒；实际锁屏/上滑唤醒效果可通过上方 30 秒唤醒自测核验。"
                 } else {
                     "Android 12 未授予精确闹钟时系统会推迟定时任务，可能延后几十分钟甚至错过当天窗口。"
                 },
