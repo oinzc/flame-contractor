@@ -1,14 +1,21 @@
 import re
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from fastapi import HTTPException
 from sqlalchemy.exc import IntegrityError
-from sqlmodel import Session, delete, func, select
+from sqlmodel import Session, delete, func, select, update
 
 from .core.artifacts import ScreenshotState, resolve_shot_artifact
 from .core.config import Settings
+from .core.conflicts import DeletionConflict
+from .core.runtime import (
+    collect_busy_account_ids,
+    collect_busy_send_account_ids,
+    collect_template_override_busy_accounts,
+    runtime_operation_lock,
+)
 from .execution.message_renderer import render_message
 from .execution.pool import pick_pool_item
 from .execution.profile_store import remove_profile_dir
@@ -17,8 +24,12 @@ from .models import (
     AccountStatus,
     AttemptStatus,
     ContractTarget,
+    DELETABLE_HISTORY_JOB_STATUSES,
+    IdentityHydrationTask,
     JobStatus,
     MessageTemplate,
+    ScanTask,
+    ScanTaskStatus,
     SendAttempt,
     SendJob,
     SendSchedule,
@@ -36,6 +47,8 @@ from .schemas import (
     JobDetailRead,
     JobRead,
     JobsPageRead,
+    JobsCleanupRead,
+    JobsCleanupRequest,
     PoolItemIn,
     PoolItemRead,
     TargetCreate,
@@ -144,7 +157,7 @@ def patch_account(
 
 
 def delete_account(
-    session: Session, account_id: str, settings: Settings, user_id: str
+    session: Session, account_id: str, settings: Settings, user_id: str, *, runtime_state=None
 ) -> None:
     """删除账号。被好友/任务引用时拒绝；无引用物理删除并清理浏览器档案。
 
@@ -153,40 +166,51 @@ def delete_account(
     软删除的好友（deleted_at 非空）不视为「活跃引用」：两者都无引用时才放行，
     放行前会一并清除这些 job-less 的软删行，避免物理删账号触发外键约束。
     """
-    account = session.get(Account, account_id)
-    if account is None or account.user_id != user_id:
-        raise HTTPException(status_code=404, detail="账号不存在")
-    if account.status == AccountStatus.RUNNING:
-        raise HTTPException(status_code=409, detail="账号正在执行任务，请稍后再删除")
+    with runtime_operation_lock(runtime_state):
+        session.expire_all()
+        account = session.get(Account, account_id)
+        if account is None or account.user_id != user_id:
+            raise HTTPException(status_code=404, detail="账号不存在")
+        running_tasks = any(
+            session.exec(select(model.id).where(
+                model.account_id == account_id, model.status == ScanTaskStatus.RUNNING,
+            )).first() is not None
+            for model in (ScanTask, IdentityHydrationTask)
+        )
+        if (account.status == AccountStatus.RUNNING or running_tasks
+                or account_id in collect_busy_account_ids(runtime_state)):
+            raise DeletionConflict("账号正在发送、扫描或补采，请等待完成后再删除", "account_busy")
 
-    target_refs = session.exec(
-        select(func.count(ContractTarget.id)).where(
-            ContractTarget.account_id == account_id,
-            ContractTarget.deleted_at.is_(None),
-        )
-    ).one()
-    job_refs = session.exec(
-        select(func.count(SendJob.id)).where(SendJob.account_id == account_id)
-    ).one()
-    if target_refs or job_refs:
-        raise HTTPException(
-            status_code=409,
-            detail=(
-                f"账号仍有 {target_refs} 个好友、{job_refs} 条发送任务，不能删除；可先停用账号"
-            ),
-        )
+        target_refs = session.exec(
+            select(func.count(ContractTarget.id)).where(
+                ContractTarget.account_id == account_id,
+                ContractTarget.deleted_at.is_(None),
+            )
+        ).one()
+        job_refs = session.exec(
+            select(func.count(SendJob.id)).where(SendJob.account_id == account_id)
+        ).one()
+        if target_refs or job_refs:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"账号仍有 {target_refs} 个好友、{job_refs} 条发送任务，不能删除；可先停用账号"
+                ),
+            )
 
-    # 清除 soft-deleted 好友行（此路径下它们必然无 SendJob 引用，否则已被流水线拦截）
-    session.execute(
-        delete(ContractTarget).where(
-            ContractTarget.account_id == account_id,
-            ContractTarget.deleted_at.is_not(None),
+        # 清除 soft-deleted 好友行（此路径下它们必然无 SendJob 引用，否则已被流水线拦截）
+        session.execute(
+            delete(ContractTarget).where(
+                ContractTarget.account_id == account_id,
+                ContractTarget.deleted_at.is_not(None),
+            )
         )
-    )
-    session.execute(delete(SendSchedule).where(SendSchedule.account_id == account_id))
-    session.flush()
-    session.delete(account)
-    session.commit()
+        session.execute(delete(SendSchedule).where(SendSchedule.account_id == account_id))
+        session.execute(delete(ScanTask).where(ScanTask.account_id == account_id))
+        session.execute(delete(IdentityHydrationTask).where(IdentityHydrationTask.account_id == account_id))
+        session.flush()
+        session.delete(account)
+        session.commit()
     remove_profile_dir(settings, account_id)
 
 
@@ -433,32 +457,75 @@ def patch_template(
     return read
 
 
-def delete_template(session: Session, template_id: str, user_id: str) -> None:
-    template = session.get(MessageTemplate, template_id)
-    if template is None or template.user_id != user_id:
-        raise HTTPException(status_code=404, detail="模板不存在")
+def delete_template(
+    session: Session, template_id: str, user_id: str, *, force: bool = False, runtime_state=None
+) -> None:
+    with runtime_operation_lock(runtime_state):
+        session.expire_all()
+        template = session.get(MessageTemplate, template_id)
+        if template is None or template.user_id != user_id:
+            raise HTTPException(status_code=404, detail="模板不存在")
 
-    target_refs = session.exec(
-        select(func.count(ContractTarget.id)).where(ContractTarget.template_id == template_id)
-    ).one()
-    job_refs = session.exec(
-        select(func.count(SendJob.id)).where(SendJob.template_id == template_id)
-    ).one()
-    if target_refs or job_refs:
-        raise HTTPException(
-            status_code=409,
-            detail=f"模板仍被 {target_refs} 个好友绑定、{job_refs} 条发送任务引用，不能删除；可改为停用",
+        user_account_ids = set(session.exec(select(Account.id).where(Account.user_id == user_id)).all())
+        targets = session.exec(select(ContractTarget).where(ContractTarget.template_id == template_id)).all()
+        jobs = session.exec(select(SendJob).where(SendJob.template_id == template_id)).all()
+        owned_targets = [t for t in targets if t.account_id in user_account_ids]
+        owned_jobs = [j for j in jobs if j.account_id in user_account_ids]
+        active_targets = [t for t in owned_targets if t.deleted_at is None]
+        in_flight_jobs = [j for j in owned_jobs if j.status in PENDING_JOB_STATUSES]
+        override_busy_accounts = collect_template_override_busy_accounts(runtime_state, template_id) & user_account_ids
+        relevant_accounts = (
+            {t.account_id for t in active_targets}
+            | {j.account_id for j in in_flight_jobs}
+            | override_busy_accounts
         )
+        busy_ids = collect_busy_send_account_ids(runtime_state) | override_busy_accounts
+        if relevant_accounts:
+            busy_ids |= set(session.exec(select(Account.id).where(
+                Account.id.in_(relevant_accounts), Account.status == AccountStatus.RUNNING,
+            )).all())
+        references = {
+            "activeTargets": len(active_targets),
+            "deletedTargets": len(owned_targets) - len(active_targets),
+            "jobs": len(owned_jobs),
+            "inFlightJobs": len(in_flight_jobs),
+            "busyAccounts": len(relevant_accounts & busy_ids),
+        }
+        if len(owned_targets) != len(targets) or len(owned_jobs) != len(jobs):
+            raise DeletionConflict(
+                "模板存在其他用户账号的异常引用，请先修复数据归属，不能删除",
+                "template_in_use", references,
+            )
+        if not force and (owned_targets or owned_jobs or override_busy_accounts):
+            raise DeletionConflict(
+                f"模板仍被 {references['activeTargets']} 个好友绑定、"
+                f"{references['deletedTargets']} 个已移除好友绑定、{references['jobs']} 条历史任务引用；"
+                "可停用模板或使用强制删除", "template_in_use", references,
+            )
+        if force and (in_flight_jobs or references["busyAccounts"]):
+            raise DeletionConflict(
+                "模板涉及正在执行的任务或发送中的账号，请等待当前发送完成后再强制删除",
+                "template_in_flight", references,
+            )
+        if force:
+            session.exec(update(ContractTarget).where(
+                ContractTarget.template_id == template_id,
+                ContractTarget.account_id.in_(user_account_ids),
+            ).values(template_id=None, updated_at=utc_now()))
+            session.exec(update(SendJob).where(
+                SendJob.template_id == template_id,
+                SendJob.account_id.in_(user_account_ids),
+            ).values(template_id=None))
 
-    # 池项用批量 DELETE，不走 ORM 逐行删除：SQLAlchemy 会先删父表 message_template，
-    # DB 级 ondelete="CASCADE" 已把池项带走，随后 ORM 排队的子表 DELETE 匹配 0 行，
-    # 触发 SAWarning（expected to delete 1 row(s); 0 were matched）。批量 DELETE 立即
-    # 在连接上执行，不进入身份映射，因此不存在这种「预期删除行数」的比对。
-    session.exec(
-        delete(TemplatePoolItem).where(TemplatePoolItem.template_id == template_id)
-    )
-    session.delete(template)
-    session.commit()
+        # 池项用批量 DELETE，不走 ORM 逐行删除：SQLAlchemy 会先删父表 message_template，
+        # DB 级 ondelete="CASCADE" 已把池项带走，随后 ORM 排队的子表 DELETE 匹配 0 行，
+        # 触发 SAWarning（expected to delete 1 row(s); 0 were matched）。批量 DELETE 立即
+        # 在连接上执行，不进入身份映射，因此不存在这种「预期删除行数」的比对。
+        session.exec(
+            delete(TemplatePoolItem).where(TemplatePoolItem.template_id == template_id)
+        )
+        session.delete(template)
+        session.commit()
 
 
 # ---------------------------------------------------------------- targets
@@ -820,7 +887,7 @@ def patch_target(
         raise HTTPException(status_code=404, detail="好友不存在")
 
     data = payload.model_dump(exclude_unset=True)
-    if data.get("template_id") is not None and session.get(MessageTemplate, data["template_id"]) is None:
+    if data.get("template_id") is not None and not _template_belongs_to_user(session, data["template_id"], user_id):
         raise HTTPException(status_code=404, detail="模板不存在")
 
     for field, value in data.items():
@@ -831,6 +898,155 @@ def patch_target(
     session.commit()
     session.refresh(target)
     return TargetRead.model_validate(target)
+
+
+# ---------------------------------------------------------------- history cleanup
+
+
+def _utc_aware(value: datetime) -> datetime:
+    return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
+
+
+def _account_local_today(account: Account, now: datetime) -> date:
+    try:
+        zone = ZoneInfo(account.timezone)
+    except (KeyError, ValueError, TypeError):
+        zone = timezone.utc
+    return _utc_aware(now).astimezone(zone).date()
+
+
+_HISTORY_PROTECTION_DETAILS = {
+    "job_requires_review": "任务尚待人工复核，完成终裁前不能删除",
+    "job_not_terminal": "任务尚未结束或仍待重试，不能删除",
+    "job_today_protected": "账号本地今日及未来的任务不能删除，以保护同日幂等与定时发送防重发",
+    "account_busy": "任务仍有运行中尝试、有效租约或账号正在发送，请等待完成后再删除",
+}
+
+
+def _history_job_protections(
+    job: SendJob, account: Account, now: datetime,
+    running_attempt_job_ids: set[str], busy_account_ids: set[str],
+) -> list[str]:
+    """单删和批量共用的安全判定；顺序即单删错误优先级。
+
+    返回全部原因，让批量可以将 active 优先于 today 归桶而不重复计数。
+    """
+    reasons = []
+    if job.status == JobStatus.UNKNOWN_REQUIRES_REVIEW:
+        reasons.append("job_requires_review")
+    elif job.status not in DELETABLE_HISTORY_JOB_STATUSES:
+        reasons.append("job_not_terminal")
+    if job.business_date >= _account_local_today(account, now):
+        reasons.append("job_today_protected")
+    if (job.id in running_attempt_job_ids
+            or (job.lease_expires_at is not None and _utc_aware(job.lease_expires_at) > _utc_aware(now))
+            or account.status == AccountStatus.RUNNING or account.id in busy_account_ids):
+        reasons.append("account_busy")
+    return reasons
+
+
+def _running_attempt_job_ids(session: Session, account_ids: set[str]) -> set[str]:
+    return set(session.exec(
+        select(SendAttempt.job_id).join(SendJob, SendAttempt.job_id == SendJob.id).where(
+            SendJob.account_id.in_(account_ids), SendAttempt.status == AttemptStatus.RUNNING,
+        )
+    ).all())
+
+
+def _delete_history_rows(session: Session, jobs: list[SendJob]) -> set[tuple[str, str]]:
+    """先收集截图，再于同一事务删除子表和任务；失败时绝不碰磁盘文件。"""
+    account_by_job = {job.id: job.account_id for job in jobs}
+    attempts = session.exec(select(SendAttempt).where(SendAttempt.job_id.in_(account_by_job))).all()
+    refs = {(account_by_job[a.job_id], a.artifact_ref) for a in attempts if a.artifact_ref}
+    session.exec(delete(SendAttempt).where(SendAttempt.job_id.in_(account_by_job)))
+    session.exec(delete(SendJob).where(SendJob.id.in_(account_by_job)))
+    session.commit()
+    return refs
+
+
+def _cleanup_history_screenshots(
+    session: Session, artifacts_dir: Path, refs: set[tuple[str, str]],
+) -> int:
+    """仅在提交后回收库中无人引用、位于本账号 shots/*.png 的孤儿截图。"""
+    cleaned = 0
+    for account_id, ref in refs:
+        if session.exec(select(SendAttempt.id).where(SendAttempt.artifact_ref == ref)).first():
+            continue
+        state, path = resolve_shot_artifact(artifacts_dir, account_id, ref)
+        if state == "available" and path is not None:
+            try:
+                path.unlink(missing_ok=True)
+                cleaned += 1
+            except OSError:
+                pass
+    return cleaned
+
+
+def delete_history_job(
+    session: Session, job_id: str, user_id: str, artifacts_dir: Path, *, runtime_state=None,
+) -> None:
+    with runtime_operation_lock(runtime_state):
+        session.expire_all()
+        job = session.get(SendJob, job_id)
+        account = session.get(Account, job.account_id) if job is not None else None
+        if job is None or account is None or account.user_id != user_id:
+            raise HTTPException(status_code=404, detail="任务不存在")
+        reasons = _history_job_protections(
+            job, account, utc_now(), _running_attempt_job_ids(session, {account.id}),
+            collect_busy_send_account_ids(runtime_state),
+        )
+        if reasons:
+            raise DeletionConflict(_HISTORY_PROTECTION_DETAILS[reasons[0]], reasons[0])
+        refs = _delete_history_rows(session, [job])
+    _cleanup_history_screenshots(session, artifacts_dir, refs)
+
+
+def cleanup_history_jobs(
+    session: Session, payload: JobsCleanupRequest, user_id: str, artifacts_dir: Path,
+    *, runtime_state=None,
+) -> JobsCleanupRead:
+    """保护桶在所选账号范围计数；截止日和状态只约束可清理历史的匹配。
+
+    互斥优先级：全部 review → 非 review 的非终态/尝试/租约/发送占用 →
+    剩余今日或未来终态 → 通过筛选的历史。dry_run 使用相同判定且不写库或磁盘。
+    """
+    refs: set[tuple[str, str]] = set()
+    with runtime_operation_lock(runtime_state):
+        session.expire_all()
+        statement = select(Account).where(Account.user_id == user_id)
+        if payload.account_id is not None:
+            statement = statement.where(Account.id == payload.account_id)
+        accounts = {a.id: a for a in session.exec(statement).all()}
+        if payload.account_id is not None and not accounts:
+            raise HTTPException(status_code=404, detail="账号不存在")
+        account_ids = set(accounts)
+        jobs = session.exec(select(SendJob).where(SendJob.account_id.in_(account_ids))).all()
+        running_attempts = _running_attempt_job_ids(session, account_ids)
+        busy_accounts = collect_busy_send_account_ids(runtime_state)
+        now = utc_now()
+        statuses = payload.statuses or DELETABLE_HISTORY_JOB_STATUSES
+        result = JobsCleanupRead(
+            deleted_count=0, matched_count=0, protected_today_count=0,
+            protected_review_count=0, protected_active_count=0, cleaned_screenshots=0,
+        )
+        matched = []
+        for job in jobs:
+            reasons = _history_job_protections(job, accounts[job.account_id], now, running_attempts, busy_accounts)
+            if "job_requires_review" in reasons:
+                result.protected_review_count += 1
+            elif "job_not_terminal" in reasons or "account_busy" in reasons:
+                result.protected_active_count += 1
+            elif "job_today_protected" in reasons:
+                result.protected_today_count += 1
+            elif job.status in statuses and (payload.before_date is None or job.business_date <= payload.before_date):
+                matched.append(job)
+        result.matched_count = len(matched)
+        if matched and not payload.dry_run:
+            refs = _delete_history_rows(session, matched)
+            result.deleted_count = len(matched)
+    if refs:
+        result.cleaned_screenshots = _cleanup_history_screenshots(session, artifacts_dir, refs)
+    return result
 
 
 # ---------------------------------------------------------------- manual job review

@@ -25,7 +25,7 @@ from zoneinfo import ZoneInfo
 
 from sqlmodel import Session, select
 
-from .core.artifacts import prune_old_artifacts
+from .core.artifacts import collect_review_artifact_refs, prune_old_artifacts
 from .core.config import (
     AUTO_SCAN_INTERVAL_MAX_HOURS,
     AUTO_SCAN_INTERVAL_MIN_HOURS,
@@ -631,21 +631,25 @@ class Scheduler:
         self._last_artifact_prune_at = now
         try:
             aware_now = now.replace(tzinfo=ZoneInfo("UTC")) if now.tzinfo is None else now
+            with Session(self._engine) as session:
+                protected_refs = collect_review_artifact_refs(session)
             prune_old_artifacts(
                 self._settings.artifacts_dir,
                 retention_days,
                 now=aware_now,
+                protected_refs=protected_refs,
             )
         except Exception as exc:  # noqa: BLE001 - 清理异常绝不能阻断调度循环
             logger.warning("定期清理过期诊断产物失败：%s", describe_exception(exc))
 
     async def tick(self, now: datetime | None = None) -> dict:
-        """一轮调度：恢复游离计划 → 生成当日 → 好友级准点先发 → 账号批量 → 自动扫描。"""
+        """一轮调度：恢复游离计划 → 定期清理过期产物 → 生成当日 → 好友级准点先发 → 账号批量 → 自动扫描。"""
         now = self._utc_naive(now or self._clock())
-        self._maybe_prune_artifacts(now)
         if self._paused:
+            self._maybe_prune_artifacts(now)
             return {"dispatched": 0}
         recovered = self._recover_expired(now)
+        self._maybe_prune_artifacts(now)
         for account_id in recovered:
             await self._notify(
                 "自动发送中断",

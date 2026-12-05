@@ -2789,3 +2789,102 @@ a.fc-btn {
     gap: 6px;
   }
 }
+
+/* Template Force Delete Panel & History Cleanup Controls */
+.fc-force-delete-panel {
+  border: 1px solid var(--err-border);
+  border-radius: var(--radius-lg);
+  background: var(--err-bg);
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.fc-force-delete-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.fc-force-delete-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--err);
+  line-height: 1.4;
+}
+
+.fc-force-delete-desc {
+  margin: 4px 0 0;
+  font-size: 12.5px;
+  color: var(--body);
+  line-height: 1.45;
+}
+
+.fc-force-delete-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.fc-force-delete-stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  padding: 8px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--hairline);
+  background: var(--canvas);
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+}
+
+.fc-cleanup-status-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.fc-cleanup-status-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--hairline);
+  background: var(--canvas);
+  cursor: pointer;
+  transition:
+    background-color var(--dur-fast) var(--ease-out-quart),
+    border-color var(--dur-fast) var(--ease-out-quart);
+}
+
+.fc-cleanup-status-item input[type='checkbox'] {
+  margin-top: 2px;
+  width: 15px;
+  height: 15px;
+  accent-color: var(--ink);
+  flex-shrink: 0;
+}
+
+.fc-cleanup-status-item.is-checked {
+  background: var(--surface-soft);
+  border-color: var(--hairline-strong);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .fc-cleanup-status-item:hover {
+    border-color: var(--hairline-strong);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .fc-cleanup-status-item {
+    transition: none;
+  }
+}

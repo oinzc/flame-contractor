@@ -1,11 +1,13 @@
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse
 
 from ..core.database import SessionDep
 from ..models import JobStatus
-from ..schemas import JobDetailRead, JobRead, JobsPageRead
+from ..schemas import JobDetailRead, JobRead, JobsPageRead, JobsCleanupRead, JobsCleanupRequest
 from ..services import (
     confirm_job_sent,
+    cleanup_history_jobs,
+    delete_history_job,
     get_job_attempt_screenshot_path,
     get_job_detail,
     list_jobs_page,
@@ -48,6 +50,25 @@ def list_jobs(
         account_id=account_id,
         statuses=statuses,
     )
+
+
+@router.post("/cleanup", response_model=JobsCleanupRead)
+def cleanup_jobs(
+    payload: JobsCleanupRequest, request: Request, session: SessionDep, user: CurrentUser,
+) -> JobsCleanupRead:
+    return cleanup_history_jobs(
+        session, payload, user.id, request.app.state.settings.artifacts_dir,
+        runtime_state=request.app.state,
+    )
+
+
+@router.delete("/{job_id}", status_code=204)
+def remove_job(job_id: str, request: Request, session: SessionDep, user: CurrentUser) -> Response:
+    delete_history_job(
+        session, job_id, user.id, request.app.state.settings.artifacts_dir,
+        runtime_state=request.app.state,
+    )
+    return Response(status_code=204)
 
 
 @router.get("/{job_id}", response_model=JobDetailRead)

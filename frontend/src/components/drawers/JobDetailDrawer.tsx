@@ -10,7 +10,10 @@ import {
   type StatusTone,
 } from '../../lib/format.ts'
 import { formatSlotBadge } from '../../lib/pagination.ts'
+import { dateInAccountTimezone } from '../../lib/date.ts'
 import {
+  evaluateJobDeleteGuard,
+  formatJobTemplateLabel,
   pickDefaultScreenshotAttempt,
   shouldReloadOpenJobDetail,
 } from '../../lib/workspace.ts'
@@ -23,7 +26,7 @@ import type {
   SendJob,
   SendJobDetail,
 } from '../../types.ts'
-import { CloseIcon, ScanIcon } from '../ui/Icons.tsx'
+import { CloseIcon, ScanIcon, TrashIcon } from '../ui/Icons.tsx'
 import { DrawerShell } from '../ui/DrawerShell.tsx'
 import { StatusPill } from '../ui/StatusPill.tsx'
 
@@ -80,7 +83,7 @@ export function JobDetailDrawer({
     'idle',
   )
   const [lightboxOpen, setLightboxOpen] = useState(false)
-  const [actionBusy, setActionBusy] = useState<'confirm' | 'release' | null>(null)
+  const [actionBusy, setActionBusy] = useState<'confirm' | 'release' | 'delete' | null>(null)
 
   const detailGenRef = useRef(0)
   const shotGenRef = useRef(0)
@@ -243,19 +246,54 @@ export function JobDetailDrawer({
     }
   }
 
-  const accountName = useMemo(
-    () => accounts.find((a) => a.id === detail?.accountId)?.displayName ?? '所属账号',
+  async function handleDeleteJob() {
+    if (!detail) return
+    if (
+      !window.confirm(
+        `确定删除「${targetName}」在 ${detail.businessDate.slice(0, 10)} 的这条历史记录？删除后不可恢复，关联现场截图将一并清理。`,
+      )
+    ) {
+      return
+    }
+    setActionBusy('delete')
+    setError(null)
+    try {
+      await api.deleteJob(detail.id)
+      onClose()
+      await onChanged()
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : '删除历史记录失败')
+    } finally {
+      setActionBusy(null)
+    }
+  }
+
+  const jobAccount = useMemo(
+    () => accounts.find((a) => a.id === detail?.accountId) ?? null,
     [accounts, detail?.accountId],
   )
+  const accountName = jobAccount?.displayName ?? '所属账号'
   const targetName = useMemo(
     () => targets.find((t) => t.id === detail?.targetId)?.nicknameSnapshot ?? '续火会话',
     [detail?.targetId, targets],
   )
+  const templatesById = useMemo(
+    () => new Map(templates.map((t) => [t.id, t])),
+    [templates],
+  )
   const templateName = useMemo(() => {
     if (!detail) return '—'
-    if (!detail.templateId) return '临时直发文字'
-    return templates.find((t) => t.id === detail.templateId)?.name ?? '已绑定模板'
-  }, [detail, templates])
+    return formatJobTemplateLabel(detail, templatesById)
+  }, [detail, templatesById])
+
+  const accountTodayIso = useMemo(
+    () => dateInAccountTimezone(new Date(), jobAccount?.timezone ?? 'Asia/Shanghai'),
+    [jobAccount?.timezone, detail?.id],
+  )
+  const deleteGuard = useMemo(
+    () => (detail ? evaluateJobDeleteGuard(detail, accountTodayIso) : null),
+    [accountTodayIso, detail],
+  )
 
   const isReview = detail?.status === 'unknown_requires_review'
 
@@ -281,6 +319,27 @@ export function JobDetailDrawer({
         {actionBusy === 'confirm' ? '确认中…' : '确认已发'}
       </button>
     </>
+  ) : detail && deleteGuard ? (
+    deleteGuard.deletable ? (
+      <>
+        <span className="fc-hint" style={{ marginRight: 'auto' }}>
+          删除仅移除本条历史与关联截图，不倒扣好友火花
+        </span>
+        <button
+          type="button"
+          className="fc-btn fc-btn-danger fc-btn-sm"
+          disabled={actionBusy !== null}
+          onClick={() => void handleDeleteJob()}
+        >
+          <TrashIcon width={13} height={13} />
+          {actionBusy === 'delete' ? '删除中…' : '删除此条历史'}
+        </button>
+      </>
+    ) : (
+      <span className="fc-hint" style={{ marginRight: 'auto' }}>
+        {deleteGuard.reason}
+      </span>
+    )
   ) : undefined
 
   const title = detail ? `${targetName} · 任务诊断` : '任务诊断与复核'

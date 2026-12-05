@@ -9,9 +9,12 @@ import {
   describeAccountScheduleEffect,
   describeBarkCardState,
   describeTargetScheduleEffect,
+  evaluateJobDeleteGuard,
+  extractTemplateDeleteReferences,
   filterScanReconciliationItems,
   formatBackupImportSummary,
   formatClockHhmm,
+  formatJobTemplateLabel,
   hasObservedSpark,
   mergeAccountSendPreview,
   normalizeAccountWindowRange,
@@ -20,8 +23,10 @@ import {
   parseSchedulerSettingsForm,
   parseSelectorOverridesDraft,
   pickDefaultScreenshotAttempt,
+  resolveCleanupBeforeDate,
   resolveDrawerOnViewChange,
   selectAutoImportSparkTitles,
+  shiftIsoDateDays,
   shouldFinalizeRecoveredScan,
   shouldReloadOpenJobDetail,
   sortScanReconciliationItems,
@@ -762,5 +767,95 @@ test('clock schedule helpers parse, normalize window bounds, and build plain exp
       sendTimeHhmm: null,
     }),
     /19:45 发送/,
+  )
+})
+
+test('issue #37 helpers distinguish deleted template vs raw text and enforce history delete guards', () => {
+  const tplMap = new Map([['tpl-1', { name: '早安模板' }]])
+  assert.equal(
+    formatJobTemplateLabel({ templateId: 'tpl-1', messageSlotId: 'tpl-1:v1' }, tplMap),
+    '早安模板',
+  )
+  assert.equal(
+    formatJobTemplateLabel({ templateId: null, messageSlotId: 'raw:abc123def456' }, tplMap),
+    '临时直发文字',
+  )
+  assert.equal(
+    formatJobTemplateLabel({ templateId: null, messageSlotId: 'raw:abc123def456:force:m1' }, tplMap),
+    '临时直发文字',
+  )
+  assert.equal(
+    formatJobTemplateLabel({ templateId: null, messageSlotId: 'tpl-old:v2' }, tplMap),
+    '模板已删除',
+  )
+  assert.equal(
+    formatJobTemplateLabel({ templateId: 'tpl-missing', messageSlotId: 'tpl-missing:v1' }, tplMap),
+    '模板已删除',
+  )
+
+  const today = '2026-12-05'
+  assert.deepEqual(
+    evaluateJobDeleteGuard({ businessDate: '2026-12-04', status: 'succeeded' }, today),
+    { deletable: true },
+  )
+  assert.deepEqual(
+    evaluateJobDeleteGuard({ businessDate: '2026-12-01', status: 'failed_terminal' }, today),
+    { deletable: true },
+  )
+  assert.deepEqual(
+    evaluateJobDeleteGuard({ businessDate: '2026-12-01', status: 'cancelled' }, today),
+    { deletable: true },
+  )
+  assert.equal(
+    evaluateJobDeleteGuard({ businessDate: '2026-12-05', status: 'succeeded' }, today).deletable,
+    false,
+  )
+  assert.equal(
+    evaluateJobDeleteGuard({ businessDate: '2026-12-06', status: 'succeeded' }, today).deletable,
+    false,
+  )
+  assert.equal(
+    evaluateJobDeleteGuard({ businessDate: '2026-12-01', status: 'unknown_requires_review' }, today)
+      .deletable,
+    false,
+  )
+  assert.equal(
+    evaluateJobDeleteGuard({ businessDate: '2026-12-01', status: 'failed_retryable' }, today)
+      .deletable,
+    false,
+  )
+  assert.equal(
+    evaluateJobDeleteGuard({ businessDate: '2026-12-01', status: 'sending' }, today).deletable,
+    false,
+  )
+
+  assert.deepEqual(
+    extractTemplateDeleteReferences({
+      references: {
+        activeTargets: 2,
+        deletedTargets: 1,
+        jobs: 9,
+        inFlightJobs: 0,
+        busyAccounts: 0,
+      },
+    }),
+    { activeTargets: 2, deletedTargets: 1, jobs: 9, inFlightJobs: 0, busyAccounts: 0 },
+  )
+  assert.equal(extractTemplateDeleteReferences({ detail: 'plain' }), null)
+
+  assert.equal(shiftIsoDateDays('2026-12-05', -1), '2026-12-04')
+  assert.equal(shiftIsoDateDays('2026-03-01', -1), '2026-02-28')
+  assert.equal(resolveCleanupBeforeDate('2026-12-05', 'all_before_today', ''), null)
+  assert.equal(resolveCleanupBeforeDate('2026-12-05', 'older_than_7d', ''), '2026-11-28')
+  assert.equal(resolveCleanupBeforeDate('2026-12-05', 'older_than_30d', ''), '2026-11-05')
+  assert.equal(resolveCleanupBeforeDate('2026-12-05', 'custom', '2026-11-20'), '2026-11-20')
+  assert.equal(resolveCleanupBeforeDate('2026-12-05', 'custom', 'bad-date'), null)
+  assert.deepEqual(
+    resolveDrawerOnViewChange('jobs', 'targets', { kind: 'jobs-cleanup', defaultScope: 'current' }),
+    { kind: 'closed' },
+  )
+  assert.deepEqual(
+    resolveDrawerOnViewChange('jobs', 'jobs', { kind: 'jobs-cleanup', defaultScope: 'current' }),
+    { kind: 'jobs-cleanup', defaultScope: 'current' },
   )
 })

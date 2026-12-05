@@ -9,7 +9,7 @@ import {
 } from '../../lib/format.ts'
 import { paginateItems } from '../../lib/pagination.ts'
 import { previewTemplateForTarget, renderTemplateVariables } from '../../lib/preview.ts'
-import type { TargetDaySummary } from '../../lib/workspace.ts'
+import { formatJobTemplateLabel, type TargetDaySummary } from '../../lib/workspace.ts'
 import type { Account, ContractTarget, MessageTemplate, SendJob } from '../../types.ts'
 import { DrawerShell } from '../ui/DrawerShell.tsx'
 import { TrashIcon } from '../ui/Icons.tsx'
@@ -375,9 +375,7 @@ export function TargetDetailDrawer({
         <>
           <div className="fc-kv-list">
             {paginateItems(targetJobs, historyPage, 6).pageItems.map((job) => {
-              const tplName = job.templateId
-                ? (templatesById.get(job.templateId)?.name ?? '模板')
-                : '临时直发文字'
+              const tplName = formatJobTemplateLabel(job, templatesById)
               const isReview = job.status === 'unknown_requires_review'
               const busy = busyJobId === job.id
               return (

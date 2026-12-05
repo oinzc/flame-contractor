@@ -7,7 +7,8 @@ from sqlmodel import Session, select
 
 from .api.health import router as health_router
 from .api.router import api_router
-from .core.artifacts import prune_old_artifacts
+from .core.artifacts import collect_review_artifact_refs, prune_old_artifacts
+from .core.conflicts import DeletionConflict
 from .core.config import Settings, get_settings
 from .core.database import build_engine
 from .core.migrations import run_migrations
@@ -119,6 +120,7 @@ def create_app(
     async def lifespan(app: FastAPI):
         app.state.engine = engine
         app.state.browser_manager = browser_manager
+        app.state.operation_lock = getattr(browser_manager, "_operation_lock", None)
         app.state.settings = settings
         run_migrations(settings.database_url)
         claim_legacy_data(app.state.settings, engine)
@@ -130,7 +132,12 @@ def create_app(
             recover_scan_tasks()
         # 启动时清理过期诊断产物（保守策略：仅删文件，失败不阻断启动）
         try:
-            prune_old_artifacts(settings.artifacts_dir, settings.artifact_retention_days)
+            with Session(engine) as session:
+                protected_refs = collect_review_artifact_refs(session)
+            prune_old_artifacts(
+                settings.artifacts_dir, settings.artifact_retention_days,
+                protected_refs=protected_refs,
+            )
         except Exception:
             pass
         # 调度器：发送执行器复用 run_send；会话状态同步复用后台扫描并只回写已有对象
@@ -170,6 +177,10 @@ def create_app(
         lifespan=lifespan,
     )
     app.state.settings = settings
+
+    @app.exception_handler(DeletionConflict)
+    async def deletion_conflict_handler(_request, exc: DeletionConflict):
+        return exc.response()
 
     app.add_middleware(
         CORSMiddleware,

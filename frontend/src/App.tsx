@@ -18,6 +18,7 @@ import { AccountManageDrawer } from './components/drawers/AccountManageDrawer.ts
 import { CreateEntityDrawer } from './components/drawers/CreateEntityDrawer.tsx'
 import { DryRunDrawer } from './components/drawers/DryRunDrawer.tsx'
 import { JobDetailDrawer } from './components/drawers/JobDetailDrawer.tsx'
+import { JobsCleanupDrawer } from './components/drawers/JobsCleanupDrawer.tsx'
 import { ScanReconcileDrawer } from './components/drawers/ScanReconcileDrawer.tsx'
 import { SendAccountDrawer } from './components/drawers/SendAccountDrawer.tsx'
 import { TargetDetailDrawer } from './components/drawers/TargetDetailDrawer.tsx'
@@ -58,6 +59,9 @@ export default function App() {
   const [unresolvedReviewJobs, setUnresolvedReviewJobs] = useState<SendJob[]>([])
   const [refreshRevision, setRefreshRevision] = useState(0)
   const [globalError, setGlobalError] = useState<string | null>(null)
+  const [jobsCleanupNotice, setJobsCleanupNotice] = useState<{ id: number; text: string } | null>(
+    null,
+  )
   const [mobileNavOpen, setMobileNavOpen] = useState(false)
   const [feedbackModalOpen, setFeedbackModalOpen] = useState(false)
   const [unreadFeedbackCount, setUnreadFeedbackCount] = useState(() =>
@@ -465,7 +469,14 @@ export default function App() {
               templates={templates}
               selectedJobId={drawer.kind === 'job-detail' ? drawer.jobId : null}
               refreshRevision={refreshRevision}
+              externalNotice={jobsCleanupNotice}
               onInspectJob={(jobId) => setDrawer({ kind: 'job-detail', jobId })}
+              onOpenCleanup={(defaultScope) => setDrawer({ kind: 'jobs-cleanup', defaultScope })}
+              onJobDeleted={(jobId) => {
+                if (drawer.kind === 'job-detail' && drawer.jobId === jobId) {
+                  closeDrawer()
+                }
+              }}
               onChanged={refresh}
             />
           )}
@@ -530,6 +541,22 @@ export default function App() {
           templates={templates}
           onClose={closeDrawer}
           onChanged={refresh}
+        />
+
+        <JobsCleanupDrawer
+          open={drawer.kind === 'jobs-cleanup'}
+          accounts={accounts}
+          selectedAccount={selectedAccount}
+          defaultScope={
+            drawer.kind === 'jobs-cleanup'
+              ? (drawer.defaultScope ?? (selectedAccount ? 'current' : 'all'))
+              : (selectedAccount ? 'current' : 'all')
+          }
+          onClose={closeDrawer}
+          onCleaned={async (summary) => {
+            setJobsCleanupNotice({ id: Date.now(), text: summary })
+            await refresh()
+          }}
         />
 
         <SendAccountDrawer

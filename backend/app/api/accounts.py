@@ -29,5 +29,7 @@ def update_account(
 def remove_account(
     account_id: str, request: Request, session: SessionDep, user: CurrentUser
 ) -> Response:
-    delete_account(session, account_id, request.app.state.settings, user.id)
+    delete_account(
+        session, account_id, request.app.state.settings, user.id, runtime_state=request.app.state,
+    )
     return Response(status_code=status.HTTP_204_NO_CONTENT)

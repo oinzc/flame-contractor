@@ -393,6 +393,32 @@ export interface JobsPageData {
   items: SendJob[]
 }
 
+export interface TemplateDeleteReferences {
+  activeTargets: number
+  deletedTargets: number
+  jobs: number
+  inFlightJobs: number
+  busyAccounts: number
+}
+
+export type DeletableHistoryJobStatus = 'succeeded' | 'failed_terminal' | 'cancelled'
+
+export interface JobsCleanupInput {
+  accountId?: string | null
+  beforeDate?: string | null
+  statuses?: DeletableHistoryJobStatus[]
+  dryRun?: boolean
+}
+
+export interface JobsCleanupResult {
+  deletedCount: number
+  matchedCount: number
+  protectedTodayCount: number
+  protectedReviewCount: number
+  protectedActiveCount: number
+  cleanedScreenshots: number
+}
+
 export interface DashboardSummary {
   accountCount: number
   healthyAccountCount: number
@@ -638,6 +664,7 @@ export type DrawerState =
   | { kind: 'closed' }
   | { kind: 'target-detail'; targetId: string; tab: 'config' | 'history' }
   | { kind: 'job-detail'; jobId: string }
+  | { kind: 'jobs-cleanup'; defaultScope?: 'current' | 'all' }
   | { kind: 'send-account' }
   | { kind: 'scan-reconcile' }
   | { kind: 'account-manage' }

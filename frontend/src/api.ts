@@ -33,27 +33,51 @@ export function setToken(token: string | null): void {
 
 export class ApiError extends Error {
   readonly status: number
+  readonly code?: string
+  readonly payload?: Record<string, unknown>
 
-  constructor(status: number, message: string) {
+  constructor(
+    status: number,
+    message: string,
+    code?: string,
+    payload?: Record<string, unknown>,
+  ) {
     super(message)
     this.name = 'ApiError'
     this.status = status
+    this.code = code
+    this.payload = payload
   }
 }
 
-async function readDetail(response: Response): Promise<string> {
+async function readErrorPayload(response: Response): Promise<{
+  message: string
+  code?: string
+  payload?: Record<string, unknown>
+}> {
   try {
-    const payload = (await response.json()) as { detail?: unknown }
-    if (typeof payload.detail === 'string') {
-      return payload.detail
-    }
-    if (Array.isArray(payload.detail)) {
-      return payload.detail.map((item) => (item as { msg?: string }).msg ?? '').join('；')
+    const raw = (await response.json()) as unknown
+    if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+      const record = raw as Record<string, unknown>
+      const code = typeof record.code === 'string' ? record.code : undefined
+      if (typeof record.detail === 'string') {
+        return { message: record.detail, code, payload: record }
+      }
+      if (Array.isArray(record.detail)) {
+        const joined = record.detail
+          .map((item) => (item as { msg?: string }).msg ?? '')
+          .filter(Boolean)
+          .join('；')
+        if (joined) {
+          return { message: joined, code, payload: record }
+        }
+      }
+      return { message: `请求失败（HTTP ${response.status}）`, code, payload: record }
     }
   } catch {
     // ignore malformed error bodies
   }
-  return `请求失败（HTTP ${response.status}）`
+  return { message: `请求失败（HTTP ${response.status}）` }
 }
 
 function authHeaders(): Record<string, string> {
@@ -68,7 +92,8 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     ...init,
   })
   if (!response.ok) {
-    throw new ApiError(response.status, await readDetail(response))
+    const err = await readErrorPayload(response)
+    throw new ApiError(response.status, err.message, err.code, err.payload)
   }
   // 204 No Content 无响应体，json() 会抛解析错误——删除接口依赖此分支
   if (response.status === 204) {
@@ -285,8 +310,16 @@ export const api = {
       method: 'PATCH',
       body: JSON.stringify(patch),
     }),
-  deleteTemplate: (id: string) =>
-    request<void>(`/api/templates/${id}`, { method: 'DELETE' }),
+  deleteTemplate: (id: string, options: { force?: boolean } = {}) =>
+    request<void>(`/api/templates/${id}${options.force ? '?force=true' : ''}`, {
+      method: 'DELETE',
+    }),
+  deleteJob: (id: string) => request<void>(`/api/jobs/${id}`, { method: 'DELETE' }),
+  cleanupJobs: (input: import('./types').JobsCleanupInput) =>
+    request<import('./types').JobsCleanupResult>('/api/jobs/cleanup', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
   confirmJobSent: (id: string) =>
     request<import('./types').SendJob>(`/api/jobs/${id}/confirm-sent`, { method: 'POST' }),
   releaseJob: (id: string) =>
@@ -298,7 +331,8 @@ export const api = {
       headers: authHeaders(),
     })
     if (!response.ok) {
-      throw new ApiError(response.status, await readDetail(response))
+      const err = await readErrorPayload(response)
+      throw new ApiError(response.status, err.message, err.code, err.payload)
     }
     return response.blob()
   },
@@ -407,7 +441,10 @@ export const api = {
   },
   downloadBackup: async () => {
     const response = await fetch(apiUrl('/api/backup'), { headers: authHeaders() })
-    if (!response.ok) throw new ApiError(response.status, await readDetail(response))
+    if (!response.ok) {
+      const err = await readErrorPayload(response)
+      throw new ApiError(response.status, err.message, err.code, err.payload)
+    }
     const blob = await response.blob()
     const url = URL.createObjectURL(blob)
     const anchor = document.createElement('a')
@@ -418,7 +455,10 @@ export const api = {
   },
   downloadBackupArchive: async () => {
     const response = await fetch(apiUrl('/api/backup/archive'), { headers: authHeaders() })
-    if (!response.ok) throw new ApiError(response.status, await readDetail(response))
+    if (!response.ok) {
+      const err = await readErrorPayload(response)
+      throw new ApiError(response.status, err.message, err.code, err.payload)
+    }
     const blob = await response.blob()
     const url = URL.createObjectURL(blob)
     const anchor = document.createElement('a')
@@ -438,7 +478,8 @@ export const api = {
       body: file,
     })
     if (!response.ok) {
-      throw new ApiError(response.status, await readDetail(response))
+      const err = await readErrorPayload(response)
+      throw new ApiError(response.status, err.message, err.code, err.payload)
     }
     return (await response.json()) as import('./types').BackupImportResult
   },

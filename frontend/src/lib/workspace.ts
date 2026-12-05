@@ -2,8 +2,10 @@ import type {
   Account,
   BackupImportResult,
   ContractTarget,
+  DeletableHistoryJobStatus,
   DrawerState,
   JobStatus,
+  MessageTemplate,
   ScanChatEntry,
   ScanOfficialState,
   ScanProgress,
@@ -12,6 +14,7 @@ import type {
   SendAttemptItem,
   SendJob,
   SendPreviewRead,
+  TemplateDeleteReferences,
   WorkspaceView,
 } from '../types.ts'
 import {
@@ -335,7 +338,8 @@ export function resolveDrawerOnViewChange(
   if (
     nextView === 'targets' &&
     current.kind !== 'template-editor' &&
-    current.kind !== 'job-detail'
+    current.kind !== 'job-detail' &&
+    current.kind !== 'jobs-cleanup'
   ) {
     return current
   }
@@ -960,4 +964,94 @@ export function describeTargetScheduleEffect(
   }
   const parsed = parseClockHhmm(clean, '20:30')
   return `已为该好友单独定时：每天尽量在 ${formatClockHhmm(parsed.hour, parsed.minute)} 发送，不再受账号全局时段限制。`
+}
+
+export const DELETABLE_HISTORY_JOB_STATUSES: readonly DeletableHistoryJobStatus[] = [
+  'succeeded',
+  'failed_terminal',
+  'cancelled',
+]
+
+export function formatJobTemplateLabel(
+  job: Pick<SendJob, 'templateId' | 'messageSlotId'>,
+  templatesById: ReadonlyMap<string, Pick<MessageTemplate, 'name'>>,
+): string {
+  if (job.templateId) {
+    return templatesById.get(job.templateId)?.name ?? '模板已删除'
+  }
+  return job.messageSlotId.startsWith('raw:') ? '临时直发文字' : '模板已删除'
+}
+
+export type JobDeleteGuardResult =
+  | { deletable: true }
+  | { deletable: false; reason: string }
+
+export function evaluateJobDeleteGuard(
+  job: Pick<SendJob, 'businessDate' | 'status'>,
+  accountTodayIso: string,
+): JobDeleteGuardResult {
+  if (job.status === 'unknown_requires_review') {
+    return {
+      deletable: false,
+      reason: '待人工复核的任务不可删除，请先确认已发或释放重算',
+    }
+  }
+  if (!DELETABLE_HISTORY_JOB_STATUSES.includes(job.status as DeletableHistoryJobStatus)) {
+    return {
+      deletable: false,
+      reason: '进行中或待重试的任务不可删除',
+    }
+  }
+  const jobDate = job.businessDate.slice(0, 10)
+  if (accountTodayIso && jobDate >= accountTodayIso) {
+    return {
+      deletable: false,
+      reason: '为防止当天重复发送，当日及未来记录暂不可删除，次日后可清理',
+    }
+  }
+  return { deletable: true }
+}
+
+export function extractTemplateDeleteReferences(
+  errorPayload: Record<string, unknown> | undefined,
+): TemplateDeleteReferences | null {
+  if (!errorPayload || typeof errorPayload !== 'object') return null
+  const refs = errorPayload.references
+  if (!refs || typeof refs !== 'object' || Array.isArray(refs)) return null
+  const rec = refs as Record<string, unknown>
+  const toInt = (val: unknown): number =>
+    typeof val === 'number' && Number.isFinite(val) && val >= 0 ? Math.trunc(val) : 0
+  return {
+    activeTargets: toInt(rec.activeTargets),
+    deletedTargets: toInt(rec.deletedTargets),
+    jobs: toInt(rec.jobs),
+    inFlightJobs: toInt(rec.inFlightJobs),
+    busyAccounts: toInt(rec.busyAccounts),
+  }
+}
+
+export type HistoryCleanupPreset = 'all_before_today' | 'older_than_7d' | 'older_than_30d' | 'custom'
+
+export function shiftIsoDateDays(isoDate: string, deltaDays: number): string | null {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(isoDate.slice(0, 10))
+  if (!match) return null
+  const dt = new Date(Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3])))
+  if (Number.isNaN(dt.getTime())) return null
+  dt.setUTCDate(dt.getUTCDate() + deltaDays)
+  const y = dt.getUTCFullYear()
+  const m = String(dt.getUTCMonth() + 1).padStart(2, '0')
+  const d = String(dt.getUTCDate()).padStart(2, '0')
+  return `${y}-${m}-${d}`
+}
+
+export function resolveCleanupBeforeDate(
+  todayIso: string,
+  preset: HistoryCleanupPreset,
+  customDate: string,
+): string | null {
+  if (preset === 'all_before_today') return null
+  if (preset === 'older_than_7d') return shiftIsoDateDays(todayIso, -7)
+  if (preset === 'older_than_30d') return shiftIsoDateDays(todayIso, -30)
+  const trimmed = customDate.trim()
+  return /^\d{4}-\d{2}-\d{2}$/.test(trimmed) ? trimmed : null
 }

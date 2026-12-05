@@ -2,7 +2,8 @@ import { useMemo, useState } from 'react'
 import { api, ApiError } from '../../api.ts'
 import { useCardPaginationCapacity } from '../../hooks/useViewportPageSize.ts'
 import { paginateItems } from '../../lib/pagination.ts'
-import type { DrawerState, MessageTemplate } from '../../types.ts'
+import { extractTemplateDeleteReferences } from '../../lib/workspace.ts'
+import type { DrawerState, MessageTemplate, TemplateDeleteReferences } from '../../types.ts'
 import { PlusIcon, TrashIcon } from '../ui/Icons.tsx'
 import { PaginationBar } from '../ui/PaginationBar.tsx'
 import { StatusPill } from '../ui/StatusPill.tsx'
@@ -31,6 +32,12 @@ function summarizeTemplate(tpl: MessageTemplate): string {
   return `候选文案池：共 ${tpl.poolItems?.length ?? 0} 条轮换规则`
 }
 
+interface ForceDeletePromptState {
+  template: MessageTemplate
+  detail: string
+  references: TemplateDeleteReferences | null
+}
+
 export function TemplatesView({
   templates,
   drawer,
@@ -39,6 +46,8 @@ export function TemplatesView({
 }: TemplatesViewProps) {
   const [busyId, setBusyId] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const [notice, setNotice] = useState<string | null>(null)
+  const [forcePrompt, setForcePrompt] = useState<ForceDeletePromptState | null>(null)
   const [page, setPage] = useState(1)
 
   const { cardRef, pageSize, showPagination } = useCardPaginationCapacity(templates.length, {
@@ -57,6 +66,7 @@ export function TemplatesView({
   async function handleToggle(tpl: MessageTemplate, next: boolean) {
     setBusyId(tpl.id)
     setError(null)
+    setNotice(null)
     try {
       await api.patchTemplate(tpl.id, { enabled: next })
       await onChanged()
@@ -68,23 +78,51 @@ export function TemplatesView({
   }
 
   async function handleDelete(tpl: MessageTemplate) {
-    if (
-      !window.confirm(
-        `确定删除模板「${tpl.name}」？已被好友绑定或历史任务引用的模板将被后端拒绝删除。`,
-      )
-    ) {
+    if (!window.confirm(`确定删除模板「${tpl.name}」？若已被好友或历史记录引用，可进一步确认强制删除。`)) {
       return
     }
     setBusyId(tpl.id)
     setError(null)
+    setNotice(null)
+    setForcePrompt(null)
     try {
       await api.deleteTemplate(tpl.id)
       if (drawer.kind === 'template-editor' && drawer.templateId === tpl.id) {
         onOpenDrawer({ kind: 'closed' })
       }
+      setNotice(`已删除模板「${tpl.name}」`)
       await onChanged()
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : '删除模板失败')
+      if (err instanceof ApiError && err.status === 409 && err.code === 'template_in_use') {
+        setForcePrompt({
+          template: tpl,
+          detail: err.message,
+          references: extractTemplateDeleteReferences(err.payload),
+        })
+      } else {
+        setError(err instanceof ApiError ? err.message : '删除模板失败')
+      }
+    } finally {
+      setBusyId(null)
+    }
+  }
+
+  async function handleForceDelete() {
+    if (!forcePrompt) return
+    const { template } = forcePrompt
+    setBusyId(template.id)
+    setError(null)
+    setNotice(null)
+    try {
+      await api.deleteTemplate(template.id, { force: true })
+      setForcePrompt(null)
+      if (drawer.kind === 'template-editor' && drawer.templateId === template.id) {
+        onOpenDrawer({ kind: 'closed' })
+      }
+      setNotice(`已强制删除模板「${template.name}」，关联好友已解绑，历史发送记录已保留。`)
+      await onChanged()
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : '强制删除模板失败')
     } finally {
       setBusyId(null)
     }
@@ -116,6 +154,58 @@ export function TemplatesView({
 
       <div className="fc-stage" style={{ paddingTop: 14 }}>
         {error && <div className="fc-alert is-error">{error}</div>}
+        {notice && <div className="fc-alert is-ok">{notice}</div>}
+
+        {forcePrompt && (
+          <section className="fc-force-delete-panel" role="alertdialog" aria-label="确认强制删除模板">
+            <div className="fc-force-delete-head">
+              <div style={{ minWidth: 0 }}>
+                <div className="fc-force-delete-title">
+                  模板「{forcePrompt.template.name}」当前存在引用，是否强制删除？
+                </div>
+                <p className="fc-force-delete-desc">{forcePrompt.detail}</p>
+              </div>
+              <div className="fc-force-delete-actions">
+                <button
+                  type="button"
+                  className="fc-btn fc-btn-secondary fc-btn-sm"
+                  disabled={busyId === forcePrompt.template.id}
+                  onClick={() => setForcePrompt(null)}
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  className="fc-btn fc-btn-danger fc-btn-sm"
+                  disabled={busyId === forcePrompt.template.id}
+                  onClick={() => void handleForceDelete()}
+                >
+                  <TrashIcon width={13} height={13} />
+                  {busyId === forcePrompt.template.id ? '强制删除中…' : '确认强制删除'}
+                </button>
+              </div>
+            </div>
+            {forcePrompt.references && (
+              <div className="fc-force-delete-stats">
+                <span>活跃好友绑定：{forcePrompt.references.activeTargets}</span>
+                <span>已移除好友引用：{forcePrompt.references.deletedTargets}</span>
+                <span>历史发送记录引用：{forcePrompt.references.jobs}</span>
+                {forcePrompt.references.inFlightJobs > 0 && (
+                  <span>进行中任务：{forcePrompt.references.inFlightJobs}</span>
+                )}
+                {forcePrompt.references.busyAccounts > 0 && (
+                  <span>发送中账号：{forcePrompt.references.busyAccounts}</span>
+                )}
+              </div>
+            )}
+            <div className="fc-hint">
+              {forcePrompt.references &&
+              (forcePrompt.references.inFlightJobs > 0 || forcePrompt.references.busyAccounts > 0)
+                ? '当前存在正在执行或待发送的任务/账号占用，需等待本轮发送结束后再执行强制删除。'
+                : '强制删除会将绑定该模板的好友解绑为「未绑定模板」，并把历史记录中的模板引用置空（显示为「模板已删除」）；不会删除历史发送记录、截图或累计火花天数。'}
+            </div>
+          </section>
+        )}
 
         {templates.length === 0 ? (
           <div className="fc-empty">

@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Response, status
+from fastapi import APIRouter, Query, Request, Response, status
 
 from ..core.database import SessionDep
 from ..schemas import TemplateCreate, TemplatePatch, TemplateRead
@@ -31,6 +31,9 @@ def update_template(
 
 
 @router.delete("/{template_id}", status_code=status.HTTP_204_NO_CONTENT)
-def remove_template(template_id: str, session: SessionDep, user: CurrentUser) -> Response:
-    delete_template(session, template_id, user.id)
+def remove_template(
+    template_id: str, request: Request, session: SessionDep, user: CurrentUser,
+    force: bool = Query(False),
+) -> Response:
+    delete_template(session, template_id, user.id, force=force, runtime_state=request.app.state)
     return Response(status_code=status.HTTP_204_NO_CONTENT)

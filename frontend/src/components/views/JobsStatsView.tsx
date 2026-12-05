@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import { api, ApiError } from '../../api.ts'
 import { useCardPaginationCapacity } from '../../hooks/useViewportPageSize.ts'
+import { dateInAccountTimezone } from '../../lib/date.ts'
 import {
   FAILURE_CLASS_LABELS,
   JOB_STATUS_LABELS,
@@ -8,14 +9,16 @@ import {
   formatDateTime,
 } from '../../lib/format.ts'
 import { formatSlotBadge } from '../../lib/pagination.ts'
+import { evaluateJobDeleteGuard, formatJobTemplateLabel } from '../../lib/workspace.ts'
 import type {
   Account,
   ContractTarget,
   JobsPageData,
   MessageTemplate,
+  SendJob,
   StatsSummary,
 } from '../../types.ts'
-import { DownloadIcon } from '../ui/Icons.tsx'
+import { DownloadIcon, TrashIcon } from '../ui/Icons.tsx'
 import { PaginationBar } from '../ui/PaginationBar.tsx'
 import { PillTabs, type PillTabItem } from '../ui/PillTabs.tsx'
 import { StatusPill } from '../ui/StatusPill.tsx'
@@ -27,7 +30,10 @@ export interface JobsStatsViewProps {
   templates: MessageTemplate[]
   selectedJobId: string | null
   refreshRevision?: number
+  externalNotice?: { id: number; text: string } | null
   onInspectJob: (jobId: string) => void
+  onOpenCleanup: (defaultScope: ScopeKey) => void
+  onJobDeleted?: (jobId: string) => void
   onChanged: () => Promise<void> | void
 }
 
@@ -41,7 +47,11 @@ export function JobsStatsView({
   templates,
   selectedJobId,
   refreshRevision = 0,
+  externalNotice = null,
   onInspectJob,
+  onOpenCleanup,
+  onJobDeleted,
+  onChanged,
 }: JobsStatsViewProps) {
   const [scope, setScope] = useState<ScopeKey>(selectedAccount ? 'current' : 'all')
   const [statusFilter, setStatusFilter] = useState<StatusFilterKey>('')
@@ -51,7 +61,16 @@ export function JobsStatsView({
   const [stats, setStats] = useState<StatsSummary | null>(null)
   const [loading, setLoading] = useState(true)
   const [exporting, setExporting] = useState(false)
+  const [deletingJobId, setDeletingJobId] = useState<string | null>(null)
+  const [notice, setNotice] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
+
+  useEffect(() => {
+    if (externalNotice) {
+      setError(null)
+      setNotice(externalNotice.text)
+    }
+  }, [externalNotice])
 
   const effectiveAccountId =
     scope === 'current' && selectedAccount ? selectedAccount.id : undefined
@@ -123,6 +142,16 @@ export function JobsStatsView({
   const accountsById = useMemo(() => new Map(accounts.map((a) => [a.id, a])), [accounts])
   const targetsById = useMemo(() => new Map(targets.map((t) => [t.id, t])), [targets])
   const templatesById = useMemo(() => new Map(templates.map((t) => [t.id, t])), [templates])
+  const accountTodayById = useMemo(() => {
+    const now = new Date()
+    return new Map(
+      accounts.map((acct) => [acct.id, dateInAccountTimezone(now, acct.timezone || 'Asia/Shanghai')]),
+    )
+  }, [accounts, refreshRevision])
+  const fallbackTodayIso = useMemo(
+    () => dateInAccountTimezone(new Date(), selectedAccount?.timezone ?? 'Asia/Shanghai'),
+    [selectedAccount?.timezone, refreshRevision],
+  )
 
   const statusCounts = jobsData?.statusCounts ?? {}
   const failedCount =
@@ -143,12 +172,36 @@ export function JobsStatsView({
   async function handleExportCsv() {
     setExporting(true)
     setError(null)
+    setNotice(null)
     try {
       await api.downloadStatsCsv()
     } catch (err) {
       setError(err instanceof ApiError ? err.message : '导出 CSV 失败')
     } finally {
       setExporting(false)
+    }
+  }
+
+  async function handleDeleteJob(job: SendJob, targetName: string) {
+    if (
+      !window.confirm(
+        `确定删除「${targetName}」在 ${job.businessDate.slice(0, 10)} 的历史发送记录？删除后不可恢复，关联现场截图将一并清理。`,
+      )
+    ) {
+      return
+    }
+    setDeletingJobId(job.id)
+    setError(null)
+    setNotice(null)
+    try {
+      await api.deleteJob(job.id)
+      onJobDeleted?.(job.id)
+      setNotice(`已删除 ${job.businessDate.slice(0, 10)} 的历史记录`)
+      await onChanged()
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : '删除历史记录失败')
+    } finally {
+      setDeletingJobId(null)
     }
   }
 
@@ -166,11 +219,22 @@ export function JobsStatsView({
             )}
           </div>
           <p className="fc-page-meta">
-            汇总近期成功率趋势与每次续火投递流水，待人工复核项可在此直接闭环。
+            汇总近期成功率趋势与每次续火投递流水（统计基于当前保留记录），待人工复核项可在此直接闭环。
           </p>
         </div>
 
         <div className="fc-page-actions">
+          <button
+            type="button"
+            className="fc-btn fc-btn-secondary"
+            onClick={() => {
+              setError(null)
+              setNotice(null)
+              onOpenCleanup(scope)
+            }}
+          >
+            <TrashIcon width={14} height={14} /> 清理历史记录
+          </button>
           <button
             type="button"
             className="fc-btn fc-btn-secondary"
@@ -206,6 +270,7 @@ export function JobsStatsView({
 
       <div className="fc-stage">
         {error && <div className="fc-alert is-error">{error}</div>}
+        {notice && <div className="fc-alert is-ok">{notice}</div>}
 
         <div className="fc-stats-grid">
           <div className="fc-stat-card">
@@ -306,11 +371,14 @@ export function JobsStatsView({
                       const acctName = accountsById.get(job.accountId)?.displayName ?? '已删账号'
                       const targetName =
                         targetsById.get(job.targetId)?.nicknameSnapshot ?? '已移除会话'
-                      const tplName = job.templateId
-                        ? (templatesById.get(job.templateId)?.name ?? '模板')
-                        : '临时直发文字'
+                      const tplName = formatJobTemplateLabel(job, templatesById)
                       const isReview = job.status === 'unknown_requires_review'
                       const isSelected = selectedJobId === job.id
+                      const deleteGuard = evaluateJobDeleteGuard(
+                        job,
+                        accountTodayById.get(job.accountId) ?? fallbackTodayIso,
+                      )
+                      const isDeleting = deletingJobId === job.id
 
                       return (
                         <tr
@@ -361,23 +429,35 @@ export function JobsStatsView({
                             style={{ textAlign: 'right', whiteSpace: 'nowrap' }}
                             onClick={(e) => e.stopPropagation()}
                           >
-                            {isReview ? (
+                            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                              {isReview ? (
+                                <button
+                                  type="button"
+                                  className="fc-btn fc-btn-secondary fc-btn-sm"
+                                  onClick={() => onInspectJob(job.id)}
+                                >
+                                  查看现场
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  className="fc-btn fc-btn-ghost fc-btn-sm"
+                                  onClick={() => onInspectJob(job.id)}
+                                >
+                                  详情
+                                </button>
+                              )}
                               <button
                                 type="button"
-                                className="fc-btn fc-btn-secondary fc-btn-sm"
-                                onClick={() => onInspectJob(job.id)}
+                                className="fc-btn fc-btn-ghost fc-btn-icon"
+                                aria-label={`删除 ${targetName} ${job.businessDate.slice(0, 10)} 历史记录`}
+                                title={deleteGuard.deletable ? '删除该条历史记录' : deleteGuard.reason}
+                                disabled={!deleteGuard.deletable || isDeleting}
+                                onClick={() => void handleDeleteJob(job, targetName)}
                               >
-                                查看现场
+                                <TrashIcon width={14} height={14} />
                               </button>
-                            ) : (
-                              <button
-                                type="button"
-                                className="fc-btn fc-btn-ghost fc-btn-sm"
-                                onClick={() => onInspectJob(job.id)}
-                              >
-                                详情
-                              </button>
-                            )}
+                            </div>
                           </td>
                         </tr>
                       )

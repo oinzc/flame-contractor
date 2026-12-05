@@ -6,6 +6,7 @@ import logging
 import os
 import random
 import sys
+import threading
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -181,6 +182,7 @@ class SendProgress:
     detail: str | None = None
     started_at: datetime | None = None
     finished_at: datetime | None = None
+    template_id_override: str | None = None
 
 
 @dataclass
@@ -266,6 +268,7 @@ class BrowserManager:
         # 扫码登录是账号恢复自动续火的唯一入口：失败/超时必须能主动回音，不能只在日志留痕。
         self._notifier: Notifier = notifier or NullNotifier()
         self._flows: dict[str, LoginFlow] = {}
+        self._operation_lock = threading.RLock()
         self._active_checks: dict[str, str] = {}
         self._send_progress: dict[str, SendProgress] = {}
         self._scan_progress: dict[str, ScanProgress] = {}
@@ -314,11 +317,14 @@ class BrowserManager:
             return self._send_cooldown
         return self._send_cooldown + self._rng.uniform(0, self._send_cooldown_jitter)
 
-    def _start_send_progress(self, account_id: str, total: int) -> None:
+    def _start_send_progress(
+        self, account_id: str, total: int, *, template_id_override: str | None = None
+    ) -> None:
         self._send_progress[account_id] = SendProgress(
             account_id=account_id,
             total=total,
             started_at=_utcnow(),
+            template_id_override=template_id_override,
         )
 
     def _update_send_progress(self, account_id: str, **changes: object) -> None:
@@ -561,61 +567,62 @@ class BrowserManager:
         """创建后台扫描任务；浏览器扫描不会绑定前端页面生命周期。"""
         if source not in ("manual", "automatic"):
             raise ValueError("扫描任务来源无效")
-        if self._active_flow(account_id) is not None:
-            raise HTTPException(status_code=409, detail="账号正在登录流程中，暂不能扫描会话")
-        if self._active_check(account_id) is not None:
-            raise HTTPException(status_code=409, detail="账号正在执行演练或页面结构体检，暂不能扫描会话")
-        if self._active_scan(account_id) is not None:
-            raise HTTPException(status_code=409, detail="账号已有会话扫描进行中")
-        if self._active_send(account_id) is not None:
-            raise HTTPException(status_code=409, detail="账号正在发送，暂不能扫描会话")
+        with self._operation_lock:
+            if self._active_flow(account_id) is not None:
+                raise HTTPException(status_code=409, detail="账号正在登录流程中，暂不能扫描会话")
+            if self._active_check(account_id) is not None:
+                raise HTTPException(status_code=409, detail="账号正在执行演练或页面结构体检，暂不能扫描会话")
+            if self._active_scan(account_id) is not None:
+                raise HTTPException(status_code=409, detail="账号已有会话扫描进行中")
+            if self._active_send(account_id) is not None:
+                raise HTTPException(status_code=409, detail="账号正在发送，暂不能扫描会话")
 
-        with Session(self._engine) as session:
-            if session.get(Account, account_id) is None:
-                raise HTTPException(status_code=404, detail="账号不存在")
-            targets_before_scan = [
-                target_snapshot(target)
-                for target in session.exec(
-                    select(ContractTarget).where(
-                        ContractTarget.account_id == account_id,
-                        ContractTarget.deleted_at.is_(None),
-                    )
-                ).all()
-            ]
+            with Session(self._engine) as session:
+                if session.get(Account, account_id) is None:
+                    raise HTTPException(status_code=404, detail="账号不存在")
+                targets_before_scan = [
+                    target_snapshot(target)
+                    for target in session.exec(
+                        select(ContractTarget).where(
+                            ContractTarget.account_id == account_id,
+                            ContractTarget.deleted_at.is_(None),
+                        )
+                    ).all()
+                ]
 
-        progress = ScanProgress(
-            task_id=str(uuid4()),
-            account_id=account_id,
-            source=source,
-            reconciliation=empty_reconciliation(),
-            targets_before_scan=targets_before_scan,
-            started_at=_utcnow(),
-        )
-        with Session(self._engine) as session:
-            session.add(
-                ScanTask(
-                    id=progress.task_id,
-                    account_id=account_id,
-                    source=source,
-                    status=ScanTaskStatus.RUNNING,
-                    total=progress.total,
-                    completed=progress.completed,
-                    stage=progress.stage,
-                    current_item=progress.current_item,
-                    round=progress.round,
-                    max_rounds=progress.max_rounds,
-                    entries_json="[]",
-                    reconciliation_json=json.dumps(
-                        empty_reconciliation(),
-                        ensure_ascii=False,
-                        separators=(",", ":"),
-                    ),
-                    started_at=progress.started_at or _utcnow(),
-                    updated_at=progress.started_at or _utcnow(),
-                )
+            progress = ScanProgress(
+                task_id=str(uuid4()),
+                account_id=account_id,
+                source=source,
+                reconciliation=empty_reconciliation(),
+                targets_before_scan=targets_before_scan,
+                started_at=_utcnow(),
             )
-            session.commit()
-        self._scan_progress[progress.task_id] = progress
+            with Session(self._engine) as session:
+                session.add(
+                    ScanTask(
+                        id=progress.task_id,
+                        account_id=account_id,
+                        source=source,
+                        status=ScanTaskStatus.RUNNING,
+                        total=progress.total,
+                        completed=progress.completed,
+                        stage=progress.stage,
+                        current_item=progress.current_item,
+                        round=progress.round,
+                        max_rounds=progress.max_rounds,
+                        entries_json="[]",
+                        reconciliation_json=json.dumps(
+                            empty_reconciliation(),
+                            ensure_ascii=False,
+                            separators=(",", ":"),
+                        ),
+                        started_at=progress.started_at or _utcnow(),
+                        updated_at=progress.started_at or _utcnow(),
+                    )
+                )
+                session.commit()
+            self._scan_progress[progress.task_id] = progress
         task = asyncio.create_task(self._run_scan_task(progress))
         self._scan_tasks[progress.task_id] = task
         task.add_done_callback(lambda _: self._scan_tasks.pop(progress.task_id, None))
@@ -874,84 +881,85 @@ class BrowserManager:
         self, account_id: str, target_ids: list[str]
     ) -> dict:
         """为已存在的普通好友逐个打开会话，补采并安全回填稳定身份。"""
-        if self._active_flow(account_id) is not None:
-            raise HTTPException(status_code=409, detail="账号正在登录流程中，暂不能补采身份")
-        if self._active_check(account_id) is not None:
-            raise HTTPException(status_code=409, detail="账号正在执行演练或页面结构体检，暂不能补采身份")
-        if self._active_scan(account_id) is not None:
-            raise HTTPException(status_code=409, detail="账号正在扫描会话，暂不能补采身份")
-        if self._active_identity_hydration(account_id) is not None:
-            raise HTTPException(status_code=409, detail="账号已有身份补采进行中")
-        if self._active_send(account_id) is not None:
-            raise HTTPException(status_code=409, detail="账号正在发送，暂不能补采身份")
+        with self._operation_lock:
+            if self._active_flow(account_id) is not None:
+                raise HTTPException(status_code=409, detail="账号正在登录流程中，暂不能补采身份")
+            if self._active_check(account_id) is not None:
+                raise HTTPException(status_code=409, detail="账号正在执行演练或页面结构体检，暂不能补采身份")
+            if self._active_scan(account_id) is not None:
+                raise HTTPException(status_code=409, detail="账号正在扫描会话，暂不能补采身份")
+            if self._active_identity_hydration(account_id) is not None:
+                raise HTTPException(status_code=409, detail="账号已有身份补采进行中")
+            if self._active_send(account_id) is not None:
+                raise HTTPException(status_code=409, detail="账号正在发送，暂不能补采身份")
 
-        ordered_ids = list(dict.fromkeys(target_id.strip() for target_id in target_ids if target_id.strip()))
-        with Session(self._engine) as session:
-            if session.get(Account, account_id) is None:
-                raise HTTPException(status_code=404, detail="账号不存在")
-            targets_by_id = {
-                target.id: target
-                for target in session.exec(
-                    select(ContractTarget).where(ContractTarget.id.in_(ordered_ids))
-                ).all()
-            }
-            if len(targets_by_id) != len(ordered_ids) or any(
-                targets_by_id[target_id].account_id != account_id for target_id in ordered_ids if target_id in targets_by_id
-            ):
-                raise HTTPException(status_code=404, detail="所选好友不存在或不属于当前账号")
-            eligible = [
-                targets_by_id[target_id]
-                for target_id in ordered_ids
-                if targets_by_id[target_id].platform_user_id is None
-                and targets_by_id[target_id].platform_conversation_id is None
-                and targets_by_id[target_id].conversation_type != "group"
-            ]
-            eligible = [target for target in eligible if target.deleted_at is None]
-
-        if not eligible:
-            raise HTTPException(status_code=409, detail="所选好友中没有需要补采的普通好友")
-
-        now = _utcnow()
-        progress = IdentityHydrationProgress(
-            task_id=str(uuid4()),
-            account_id=account_id,
-            target_ids=[target.id for target in eligible],
-            total=len(eligible),
-            results=[
-                {
-                    "target_id": target.id,
-                    "nickname": target.nickname_snapshot,
-                    "status": "not_observed",
-                    "opened": False,
-                    "platform_user_id": None,
-                    "platform_handle": None,
-                    "identity_source": None,
-                    "identity_candidate_count": 0,
-                    "detail": "等待补采",
+            ordered_ids = list(dict.fromkeys(target_id.strip() for target_id in target_ids if target_id.strip()))
+            with Session(self._engine) as session:
+                if session.get(Account, account_id) is None:
+                    raise HTTPException(status_code=404, detail="账号不存在")
+                targets_by_id = {
+                    target.id: target
+                    for target in session.exec(
+                        select(ContractTarget).where(ContractTarget.id.in_(ordered_ids))
+                    ).all()
                 }
-                for target in eligible
-            ],
-            started_at=now,
-        )
-        with Session(self._engine) as session:
-            session.add(
-                IdentityHydrationTask(
-                    id=progress.task_id,
-                    account_id=account_id,
-                    status=ScanTaskStatus.RUNNING,
-                    total=progress.total,
-                    completed=progress.completed,
-                    stage=progress.stage,
-                    current_item=progress.current_item,
-                    results_json=json.dumps(
-                        progress.results, ensure_ascii=False, separators=(",", ":")
-                    ),
-                    started_at=now,
-                    updated_at=now,
-                )
+                if len(targets_by_id) != len(ordered_ids) or any(
+                    targets_by_id[target_id].account_id != account_id for target_id in ordered_ids if target_id in targets_by_id
+                ):
+                    raise HTTPException(status_code=404, detail="所选好友不存在或不属于当前账号")
+                eligible = [
+                    targets_by_id[target_id]
+                    for target_id in ordered_ids
+                    if targets_by_id[target_id].platform_user_id is None
+                    and targets_by_id[target_id].platform_conversation_id is None
+                    and targets_by_id[target_id].conversation_type != "group"
+                ]
+                eligible = [target for target in eligible if target.deleted_at is None]
+
+            if not eligible:
+                raise HTTPException(status_code=409, detail="所选好友中没有需要补采的普通好友")
+
+            now = _utcnow()
+            progress = IdentityHydrationProgress(
+                task_id=str(uuid4()),
+                account_id=account_id,
+                target_ids=[target.id for target in eligible],
+                total=len(eligible),
+                results=[
+                    {
+                        "target_id": target.id,
+                        "nickname": target.nickname_snapshot,
+                        "status": "not_observed",
+                        "opened": False,
+                        "platform_user_id": None,
+                        "platform_handle": None,
+                        "identity_source": None,
+                        "identity_candidate_count": 0,
+                        "detail": "等待补采",
+                    }
+                    for target in eligible
+                ],
+                started_at=now,
             )
-            session.commit()
-        self._identity_hydration_progress[progress.task_id] = progress
+            with Session(self._engine) as session:
+                session.add(
+                    IdentityHydrationTask(
+                        id=progress.task_id,
+                        account_id=account_id,
+                        status=ScanTaskStatus.RUNNING,
+                        total=progress.total,
+                        completed=progress.completed,
+                        stage=progress.stage,
+                        current_item=progress.current_item,
+                        results_json=json.dumps(
+                            progress.results, ensure_ascii=False, separators=(",", ":")
+                        ),
+                        started_at=now,
+                        updated_at=now,
+                    )
+                )
+                session.commit()
+            self._identity_hydration_progress[progress.task_id] = progress
         task = asyncio.create_task(self._run_identity_hydration_task(progress))
         self._identity_hydration_tasks[progress.task_id] = task
         task.add_done_callback(lambda _: self._identity_hydration_tasks.pop(progress.task_id, None))
@@ -1335,13 +1343,17 @@ class BrowserManager:
         `_login_flow` 直接给出可操作提示（`no_desktop`），不在这里拦截，避免
         让接口状态依赖运行环境。
         """
-        if self._active_flow(account_id) is not None:
-            raise HTTPException(status_code=409, detail="该账号已有登录流程进行中")
-        if self._active_check(account_id) is not None:
-            raise HTTPException(status_code=409, detail="账号正在执行演练或页面结构体检，请稍后再登录")
-        profile_path = ensure_profile_dir(self._settings, account_id)
-        flow = LoginFlow(account_id=account_id)
-        self._flows[account_id] = flow
+        with self._operation_lock:
+            if self._active_flow(account_id) is not None:
+                raise HTTPException(status_code=409, detail="该账号已有登录流程进行中")
+            if self._active_check(account_id) is not None:
+                raise HTTPException(status_code=409, detail="账号正在执行演练或页面结构体检，请稍后再登录")
+            with Session(self._engine) as session:
+                if session.get(Account, account_id) is None:
+                    raise HTTPException(status_code=404, detail="账号不存在")
+            profile_path = ensure_profile_dir(self._settings, account_id)
+            flow = LoginFlow(account_id=account_id)
+            self._flows[account_id] = flow
         flow.task = asyncio.create_task(self._login_flow(flow, profile_path))
         return self._login_view(flow)
 
@@ -1521,14 +1533,18 @@ class BrowserManager:
         返回时状态为 `preparing`：二维码在慢网络下要数秒到数十秒才渲染出来，
         只有真正可读后才切到 `waiting_scan`，前端据此避免展示空白/过期画面。
         """
-        if self._active_flow(account_id) is not None:
-            raise HTTPException(status_code=409, detail="该账号已有登录流程进行中")
-        if self._active_check(account_id) is not None:
-            raise HTTPException(status_code=409, detail="账号正在执行演练或页面结构体检，请稍后再登录")
-        self._qr_image_file(account_id).unlink(missing_ok=True)
-        profile_path = ensure_profile_dir(self._settings, account_id)
-        flow = LoginFlow(account_id=account_id, state="preparing")
-        self._flows[account_id] = flow
+        with self._operation_lock:
+            if self._active_flow(account_id) is not None:
+                raise HTTPException(status_code=409, detail="该账号已有登录流程进行中")
+            if self._active_check(account_id) is not None:
+                raise HTTPException(status_code=409, detail="账号正在执行演练或页面结构体检，请稍后再登录")
+            with Session(self._engine) as session:
+                if session.get(Account, account_id) is None:
+                    raise HTTPException(status_code=404, detail="账号不存在")
+            self._qr_image_file(account_id).unlink(missing_ok=True)
+            profile_path = ensure_profile_dir(self._settings, account_id)
+            flow = LoginFlow(account_id=account_id, state="preparing")
+            self._flows[account_id] = flow
         flow.task = asyncio.create_task(self._qr_login_flow(flow, profile_path))
         return self._login_view(flow)
 
@@ -2084,19 +2100,24 @@ class BrowserManager:
         progress: ScanProgress | None = None,
     ) -> dict:
         """执行一次全量扫描；progress 存在时把真实扫描阶段写入内存快照。"""
-        if self._active_flow(account_id) is not None:
-            raise HTTPException(status_code=409, detail="账号正在登录流程中，暂不能扫描会话")
-        if self._active_check(account_id) is not None:
-            raise HTTPException(status_code=409, detail="账号正在执行演练或页面结构体检，暂不能扫描会话")
-        if progress is None and self._active_scan(account_id) is not None:
-            raise HTTPException(status_code=409, detail="账号已有会话扫描进行中")
-        if self._active_send(account_id) is not None:
-            raise HTTPException(status_code=409, detail="账号正在发送，暂不能扫描会话")
+        sync_claimed = False
+        with self._operation_lock:
+            if self._active_flow(account_id) is not None:
+                raise HTTPException(status_code=409, detail="账号正在登录流程中，暂不能扫描会话")
+            if self._active_check(account_id) is not None:
+                raise HTTPException(status_code=409, detail="账号正在执行演练或页面结构体检，暂不能扫描会话")
+            if progress is None and self._active_scan(account_id) is not None:
+                raise HTTPException(status_code=409, detail="账号已有会话扫描进行中")
+            if self._active_send(account_id) is not None:
+                raise HTTPException(status_code=409, detail="账号正在发送，暂不能扫描会话")
 
-        with Session(self._engine) as session:
-            account = session.get(Account, account_id)
-            if account is None:
-                raise HTTPException(status_code=404, detail="账号不存在")
+            with Session(self._engine) as session:
+                account = session.get(Account, account_id)
+                if account is None:
+                    raise HTTPException(status_code=404, detail="账号不存在")
+            if progress is None:
+                self._active_checks[account_id] = "同步会话扫描"
+                sync_claimed = True
 
         def update_progress(**changes: object) -> None:
             if progress is not None:
@@ -2144,6 +2165,8 @@ class BrowserManager:
         except Exception as exc:
             return {"overall": "error", "detail": describe_exception(exc), "entries": []}
         finally:
+            if sync_claimed:
+                self._active_checks.pop(account_id, None)
             if context is not None:
                 try:
                     await context.close()
@@ -2288,31 +2311,32 @@ class BrowserManager:
         }
 
     async def run_dry_run(self, account_id: str) -> dict:
-        if self._active_flow(account_id) is not None:
-            raise HTTPException(status_code=409, detail="账号正在登录流程中，暂不能执行 Dry Run")
-        if self._active_check(account_id) is not None:
-            raise HTTPException(status_code=409, detail="账号已有演练或页面结构体检进行中")
-        if self._active_scan(account_id) is not None:
-            raise HTTPException(status_code=409, detail="账号正在扫描会话，暂不能执行 Dry Run")
-        if self._active_send(account_id) is not None:
-            raise HTTPException(status_code=409, detail="账号正在发送消息，暂不能执行 Dry Run")
-        if self._active_identity_hydration(account_id) is not None:
-            raise HTTPException(status_code=409, detail="账号正在补采好友身份，暂不能执行 Dry Run")
+        with self._operation_lock:
+            if self._active_flow(account_id) is not None:
+                raise HTTPException(status_code=409, detail="账号正在登录流程中，暂不能执行 Dry Run")
+            if self._active_check(account_id) is not None:
+                raise HTTPException(status_code=409, detail="账号已有演练或页面结构体检进行中")
+            if self._active_scan(account_id) is not None:
+                raise HTTPException(status_code=409, detail="账号正在扫描会话，暂不能执行 Dry Run")
+            if self._active_send(account_id) is not None:
+                raise HTTPException(status_code=409, detail="账号正在发送消息，暂不能执行 Dry Run")
+            if self._active_identity_hydration(account_id) is not None:
+                raise HTTPException(status_code=409, detail="账号正在补采好友身份，暂不能执行 Dry Run")
 
-        with Session(self._engine) as session:
-            account = session.get(Account, account_id)
-            if account is None:
-                raise HTTPException(status_code=404, detail="账号不存在")
-            targets = session.exec(
-                select(ContractTarget).where(
-                    ContractTarget.account_id == account_id,
-                    ContractTarget.deleted_at.is_(None),
-                )
-            ).all()
-        if not targets:
-            raise HTTPException(status_code=409, detail="该账号还没有契约对象，请先添加好友")
+            with Session(self._engine) as session:
+                account = session.get(Account, account_id)
+                if account is None:
+                    raise HTTPException(status_code=404, detail="账号不存在")
+                targets = session.exec(
+                    select(ContractTarget).where(
+                        ContractTarget.account_id == account_id,
+                        ContractTarget.deleted_at.is_(None),
+                    )
+                ).all()
+            if not targets:
+                raise HTTPException(status_code=409, detail="该账号还没有契约对象，请先添加好友")
 
-        self._active_checks[account_id] = "Dry Run 演练"
+            self._active_checks[account_id] = "Dry Run 演练"
         profile_path = ensure_profile_dir(self._settings, account_id)
         results: list[DryRunTargetResult] = []
         overall = "ok"
@@ -2412,39 +2436,40 @@ class BrowserManager:
         """只读探测当前账号抖音聊天页的关键 DOM 选择器与表情面板，绝不发消息也不改写登录状态。"""
         from . import selectors as _sel_mod
 
-        if self._active_flow(account_id) is not None:
-            raise HTTPException(status_code=409, detail="账号正在登录流程中，暂不能执行页面结构体检")
-        if self._active_check(account_id) is not None:
-            raise HTTPException(status_code=409, detail="账号已有演练或页面结构体检进行中")
-        if self._active_scan(account_id) is not None:
-            raise HTTPException(status_code=409, detail="账号正在扫描会话，暂不能执行页面结构体检")
-        if self._active_send(account_id) is not None:
-            raise HTTPException(status_code=409, detail="账号正在发送消息，暂不能执行页面结构体检")
-        if self._active_identity_hydration(account_id) is not None:
-            raise HTTPException(status_code=409, detail="账号正在补采好友身份，暂不能执行页面结构体检")
+        with self._operation_lock:
+            if self._active_flow(account_id) is not None:
+                raise HTTPException(status_code=409, detail="账号正在登录流程中，暂不能执行页面结构体检")
+            if self._active_check(account_id) is not None:
+                raise HTTPException(status_code=409, detail="账号已有演练或页面结构体检进行中")
+            if self._active_scan(account_id) is not None:
+                raise HTTPException(status_code=409, detail="账号正在扫描会话，暂不能执行页面结构体检")
+            if self._active_send(account_id) is not None:
+                raise HTTPException(status_code=409, detail="账号正在发送消息，暂不能执行页面结构体检")
+            if self._active_identity_hydration(account_id) is not None:
+                raise HTTPException(status_code=409, detail="账号正在补采好友身份，暂不能执行页面结构体检")
 
-        sample_target: tuple[str, str | None, str | None] | None = None
-        with Session(self._engine) as session:
-            account = session.get(Account, account_id)
-            if account is None:
-                raise HTTPException(status_code=404, detail="账号不存在")
-            first_enabled = session.exec(
-                select(ContractTarget)
-                .where(
-                    ContractTarget.account_id == account_id,
-                    ContractTarget.enabled == True,  # noqa: E712
-                    ContractTarget.deleted_at.is_(None),
-                )
-                .order_by(ContractTarget.created_at.asc())
-            ).first()
-            if first_enabled is not None:
-                sample_target = (
-                    first_enabled.nickname_snapshot,
-                    first_enabled.platform_user_id,
-                    first_enabled.platform_conversation_id,
-                )
+            sample_target: tuple[str, str | None, str | None] | None = None
+            with Session(self._engine) as session:
+                account = session.get(Account, account_id)
+                if account is None:
+                    raise HTTPException(status_code=404, detail="账号不存在")
+                first_enabled = session.exec(
+                    select(ContractTarget)
+                    .where(
+                        ContractTarget.account_id == account_id,
+                        ContractTarget.enabled == True,  # noqa: E712
+                        ContractTarget.deleted_at.is_(None),
+                    )
+                    .order_by(ContractTarget.created_at.asc())
+                ).first()
+                if first_enabled is not None:
+                    sample_target = (
+                        first_enabled.nickname_snapshot,
+                        first_enabled.platform_user_id,
+                        first_enabled.platform_conversation_id,
+                    )
 
-        self._active_checks[account_id] = "页面结构体检"
+            self._active_checks[account_id] = "页面结构体检"
         profile_path = ensure_profile_dir(self._settings, account_id)
         overall = "ok"
         detail: str | None = None
@@ -2590,46 +2615,47 @@ class BrowserManager:
         force_run_id 供调度器传「按业务日固定」的槽位后缀：开启 scheduled_always_send
         后定时任务忽略当天已发送记录再发一遍，而重试复用同一槽位不会重复发送。
         """
-        if self._active_flow(account_id) is not None:
-            raise HTTPException(status_code=409, detail="账号正在登录流程中，暂不能发送")
-        if self._active_check(account_id) is not None:
-            raise HTTPException(status_code=409, detail="账号正在执行演练或页面结构体检，暂不能发送")
-        if self._active_scan(account_id) is not None:
-            raise HTTPException(status_code=409, detail="账号正在扫描会话，暂不能发送")
-        if self._active_send(account_id) is not None:
-            raise HTTPException(status_code=409, detail="账号已有发送任务进行中")
+        with self._operation_lock:
+            if self._active_flow(account_id) is not None:
+                raise HTTPException(status_code=409, detail="账号正在登录流程中，暂不能发送")
+            if self._active_check(account_id) is not None:
+                raise HTTPException(status_code=409, detail="账号正在执行演练或页面结构体检，暂不能发送")
+            if self._active_scan(account_id) is not None:
+                raise HTTPException(status_code=409, detail="账号正在扫描会话，暂不能发送")
+            if self._active_send(account_id) is not None:
+                raise HTTPException(status_code=409, detail="账号已有发送任务进行中")
 
-        with Session(self._engine) as session:
-            account = session.get(Account, account_id)
-            if account is None:
-                raise HTTPException(status_code=404, detail="账号不存在")
-            if not account.enabled:
-                raise HTTPException(status_code=409, detail="账号已暂停")
-            query = (
-                select(ContractTarget)
-                .where(
-                    ContractTarget.account_id == account_id,
-                    ContractTarget.enabled,
-                    ContractTarget.deleted_at.is_(None),
+            with Session(self._engine) as session:
+                account = session.get(Account, account_id)
+                if account is None:
+                    raise HTTPException(status_code=404, detail="账号不存在")
+                if not account.enabled:
+                    raise HTTPException(status_code=409, detail="账号已暂停")
+                query = (
+                    select(ContractTarget)
+                    .where(
+                        ContractTarget.account_id == account_id,
+                        ContractTarget.enabled,
+                        ContractTarget.deleted_at.is_(None),
+                    )
                 )
-            )
-            if exclude_scheduled:
-                # 自动账号级批量：剔除已设置独立精确发送时刻的好友（他们各自到点单独发）
-                query = query.where(ContractTarget.send_time_hhmm.is_(None))
-            targets = session.exec(query).all()
-        if not targets:
-            if exclude_scheduled:
-                # 自动账号批量为空：通常意味着全部好友都设置了独立时刻，由各自派发处理
-                return {
-                    "account_id": account_id,
-                    "overall": "ok",
-                    "detail": "全部好友设置独立发送时刻，账号批量无需发送",
-                    "results": [],
-                    "artifact_path": None,
-                }
-            raise HTTPException(status_code=409, detail="没有启用中的好友，请先到好友页添加")
+                if exclude_scheduled:
+                    # 自动账号级批量：剔除已设置独立精确发送时刻的好友（他们各自到点单独发）
+                    query = query.where(ContractTarget.send_time_hhmm.is_(None))
+                targets = session.exec(query).all()
+            if not targets:
+                if exclude_scheduled:
+                    # 自动账号批量为空：通常意味着全部好友都设置了独立时刻，由各自派发处理
+                    return {
+                        "account_id": account_id,
+                        "overall": "ok",
+                        "detail": "全部好友设置独立发送时刻，账号批量无需发送",
+                        "results": [],
+                        "artifact_path": None,
+                    }
+                raise HTTPException(status_code=409, detail="没有启用中的好友，请先到好友页添加")
 
-        self._start_send_progress(account_id, len(targets))
+            self._start_send_progress(account_id, len(targets))
         blocked = await self._preflight_network(account_id)
         if blocked is not None:
             return blocked
@@ -2655,33 +2681,34 @@ class BrowserManager:
         force_run_id 由调度器在开启 scheduled_always_send 时传入「按业务日固定」的槽位
         后缀，使同一好友当天已发过也照发一遍，而重试复用同一槽位不会重复发送。
         """
-        if self._active_flow(account_id) is not None:
-            raise HTTPException(status_code=409, detail="账号正在登录流程中，暂不能发送")
-        if self._active_check(account_id) is not None:
-            raise HTTPException(status_code=409, detail="账号正在执行演练或页面结构体检，暂不能发送")
-        if self._active_scan(account_id) is not None:
-            raise HTTPException(status_code=409, detail="账号正在扫描会话，暂不能发送")
-        if self._active_send(account_id) is not None:
-            raise HTTPException(status_code=409, detail="账号已有发送任务进行中")
+        with self._operation_lock:
+            if self._active_flow(account_id) is not None:
+                raise HTTPException(status_code=409, detail="账号正在登录流程中，暂不能发送")
+            if self._active_check(account_id) is not None:
+                raise HTTPException(status_code=409, detail="账号正在执行演练或页面结构体检，暂不能发送")
+            if self._active_scan(account_id) is not None:
+                raise HTTPException(status_code=409, detail="账号正在扫描会话，暂不能发送")
+            if self._active_send(account_id) is not None:
+                raise HTTPException(status_code=409, detail="账号已有发送任务进行中")
 
-        with Session(self._engine) as session:
-            account = session.get(Account, account_id)
-            if account is None:
-                raise HTTPException(status_code=404, detail="账号不存在")
-            if not account.enabled:
-                raise HTTPException(status_code=409, detail="账号已暂停")
-            targets = session.exec(
-                select(ContractTarget).where(
-                    ContractTarget.account_id == account_id,
-                    ContractTarget.id.in_(target_ids),
-                    ContractTarget.enabled,
-                    ContractTarget.deleted_at.is_(None),
-                )
-            ).all()
-        if not targets:
-            raise HTTPException(status_code=409, detail="没有可发送的好友")
+            with Session(self._engine) as session:
+                account = session.get(Account, account_id)
+                if account is None:
+                    raise HTTPException(status_code=404, detail="账号不存在")
+                if not account.enabled:
+                    raise HTTPException(status_code=409, detail="账号已暂停")
+                targets = session.exec(
+                    select(ContractTarget).where(
+                        ContractTarget.account_id == account_id,
+                        ContractTarget.id.in_(target_ids),
+                        ContractTarget.enabled,
+                        ContractTarget.deleted_at.is_(None),
+                    )
+                ).all()
+            if not targets:
+                raise HTTPException(status_code=409, detail="没有可发送的好友")
 
-        self._start_send_progress(account_id, len(targets))
+            self._start_send_progress(account_id, len(targets))
         blocked = await self._preflight_network(account_id)
         if blocked is not None:
             return blocked
@@ -2702,30 +2729,31 @@ class BrowserManager:
         content: str | None = None,
     ) -> dict:
         """对单个好友强制发送：可指定模板或直接输入文本（二选一），始终绕过当天成功记录。"""
-        if self._active_flow(account_id) is not None:
-            raise HTTPException(status_code=409, detail="账号正在登录流程中，暂不能发送")
-        if self._active_check(account_id) is not None:
-            raise HTTPException(status_code=409, detail="账号正在执行演练或页面结构体检，暂不能发送")
-        if self._active_scan(account_id) is not None:
-            raise HTTPException(status_code=409, detail="账号正在扫描会话，暂不能发送")
-        if self._active_send(account_id) is not None:
-            raise HTTPException(status_code=409, detail="账号已有发送任务进行中")
+        with self._operation_lock:
+            if self._active_flow(account_id) is not None:
+                raise HTTPException(status_code=409, detail="账号正在登录流程中，暂不能发送")
+            if self._active_check(account_id) is not None:
+                raise HTTPException(status_code=409, detail="账号正在执行演练或页面结构体检，暂不能发送")
+            if self._active_scan(account_id) is not None:
+                raise HTTPException(status_code=409, detail="账号正在扫描会话，暂不能发送")
+            if self._active_send(account_id) is not None:
+                raise HTTPException(status_code=409, detail="账号已有发送任务进行中")
 
-        with Session(self._engine) as session:
-            account = session.get(Account, account_id)
-            if account is None:
-                raise HTTPException(status_code=404, detail="账号不存在")
-            if not account.enabled:
-                raise HTTPException(status_code=409, detail="账号已暂停")
-            target = session.get(ContractTarget, target_id)
-            if target is None or target.account_id != account_id:
-                raise HTTPException(status_code=404, detail="好友不存在")
-            if target.deleted_at is not None:
-                raise HTTPException(status_code=404, detail="好友不存在")
-            if not target.enabled:
-                raise HTTPException(status_code=409, detail="好友已暂停，不能发送")
+            with Session(self._engine) as session:
+                account = session.get(Account, account_id)
+                if account is None:
+                    raise HTTPException(status_code=404, detail="账号不存在")
+                if not account.enabled:
+                    raise HTTPException(status_code=409, detail="账号已暂停")
+                target = session.get(ContractTarget, target_id)
+                if target is None or target.account_id != account_id:
+                    raise HTTPException(status_code=404, detail="好友不存在")
+                if target.deleted_at is not None:
+                    raise HTTPException(status_code=404, detail="好友不存在")
+                if not target.enabled:
+                    raise HTTPException(status_code=409, detail="好友已暂停，不能发送")
 
-        self._start_send_progress(account_id, 1)
+            self._start_send_progress(account_id, 1, template_id_override=template_id)
         blocked = await self._preflight_network(account_id)
         if blocked is not None:
             return blocked

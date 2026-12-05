@@ -10,6 +10,7 @@ from .core.config import AUTO_SCAN_INTERVAL_MAX_HOURS, AUTO_SCAN_INTERVAL_MIN_HO
 from .models import (
     AccountStatus,
     AttemptStatus,
+    DELETABLE_HISTORY_JOB_STATUSES,
     FailureClass,
     JobStatus,
     ScheduleStatus,
@@ -35,6 +36,38 @@ class APIBase(BaseModel):
         from_attributes=True,
         extra="forbid",
     )
+
+
+class JobsCleanupRequest(APIBase):
+    """statuses 缺省、null 或空列表时选择全部可删终态。"""
+
+    account_id: str | None = None
+    before_date: date | None = None
+    statuses: list[JobStatus] | None = None
+    dry_run: bool = False
+
+    @field_validator("statuses")
+    @classmethod
+    def _deletable_statuses(cls, value: list[JobStatus] | None) -> list[JobStatus] | None:
+        if value is not None and any(s not in DELETABLE_HISTORY_JOB_STATUSES for s in value):
+            raise ValueError("只能清理 succeeded、failed_terminal、cancelled 终态记录")
+        return value
+
+
+class JobsCleanupRead(APIBase):
+    """保护桶在账号范围内互斥：review 优先，其次 active，最后 today。
+
+    active 包括非终态、运行中尝试、有效租约及发送占用；today 仅含剩余的
+    今日/未来可删终态。before_date/statuses 只缩小历史匹配，不隐藏保护记录。
+    matched_count 是通过全部安全检查且符合日期/状态筛选的条数，预览也排除忙碌账号。
+    """
+
+    deleted_count: int
+    matched_count: int
+    protected_today_count: int
+    protected_review_count: int
+    protected_active_count: int
+    cleaned_screenshots: int
 
 
 # ---------------------------------------------------------------- account

@@ -22,10 +22,12 @@ def prune_old_artifacts(
     retention_days: int,
     *,
     now: datetime | None = None,
+    protected_refs: set[str] | None = None,
 ) -> int:
     """删除 artifacts_dir 下 mtime 早于保留期的文件，返回删除数量。
 
     retention_days <= 0 表示关闭清理；目录不存在时视为无可清理。
+    protected_refs 为相对于 artifacts_dir 的引用，人工终裁前不受保留期影响。
     """
     if retention_days <= 0:
         return 0
@@ -35,12 +37,39 @@ def prune_old_artifacts(
     removed = 0
     for path in artifacts_dir.rglob("*"):
         try:
+            if path.relative_to(artifacts_dir).as_posix() in (protected_refs or ()):
+                continue
             if path.is_file() and path.stat().st_mtime < cutoff:
                 path.unlink()
                 removed += 1
         except OSError:
             continue
     return removed
+
+
+def collect_review_artifact_refs(session) -> set[str]:
+    """跨全部账号保护未终裁及可能恢复为待复核的中间态任务现场截图。"""
+    from sqlmodel import select
+    from ..models import JobStatus, SendAttempt, SendJob
+
+    protected_statuses = (
+        JobStatus.UNKNOWN_REQUIRES_REVIEW,
+        JobStatus.SCHEDULED,
+        JobStatus.LEASED,
+        JobStatus.OPENING_CHAT,
+        JobStatus.SENDING,
+        JobStatus.CONFIRMING,
+        JobStatus.FAILED_RETRYABLE,
+    )
+    rows = session.exec(
+        select(SendAttempt.artifact_ref)
+        .join(SendJob, SendAttempt.job_id == SendJob.id)
+        .where(
+            SendJob.status.in_(protected_statuses),
+            SendAttempt.artifact_ref.is_not(None),
+        )
+    ).all()
+    return {ref.replace("\\", "/") for ref in rows if isinstance(ref, str) and ref}
 
 
 def to_artifact_ref(artifacts_dir: Path, raw_path: str | Path | None) -> str | None:

@@ -92,6 +92,13 @@ class AttemptStatus(str, Enum):
     FAILED = "failed"
 
 
+DELETABLE_HISTORY_JOB_STATUSES = (
+    JobStatus.SUCCEEDED,
+    JobStatus.FAILED_TERMINAL,
+    JobStatus.CANCELLED,
+)
+
+
 class ScheduleStatus(str, Enum):
     PENDING = "pending"
     LEASED = "leased"
