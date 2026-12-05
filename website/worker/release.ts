@@ -60,8 +60,8 @@ interface GitHubReleaseRaw {
 }
 
 export const DEFAULT_REPO = 'oinzc/flame-contractor'
-export const BASELINE_TAG = 'v0.9.9'
-export const BASELINE_PUBLISHED_AT = '2026-12-04T15:30:00Z'
+export const BASELINE_TAG = 'v0.9.10'
+export const BASELINE_PUBLISHED_AT = '2026-12-05T11:20:00Z'
 
 const RELEASE_CACHE_KEY = 'https://internal.flame.cache/v1/release'
 const RELEASE_CACHE_TTL_SEC = 900
