@@ -5,6 +5,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.snapping.rememberSnapFlingBehavior
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -30,6 +31,8 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -50,6 +53,8 @@ import androidx.compose.ui.unit.sp
 import io.github.oinzc.flamecontractor.ui.theme.FlameThemeTokens
 import java.util.Locale
 import kotlin.math.abs
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 
@@ -216,10 +221,9 @@ fun FlameTimeWheelPickerSheet(
     }
     var selectedHour by remember(safeInitial) { mutableIntStateOf(safeInitial.hour) }
     var selectedMinute by remember(safeInitial) { mutableIntStateOf(safeInitial.minute) }
-
-    val rawTime = FlameClockTime(hour = selectedHour, minute = selectedMinute)
-    val clampedTime = clampClockTime(rawTime, minTime, maxTime)
-    val isClampedToBounds = rawTime != clampedTime
+    var activePresetTarget by remember(safeInitial) { mutableStateOf<FlameClockTime?>(null) }
+    var presetScrollJob by remember(safeInitial) { mutableStateOf<Job?>(null) }
+    var presetSelectionGeneration by remember(safeInitial) { mutableLongStateOf(0L) }
 
     val hourListState = rememberLazyListState(
         initialFirstVisibleItemIndex = (WHEEL_CENTER_CYCLE * 24 + safeInitial.hour) - 2,
@@ -227,6 +231,28 @@ fun FlameTimeWheelPickerSheet(
     val minuteListState = rememberLazyListState(
         initialFirstVisibleItemIndex = (WHEEL_CENTER_CYCLE * 60 + safeInitial.minute) - 2,
     )
+    val density = LocalDensity.current
+    val wheelRowHeightPx = with(density) { WHEEL_ROW_HEIGHT.toPx() }
+    val isHourDragged by hourListState.interactionSource.collectIsDraggedAsState()
+    val isMinuteDragged by minuteListState.interactionSource.collectIsDraggedAsState()
+
+    // 手动拖拽立即打断快捷滚动，并同步双列当前实际中心值，保证所见即所存
+    LaunchedEffect(isHourDragged, isMinuteDragged) {
+        if (isHourDragged || isMinuteDragged) {
+            presetSelectionGeneration += 1L
+            presetScrollJob?.cancel()
+            presetScrollJob = null
+            if (activePresetTarget != null) {
+                activePresetTarget = null
+                selectedHour = computeWheelCenterIndex(hourListState, wheelRowHeightPx, 24 * WHEEL_CYCLES) % 24
+                selectedMinute = computeWheelCenterIndex(minuteListState, wheelRowHeightPx, 60 * WHEEL_CYCLES) % 60
+            }
+        }
+    }
+
+    val rawTime = activePresetTarget ?: FlameClockTime(hour = selectedHour, minute = selectedMinute)
+    val clampedTime = clampClockTime(rawTime, minTime, maxTime)
+    val isClampedToBounds = rawTime != clampedTime
 
     val filteredPresets = remember(presetTimes, minTime, maxTime) {
         val low = minOf(minTime.toMinutesOfDay(), maxTime.toMinutesOfDay())
@@ -237,20 +263,39 @@ fun FlameTimeWheelPickerSheet(
     val scrollToTime: (FlameClockTime) -> Unit = { target ->
         val safeTarget = clampClockTime(target, minTime, maxTime)
         haptics.performFlameLightTick()
-        coroutineScope.launch {
-            launch {
-                val baseH = (hourListState.firstVisibleItemIndex + 2).let { cur ->
-                    val cycleStart = (cur / 24) * 24
-                    cycleStart + safeTarget.hour
+        val generation = presetSelectionGeneration + 1L
+        presetSelectionGeneration = generation
+        presetScrollJob?.cancel()
+        activePresetTarget = safeTarget
+        selectedHour = safeTarget.hour
+        selectedMinute = safeTarget.minute
+        presetScrollJob = coroutineScope.launch {
+            try {
+                coroutineScope {
+                    launch {
+                        val baseH = (hourListState.firstVisibleItemIndex + 2).let { cur ->
+                            val cycleStart = (cur / 24) * 24
+                            cycleStart + safeTarget.hour
+                        }
+                        hourListState.animateScrollToItem((baseH - 2).coerceAtLeast(0))
+                    }
+                    launch {
+                        val baseM = (minuteListState.firstVisibleItemIndex + 2).let { cur ->
+                            val cycleStart = (cur / 60) * 60
+                            cycleStart + safeTarget.minute
+                        }
+                        minuteListState.animateScrollToItem((baseM - 2).coerceAtLeast(0))
+                    }
                 }
-                hourListState.animateScrollToItem((baseH - 2).coerceAtLeast(0))
-            }
-            launch {
-                val baseM = (minuteListState.firstVisibleItemIndex + 2).let { cur ->
-                    val cycleStart = (cur / 60) * 60
-                    cycleStart + safeTarget.minute
+                if (presetSelectionGeneration == generation) {
+                    selectedHour = safeTarget.hour
+                    selectedMinute = safeTarget.minute
                 }
-                minuteListState.animateScrollToItem((baseM - 2).coerceAtLeast(0))
+            } finally {
+                if (presetSelectionGeneration == generation) {
+                    activePresetTarget = null
+                    presetScrollJob = null
+                }
             }
         }
     }
@@ -262,7 +307,7 @@ fun FlameTimeWheelPickerSheet(
         }
             .distinctUntilChanged()
             .collect { scrolling ->
-                if (!scrolling) {
+                if (!scrolling && activePresetTarget == null) {
                     val cur = FlameClockTime(selectedHour, selectedMinute)
                     val clamped = clampClockTime(cur, minTime, maxTime)
                     if (cur != clamped) {
@@ -387,7 +432,7 @@ fun FlameTimeWheelPickerSheet(
                         unitLabel = "时",
                         listState = hourListState,
                         onCenterValueChanged = { nextHour ->
-                            if (selectedHour != nextHour) {
+                            if (activePresetTarget == null && selectedHour != nextHour) {
                                 selectedHour = nextHour
                             }
                         },
@@ -409,7 +454,7 @@ fun FlameTimeWheelPickerSheet(
                         unitLabel = "分",
                         listState = minuteListState,
                         onCenterValueChanged = { nextMinute ->
-                            if (selectedMinute != nextMinute) {
+                            if (activePresetTarget == null && selectedMinute != nextMinute) {
                                 selectedMinute = nextMinute
                             }
                         },
@@ -457,15 +502,9 @@ private fun ClockWheelColumn(
     val totalCount = unitCount * WHEEL_CYCLES
     val snapFling = rememberSnapFlingBehavior(lazyListState = listState)
 
-    val centerItemIndex by remember(listState, rowHeightPx) {
+    val centerItemIndex by remember(listState, rowHeightPx, totalCount) {
         derivedStateOf {
-            val offsetRatio = if (rowHeightPx > 0f) {
-                listState.firstVisibleItemScrollOffset / rowHeightPx
-            } else {
-                0f
-            }
-            val addend = if (offsetRatio >= 0.5f) 3 else 2
-            (listState.firstVisibleItemIndex + addend).coerceIn(0, totalCount - 1)
+            computeWheelCenterIndex(listState, rowHeightPx, totalCount)
         }
     }
 
@@ -552,4 +591,18 @@ private fun ClockWheelColumn(
             }
         }
     }
+}
+
+private fun computeWheelCenterIndex(
+    listState: androidx.compose.foundation.lazy.LazyListState,
+    rowHeightPx: Float,
+    totalCount: Int,
+): Int {
+    val offsetRatio = if (rowHeightPx > 0f) {
+        listState.firstVisibleItemScrollOffset / rowHeightPx
+    } else {
+        0f
+    }
+    val addend = if (offsetRatio >= 0.5f) 3 else 2
+    return (listState.firstVisibleItemIndex + addend).coerceIn(0, totalCount - 1)
 }

@@ -43,6 +43,29 @@ import org.junit.Test
 
 class MultiAccountScheduleTest {
 
+    @Test fun nextScheduledWakeIsScopedToRequestedHealthyEnabledAccount() = runTest {
+        val accounts = FakeAccountDao()
+        val targets = FakeTargetDao()
+        val jobs = FakeSendJobDao()
+        val scans = FakeScanRunDao()
+        accounts.upsert(account(id = "early", sendTimeHhmm = "19:00"))
+        accounts.upsert(account(id = "current", sendTimeHhmm = "21:45"))
+        targets.upsert(target(id = "e", accountId = "early"))
+        targets.upsert(target(id = "c", accountId = "current"))
+        val now = instantAt("2026-12-02T18:00:00")
+        assertEquals(instantAt("2026-12-02T21:45:00"), MultiAccountSchedulePlanner.inspectNextScheduledWakeAt(
+            accounts, targets, jobs, scans, "current", now))
+        assertEquals(instantAt("2026-12-02T19:00:00"), MultiAccountSchedulePlanner.inspectNextScheduledWakeAt(
+            accounts, targets, jobs, scans, "early", now))
+        accounts.upsert(accounts.getAccount("current")!!.copy(enabled = false))
+        assertNull(MultiAccountSchedulePlanner.inspectNextScheduledWakeAt(accounts, targets, jobs, scans, "current", now))
+        for (status in AccountStatus.entries.filter { it != AccountStatus.HEALTHY }) {
+            accounts.upsert(accounts.getAccount("current")!!.copy(enabled = true, status = status))
+            assertNull(MultiAccountSchedulePlanner.inspectNextScheduledWakeAt(accounts, targets, jobs, scans, "current", now))
+        }
+        assertNull(MultiAccountSchedulePlanner.inspectNextScheduledWakeAt(accounts, targets, jobs, scans, "missing", now))
+    }
+
     @Test fun runningAccountAndRecoveryWakeAreVisibleEvenAlongsideHealthyAccounts() {
         val now = Instant.parse("2026-12-03T12:10:00Z")
         val due = ScheduleEvaluation(java.time.LocalDate.parse("2026-12-03"), now,
@@ -729,7 +752,7 @@ class MultiAccountScheduleTest {
         assertTrue(missingImgRes.summaryDetail?.contains("模板") == true)
     }
 
-    private class FakeAccountDao : AccountDao {
+    private class FakeAccountDao : io.github.oinzc.flamecontractor.data.db.TargetedAccountDaoFake() {
         private val accounts = LinkedHashMap<String, AccountEntity>()
 
         override fun observeAccount(accountId: String): Flow<AccountEntity?> = emptyFlow()

@@ -54,7 +54,7 @@ data class ScheduleEvaluation(
  * 规则：
  * 1. 禁止跨午夜窗口，严格约束 00:00 <= start < end <= 23:55；
  * 2. 窗口目标确定性取点 + 0..15m 抖动并钳制 <= windowEnd - 2m；
- * 3. 固定时刻享有 60 分钟宽限窗（受当日 23:59 截断），过窗即跳过不补发；
+ * 3. 固定时刻享有 60 分钟宽限窗（以次日零点为排他上界），过窗即跳过不补发；
  * 4. 仅处理当日 businessDate，跨午夜昨日遗留单据直接失效；
  * 5. FAILED_RETRYABLE 退避 5m / 15m 且严格受 RETRY_MAX_COUNT = 2 与 cutoffAt 限制；
  *    NETWORK 顺延 10m 最多 5 次；authFailCount == 1 暂停普通派发并预约 10 分钟复判。
@@ -73,7 +73,6 @@ object DailySchedulePlanner {
     private const val MAX_JITTER_MINUTES = 15
     private val DEFAULT_WINDOW_START: LocalTime = LocalTime.of(20, 0)
     private val DEFAULT_WINDOW_END: LocalTime = LocalTime.of(22, 0)
-    private val LATEST_FIXED_CUTOFF: LocalTime = LocalTime.of(23, 59)
     private val HHMM_REGEX = Regex("^\\d{2}:\\d{2}$")
 
     fun validateWindow(startHhmm: String, endHhmm: String): Boolean {
@@ -102,7 +101,7 @@ object DailySchedulePlanner {
         if (fixedTime != null) {
             val fixedInstant = ZonedDateTime.of(businessDate, fixedTime, zoneId).toInstant()
             val graceLimit = fixedInstant.plus(Duration.ofMinutes(FIXED_TIME_GRACE_MINUTES))
-            val dayLatest = ZonedDateTime.of(businessDate, LATEST_FIXED_CUTOFF, zoneId).toInstant()
+            val dayLatest = ZonedDateTime.of(businessDate.plusDays(1), LocalTime.MIDNIGHT, zoneId).toInstant()
             val cutoffAt = if (graceLimit.isBefore(dayLatest)) graceLimit else dayLatest
             return TargetDueSchedule(
                 targetId = target.id,

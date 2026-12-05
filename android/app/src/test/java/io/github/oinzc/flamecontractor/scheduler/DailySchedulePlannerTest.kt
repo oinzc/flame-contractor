@@ -26,6 +26,21 @@ class DailySchedulePlannerTest {
 
     private val zoneId: ZoneId = ZoneId.of("Asia/Shanghai")
 
+    @Test fun fixed2359HasOneMinuteBeforeExclusiveMidnightCutoff() {
+        val account = account(sendTimeHhmm = "23:59")
+        val targets = listOf(target())
+        val before = DailySchedulePlanner.evaluateNow(instantAt("2026-12-03T23:58:00"), account, targets, emptyList(), zoneId)
+        assertEquals(instantAt("2026-12-03T23:59:00"), before.nextWakeAt)
+        for (time in listOf("23:59:00", "23:59:59")) {
+            val due = DailySchedulePlanner.evaluateNow(instantAt("2026-12-03T$time"), account, targets, emptyList(), zoneId)
+            assertEquals(1, due.dueTargets.size)
+            assertEquals(instantAt("2026-12-04T00:00:00"), due.earliestDueCutoffAt)
+        }
+        val midnight = DailySchedulePlanner.evaluateNow(instantAt("2026-12-04T00:00:00"), account, targets, emptyList(), zoneId)
+        assertTrue(midnight.dueTargets.isEmpty())
+        assertEquals(instantAt("2026-12-04T23:59:00"), midnight.nextWakeAt)
+    }
+
     @Test fun recoveryAggregationFallsBackToFutureInsuranceWhenCurrentCutoffIsTooClose() {
         val now = instantAt("2026-12-03T20:58:00")
         val evaluation = DailySchedulePlanner.evaluateNow(now, account(sendTimeHhmm = "20:00"),
@@ -241,10 +256,10 @@ class DailySchedulePlannerTest {
         assertEquals(setOf("t-override", "t-account"), afterAllGrace.expiredTargets.map { it.target.id }.toSet())
         assertEquals(instantAt(day.plusDays(1), LocalTime.of(20, 0)), afterAllGrace.nextWakeAt)
 
-        // 晚间固定时刻 23:30 的宽限上限截断到当日 23:59
+        // 晚间固定时刻 23:30 的宽限上限截断到次日零点（排他）
         val lateTarget = target(id = "t-late", sendTimeHhmm = "23:30")
         val lateSched = DailySchedulePlanner.computeTargetDueTime(day, acc, lateTarget, zoneId)
-        assertEquals(instantAt(day, LocalTime.of(23, 59)), lateSched.cutoffAt)
+        assertEquals(instantAt(day.plusDays(1), LocalTime.MIDNIGHT), lateSched.cutoffAt)
     }
 
     @Test

@@ -1503,7 +1503,7 @@ class DouyinJsScriptsTest {
         assertTrue(submitJs.contains("enter_fallback"))
     }
 
-    private class InMemoryAccountDao : AccountDao {
+    private class InMemoryAccountDao : io.github.oinzc.flamecontractor.data.db.TargetedAccountDaoFake() {
         private val accounts = LinkedHashMap<String, AccountEntity>()
 
         override fun observeAccount(accountId: String): Flow<AccountEntity?> = emptyFlow()

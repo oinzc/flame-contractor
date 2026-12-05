@@ -56,28 +56,25 @@ class AccountManager(
     suspend fun renameAccount(accountId: String, displayName: String): AccountEntity {
         val cleanName = displayName.trim().takeIf { it.isNotEmpty() }
             ?: throw IllegalArgumentException("账号名称不能为空")
-        val allAccounts = database.accountDao().listAll()
-        val existing = allAccounts.firstOrNull { it.id == accountId }
-            ?: throw IllegalArgumentException("账号不存在")
-        if (allAccounts.any { it.id != accountId && it.displayName.equals(cleanName, ignoreCase = true) }) {
-            throw IllegalArgumentException("已存在同名账号「$cleanName」")
+        return database.withTransaction {
+            val dao = database.accountDao()
+            val allAccounts = dao.listAll()
+            require(allAccounts.any { it.id == accountId }) { "账号不存在" }
+            require(allAccounts.none { it.id != accountId && it.displayName.equals(cleanName, ignoreCase = true) }) {
+                "已存在同名账号「$cleanName」"
+            }
+            dao.updateDisplayName(accountId, cleanName, clockMillis())
+            requireNotNull(dao.getAccount(accountId)) { "账号不存在" }
         }
-        val updated = existing.copy(
-            displayName = cleanName,
-            updatedAt = clockMillis(),
-        )
-        database.accountDao().update(updated)
-        return updated
     }
 
     suspend fun setAccountEnabled(accountId: String, enabled: Boolean): AccountEntity {
-        val existing = database.accountDao().getAccount(accountId)
-            ?: throw IllegalArgumentException("账号不存在")
-        val updated = existing.copy(
-            enabled = enabled,
-            updatedAt = clockMillis(),
-        )
-        database.accountDao().update(updated)
+        val updated = database.withTransaction {
+            val dao = database.accountDao()
+            requireNotNull(dao.getAccount(accountId)) { "账号不存在" }
+            dao.updateEnabled(accountId, enabled, clockMillis())
+            requireNotNull(dao.getAccount(accountId)) { "账号不存在" }
+        }
         onScheduleChanged()
         return updated
     }

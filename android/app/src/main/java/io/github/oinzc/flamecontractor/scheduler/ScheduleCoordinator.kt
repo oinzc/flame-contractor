@@ -279,6 +279,24 @@ internal object MultiAccountSchedulePlanner {
         return aggregate(snapshots)
     }
 
+    suspend fun inspectNextScheduledWakeAt(
+        accountDao: AccountDao,
+        targetDao: TargetDao,
+        sendJobDao: SendJobDao,
+        scanRunDao: ScanRunDao,
+        accountId: String = DEFAULT_ACCOUNT_ID,
+        now: Instant = Instant.now(),
+        officialSparkLitStore: OfficialSparkLitStore? = null,
+        schedulePreferencesStore: SchedulePreferencesStore? = null,
+        templateDao: TemplateDao? = null,
+    ): Instant? {
+        val account = accountDao.getAccount(accountId) ?: return null
+        if (!account.enabled || account.status != AccountStatus.HEALTHY) return null
+        return evaluateAccount(account, targetDao, sendJobDao, scanRunDao, now,
+            officialSparkLitStore = officialSparkLitStore,
+            schedulePreferencesStore = schedulePreferencesStore, templateDao = templateDao).evaluation.nextWakeAt
+    }
+
     suspend fun inspectNextAutoScanAt(
         accountDao: AccountDao,
         targetDao: TargetDao,
@@ -450,6 +468,18 @@ class ScheduleCoordinator private constructor(
         }
         rescheduleAll(now, source = triggerSource)
         return aggregation.primarySnapshot
+    }
+
+    suspend fun inspectNextScheduledWakeAt(
+        accountId: String = DEFAULT_ACCOUNT_ID,
+        now: Instant = Instant.now(),
+    ): Instant? {
+        val db = databaseProvider()
+        return MultiAccountSchedulePlanner.inspectNextScheduledWakeAt(
+            accountDao = db.accountDao(), targetDao = db.targetDao(), sendJobDao = db.sendJobDao(),
+            scanRunDao = db.scanRunDao(), accountId = accountId, now = now,
+            officialSparkLitStore = resolveOfficialSparkLitStore(),
+            schedulePreferencesStore = SchedulePreferencesStore.resolve(appContext), templateDao = db.templateDao())
     }
 
     suspend fun inspectNextAutoScanAt(

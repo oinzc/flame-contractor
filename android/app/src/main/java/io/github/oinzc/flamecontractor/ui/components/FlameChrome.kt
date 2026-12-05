@@ -467,6 +467,7 @@ fun FlameSubpageScaffold(
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
     trailingAction: @Composable RowScope.() -> Unit = {},
+    bottomBar: @Composable () -> Unit = {},
     snackbarHostState: SnackbarHostState? = null,
     embeddedInSplitPane: Boolean = false,
     content: @Composable (PaddingValues) -> Unit,
@@ -487,6 +488,7 @@ fun FlameSubpageScaffold(
                 SnackbarHost(hostState = snackbarHostState)
             }
         },
+        bottomBar = bottomBar,
         topBar = {
             if (embeddedInSplitPane) {
                 Column(

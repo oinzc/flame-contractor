@@ -11,6 +11,8 @@ import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -24,9 +26,12 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
@@ -67,6 +72,7 @@ import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.oinzc.flamecontractor.data.db.ScanRunStatus
@@ -121,6 +127,17 @@ internal fun SettingsSchedulePage(
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
     embeddedInSplitPane: Boolean = false,
+    onSaveAllPendingChanges: () -> Unit = {
+        if (uiState.hasUnsavedScheduleChanges) {
+            onSaveScheduleConfig()
+        } else if (uiState.hasUnsavedAutoScanChanges) {
+            onSaveAutoScanConfig()
+        }
+    },
+    onDiscardAllPendingChanges: () -> Unit = {
+        if (uiState.hasUnsavedScheduleChanges) onResetScheduleDraft()
+        if (uiState.hasUnsavedAutoScanChanges) onResetAutoScanDraft()
+    },
 ) {
     val palette = FlameThemeTokens.palette
     val haptics = LocalHapticFeedback.current
@@ -169,11 +186,39 @@ internal fun SettingsSchedulePage(
         )
     }
 
+    val showStickySaveBar = uiState.hasAnyUnsavedSchedulePageChanges || uiState.isSavingSchedulePage
+
     FlameSubpageScaffold(
         title = SettingsSection.SCHEDULE.title,
         onBack = onBack,
         modifier = modifier,
         embeddedInSplitPane = embeddedInSplitPane,
+        bottomBar = {
+            AnimatedVisibility(
+                visible = showStickySaveBar,
+                enter = if (reducedMotion) {
+                    EnterTransition.None
+                } else {
+                    fadeIn(tween(180, easing = FlameMotionSpec.easeOut)) +
+                        slideInVertically(tween(200, easing = FlameMotionSpec.easeOut)) { it / 2 }
+                },
+                exit = if (reducedMotion) {
+                    ExitTransition.None
+                } else {
+                    fadeOut(tween(140, easing = FlameMotionSpec.easeOut)) +
+                        slideOutVertically(tween(160, easing = FlameMotionSpec.easeOut)) { it / 2 }
+                },
+            ) {
+                ScheduleStickySaveBar(
+                    hasScheduleChanges = uiState.hasUnsavedScheduleChanges,
+                    hasAutoScanChanges = uiState.hasUnsavedAutoScanChanges,
+                    isSaving = uiState.isSavingSchedulePage,
+                    embeddedInSplitPane = embeddedInSplitPane,
+                    onSave = onSaveAllPendingChanges,
+                    onDiscard = onDiscardAllPendingChanges,
+                )
+            }
+        },
     ) { innerPadding ->
         SettingsPageScrollColumn(
             contentPadding = innerPadding,
@@ -340,17 +385,24 @@ internal fun SettingsSchedulePage(
                                 Text(
                                     text = when {
                                         !uiState.enabledInput -> "下次自动唤醒：已暂停（总开关已关闭）"
+                                        uiState.hasUnsavedScheduleChanges &&
+                                            uiState.scheduleTriggerMode == ScheduleTriggerMode.FIXED_TIME ->
+                                            "待保存：点下方「保存生效」后每天 ${fixedClock.toHhmm()} 左右自动触发"
+
+                                        uiState.hasUnsavedScheduleChanges ->
+                                            "待保存：点下方「保存生效」后在 ${startClock.toHhmm()}–${endClock.toHhmm()} 之间自动规划"
+
                                         !uiState.nextScheduledWakeText.isNullOrBlank() ->
-                                            "下次自动唤醒：${uiState.nextScheduledWakeText}"
+                                            "当前已生效 · 下次自动唤醒：${uiState.nextScheduledWakeText}"
 
                                         uiState.scheduleTriggerMode == ScheduleTriggerMode.FIXED_TIME ->
-                                            "下次自动唤醒：保存后每天 ${fixedClock.toHhmm()} 左右自动触发"
+                                            "当前已生效：账号健康且有启用好友后每天 ${fixedClock.toHhmm()} 左右触发"
 
                                         else ->
-                                            "下次自动唤醒：保存后在 ${startClock.toHhmm()}–${endClock.toHhmm()} 之间自动规划"
+                                            "当前已生效：账号健康且有启用好友后在 ${startClock.toHhmm()}–${endClock.toHhmm()} 之间自动规划"
                                     },
                                     style = MaterialTheme.typography.labelMedium,
-                                    color = palette.ink,
+                                    color = if (uiState.hasUnsavedScheduleChanges) palette.ember else palette.ink,
                                 )
                             }
                         }
@@ -578,13 +630,16 @@ internal fun SettingsSchedulePage(
                     uiState.scheduleError?.let { err ->
                         SettingsFeedbackBanner(message = err, tone = FlameTone.DANGER)
                     }
+                    uiState.scheduleWarning?.let { warn ->
+                        SettingsFeedbackBanner(message = warn, tone = FlameTone.WARNING)
+                    }
                     uiState.scheduleMessage?.let { msg ->
                         SettingsFeedbackBanner(message = msg, tone = FlameTone.HEALTHY)
                     }
 
                     if (uiState.hasUnsavedScheduleChanges) {
                         SettingsFeedbackBanner(
-                            message = "检测到未保存的调度配置修改，请点击保存使新计划生效",
+                            message = "检测到未保存的调度配置修改，请点击底部「保存生效」使新计划立即生效",
                             tone = FlameTone.WARNING,
                         )
                     }
@@ -596,13 +651,13 @@ internal fun SettingsSchedulePage(
                         SettingsPrimaryButton(
                             text = if (uiState.hasUnsavedScheduleChanges) "保存调度配置 *" else "保存调度配置",
                             loading = uiState.isSavingSchedule,
-                            enabled = !uiState.isSavingSchedule,
+                            enabled = !uiState.isSavingSchedulePage,
                             onClick = onSaveScheduleConfig,
                         )
                         if (uiState.hasUnsavedScheduleChanges) {
                             SettingsSecondaryButton(
                                 text = "还原",
-                                enabled = !uiState.isSavingSchedule,
+                                enabled = !uiState.isSavingSchedulePage,
                                 onClick = onResetScheduleDraft,
                             )
                         }
@@ -788,13 +843,16 @@ internal fun SettingsSchedulePage(
                     uiState.autoScanError?.let { err ->
                         SettingsFeedbackBanner(message = err, tone = FlameTone.DANGER)
                     }
+                    uiState.autoScanWarning?.let { warn ->
+                        SettingsFeedbackBanner(message = warn, tone = FlameTone.WARNING)
+                    }
                     uiState.autoScanMessage?.let { msg ->
                         SettingsFeedbackBanner(message = msg, tone = FlameTone.HEALTHY)
                     }
 
                     if (uiState.hasUnsavedAutoScanChanges) {
                         SettingsFeedbackBanner(
-                            message = "检测到未保存的自动同步修改，请点击保存以更新后台周期",
+                            message = "检测到未保存的自动同步修改，请点击底部「保存生效」更新后台周期",
                             tone = FlameTone.WARNING,
                         )
                     }
@@ -806,13 +864,13 @@ internal fun SettingsSchedulePage(
                         SettingsPrimaryButton(
                             text = if (uiState.hasUnsavedAutoScanChanges) "保存自动同步 *" else "保存自动同步",
                             loading = uiState.isSavingAutoScan,
-                            enabled = !uiState.isSavingAutoScan,
+                            enabled = !uiState.isSavingSchedulePage,
                             onClick = onSaveAutoScanConfig,
                         )
                         if (uiState.hasUnsavedAutoScanChanges) {
                             SettingsSecondaryButton(
                                 text = "还原",
-                                enabled = !uiState.isSavingAutoScan,
+                                enabled = !uiState.isSavingSchedulePage,
                                 onClick = onResetAutoScanDraft,
                             )
                         }
@@ -1187,5 +1245,88 @@ private fun PresetHourChip(
             softWrap = false,
             modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
         )
+    }
+}
+
+@Composable
+private fun ScheduleStickySaveBar(
+    hasScheduleChanges: Boolean,
+    hasAutoScanChanges: Boolean,
+    isSaving: Boolean,
+    embeddedInSplitPane: Boolean,
+    onSave: () -> Unit,
+    onDiscard: () -> Unit,
+) {
+    val palette = FlameThemeTokens.palette
+    val titleText = when {
+        isSaving -> "正在保存配置并刷新定时计划…"
+        hasScheduleChanges && hasAutoScanChanges -> "自动续火与定时扫描有未保存修改"
+        hasScheduleChanges -> "自动续火时间/开关有未保存修改"
+        else -> "官方火花自动同步有未保存修改"
+    }
+    val subText = when {
+        isSaving -> "请稍候，保存完成后立即生效"
+        hasScheduleChanges && hasAutoScanChanges -> "点击右侧按钮一次保存本页全部修改"
+        else -> "点击「保存生效」后每天按新配置自动执行"
+    }
+
+    Surface(
+        color = palette.surface,
+        contentColor = palette.ink,
+        shadowElevation = 6.dp,
+        tonalElevation = 0.dp,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            HorizontalDivider(thickness = 1.dp, color = palette.hairlineStrong)
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .imePadding(),
+                contentAlignment = Alignment.Center,
+            ) {
+                Row(
+                    modifier = Modifier
+                        .widthIn(max = if (embeddedInSplitPane) 820.dp else 760.dp)
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        Text(
+                            text = titleText,
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold,
+                            color = palette.ink,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = subText,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = palette.inkSecondary,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    SettingsSecondaryButton(
+                        text = "还原",
+                        enabled = !isSaving,
+                        onClick = onDiscard,
+                    )
+                    SettingsPrimaryButton(
+                        text = if (isSaving) "保存中" else "保存生效",
+                        loading = isSaving,
+                        enabled = !isSaving,
+                        onClick = onSave,
+                    )
+                }
+            }
+        }
     }
 }

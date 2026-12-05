@@ -329,7 +329,7 @@ class FlameDatabaseMigrationTest {
         private val targets = MutableStateFlow(initialTargets)
         private var txDepth = 0
 
-        private val accountDaoImpl = object : AccountDao {
+        private val accountDaoImpl = object : io.github.oinzc.flamecontractor.data.db.TargetedAccountDaoFake() {
             override fun observeAccount(accountId: String): Flow<AccountEntity?> = emptyFlow()
             override suspend fun getAccount(accountId: String): AccountEntity? = accounts.value.firstOrNull { it.id == accountId }
             override fun observeAll(): Flow<List<AccountEntity>> = accounts

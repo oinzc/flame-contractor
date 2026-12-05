@@ -571,7 +571,7 @@ class AccountManagerTest {
         override fun inTransaction(): Boolean = txDepth > 0
     }
 
-    private class InMemoryAccountDao(initial: List<AccountEntity>) : AccountDao {
+    private class InMemoryAccountDao(initial: List<AccountEntity>) : io.github.oinzc.flamecontractor.data.db.TargetedAccountDaoFake() {
         val items = MutableStateFlow(initial)
         override fun observeAccount(accountId: String): Flow<AccountEntity?> =
             items.map { list -> list.firstOrNull { it.id == accountId } }

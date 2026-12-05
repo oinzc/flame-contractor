@@ -154,6 +154,9 @@ class MainActivity : AppCompatActivity() {
                     var lastHandledLaunchNonce by rememberSaveable { mutableStateOf(0L) }
                     var pendingFeedbackDraft by remember { mutableStateOf<FeedbackPreFillDraft?>(null) }
                     var pendingFeedbackIssueNumber by rememberSaveable { mutableStateOf<Int?>(null) }
+                    var hasUnsavedScheduleInSettings by remember { mutableStateOf(false) }
+                    var externalScheduleLeaveGuardNonce by remember { mutableStateOf(0L) }
+                    var pendingGuardedLeaveAction by remember { mutableStateOf<(() -> Unit)?>(null) }
                     val launchSignal = pendingLaunchSignal
                     val unreadFeedbackCount by container.feedbackThreadManager.unreadCount.collectAsState()
                     val appCoroutineScope = rememberCoroutineScope()
@@ -301,17 +304,33 @@ class MainActivity : AppCompatActivity() {
                         }
                     }
 
+                    val runOrGuardUnsavedSchedule: (() -> Unit) -> Unit = { proceed ->
+                        if (navState.isSettingsOpen && hasUnsavedScheduleInSettings) {
+                            pendingGuardedLeaveAction = proceed
+                            externalScheduleLeaveGuardNonce += 1L
+                        } else {
+                            proceed()
+                        }
+                    }
+
                     BackHandler(
                         enabled = !showOnboardingWizard && (
                             navState.isSettingsOpen ||
                                 (isSimpleMode && navState.selectedTab != MainTab.TODAY)
                             ),
                     ) {
-                        val (next, _) = navState.navigateBack(
-                            displayMode = themePreference.displayMode,
-                            isSplitSettingsPane = isSplitSettingsPane,
-                        )
-                        navState = next
+                        val navigateBackAction: () -> Unit = {
+                            val (next, _) = navState.navigateBack(
+                                displayMode = themePreference.displayMode,
+                                isSplitSettingsPane = isSplitSettingsPane,
+                            )
+                            navState = next
+                        }
+                        if (navState.isSettingsOpen && hasUnsavedScheduleInSettings) {
+                            runOrGuardUnsavedSchedule(navigateBackAction)
+                        } else {
+                            navigateBackAction()
+                        }
                     }
 
                     val currentAccount = accounts.firstOrNull { it.id == activeAccountId }
@@ -440,19 +459,23 @@ class MainActivity : AppCompatActivity() {
                         navState = navState.openSettings(section)
                     }
                     val openFeedbackDirect: () -> Unit = {
-                        isFullscreenEditorOpen = false
-                        navState = navState.openSettings(
-                            section = SettingsSection.ABOUT,
-                            returnToTabOnBack = true,
-                        )
+                        runOrGuardUnsavedSchedule {
+                            isFullscreenEditorOpen = false
+                            navState = navState.openSettings(
+                                section = SettingsSection.ABOUT,
+                                returnToTabOnBack = true,
+                            )
+                        }
                     }
                     val openFeedbackWithDraft: (FeedbackPreFillDraft) -> Unit = { draft ->
-                        pendingFeedbackDraft = draft
-                        isFullscreenEditorOpen = false
-                        navState = navState.openSettings(
-                            section = SettingsSection.ABOUT,
-                            returnToTabOnBack = true,
-                        )
+                        runOrGuardUnsavedSchedule {
+                            pendingFeedbackDraft = draft
+                            isFullscreenEditorOpen = false
+                            navState = navState.openSettings(
+                                section = SettingsSection.ABOUT,
+                                returnToTabOnBack = true,
+                            )
+                        }
                     }
                     val buildQuickDiagnosticsReportText: suspend () -> String = {
                         SettingsViewModel.buildQuickSanitizedDiagnosticsText(
@@ -495,8 +518,10 @@ class MainActivity : AppCompatActivity() {
                                 onOpenLoginForActiveAccount = { openLoginForAccount(activeAccountId) },
                                 onOpenInspectWebViewForActiveAccount = { openInspectWebViewForAccount(activeAccountId) },
                                 onOpenTargetsTab = {
-                                    isFullscreenEditorOpen = false
-                                    navState = navState.selectTab(MainTab.TARGETS, themePreference.displayMode)
+                                    runOrGuardUnsavedSchedule {
+                                        isFullscreenEditorOpen = false
+                                        navState = navState.selectTab(MainTab.TARGETS, themePreference.displayMode)
+                                    }
                                 },
                                 survivalRefreshNonce = survivalRefreshNonce,
                                 onBack = {
@@ -521,6 +546,18 @@ class MainActivity : AppCompatActivity() {
                                 unreadFeedbackCount = unreadFeedbackCount,
                                 initialFeedbackIssueNumber = pendingFeedbackIssueNumber,
                                 onConsumeInitialFeedbackIssue = { pendingFeedbackIssueNumber = null },
+                                externalLeaveGuardNonce = externalScheduleLeaveGuardNonce,
+                                onUnsavedScheduleGuardActiveChanged = { active ->
+                                    hasUnsavedScheduleInSettings = active
+                                },
+                                onExternalLeaveApproved = {
+                                    val nextAction = pendingGuardedLeaveAction
+                                    pendingGuardedLeaveAction = null
+                                    nextAction?.invoke()
+                                },
+                                onExternalLeaveCancelled = {
+                                    pendingGuardedLeaveAction = null
+                                },
                             )
                         }
                     }
@@ -529,8 +566,10 @@ class MainActivity : AppCompatActivity() {
                         AdaptiveNavShell(
                             selectedTab = navState.selectedTab,
                             onSelectTab = { tab ->
-                                isFullscreenEditorOpen = false
-                                navState = navState.selectTab(tab, themePreference.displayMode)
+                                runOrGuardUnsavedSchedule {
+                                    isFullscreenEditorOpen = false
+                                    navState = navState.selectTab(tab, themePreference.displayMode)
+                                }
                             },
                             todayAlertBadge = hasTodayAlert,
                             hideNavigationChrome = isSimpleMode ||
@@ -546,8 +585,10 @@ class MainActivity : AppCompatActivity() {
                             unreadFeedbackCount = unreadFeedbackCount,
                             onOpenAccountSwitcher = { showAccountManagerSheet = true },
                             onSwitchToSimpleMode = {
-                                isFullscreenEditorOpen = false
-                                container.themePreferencesStore.setDisplayMode(UiDisplayMode.SIMPLE)
+                                runOrGuardUnsavedSchedule {
+                                    isFullscreenEditorOpen = false
+                                    container.themePreferencesStore.setDisplayMode(UiDisplayMode.SIMPLE)
+                                }
                             },
                             onOpenFeedback = openFeedbackDirect,
                             onOpenSettings = {
@@ -760,7 +801,14 @@ class MainActivity : AppCompatActivity() {
                             unknownCountByAccount = unknownCountsByAccount,
                             isMultiProfileSupported = WebViewProfileRegistry.isMultiProfileSupported(),
                             accountManager = container.accountManager,
-                            onSelectAccount = { id -> container.activeAccountStore.selectAccount(id) },
+                            onSelectAccount = { id ->
+                                if (id != activeAccountId) {
+                                    showAccountManagerSheet = false
+                                    runOrGuardUnsavedSchedule {
+                                        container.activeAccountStore.selectAccount(id)
+                                    }
+                                }
+                            },
                             onOpenLoginForAccount = { id -> openLoginForAccount(id) },
                             onDismiss = { showAccountManagerSheet = false },
                         )

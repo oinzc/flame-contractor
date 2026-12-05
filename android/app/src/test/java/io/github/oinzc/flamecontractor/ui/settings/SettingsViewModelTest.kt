@@ -65,6 +65,209 @@ class SettingsViewModelTest {
     @get:Rule
     val tempFolder = TemporaryFolder()
 
+    @Test fun externalPersistenceMatchingDraftClearsDirtyForBothSections() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val vmScope = CoroutineScope(dispatcher + SupervisorJob())
+        val repo = FakeSettingsAccountRepository()
+        try {
+            val vm = createViewModel(vmScope, dispatcher, repo)
+            advanceUntilIdle()
+            vm.onJitterMaxMinutesChanged("015")
+            assertFalse(vm.uiState.value.hasUnsavedScheduleChanges)
+            vm.onAutoScanIntervalHoursChanged("024")
+            assertFalse(vm.uiState.value.hasUnsavedAutoScanChanges)
+            vm.onSendWindowStartChanged("18:00")
+            vm.onAutoScanIntervalHoursChanged("12")
+            repo.updateAccount(repo.currentAccount.copy(sendWindowStart = "18:00", autoScanIntervalHours = 12))
+            advanceUntilIdle()
+            assertFalse(vm.uiState.value.hasAnyUnsavedSchedulePageChanges)
+        } finally { vmScope.cancel() }
+    }
+
+    @Test fun databaseFailureRetainsDraftReportsFailureAndDoesNotReschedule() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val vmScope = CoroutineScope(dispatcher + SupervisorJob())
+        val repo = FakeSettingsAccountRepository().apply { beforeUpdate = { error("write failed") } }
+        val gateway = FakeScheduleGateway()
+        try {
+            val vm = createViewModel(vmScope, dispatcher, repo, gateway)
+            advanceUntilIdle()
+            vm.onSendWindowStartChanged("18:00")
+            vm.onAutoScanIntervalHoursChanged("12")
+            val completions = mutableListOf<Boolean>()
+            vm.saveAllPendingSchedulePageChanges { completions += it }
+            advanceUntilIdle()
+            assertEquals(listOf(false), completions)
+            assertEquals("20:00", repo.currentAccount.sendWindowStart)
+            assertEquals(24, repo.currentAccount.autoScanIntervalHours)
+            assertNotNull(vm.uiState.value.scheduleError)
+            assertNotNull(vm.uiState.value.autoScanError)
+            assertNull(vm.uiState.value.scheduleWarning)
+            assertTrue(vm.uiState.value.hasAnyUnsavedSchedulePageChanges)
+            assertFalse(vm.uiState.value.isSavingSchedulePage)
+            assertEquals(0, gateway.rescheduleCount)
+        } finally { vmScope.cancel() }
+    }
+
+    @Test fun savingScheduleWithAlarmFailureCommitsBaselineAndAllowsCleanDiscard() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val vmScope = CoroutineScope(dispatcher + SupervisorJob())
+        val repo = FakeSettingsAccountRepository()
+        val gateway = FakeScheduleGateway().apply { failReschedule = true }
+        try {
+            val vm = createViewModel(vmScope, dispatcher, repo, gateway)
+            advanceUntilIdle()
+            vm.onSendWindowStartChanged("18:00")
+            vm.saveScheduleConfig()
+            advanceUntilIdle()
+            assertEquals("18:00", repo.currentAccount.sendWindowStart)
+            assertFalse(vm.uiState.value.hasUnsavedScheduleChanges)
+            assertNull(vm.uiState.value.scheduleError)
+            assertNotNull(vm.uiState.value.scheduleWarning)
+            vm.onSendWindowStartChanged("17:00")
+            assertNull(vm.uiState.value.scheduleWarning)
+            vm.discardUnsavedSchedulePageChanges()
+            assertEquals("18:00", vm.uiState.value.sendWindowStartInput)
+        } finally { vmScope.cancel() }
+    }
+
+    @Test fun autoScanEditingDuringSavePreservesNewDraft() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val vmScope = CoroutineScope(dispatcher + SupervisorJob())
+        val release = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val repo = FakeSettingsAccountRepository().apply { beforeUpdate = { release.await() } }
+        try {
+            val vm = createViewModel(vmScope, dispatcher, repo)
+            advanceUntilIdle()
+            vm.onAutoScanIntervalHoursChanged("12")
+            vm.saveAutoScanConfig()
+            testScheduler.runCurrent()
+            vm.onAutoScanIntervalHoursChanged("6")
+            release.complete(Unit)
+            advanceUntilIdle()
+            assertEquals(12, repo.currentAccount.autoScanIntervalHours)
+            assertEquals("6", vm.uiState.value.autoScanIntervalHoursInput)
+            assertTrue(vm.uiState.value.hasUnsavedAutoScanChanges)
+            vm.onAutoScanIntervalHoursChanged("12")
+            assertFalse(vm.uiState.value.hasUnsavedAutoScanChanges)
+        } finally { vmScope.cancel() }
+    }
+
+    @Test fun initialWakeUsesCurrentAccountInsteadOfGlobalEarlierWake() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val vmScope = CoroutineScope(dispatcher + SupervisorJob())
+        val account = AccountEntity(id = "second", timezone = "Asia/Shanghai", status = AccountStatus.HEALTHY)
+        val repo = FakeSettingsAccountRepository(account, accounts = listOf(AccountEntity(), account))
+        val gateway = FakeScheduleGateway(nextWakeByAccount = mapOf(
+            DEFAULT_ACCOUNT_ID to Instant.parse("2026-12-05T02:00:00Z"),
+            "second" to Instant.parse("2026-12-05T13:45:00Z"),
+        ))
+        try {
+            val vm = createViewModel(vmScope, dispatcher, repo, gateway, accountId = "second")
+            advanceUntilIdle()
+            assertEquals("12-05 21:45", vm.uiState.value.nextScheduledWakeText)
+        } finally { vmScope.cancel() }
+    }
+
+    @Test fun editingDuringSavePreservesNewDraftAndPersistedBaseline() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val vmScope = CoroutineScope(dispatcher + SupervisorJob())
+        val entered = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val release = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val repo = FakeSettingsAccountRepository()
+        repo.beforeUpdate = { entered.complete(Unit); release.await() }
+        try {
+            val vm = createViewModel(vmScope, dispatcher, repo)
+            advanceUntilIdle()
+            vm.onSendWindowStartChanged("18:00")
+            vm.saveScheduleConfig()
+            testScheduler.runCurrent()
+            assertTrue(entered.isCompleted)
+            vm.onSendWindowStartChanged("19:00")
+            release.complete(Unit)
+            advanceUntilIdle()
+            assertEquals("18:00", repo.currentAccount.sendWindowStart)
+            assertEquals("19:00", vm.uiState.value.sendWindowStartInput)
+            assertTrue(vm.uiState.value.hasUnsavedScheduleChanges)
+            vm.discardUnsavedSchedulePageChanges()
+            assertEquals("18:00", vm.uiState.value.sendWindowStartInput)
+            assertFalse(vm.uiState.value.hasAnyUnsavedSchedulePageChanges)
+        } finally { vmScope.cancel() }
+    }
+
+    @Test fun atomicPageSaveAndAlarmFailureStillReportsDurableSuccess() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val vmScope = CoroutineScope(dispatcher + SupervisorJob())
+        val repo = FakeSettingsAccountRepository()
+        val gateway = FakeScheduleGateway().apply { failReschedule = true }
+        try {
+            val vm = createViewModel(vmScope, dispatcher, repo, gateway)
+            advanceUntilIdle()
+            vm.onSendWindowStartChanged("18:00")
+            vm.onSendTimeHhmmChanged("23:59")
+            vm.onAutoScanIntervalHoursChanged("12")
+            var completed: Boolean? = null
+            vm.saveAllPendingSchedulePageChanges { completed = it }
+            advanceUntilIdle()
+            assertEquals(true, completed)
+            assertEquals(1, repo.combinedUpdateCount)
+            assertEquals(1, repo.updateCount)
+            assertEquals(1, gateway.rescheduleCount)
+            assertEquals("18:00", repo.currentAccount.sendWindowStart)
+            assertEquals("23:59", repo.currentAccount.sendTimeHhmm)
+            assertEquals(12, repo.currentAccount.autoScanIntervalHours)
+            assertNull(vm.uiState.value.scheduleError)
+            assertNotNull(vm.uiState.value.scheduleWarning)
+            assertNotNull(vm.uiState.value.autoScanWarning)
+            assertFalse(vm.uiState.value.hasAnyUnsavedSchedulePageChanges)
+            vm.onSendWindowStartChanged("17:00")
+            vm.onAutoScanIntervalHoursChanged("6")
+            vm.discardUnsavedSchedulePageChanges()
+            assertEquals("18:00", vm.uiState.value.sendWindowStartInput)
+            assertEquals("12", vm.uiState.value.autoScanIntervalHoursInput)
+            assertNull(vm.uiState.value.scheduleWarning)
+            assertNull(vm.uiState.value.autoScanWarning)
+        } finally { vmScope.cancel() }
+    }
+
+    @Test fun combinedValidationIsAllOrNothingAndNoChangesCompletesImmediately() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val vmScope = CoroutineScope(dispatcher + SupervisorJob())
+        val repo = FakeSettingsAccountRepository()
+        val gateway = FakeScheduleGateway()
+        try {
+            val vm = createViewModel(vmScope, dispatcher, repo, gateway)
+            advanceUntilIdle()
+            var completed: Boolean? = null
+            vm.saveAllPendingSchedulePageChanges { completed = it }
+            assertEquals(true, completed)
+            vm.onSendWindowStartChanged("18:00")
+            vm.onAutoScanIntervalHoursChanged("0")
+            vm.saveAllPendingSchedulePageChanges { completed = it }
+            advanceUntilIdle()
+            assertEquals(false, completed)
+            assertNotNull(vm.uiState.value.autoScanError)
+            assertEquals(0, repo.updateCount)
+            assertEquals(0, gateway.rescheduleCount)
+        } finally { vmScope.cancel() }
+    }
+
+    @Test fun scheduleDirtyTracksBaselineInsteadOfAnyInteraction() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val vmScope = CoroutineScope(dispatcher + SupervisorJob())
+        try {
+            val vm = createViewModel(vmScope, dispatcher)
+            advanceUntilIdle()
+            val original = vm.uiState.value.sendWindowStartInput
+            vm.onSendWindowStartChanged(original)
+            assertFalse(vm.uiState.value.hasUnsavedScheduleChanges)
+            vm.onSendWindowStartChanged("18:00")
+            assertTrue(vm.uiState.value.hasUnsavedScheduleChanges)
+            vm.onSendWindowStartChanged(original)
+            assertFalse(vm.uiState.value.hasUnsavedScheduleChanges)
+        } finally { vmScope.cancel() }
+    }
+
     @Test
     fun rejectsCrossMidnightWindowInput() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
@@ -1699,6 +1902,8 @@ class SettingsViewModelTest {
         private val accountFlows = linkedMapOf<String, MutableStateFlow<AccountEntity?>>().apply {
             accountsMap.forEach { (id, acc) -> put(id, MutableStateFlow(acc)) }
         }
+        var beforeUpdate: suspend () -> Unit = {}
+        var combinedUpdateCount = 0
         private val autoScanFlow = MutableStateFlow<ScanRunEntity?>(initialAutoScan)
         var currentAccount: AccountEntity = initialAccount
             private set
@@ -1714,12 +1919,24 @@ class SettingsViewModelTest {
             accountsMap[accountId] ?: currentAccount.takeIf { it.id == accountId }
 
         override suspend fun updateAccount(account: AccountEntity) {
+            beforeUpdate()
             updateCount += 1
             accountsMap[account.id] = account
             if (account.id == currentAccount.id) {
                 currentAccount = account
             }
             accountFlows.getOrPut(account.id) { MutableStateFlow(account) }.value = account
+        }
+
+        override suspend fun updateScheduleAndAutoScanConfig(
+            accountId: String, enabled: Boolean, sendWindowStart: String, sendWindowEnd: String,
+            sendTimeHhmm: String?, jitterMaxMinutes: Int, cooldownMinSec: Int, cooldownMaxSec: Int,
+            autoScanEnabled: Boolean, autoScanIntervalHours: Int, updatedAt: Long,
+        ) {
+            combinedUpdateCount++
+            super.updateScheduleAndAutoScanConfig(accountId, enabled, sendWindowStart, sendWindowEnd,
+                sendTimeHhmm, jitterMaxMinutes, cooldownMinSec, cooldownMaxSec,
+                autoScanEnabled, autoScanIntervalHours, updatedAt)
         }
 
         override suspend fun countActiveTargets(accountId: String): Int =
@@ -1738,14 +1955,20 @@ class SettingsViewModelTest {
     private class FakeScheduleGateway(
         var nextAutoScanAt: Instant? = null,
         private val nextAutoScanByAccount: Map<String, Instant?> = emptyMap(),
+        private val nextWakeByAccount: Map<String, Instant?> = emptyMap(),
     ) : SettingsScheduleGateway {
         var rescheduleCount: Int = 0
             private set
         var lastInspectedAccountId: String? = null
             private set
 
+        var failReschedule = false
+
+        override suspend fun inspectNextScheduledWakeAt(accountId: String): Instant? = nextWakeByAccount[accountId]
+
         override suspend fun rescheduleAll(): Instant {
             rescheduleCount += 1
+            if (failReschedule) error("alarm unavailable")
             return Instant.ofEpochMilli(1_763_745_600_000L)
         }
 

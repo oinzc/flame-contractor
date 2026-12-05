@@ -17,6 +17,7 @@ import androidx.annotation.RequiresApi
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
+import androidx.room.withTransaction
 import io.github.oinzc.flamecontractor.app.FlameApplication
 import io.github.oinzc.flamecontractor.app.ProcessSessionRuntime
 import io.github.oinzc.flamecontractor.core.diagnostics.DiagnosticLogStore
@@ -733,12 +734,9 @@ class ExecutionForegroundService : Service() {
 
         executor.withOffscreenSession(accountId = accountId) { session ->
             val authResult = executor.checkAuthAndIdentity(session = session, accountId = accountId)
-            val authTransition = AccountHealthReducer.onAuthProbeResult(
-                account = account,
+            val authTransition = applyAuthProbeTransition(accountId = accountId,
                 outcome = authResult.outcome,
-                nowEpochMs = System.currentTimeMillis(),
-            )
-            database.accountDao().update(authTransition.account)
+                nowEpochMs = System.currentTimeMillis())
 
             if (authResult.outcome != AuthProbeOutcome.AUTHENTICATED) {
                 abortedByAuth = true
@@ -771,12 +769,11 @@ class ExecutionForegroundService : Service() {
                         detail = "mode=$batchMode action=paused",
                         accountTag = accountTag,
                     )
-                    database.accountDao().update(
-                        authTransition.account.copy(
-                            status = AccountStatus.PAUSED,
-                            updatedAt = System.currentTimeMillis(),
-                        ),
-                    )
+                    database.withTransaction {
+                        database.accountDao().getAccount(accountId)?.let {
+                            database.accountDao().updateStatus(it.id, AccountStatus.PAUSED, System.currentTimeMillis())
+                        }
+                    }
                     ScheduleCoordinator(this@ExecutionForegroundService, database).rescheduleAll()
                     val switchMsg = "检测到当前登录的抖音号与历史名单不一致，已暂停发送等待确认"
                     ExecutionRuntimeBus.update {
@@ -800,19 +797,20 @@ class ExecutionForegroundService : Service() {
                     )
                     return@withOffscreenSession
                 }
-                database.accountDao().updateLoginIdentity(
+                syncProbeIdentity(
                     accountId = accountId,
-                    selfUid = authResult.selfUid ?: account.selfUid,
-                    douyinNickname = authResult.douyinNickname ?: account.douyinNickname,
+                    selfUid = authResult.selfUid,
+                    douyinNickname = authResult.douyinNickname,
                     verifiedAt = System.currentTimeMillis(),
                 )
             }
 
-            val runningAccount = database.accountDao().getAccount(accountId)?.copy(
-                status = AccountStatus.RUNNING,
-                updatedAt = System.currentTimeMillis(),
-            ) ?: authTransition.account.copy(status = AccountStatus.RUNNING)
-            database.accountDao().update(runningAccount)
+            val runningAccount = database.withTransaction {
+                val latest = checkNotNull(database.accountDao().getAccount(accountId))
+                val running = latest.copy(status = AccountStatus.RUNNING, updatedAt = System.currentTimeMillis())
+                database.accountDao().updateStatus(accountId, running.status, running.updatedAt)
+                running
+            }
             activeRunningAccountId = accountId
             activeBatchOutcomes = emptyList()
 
@@ -1004,12 +1002,14 @@ class ExecutionForegroundService : Service() {
                     }
                 }
 
-                val finalizedAccount = ExecutionServiceStoreOps.finalizeBatchAccountIfRunning(
-                    accountId = accountId,
-                    accountDao = database.accountDao(),
-                    outcomes = outcomes,
-                    nowMs = System.currentTimeMillis(),
-                )
+                val finalizedAccount = database.withTransaction {
+                    ExecutionServiceStoreOps.finalizeBatchAccountIfRunning(
+                        accountId = accountId,
+                        accountDao = database.accountDao(),
+                        outcomes = outcomes,
+                        nowMs = System.currentTimeMillis(),
+                    )
+                }
                 batchFinalizedNormally = true
 
                 when (finalizedAccount?.status) {
@@ -1034,12 +1034,14 @@ class ExecutionForegroundService : Service() {
                     activeRunningAccountId = null
                     activeBatchOutcomes = emptyList()
                     if (!batchFinalizedNormally) {
-                        ExecutionServiceStoreOps.finalizeBatchAccountIfRunning(
-                            accountId = accountId,
-                            accountDao = database.accountDao(),
-                            outcomes = outcomes,
-                            nowMs = System.currentTimeMillis(),
-                        )
+                        database.withTransaction {
+                            ExecutionServiceStoreOps.finalizeBatchAccountIfRunning(
+                                accountId = accountId,
+                                accountDao = database.accountDao(),
+                                outcomes = outcomes,
+                                nowMs = System.currentTimeMillis(),
+                            )
+                        }
                     }
                 }
             }
@@ -1086,6 +1088,25 @@ class ExecutionForegroundService : Service() {
             }
         }
         Log.i(TAG, "Batch finished reason=$reason mode=$batchMode ok=$succeededCount skip=$skippedCount fail=$failedCount unk=$unknownCount")
+    }
+
+    private suspend fun applyAuthProbeTransition(
+        accountId: String, outcome: AuthProbeOutcome, nowEpochMs: Long,
+    ) = database.withTransaction {
+        val dao = database.accountDao()
+        val latest = checkNotNull(dao.getAccount(accountId)) { "账号不存在" }
+        val transition = AccountHealthReducer.onAuthProbeResult(latest, outcome, nowEpochMs)
+        val next = transition.account
+        dao.updateAuthProbeTransition(accountId, next.status, next.authFailCount, next.lastVerifiedAt, next.updatedAt)
+        transition
+    }
+
+    private suspend fun syncProbeIdentity(
+        accountId: String, selfUid: String?, douyinNickname: String?, verifiedAt: Long,
+    ) = database.withTransaction {
+        val dao = database.accountDao()
+        val latest = dao.getAccount(accountId) ?: return@withTransaction
+        dao.updateLoginIdentity(accountId, selfUid ?: latest.selfUid, douyinNickname ?: latest.douyinNickname, verifiedAt)
     }
 
     private suspend fun handleAuthFailureTransition(
@@ -1158,12 +1179,13 @@ class ExecutionForegroundService : Service() {
 
             AuthProbeOutcome.UNAUTHENTICATED -> {
                 if (authResult.skeletonMissingDespiteSession) {
-                    val broken = account.copy(
-                        status = AccountStatus.DOM_BROKEN,
-                        authFailCount = 0,
-                        updatedAt = nowMs,
-                    )
-                    database.accountDao().update(broken)
+                    val broken = database.withTransaction {
+                        val latest = checkNotNull(database.accountDao().getAccount(account.id))
+                        val next = AccountHealthReducer.onBatchFinished(latest,
+                            listOf(BatchTargetOutcome(JobStatus.FAILED_TERMINAL, FailureClass.DOM_CHANGED, true)), nowMs)
+                        database.accountDao().updateAuthProbeTransition(account.id, next.status, 0, latest.lastVerifiedAt, nowMs)
+                        next.copy(authFailCount = 0)
+                    }
                     sendUrgentBoth(
                         accountId = account.id,
                         category = UrgentCategory.DOM_BROKEN,
@@ -1243,20 +1265,17 @@ class ExecutionForegroundService : Service() {
             val authResult = executor.checkAuthAndIdentity(accountId = accountId)
             val now = Instant.now()
             val nowMs = now.toEpochMilli()
-            val transition = AccountHealthReducer.onAuthProbeResult(
-                account = account,
+            val transition = applyAuthProbeTransition(accountId = accountId,
                 outcome = authResult.outcome,
-                nowEpochMs = nowMs,
-            )
-            database.accountDao().update(transition.account)
+                nowEpochMs = nowMs)
 
             when (authResult.outcome) {
                 AuthProbeOutcome.AUTHENTICATED -> {
                     if (authResult.selfUid != null || authResult.douyinNickname != null) {
-                        database.accountDao().updateLoginIdentity(
+                        syncProbeIdentity(
                             accountId = accountId,
-                            selfUid = authResult.selfUid ?: account.selfUid,
-                            douyinNickname = authResult.douyinNickname ?: account.douyinNickname,
+                            selfUid = authResult.selfUid,
+                            douyinNickname = authResult.douyinNickname,
                             verifiedAt = nowMs,
                         )
                     }
@@ -1380,12 +1399,9 @@ class ExecutionForegroundService : Service() {
 
             executor.withOffscreenSession(accountId = accountId) { session ->
                 val auth = executor.checkAuthAndIdentity(session = session, accountId = accountId)
-                val transition = AccountHealthReducer.onAuthProbeResult(
-                    account = account,
+                val transition = applyAuthProbeTransition(accountId = accountId,
                     outcome = auth.outcome,
-                    nowEpochMs = System.currentTimeMillis(),
-                )
-                database.accountDao().update(transition.account)
+                    nowEpochMs = System.currentTimeMillis())
                 if (auth.outcome != AuthProbeOutcome.AUTHENTICATED) {
                     if (transition.shouldNotifyUrgent) {
                         val cat = if (auth.outcome == AuthProbeOutcome.VERIFICATION_REQUIRED) {
@@ -1425,27 +1441,19 @@ class ExecutionForegroundService : Service() {
                     isVisibleActivity = false,
                 )
 
-                val latestAccount = database.accountDao().getAccount(accountId) ?: transition.account
-                if (outcome.outcomeType == TargetRunKind.SUCCEEDED) {
-                    database.accountDao().update(
-                        AccountHealthReducer.onSingleSendSucceeded(
-                            latestAccount,
-                            System.currentTimeMillis(),
-                        ),
-                    )
-                } else if (outcome.coreSkeletonBroken || outcome.failureClass == FailureClass.DOM_CHANGED) {
-                    database.accountDao().update(
-                        AccountHealthReducer.onBatchFinished(
-                            latestAccount,
-                            listOf(
-                                BatchTargetOutcome(
-                                    status = outcome.finalJobStatus ?: JobStatus.FAILED_TERMINAL,
-                                    failureClass = outcome.failureClass,
-                                    coreSkeletonBroken = true,
-                                ),
-                            ),
-                        ),
-                    )
+                val latestAccount = database.withTransaction {
+                    val latest = checkNotNull(database.accountDao().getAccount(accountId))
+                    val next = when {
+                        outcome.outcomeType == TargetRunKind.SUCCEEDED -> AccountHealthReducer.onSingleSendSucceeded(latest, System.currentTimeMillis())
+                        outcome.coreSkeletonBroken || outcome.failureClass == FailureClass.DOM_CHANGED -> AccountHealthReducer.onBatchFinished(
+                            latest, listOf(BatchTargetOutcome(outcome.finalJobStatus ?: JobStatus.FAILED_TERMINAL, outcome.failureClass, true)))
+                        else -> latest
+                    }
+                    database.accountDao().updateBatchOutcomeHealth(accountId, next.status, next.failureStreak, next.lastSuccessAt, next.updatedAt)
+                    next
+                }
+                if (outcome.outcomeType != TargetRunKind.SUCCEEDED &&
+                    (outcome.coreSkeletonBroken || outcome.failureClass == FailureClass.DOM_CHANGED)) {
                     sendUrgentBoth(
                         accountId = accountId,
                         category = UrgentCategory.DOM_BROKEN,
@@ -1573,18 +1581,15 @@ class ExecutionForegroundService : Service() {
                                 finishedAt = finishedAt,
                             ),
                         )
-                        account?.let { acc ->
-                            val authTransition = AccountHealthReducer.onAuthProbeResult(
-                                acc,
+                        account?.let {
+                            applyAuthProbeTransition(accountId = accountId,
                                 AuthProbeOutcome.AUTHENTICATED,
-                                finishedAt,
-                            )
-                            database.accountDao().update(authTransition.account)
+                                finishedAt)
                             if (result.selfUid != null || result.douyinNickname != null) {
-                                database.accountDao().updateLoginIdentity(
+                                syncProbeIdentity(
                                     accountId = accountId,
-                                    selfUid = result.selfUid ?: acc.selfUid,
-                                    douyinNickname = result.douyinNickname ?: acc.douyinNickname,
+                                    selfUid = result.selfUid,
+                                    douyinNickname = result.douyinNickname,
                                     verifiedAt = finishedAt,
                                 )
                             }
@@ -1610,9 +1615,8 @@ class ExecutionForegroundService : Service() {
                                 finishedAt = finishedAt,
                             ),
                         )
-                        database.accountDao().getAccount(accountId)?.let { acc ->
-                            val transition = AccountHealthReducer.onAuthProbeResult(acc, result.outcome, finishedAt)
-                            database.accountDao().update(transition.account)
+                        database.accountDao().getAccount(accountId)?.let {
+                            val transition = applyAuthProbeTransition(accountId = accountId, result.outcome, finishedAt)
                             if (transition.shouldNotifyUrgent) {
                                 val cat = if (result.outcome == AuthProbeOutcome.VERIFICATION_REQUIRED) {
                                     UrgentCategory.VERIFICATION_REQUIRED
@@ -1802,18 +1806,15 @@ class ExecutionForegroundService : Service() {
                             ),
                         )
 
-                        database.accountDao().getAccount(accountId)?.let { acc ->
-                            val authTransition = AccountHealthReducer.onAuthProbeResult(
-                                acc,
+                        database.accountDao().getAccount(accountId)?.let {
+                            applyAuthProbeTransition(accountId = accountId,
                                 AuthProbeOutcome.AUTHENTICATED,
-                                finishedAt,
-                            )
-                            database.accountDao().update(authTransition.account)
+                                finishedAt)
                             if (result.selfUid != null || result.douyinNickname != null) {
-                                database.accountDao().updateLoginIdentity(
+                                syncProbeIdentity(
                                     accountId = accountId,
-                                    selfUid = result.selfUid ?: acc.selfUid,
-                                    douyinNickname = result.douyinNickname ?: acc.douyinNickname,
+                                    selfUid = result.selfUid,
+                                    douyinNickname = result.douyinNickname,
                                     verifiedAt = finishedAt,
                                 )
                             }
@@ -1857,13 +1858,10 @@ class ExecutionForegroundService : Service() {
                                 finishedAt = finishedAt,
                             ),
                         )
-                        database.accountDao().getAccount(accountId)?.let { acc ->
-                            val transition = AccountHealthReducer.onAuthProbeResult(
-                                acc,
+                        database.accountDao().getAccount(accountId)?.let {
+                            val transition = applyAuthProbeTransition(accountId = accountId,
                                 result.outcome,
-                                finishedAt,
-                            )
-                            database.accountDao().update(transition.account)
+                                finishedAt)
                             if (transition.shouldNotifyUrgent) {
                                 val cat = if (result.outcome == AuthProbeOutcome.VERIFICATION_REQUIRED) {
                                     UrgentCategory.VERIFICATION_REQUIRED
@@ -2660,12 +2658,14 @@ class ExecutionForegroundService : Service() {
                         }
                     }
                     if (runningAccId != null) {
-                        ExecutionServiceStoreOps.finalizeBatchAccountIfRunning(
-                            accountId = runningAccId,
-                            accountDao = database.accountDao(),
-                            outcomes = outcomesSnapshot,
-                            nowMs = nowMs,
-                        )
+                        database.withTransaction {
+                            ExecutionServiceStoreOps.finalizeBatchAccountIfRunning(
+                                accountId = runningAccId,
+                                accountDao = database.accountDao(),
+                                outcomes = outcomesSnapshot,
+                                nowMs = nowMs,
+                            )
+                        }
                     }
                 }
             }
@@ -3080,12 +3080,7 @@ internal object ExecutionServiceStoreOps {
             scanRunDao?.markRunningScansInterrupted(accountId = accountId, finishedAt = nowMs)
             val account = accountDao.getAccount(accountId)
             if (account != null && account.status == AccountStatus.RUNNING) {
-                accountDao.update(
-                    account.copy(
-                        status = AccountStatus.HEALTHY,
-                        updatedAt = nowMs,
-                    ),
-                )
+                accountDao.updateStatusIfMatches(accountId, AccountStatus.RUNNING, AccountStatus.HEALTHY, nowMs)
             }
         }
 
@@ -3239,7 +3234,7 @@ internal object ExecutionServiceStoreOps {
             outcomes = outcomes,
             nowEpochMs = nowMs,
         )
-        accountDao.update(finalized)
+        accountDao.updateBatchOutcomeHealth(accountId, finalized.status, finalized.failureStreak, finalized.lastSuccessAt, finalized.updatedAt)
         return finalized
     }
 

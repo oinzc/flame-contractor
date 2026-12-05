@@ -118,7 +118,9 @@ import io.github.oinzc.flamecontractor.data.db.ScanRunStatus
 import io.github.oinzc.flamecontractor.scheduler.DailySchedulePlanner
 import io.github.oinzc.flamecontractor.scheduler.ScheduleCoordinator
 import io.github.oinzc.flamecontractor.ui.components.FLAME_SETTINGS_SPLIT_MIN_WIDTH
+import io.github.oinzc.flamecontractor.ui.components.FlameModalSheet
 import io.github.oinzc.flamecontractor.ui.components.FlameMotionSpec
+import io.github.oinzc.flamecontractor.ui.components.FlameSheetActionRow
 import io.github.oinzc.flamecontractor.ui.components.FlameStatusPill
 import io.github.oinzc.flamecontractor.ui.components.FlameTone
 import io.github.oinzc.flamecontractor.ui.components.LocalFlameChromeHandlesGlobalNav
@@ -172,6 +174,10 @@ fun SettingsRoute(
     unreadFeedbackCount: Int = 0,
     initialFeedbackIssueNumber: Int? = null,
     onConsumeInitialFeedbackIssue: () -> Unit = {},
+    externalLeaveGuardNonce: Long = 0L,
+    onUnsavedScheduleGuardActiveChanged: (Boolean) -> Unit = {},
+    onExternalLeaveApproved: () -> Unit = {},
+    onExternalLeaveCancelled: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val resolvedAccountId = accountId.trim().ifEmpty { DEFAULT_ACCOUNT_ID }
@@ -453,6 +459,41 @@ fun SettingsRoute(
         )
     }
 
+    var pendingLeaveAction by remember { mutableStateOf<(() -> Unit)?>(null) }
+    var pendingLeaveIsExternal by remember { mutableStateOf(false) }
+    var lastHandledExternalGuardNonce by remember { mutableStateOf(0L) }
+    var scheduleGuardActive by remember { mutableStateOf(false) }
+
+    LaunchedEffect(scheduleGuardActive) {
+        onUnsavedScheduleGuardActiveChanged(scheduleGuardActive)
+    }
+    DisposableEffect(Unit) {
+        onDispose {
+            onUnsavedScheduleGuardActiveChanged(false)
+        }
+    }
+
+    LaunchedEffect(externalLeaveGuardNonce) {
+        if (externalLeaveGuardNonce > 0L && externalLeaveGuardNonce != lastHandledExternalGuardNonce) {
+            lastHandledExternalGuardNonce = externalLeaveGuardNonce
+            if (uiState.hasAnyUnsavedSchedulePageChanges) {
+                pendingLeaveIsExternal = true
+                pendingLeaveAction = onExternalLeaveApproved
+            } else {
+                onExternalLeaveApproved()
+            }
+        }
+    }
+
+    val guardScheduleLeave: (() -> Unit) -> Unit = { proceed ->
+        if (uiState.hasAnyUnsavedSchedulePageChanges) {
+            pendingLeaveIsExternal = false
+            pendingLeaveAction = proceed
+        } else {
+            proceed()
+        }
+    }
+
     @Composable
     fun renderSectionPage(
         section: SettingsSection,
@@ -492,8 +533,10 @@ fun SettingsRoute(
                 onStepAutoScanIntervalHours = viewModel::stepAutoScanIntervalHours,
                 onSaveAutoScanConfig = viewModel::saveAutoScanConfig,
                 onResetAutoScanDraft = viewModel::resetAutoScanDraftFromSaved,
-                onBack = onBack,
+                onBack = { guardScheduleLeave(onBack) },
                 embeddedInSplitPane = embeddedInSplitPane,
+                onSaveAllPendingChanges = { viewModel.saveAllPendingSchedulePageChanges() },
+                onDiscardAllPendingChanges = viewModel::discardUnsavedSchedulePageChanges,
             )
 
             SettingsSection.NOTIFICATIONS -> SettingsNotificationsPage(
@@ -606,12 +649,22 @@ fun SettingsRoute(
 
     BoxWithConstraints(modifier = modifier.fillMaxSize()) {
         val useSplitPane = layout.supportsEmbeddedSettingsPane && maxWidth >= FLAME_SETTINGS_SPLIT_MIN_WIDTH
-        if (useSplitPane) {
-            val palette = FlameThemeTokens.palette
-            val resolvedSection = activeSection ?: resolveDefaultSplitSettingsSection(
+        val resolvedSplitSection = if (useSplitPane) {
+            activeSection ?: resolveDefaultSplitSettingsSection(
                 accountStatus = uiState.accountStatus,
                 coreSurvivalReady = readiness.allRequiredCompleted,
             )
+        } else {
+            null
+        }
+        val visibleSection = if (useSplitPane) resolvedSplitSection else activeSection
+        val nextGuardActive = visibleSection == SettingsSection.SCHEDULE && uiState.hasAnyUnsavedSchedulePageChanges
+        if (scheduleGuardActive != nextGuardActive) {
+            scheduleGuardActive = nextGuardActive
+        }
+        if (useSplitPane) {
+            val palette = FlameThemeTokens.palette
+            val resolvedSection = resolvedSplitSection!!
             val directoryWidth = if (layout.isShortLandscape) 224.dp else 256.dp
 
             Column(
@@ -643,7 +696,15 @@ fun SettingsRoute(
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     if (!chromeHandlesGlobalNav) {
-                        IconButton(onClick = onBack) {
+                        IconButton(
+                            onClick = {
+                                if (resolvedSection == SettingsSection.SCHEDULE) {
+                                    guardScheduleLeave(onBack)
+                                } else {
+                                    onBack()
+                                }
+                            },
+                        ) {
                             Icon(
                                 imageVector = Icons.AutoMirrored.Outlined.ArrowBack,
                                 contentDescription = "返回",
@@ -695,13 +756,32 @@ fun SettingsRoute(
                         uiState = uiState,
                         themePreference = themePreference,
                         selectedSection = resolvedSection,
-                        onSelectSection = { target -> onSelectSection(target) },
-                        onStartOnboardingWizard = onStartOnboardingWizard,
+                        onSelectSection = { target ->
+                            if (resolvedSection == SettingsSection.SCHEDULE && target != SettingsSection.SCHEDULE) {
+                                guardScheduleLeave { onSelectSection(target) }
+                            } else {
+                                onSelectSection(target)
+                            }
+                        },
+                        onStartOnboardingWizard = {
+                            if (resolvedSection == SettingsSection.SCHEDULE) {
+                                guardScheduleLeave(onStartOnboardingWizard)
+                            } else {
+                                onStartOnboardingWizard()
+                            }
+                        },
                         updateUiState = updateUiState,
                         onOpenUpdateDialog = { appUpdateManager?.reopenUpdateDialog() },
                         unreadFeedbackCount = unreadFeedbackCount,
                         onSwitchToStandardMode = {
-                            resolvedThemeStore.setDisplayMode(UiDisplayMode.STANDARD)
+                            val switchAction = {
+                                resolvedThemeStore.setDisplayMode(UiDisplayMode.STANDARD)
+                            }
+                            if (resolvedSection == SettingsSection.SCHEDULE) {
+                                guardScheduleLeave(switchAction)
+                            } else {
+                                switchAction()
+                            }
                         },
                         modifier = Modifier
                             .width(directoryWidth)
@@ -832,6 +912,82 @@ fun SettingsRoute(
                     )
                 } else {
                     renderSectionPage(section = section, embeddedInSplitPane = false)
+                }
+            }
+        }
+    }
+
+    val activeLeaveAction = pendingLeaveAction
+    if (activeLeaveAction != null) {
+        val pendingSummary = when {
+            uiState.hasUnsavedScheduleChanges && uiState.hasUnsavedAutoScanChanges ->
+                "每日自动续火与官方火花定时扫描都有尚未保存的修改。"
+            uiState.hasUnsavedScheduleChanges ->
+                "每日自动续火的时间或开关配置尚未保存，直接离开不会生效。"
+            else ->
+                "官方火花自动同步配置尚未保存，直接离开不会生效。"
+        }
+        val dismissGuard: () -> Unit = {
+            val wasExternal = pendingLeaveIsExternal
+            pendingLeaveAction = null
+            pendingLeaveIsExternal = false
+            if (wasExternal) {
+                onExternalLeaveCancelled()
+            }
+        }
+        FlameModalSheet(
+            onDismissRequest = {
+                if (!uiState.isSavingSchedulePage) dismissGuard()
+            },
+            title = "调度设置尚未保存",
+            subtitle = pendingSummary,
+            maxDialogWidth = 420.dp,
+            dismissOnClickOutside = !uiState.isSavingSchedulePage,
+            dismissOnBackPress = !uiState.isSavingSchedulePage,
+            showCloseButton = !uiState.isSavingSchedulePage,
+        ) {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                FlameSheetActionRow(
+                    text = if (uiState.isSavingSchedulePage) "正在保存…" else "保存并离开",
+                    primary = true,
+                    enabled = !uiState.isSavingSchedulePage,
+                    onClick = {
+                        viewModel.saveAllPendingSchedulePageChanges { saved ->
+                            if (saved) {
+                                val nextAction = pendingLeaveAction
+                                pendingLeaveAction = null
+                                pendingLeaveIsExternal = false
+                                nextAction?.invoke()
+                            } else {
+                                // 校验或落库失败时留在页面查看红色错误提示
+                                dismissGuard()
+                            }
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                FlameSheetActionRow(
+                    text = "放弃修改并离开",
+                    primary = false,
+                    enabled = !uiState.isSavingSchedulePage,
+                    onClick = {
+                        viewModel.discardUnsavedSchedulePageChanges()
+                        val nextAction = pendingLeaveAction
+                        pendingLeaveAction = null
+                        pendingLeaveIsExternal = false
+                        nextAction?.invoke()
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                TextButton(
+                    onClick = dismissGuard,
+                    enabled = !uiState.isSavingSchedulePage,
+                    modifier = Modifier.align(Alignment.CenterHorizontally),
+                ) {
+                    Text("继续编辑")
                 }
             }
         }

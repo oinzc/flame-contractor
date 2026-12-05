@@ -45,6 +45,124 @@ interface AccountDao {
     @Update
     suspend fun update(account: AccountEntity)
 
+    @Query("UPDATE accounts SET enabled = :enabled, send_window_start = :sendWindowStart, send_window_end = :sendWindowEnd, send_time_hhmm = :sendTimeHhmm, jitter_max_minutes = :jitterMaxMinutes, cooldown_min_sec = :cooldownMinSec, cooldown_max_sec = :cooldownMaxSec, updated_at = :updatedAt WHERE id = :accountId")
+    suspend fun updateScheduleConfig(
+        accountId: String,
+        enabled: Boolean,
+        sendWindowStart: String,
+        sendWindowEnd: String,
+        sendTimeHhmm: String?,
+        jitterMaxMinutes: Int,
+        cooldownMinSec: Int,
+        cooldownMaxSec: Int,
+        updatedAt: Long,
+    )
+
+    @Query("UPDATE accounts SET auto_scan_enabled = :autoScanEnabled, auto_scan_interval_hours = :autoScanIntervalHours, updated_at = :updatedAt WHERE id = :accountId")
+    suspend fun updateAutoScanConfig(
+        accountId: String,
+        autoScanEnabled: Boolean,
+        autoScanIntervalHours: Int,
+        updatedAt: Long,
+    )
+
+    @Query("UPDATE accounts SET enabled = :enabled, send_window_start = :sendWindowStart, send_window_end = :sendWindowEnd, send_time_hhmm = :sendTimeHhmm, jitter_max_minutes = :jitterMaxMinutes, cooldown_min_sec = :cooldownMinSec, cooldown_max_sec = :cooldownMaxSec, auto_scan_enabled = :autoScanEnabled, auto_scan_interval_hours = :autoScanIntervalHours, updated_at = :updatedAt WHERE id = :accountId")
+    suspend fun updateScheduleAndAutoScanConfig(
+        accountId: String,
+        enabled: Boolean,
+        sendWindowStart: String,
+        sendWindowEnd: String,
+        sendTimeHhmm: String?,
+        jitterMaxMinutes: Int,
+        cooldownMinSec: Int,
+        cooldownMaxSec: Int,
+        autoScanEnabled: Boolean,
+        autoScanIntervalHours: Int,
+        updatedAt: Long,
+    )
+
+    @Query("UPDATE accounts SET display_name = :displayName, updated_at = :updatedAt WHERE id = :accountId")
+    suspend fun updateDisplayName(
+        accountId: String,
+        displayName: String,
+        updatedAt: Long,
+    )
+
+    @Query("UPDATE accounts SET enabled = :enabled, updated_at = :updatedAt WHERE id = :accountId")
+    suspend fun updateEnabled(
+        accountId: String,
+        enabled: Boolean,
+        updatedAt: Long,
+    )
+
+    @Query("UPDATE accounts SET status = :status, updated_at = :updatedAt WHERE id = :accountId")
+    suspend fun updateStatus(
+        accountId: String,
+        status: AccountStatus,
+        updatedAt: Long,
+    )
+
+    @Query("UPDATE accounts SET status = :nextStatus, updated_at = :updatedAt WHERE id = :accountId AND status = :expectedStatus")
+    suspend fun updateStatusIfMatches(
+        accountId: String,
+        expectedStatus: AccountStatus,
+        nextStatus: AccountStatus,
+        updatedAt: Long,
+    ): Int
+
+    @Query("UPDATE accounts SET status = :status, auth_fail_count = :authFailCount, last_verified_at = :lastVerifiedAt, updated_at = :updatedAt WHERE id = :accountId")
+    suspend fun updateAuthProbeTransition(
+        accountId: String,
+        status: AccountStatus,
+        authFailCount: Int,
+        lastVerifiedAt: Long?,
+        updatedAt: Long,
+    )
+
+    @Query("UPDATE accounts SET status = :status, failure_streak = :failureStreak, last_success_at = :lastSuccessAt, updated_at = :updatedAt WHERE id = :accountId")
+    suspend fun updateBatchOutcomeHealth(
+        accountId: String,
+        status: AccountStatus,
+        failureStreak: Int,
+        lastSuccessAt: Long?,
+        updatedAt: Long,
+    )
+
+    @Query("UPDATE accounts SET display_name = :displayName, self_uid = :selfUid, douyin_nickname = :douyinNickname, last_verified_at = :lastVerifiedAt, updated_at = :updatedAt WHERE id = :accountId")
+    suspend fun updateLoginIdentitySync(
+        accountId: String,
+        displayName: String,
+        selfUid: String?,
+        douyinNickname: String?,
+        lastVerifiedAt: Long,
+        updatedAt: Long,
+    )
+
+    @Query("UPDATE accounts SET display_name = :displayName, status = :status, auth_fail_count = :authFailCount, self_uid = :selfUid, douyin_nickname = :douyinNickname, last_verified_at = :lastVerifiedAt, updated_at = :updatedAt WHERE id = :accountId")
+    suspend fun updateLoginAuthenticatedSync(
+        accountId: String,
+        displayName: String,
+        status: AccountStatus,
+        authFailCount: Int,
+        selfUid: String?,
+        douyinNickname: String?,
+        lastVerifiedAt: Long,
+        updatedAt: Long,
+    )
+
+    @Query("UPDATE accounts SET display_name = :displayName, status = :status, auth_fail_count = :authFailCount, failure_streak = :failureStreak, self_uid = :selfUid, douyin_nickname = :douyinNickname, last_verified_at = :lastVerifiedAt, updated_at = :updatedAt WHERE id = :accountId")
+    suspend fun updateAccountSwitchReset(
+        accountId: String,
+        displayName: String,
+        status: AccountStatus,
+        authFailCount: Int,
+        failureStreak: Int,
+        selfUid: String?,
+        douyinNickname: String?,
+        lastVerifiedAt: Long,
+        updatedAt: Long,
+    )
+
     @Query(
         """
         UPDATE accounts

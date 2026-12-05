@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
+import androidx.room.withTransaction
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
@@ -77,6 +78,52 @@ interface SettingsAccountRepository {
     fun observeAccount(accountId: String = DEFAULT_ACCOUNT_ID): Flow<AccountEntity?>
     suspend fun getAccount(accountId: String = DEFAULT_ACCOUNT_ID): AccountEntity?
     suspend fun updateAccount(account: AccountEntity)
+    suspend fun updateScheduleConfig(
+        accountId: String,
+        enabled: Boolean,
+        sendWindowStart: String,
+        sendWindowEnd: String,
+        sendTimeHhmm: String?,
+        jitterMaxMinutes: Int,
+        cooldownMinSec: Int,
+        cooldownMaxSec: Int,
+        updatedAt: Long,
+    ) {
+        val latest = getAccount(accountId) ?: error("账号不存在")
+        updateAccount(latest.copy(enabled = enabled, sendWindowStart = sendWindowStart, sendWindowEnd = sendWindowEnd, sendTimeHhmm = sendTimeHhmm, jitterMaxMinutes = jitterMaxMinutes, cooldownMinSec = cooldownMinSec, cooldownMaxSec = cooldownMaxSec, updatedAt = updatedAt))
+    }
+    suspend fun updateAutoScanConfig(
+        accountId: String,
+        autoScanEnabled: Boolean,
+        autoScanIntervalHours: Int,
+        updatedAt: Long,
+    ) {
+        val latest = getAccount(accountId) ?: error("账号不存在")
+        updateAccount(latest.copy(autoScanEnabled = autoScanEnabled, autoScanIntervalHours = autoScanIntervalHours, updatedAt = updatedAt))
+    }
+    suspend fun updateScheduleAndAutoScanConfig(
+        accountId: String,
+        enabled: Boolean,
+        sendWindowStart: String,
+        sendWindowEnd: String,
+        sendTimeHhmm: String?,
+        jitterMaxMinutes: Int,
+        cooldownMinSec: Int,
+        cooldownMaxSec: Int,
+        autoScanEnabled: Boolean,
+        autoScanIntervalHours: Int,
+        updatedAt: Long,
+    ) {
+        val latest = getAccount(accountId) ?: error("账号不存在")
+        updateAccount(latest.copy(enabled = enabled, sendWindowStart = sendWindowStart, sendWindowEnd = sendWindowEnd, sendTimeHhmm = sendTimeHhmm, jitterMaxMinutes = jitterMaxMinutes, cooldownMinSec = cooldownMinSec, cooldownMaxSec = cooldownMaxSec, autoScanEnabled = autoScanEnabled, autoScanIntervalHours = autoScanIntervalHours, updatedAt = updatedAt))
+    }
+    suspend fun recoverDomBrokenStatus(accountId: String, updatedAt: Long): AccountEntity? {
+        val latest = getAccount(accountId) ?: return null
+        if (latest.status != AccountStatus.DOM_BROKEN) return null
+        val next = AccountHealthReducer.recoverFromDomBroken(latest, updatedAt)
+        updateAccount(next)
+        return next
+    }
     suspend fun countActiveTargets(accountId: String = DEFAULT_ACCOUNT_ID): Int
     suspend fun listActiveTargets(accountId: String = DEFAULT_ACCOUNT_ID): List<ContractTargetEntity>
     suspend fun listJobsForDate(accountId: String, businessDate: String): List<SendJobEntity>
@@ -89,6 +136,7 @@ interface SettingsAccountRepository {
 
 interface SettingsScheduleGateway {
     suspend fun rescheduleAll(): Instant?
+    suspend fun inspectNextScheduledWakeAt(accountId: String = DEFAULT_ACCOUNT_ID): Instant? = null
     suspend fun inspectNextAutoScanAt(accountId: String = DEFAULT_ACCOUNT_ID): Instant? = null
 }
 
@@ -181,6 +229,7 @@ data class SettingsUiState(
     val hasUnsavedScheduleChanges: Boolean = false,
     val isSavingSchedule: Boolean = false,
     val scheduleError: String? = null,
+    val scheduleWarning: String? = null,
     val scheduleMessage: String? = null,
     val nextScheduledWakeText: String? = null,
 
@@ -189,6 +238,7 @@ data class SettingsUiState(
     val hasUnsavedAutoScanChanges: Boolean = false,
     val isSavingAutoScan: Boolean = false,
     val autoScanError: String? = null,
+    val autoScanWarning: String? = null,
     val autoScanMessage: String? = null,
     val latestAutoScanRun: ScanRunEntity? = null,
     val nextAutoScanTimeText: String? = null,
@@ -245,7 +295,10 @@ data class SettingsUiState(
     val wakeSelfTestRecord: WakeSelfTestRecord? = null,
     val isWakeSelfTestBusy: Boolean = false,
     val wakeSelfTestError: String? = null,
-)
+) {
+    val isSavingSchedulePage: Boolean get() = isSavingSchedule || isSavingAutoScan
+    val hasAnyUnsavedSchedulePageChanges: Boolean get() = hasUnsavedScheduleChanges || hasUnsavedAutoScanChanges
+}
 
 class SettingsViewModel(
     private val accountRepo: SettingsAccountRepository,
@@ -282,6 +335,11 @@ class SettingsViewModel(
     private val _uiState = MutableStateFlow(SettingsUiState())
     val uiState: StateFlow<SettingsUiState> = _uiState.asStateFlow()
 
+    private var refreshPlanJob: kotlinx.coroutines.Job? = null
+    private var scheduleDraftVersion = 0L
+    private var autoScanDraftVersion = 0L
+    private var persistedScheduleBaseline: ScheduleDraft? = null
+    private var persistedAutoScanBaseline: AutoScanDraft? = null
     private var scheduleFormDirty = false
     private var autoScanFormDirty = false
     private var pendingBackupPayload: BackupArchivePayload? = null
@@ -360,50 +418,76 @@ class SettingsViewModel(
         scope.launch {
             accountRepo.observeAccount(accountId).collect { account ->
                 if (account == null) return@collect
-                val nextAutoScan = withContext(ioDispatcher) {
-                    scheduleGateway.inspectNextAutoScanAt(accountId)
-                }
-                val nextAutoScanText = nextAutoScan?.let { formatInstantHhmm(it, account.timezone) }
+                persistedScheduleBaseline = scheduleBaseline(account)
+                persistedAutoScanBaseline = AutoScanDraft(account.autoScanEnabled, account.autoScanIntervalHours.toString())
                 _uiState.update { state ->
-                    var nextState = state.copy(
-                        isLoading = false,
-                        accountDisplayName = account.displayName,
-                        accountStatus = account.status,
-                        accountTimezone = account.timezone,
-                        nextAutoScanTimeText = nextAutoScanText,
-                    )
-                    if (!scheduleFormDirty) {
-                        val skipOfficialLit = schedulePreferencesStore?.isSkipOfficialLitToday(accountId) == true
-                        val savedFixed = account.sendTimeHhmm?.trim().orEmpty()
-                        nextState = nextState.copy(
-                            enabledInput = account.enabled,
-                            skipScheduledOfficialLitInput = skipOfficialLit,
-                            sendWindowStartInput = account.sendWindowStart,
-                            sendWindowEndInput = account.sendWindowEnd,
-                            sendTimeHhmmInput = savedFixed,
-                            scheduleTriggerMode = if (savedFixed.isNotEmpty()) {
-                                ScheduleTriggerMode.FIXED_TIME
-                            } else {
-                                ScheduleTriggerMode.WINDOW
-                            },
-                            fixedTimeDraftInput = savedFixed.ifEmpty { "20:30" },
-                            jitterMaxMinutesInput = account.jitterMaxMinutes.toString(),
-                            cooldownMinSecInput = account.cooldownMinSec.toString(),
-                            cooldownMaxSecInput = account.cooldownMaxSec.toString(),
-                            hasUnsavedScheduleChanges = false,
-                        )
+                    var next = state.copy(isLoading = false, accountDisplayName = account.displayName,
+                        accountStatus = account.status, accountTimezone = account.timezone)
+                    if (!scheduleFormDirty && !state.isSavingSchedule) next = applyScheduleBaseline(next)
+                    if (!autoScanFormDirty && !state.isSavingAutoScan) next = applyAutoScanBaseline(next)
+                    recomputeDirty(next)
+                }
+                // Do not block baseline/form reconciliation on planner IO. A newer account emission
+                // cancels the previous inspection so an old result cannot replace the current plan.
+                refreshPlanJob?.cancel()
+                refreshPlanJob = scope.launch {
+                    val (wake, scan) = withContext(ioDispatcher) {
+                        runCatching { scheduleGateway.inspectNextScheduledWakeAt(accountId) }.getOrNull() to
+                            runCatching { scheduleGateway.inspectNextAutoScanAt(accountId) }.getOrNull()
                     }
-                    if (!autoScanFormDirty) {
-                        nextState = nextState.copy(
-                            autoScanEnabledInput = account.autoScanEnabled,
-                            autoScanIntervalHoursInput = account.autoScanIntervalHours.toString(),
-                            hasUnsavedAutoScanChanges = false,
-                        )
-                    }
-                    nextState
+                    _uiState.update { it.copy(
+                        nextScheduledWakeText = wake?.let { at -> formatInstantHhmm(at, account.timezone) },
+                        nextAutoScanTimeText = scan?.let { at -> formatInstantHhmm(at, account.timezone) }) }
                 }
             }
         }
+    }
+
+    private data class ScheduleDraft(
+        val enabled: Boolean, val skipOfficialLit: Boolean, val start: String, val end: String,
+        val fixed: String, val jitter: String, val cooldownMin: String, val cooldownMax: String,
+    )
+    private data class AutoScanDraft(val enabled: Boolean, val hours: String)
+
+    private fun normalizedNumber(value: String): String = value.trim().toIntOrNull()?.toString() ?: value.trim()
+    private fun scheduleDraft(state: SettingsUiState) = ScheduleDraft(
+        state.enabledInput, state.skipScheduledOfficialLitInput, state.sendWindowStartInput.trim(),
+        state.sendWindowEndInput.trim(), state.sendTimeHhmmInput.trim(), normalizedNumber(state.jitterMaxMinutesInput),
+        normalizedNumber(state.cooldownMinSecInput), normalizedNumber(state.cooldownMaxSecInput))
+    private fun autoScanDraft(state: SettingsUiState) = AutoScanDraft(state.autoScanEnabledInput,
+        normalizedNumber(state.autoScanIntervalHoursInput))
+    private fun scheduleBaseline(account: AccountEntity) = ScheduleDraft(account.enabled,
+        schedulePreferencesStore?.isSkipOfficialLitToday(accountId) == true, account.sendWindowStart.trim(),
+        account.sendWindowEnd.trim(), account.sendTimeHhmm?.trim().orEmpty(), account.jitterMaxMinutes.toString(),
+        account.cooldownMinSec.toString(), account.cooldownMaxSec.toString())
+
+    private fun recomputeDirty(state: SettingsUiState): SettingsUiState {
+        scheduleFormDirty = persistedScheduleBaseline?.let { scheduleDraft(state) != it } ?: scheduleFormDirty
+        autoScanFormDirty = persistedAutoScanBaseline?.let { autoScanDraft(state) != it } ?: autoScanFormDirty
+        return state.copy(hasUnsavedScheduleChanges = scheduleFormDirty, hasUnsavedAutoScanChanges = autoScanFormDirty)
+    }
+
+    private fun updateScheduleDraft(transform: (SettingsUiState) -> SettingsUiState) {
+        scheduleDraftVersion++
+        scheduleFormDirty = true
+        _uiState.update { recomputeDirty(transform(it).copy(scheduleError = null, scheduleWarning = null, scheduleMessage = null)) }
+    }
+    private fun updateAutoScanDraft(transform: (SettingsUiState) -> SettingsUiState) {
+        autoScanDraftVersion++
+        autoScanFormDirty = true
+        _uiState.update { recomputeDirty(transform(it).copy(autoScanError = null, autoScanWarning = null, autoScanMessage = null)) }
+    }
+    private fun applyScheduleBaseline(state: SettingsUiState): SettingsUiState {
+        val saved = persistedScheduleBaseline ?: return state
+        return state.copy(enabledInput = saved.enabled, skipScheduledOfficialLitInput = saved.skipOfficialLit,
+            sendWindowStartInput = saved.start, sendWindowEndInput = saved.end, sendTimeHhmmInput = saved.fixed,
+            scheduleTriggerMode = if (saved.fixed.isEmpty()) ScheduleTriggerMode.WINDOW else ScheduleTriggerMode.FIXED_TIME,
+            fixedTimeDraftInput = saved.fixed.ifEmpty { "20:30" }, jitterMaxMinutesInput = saved.jitter,
+            cooldownMinSecInput = saved.cooldownMin, cooldownMaxSecInput = saved.cooldownMax)
+    }
+    private fun applyAutoScanBaseline(state: SettingsUiState): SettingsUiState {
+        val saved = persistedAutoScanBaseline ?: return state
+        return state.copy(autoScanEnabledInput = saved.enabled, autoScanIntervalHoursInput = saved.hours)
     }
 
     private fun observeEnabledTargetCount() {
@@ -478,11 +562,9 @@ class SettingsViewModel(
     }
 
     fun onAccountEnabledChanged(enabled: Boolean) {
-        scheduleFormDirty = true
-        _uiState.update {
+        updateScheduleDraft {
             it.copy(
                 enabledInput = enabled,
-                hasUnsavedScheduleChanges = true,
                 scheduleError = null,
                 scheduleMessage = null,
             )
@@ -490,11 +572,9 @@ class SettingsViewModel(
     }
 
     fun onSkipScheduledOfficialLitChanged(enabled: Boolean) {
-        scheduleFormDirty = true
-        _uiState.update {
+        updateScheduleDraft {
             it.copy(
                 skipScheduledOfficialLitInput = enabled,
-                hasUnsavedScheduleChanges = true,
                 scheduleError = null,
                 scheduleMessage = null,
             )
@@ -502,11 +582,9 @@ class SettingsViewModel(
     }
 
     fun onSendWindowStartChanged(value: String) {
-        scheduleFormDirty = true
-        _uiState.update {
+        updateScheduleDraft {
             it.copy(
                 sendWindowStartInput = value,
-                hasUnsavedScheduleChanges = true,
                 scheduleError = null,
                 scheduleMessage = null,
             )
@@ -514,11 +592,9 @@ class SettingsViewModel(
     }
 
     fun onSendWindowEndChanged(value: String) {
-        scheduleFormDirty = true
-        _uiState.update {
+        updateScheduleDraft {
             it.copy(
                 sendWindowEndInput = value,
-                hasUnsavedScheduleChanges = true,
                 scheduleError = null,
                 scheduleMessage = null,
             )
@@ -526,9 +602,8 @@ class SettingsViewModel(
     }
 
     fun onSendTimeHhmmChanged(value: String) {
-        scheduleFormDirty = true
         val trimmed = value.trim()
-        _uiState.update {
+        updateScheduleDraft {
             it.copy(
                 sendTimeHhmmInput = value,
                 scheduleTriggerMode = if (trimmed.isNotEmpty()) {
@@ -537,7 +612,6 @@ class SettingsViewModel(
                     ScheduleTriggerMode.WINDOW
                 },
                 fixedTimeDraftInput = if (trimmed.isNotEmpty()) trimmed else it.fixedTimeDraftInput,
-                hasUnsavedScheduleChanges = true,
                 scheduleError = null,
                 scheduleMessage = null,
             )
@@ -545,14 +619,12 @@ class SettingsViewModel(
     }
 
     fun onScheduleTriggerModeChanged(mode: ScheduleTriggerMode) {
-        scheduleFormDirty = true
-        _uiState.update { current ->
+        updateScheduleDraft { current ->
             val nextFixedDraft = current.fixedTimeDraftInput.ifBlank { "20:30" }
             current.copy(
                 scheduleTriggerMode = mode,
                 fixedTimeDraftInput = nextFixedDraft,
                 sendTimeHhmmInput = if (mode == ScheduleTriggerMode.FIXED_TIME) nextFixedDraft else "",
-                hasUnsavedScheduleChanges = true,
                 scheduleError = null,
                 scheduleMessage = null,
             )
@@ -560,14 +632,12 @@ class SettingsViewModel(
     }
 
     fun onWindowStartTimePicked(time: FlameClockTime) {
-        scheduleFormDirty = true
-        _uiState.update { current ->
+        updateScheduleDraft { current ->
             val currentEnd = FlameClockTime.parseOrDefault(current.sendWindowEndInput, FlameClockTime(22, 0))
             val (nextStart, nextEnd) = normalizeWindowPairAfterStartChange(time, currentEnd)
             current.copy(
                 sendWindowStartInput = nextStart.toHhmm(),
                 sendWindowEndInput = nextEnd.toHhmm(),
-                hasUnsavedScheduleChanges = true,
                 scheduleError = null,
                 scheduleMessage = null,
             )
@@ -575,14 +645,12 @@ class SettingsViewModel(
     }
 
     fun onWindowEndTimePicked(time: FlameClockTime) {
-        scheduleFormDirty = true
-        _uiState.update { current ->
+        updateScheduleDraft { current ->
             val currentStart = FlameClockTime.parseOrDefault(current.sendWindowStartInput, FlameClockTime(20, 0))
             val (nextStart, nextEnd) = normalizeWindowPairAfterEndChange(currentStart, time)
             current.copy(
                 sendWindowStartInput = nextStart.toHhmm(),
                 sendWindowEndInput = nextEnd.toHhmm(),
-                hasUnsavedScheduleChanges = true,
                 scheduleError = null,
                 scheduleMessage = null,
             )
@@ -590,14 +658,12 @@ class SettingsViewModel(
     }
 
     fun onFixedTimePicked(time: FlameClockTime) {
-        scheduleFormDirty = true
         val hhmm = time.toHhmm()
-        _uiState.update { current ->
+        updateScheduleDraft { current ->
             current.copy(
                 scheduleTriggerMode = ScheduleTriggerMode.FIXED_TIME,
                 fixedTimeDraftInput = hhmm,
                 sendTimeHhmmInput = hhmm,
-                hasUnsavedScheduleChanges = true,
                 scheduleError = null,
                 scheduleMessage = null,
             )
@@ -605,11 +671,9 @@ class SettingsViewModel(
     }
 
     fun onJitterMinutesSelected(minutes: Int) {
-        scheduleFormDirty = true
-        _uiState.update {
+        updateScheduleDraft {
             it.copy(
                 jitterMaxMinutesInput = minutes.coerceIn(0, MAX_JITTER_MINUTES).toString(),
-                hasUnsavedScheduleChanges = true,
                 scheduleError = null,
                 scheduleMessage = null,
             )
@@ -617,14 +681,12 @@ class SettingsViewModel(
     }
 
     fun onCooldownRangeSelected(minSec: Int, maxSec: Int) {
-        scheduleFormDirty = true
         val safeMin = minSec.coerceIn(1, 60)
         val safeMax = maxSec.coerceIn(safeMin, 60)
-        _uiState.update {
+        updateScheduleDraft {
             it.copy(
                 cooldownMinSecInput = safeMin.toString(),
                 cooldownMaxSecInput = safeMax.toString(),
-                hasUnsavedScheduleChanges = true,
                 scheduleError = null,
                 scheduleMessage = null,
             )
@@ -632,13 +694,11 @@ class SettingsViewModel(
     }
 
     fun onRestoreDefaultRhythm() {
-        scheduleFormDirty = true
-        _uiState.update {
+        updateScheduleDraft {
             it.copy(
                 jitterMaxMinutesInput = "15",
                 cooldownMinSecInput = "3",
                 cooldownMaxSecInput = "8",
-                hasUnsavedScheduleChanges = true,
                 scheduleError = null,
                 scheduleMessage = null,
             )
@@ -646,11 +706,9 @@ class SettingsViewModel(
     }
 
     fun onJitterMaxMinutesChanged(value: String) {
-        scheduleFormDirty = true
-        _uiState.update {
+        updateScheduleDraft {
             it.copy(
                 jitterMaxMinutesInput = value,
-                hasUnsavedScheduleChanges = true,
                 scheduleError = null,
                 scheduleMessage = null,
             )
@@ -658,11 +716,9 @@ class SettingsViewModel(
     }
 
     fun onCooldownMinSecChanged(value: String) {
-        scheduleFormDirty = true
-        _uiState.update {
+        updateScheduleDraft {
             it.copy(
                 cooldownMinSecInput = value,
-                hasUnsavedScheduleChanges = true,
                 scheduleError = null,
                 scheduleMessage = null,
             )
@@ -670,176 +726,23 @@ class SettingsViewModel(
     }
 
     fun onCooldownMaxSecChanged(value: String) {
-        scheduleFormDirty = true
-        _uiState.update {
+        updateScheduleDraft {
             it.copy(
                 cooldownMaxSecInput = value,
-                hasUnsavedScheduleChanges = true,
                 scheduleError = null,
                 scheduleMessage = null,
             )
         }
     }
 
-    fun resetScheduleDraftFromSaved() {
-        scheduleFormDirty = false
-        scope.launch {
-            val saved = withContext(ioDispatcher) { accountRepo.getAccount(accountId) } ?: return@launch
-            val savedSkipOfficialLit = schedulePreferencesStore?.isSkipOfficialLitToday(accountId) == true
-            val savedFixed = saved.sendTimeHhmm?.trim().orEmpty()
-            _uiState.update {
-                it.copy(
-                    enabledInput = saved.enabled,
-                    skipScheduledOfficialLitInput = savedSkipOfficialLit,
-                    sendWindowStartInput = saved.sendWindowStart,
-                    sendWindowEndInput = saved.sendWindowEnd,
-                    sendTimeHhmmInput = savedFixed,
-                    scheduleTriggerMode = if (savedFixed.isNotEmpty()) {
-                        ScheduleTriggerMode.FIXED_TIME
-                    } else {
-                        ScheduleTriggerMode.WINDOW
-                    },
-                    fixedTimeDraftInput = savedFixed.ifEmpty { "20:30" },
-                    jitterMaxMinutesInput = saved.jitterMaxMinutes.toString(),
-                    cooldownMinSecInput = saved.cooldownMinSec.toString(),
-                    cooldownMaxSecInput = saved.cooldownMaxSec.toString(),
-                    hasUnsavedScheduleChanges = false,
-                    scheduleError = null,
-                    scheduleMessage = null,
-                )
-            }
-        }
-    }
+    fun resetScheduleDraftFromSaved() = restoreSavedDrafts(schedule = true, autoScan = false)
 
-    fun saveScheduleConfig() {
-        val current = _uiState.value
-        val start = current.sendWindowStartInput.trim()
-        val end = current.sendWindowEndInput.trim()
-
-        val windowError = validateWindowInputs(start, end)
-        if (windowError != null) {
-            _uiState.update { it.copy(scheduleError = windowError, scheduleMessage = null) }
-            return
-        }
-
-        val fixedTimeRaw = current.sendTimeHhmmInput.trim()
-        val fixedTime: String? = if (fixedTimeRaw.isEmpty()) {
-            null
-        } else {
-            if (parseStrictLocalTime(fixedTimeRaw) == null) {
-                _uiState.update {
-                    it.copy(
-                        scheduleError = "固定发送时刻格式须为 HH:mm（00:00–23:59），留空则使用每日发送窗口",
-                        scheduleMessage = null,
-                    )
-                }
-                return
-            }
-            fixedTimeRaw
-        }
-
-        val jitter = current.jitterMaxMinutesInput.trim().toIntOrNull()
-        if (jitter == null || jitter !in 0..MAX_JITTER_MINUTES) {
-            _uiState.update {
-                it.copy(
-                    scheduleError = "抖动上限须为 0 至 $MAX_JITTER_MINUTES 分钟之间的整数",
-                    scheduleMessage = null,
-                )
-            }
-            return
-        }
-
-        val cooldownMin = current.cooldownMinSecInput.trim().toIntOrNull()
-        val cooldownMax = current.cooldownMaxSecInput.trim().toIntOrNull()
-        if (cooldownMin == null || cooldownMax == null || cooldownMin < 1 || cooldownMax < 1 || cooldownMin > cooldownMax) {
-            _uiState.update {
-                it.copy(
-                    scheduleError = "好友间冷却区间须为正整数，且最小秒数不大于最大秒数",
-                    scheduleMessage = null,
-                )
-            }
-            return
-        }
-
-        _uiState.update { it.copy(isSavingSchedule = true, scheduleError = null, scheduleMessage = null) }
-        scope.launch {
-            try {
-                val (updated, nextWake, nextAutoScan) = withContext(ioDispatcher) {
-                    val existing = accountRepo.getAccount(accountId) ?: AccountEntity(id = accountId)
-                    val nextAccount = existing.copy(
-                        enabled = current.enabledInput,
-                        sendWindowStart = start,
-                        sendWindowEnd = end,
-                        sendTimeHhmm = fixedTime,
-                        jitterMaxMinutes = jitter,
-                        cooldownMinSec = cooldownMin,
-                        cooldownMaxSec = cooldownMax,
-                        updatedAt = clockMillis(),
-                    )
-                    accountRepo.updateAccount(nextAccount)
-                    schedulePreferencesStore?.setSkipOfficialLitToday(
-                        accountId = accountId,
-                        enabled = current.skipScheduledOfficialLitInput,
-                    )
-                    val wakeAt = scheduleGateway.rescheduleAll()
-                    val autoScanAt = scheduleGateway.inspectNextAutoScanAt(accountId)
-                    Triple(nextAccount, wakeAt, autoScanAt)
-                }
-
-                scheduleFormDirty = false
-                val wakeText = nextWake?.let { formatInstantHhmm(it, updated.timezone) }
-                val nextAutoScanText = nextAutoScan?.let { formatInstantHhmm(it, updated.timezone) }
-                val message = when {
-                    !updated.enabled -> "已保存：每日自动定时总开关已关闭"
-                    wakeText != null -> "已保存并重算定时计划，下次自动唤醒：$wakeText"
-                    else -> "已保存调度配置并刷新定时计划"
-                }
-                _uiState.update {
-                    it.copy(
-                        isSavingSchedule = false,
-                        accountDisplayName = updated.displayName,
-                        accountStatus = updated.status,
-                        accountTimezone = updated.timezone,
-                        enabledInput = updated.enabled,
-                        skipScheduledOfficialLitInput = current.skipScheduledOfficialLitInput,
-                        sendWindowStartInput = updated.sendWindowStart,
-                        sendWindowEndInput = updated.sendWindowEnd,
-                        sendTimeHhmmInput = updated.sendTimeHhmm.orEmpty(),
-                        scheduleTriggerMode = if (!updated.sendTimeHhmm.isNullOrBlank()) {
-                            ScheduleTriggerMode.FIXED_TIME
-                        } else {
-                            ScheduleTriggerMode.WINDOW
-                        },
-                        fixedTimeDraftInput = updated.sendTimeHhmm?.takeIf { it.isNotBlank() } ?: current.fixedTimeDraftInput,
-                        jitterMaxMinutesInput = updated.jitterMaxMinutes.toString(),
-                        cooldownMinSecInput = updated.cooldownMinSec.toString(),
-                        cooldownMaxSecInput = updated.cooldownMaxSec.toString(),
-                        hasUnsavedScheduleChanges = false,
-                        scheduleError = null,
-                        scheduleMessage = message,
-                        nextScheduledWakeText = wakeText,
-                        nextAutoScanTimeText = nextAutoScanText,
-                    )
-                }
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (exc: Throwable) {
-                _uiState.update {
-                    it.copy(
-                        isSavingSchedule = false,
-                        scheduleError = "保存调度配置失败（${exc.javaClass.simpleName}）",
-                    )
-                }
-            }
-        }
-    }
+    fun saveScheduleConfig() = saveSchedulePageChanges(schedule = true, autoScan = false)
 
     fun onAutoScanEnabledChanged(enabled: Boolean) {
-        autoScanFormDirty = true
-        _uiState.update {
+        updateAutoScanDraft {
             it.copy(
                 autoScanEnabledInput = enabled,
-                hasUnsavedAutoScanChanges = true,
                 autoScanError = null,
                 autoScanMessage = null,
             )
@@ -847,11 +750,9 @@ class SettingsViewModel(
     }
 
     fun onAutoScanIntervalHoursChanged(value: String) {
-        autoScanFormDirty = true
-        _uiState.update {
+        updateAutoScanDraft {
             it.copy(
                 autoScanIntervalHoursInput = value,
-                hasUnsavedAutoScanChanges = true,
                 autoScanError = null,
                 autoScanMessage = null,
             )
@@ -859,14 +760,12 @@ class SettingsViewModel(
     }
 
     fun selectAutoScanPresetHours(hours: Int) {
-        autoScanFormDirty = true
-        _uiState.update {
+        updateAutoScanDraft {
             it.copy(
                 autoScanIntervalHoursInput = hours.coerceIn(
                     MIN_AUTO_SCAN_INTERVAL_HOURS,
                     MAX_AUTO_SCAN_INTERVAL_HOURS,
                 ).toString(),
-                hasUnsavedAutoScanChanges = true,
                 autoScanError = null,
                 autoScanMessage = null,
             )
@@ -874,8 +773,7 @@ class SettingsViewModel(
     }
 
     fun stepAutoScanIntervalHours(delta: Int) {
-        autoScanFormDirty = true
-        _uiState.update { current ->
+        updateAutoScanDraft { current ->
             val base = current.autoScanIntervalHoursInput.trim().toIntOrNull() ?: 24
             val next = (base + delta).coerceIn(
                 MIN_AUTO_SCAN_INTERVAL_HOURS,
@@ -883,86 +781,149 @@ class SettingsViewModel(
             )
             current.copy(
                 autoScanIntervalHoursInput = next.toString(),
-                hasUnsavedAutoScanChanges = true,
                 autoScanError = null,
                 autoScanMessage = null,
             )
         }
     }
 
-    fun resetAutoScanDraftFromSaved() {
-        autoScanFormDirty = false
-        scope.launch {
-            val saved = withContext(ioDispatcher) { accountRepo.getAccount(accountId) } ?: return@launch
-            _uiState.update {
-                it.copy(
-                    autoScanEnabledInput = saved.autoScanEnabled,
-                    autoScanIntervalHoursInput = saved.autoScanIntervalHours.toString(),
-                    hasUnsavedAutoScanChanges = false,
-                    autoScanError = null,
-                    autoScanMessage = null,
-                )
+    fun resetAutoScanDraftFromSaved() = restoreSavedDrafts(schedule = false, autoScan = true)
+
+    fun discardUnsavedSchedulePageChanges() = restoreSavedDrafts(schedule = true, autoScan = true)
+
+    private fun restoreSavedDrafts(schedule: Boolean, autoScan: Boolean) {
+        if (schedule) scheduleDraftVersion++
+        if (autoScan) autoScanDraftVersion++
+        val scheduleVersion = scheduleDraftVersion
+        val scanVersion = autoScanDraftVersion
+        fun restore() {
+            _uiState.update { current ->
+                var next = current
+                if (schedule && scheduleDraftVersion == scheduleVersion) next = applyScheduleBaseline(next)
+                    .copy(scheduleError = null, scheduleWarning = null, scheduleMessage = null)
+                if (autoScan && autoScanDraftVersion == scanVersion) next = applyAutoScanBaseline(next)
+                    .copy(autoScanError = null, autoScanWarning = null, autoScanMessage = null)
+                recomputeDirty(next)
             }
+        }
+        if (persistedScheduleBaseline != null && persistedAutoScanBaseline != null) restore()
+        else scope.launch {
+            val saved = withContext(ioDispatcher) { accountRepo.getAccount(accountId) } ?: return@launch
+            persistedScheduleBaseline = scheduleBaseline(saved)
+            persistedAutoScanBaseline = AutoScanDraft(saved.autoScanEnabled, saved.autoScanIntervalHours.toString())
+            restore()
         }
     }
 
-    fun saveAutoScanConfig() {
+    fun saveAutoScanConfig() = saveSchedulePageChanges(schedule = false, autoScan = true)
+
+    fun saveAllPendingSchedulePageChanges(onComplete: ((Boolean) -> Unit)? = null) {
         val current = _uiState.value
-        val intervalHours = current.autoScanIntervalHoursInput.trim().toIntOrNull()
-        if (intervalHours == null || intervalHours !in MIN_AUTO_SCAN_INTERVAL_HOURS..MAX_AUTO_SCAN_INTERVAL_HOURS) {
-            _uiState.update {
-                it.copy(
-                    autoScanError = "自动同步周期须为 $MIN_AUTO_SCAN_INTERVAL_HOURS 至 $MAX_AUTO_SCAN_INTERVAL_HOURS 小时之间的整数",
-                    autoScanMessage = null,
-                )
-            }
+        saveSchedulePageChanges(current.hasUnsavedScheduleChanges, current.hasUnsavedAutoScanChanges, onComplete)
+    }
+
+    private fun validateSchedule(draft: ScheduleDraft): String? {
+        validateWindowInputs(draft.start, draft.end)?.let { return it }
+        if (draft.fixed.isNotEmpty() && parseStrictLocalTime(draft.fixed) == null)
+            return "固定发送时刻格式须为 HH:mm（00:00–23:59），留空则使用每日发送窗口"
+        if (draft.jitter.toIntOrNull() !in 0..MAX_JITTER_MINUTES)
+            return "抖动上限须为 0 至 $MAX_JITTER_MINUTES 分钟之间的整数"
+        val min = draft.cooldownMin.toIntOrNull()
+        val max = draft.cooldownMax.toIntOrNull()
+        if (min == null || max == null || min < 1 || max < min)
+            return "好友间冷却区间须为正整数，且最小秒数不大于最大秒数"
+        return null
+    }
+
+    private fun saveSchedulePageChanges(schedule: Boolean, autoScan: Boolean, onComplete: ((Boolean) -> Unit)? = null) {
+        if (!schedule && !autoScan) { onComplete?.invoke(true); return }
+        val current = _uiState.value
+        if (current.isSavingSchedulePage) { onComplete?.invoke(false); return }
+        val draft = scheduleDraft(current)
+        val scanDraft = autoScanDraft(current)
+        val scheduleError = if (schedule) validateSchedule(draft) else null
+        val scanError = if (autoScan && scanDraft.hours.toIntOrNull() !in MIN_AUTO_SCAN_INTERVAL_HOURS..MAX_AUTO_SCAN_INTERVAL_HOURS)
+            "自动同步周期须为 $MIN_AUTO_SCAN_INTERVAL_HOURS 至 $MAX_AUTO_SCAN_INTERVAL_HOURS 小时之间的整数" else null
+        if (scheduleError != null || scanError != null) {
+            _uiState.update { it.copy(scheduleError = scheduleError, autoScanError = scanError,
+                scheduleWarning = null, autoScanWarning = null, scheduleMessage = null, autoScanMessage = null) }
+            onComplete?.invoke(false)
             return
         }
-
-        _uiState.update { it.copy(isSavingAutoScan = true, autoScanError = null, autoScanMessage = null) }
+        val capturedScheduleVersion = scheduleDraftVersion
+        val capturedAutoScanVersion = autoScanDraftVersion
+        _uiState.update { it.copy(isSavingSchedule = schedule, isSavingAutoScan = autoScan,
+            scheduleError = if (schedule) null else it.scheduleError,
+            autoScanError = if (autoScan) null else it.autoScanError,
+            scheduleWarning = if (schedule) null else it.scheduleWarning,
+            autoScanWarning = if (autoScan) null else it.autoScanWarning,
+            scheduleMessage = if (schedule) null else it.scheduleMessage,
+            autoScanMessage = if (autoScan) null else it.autoScanMessage) }
         scope.launch {
+            var persisted = false
+            var completedSuccessfully = false
             try {
-                val (updated, nextAutoScan) = withContext(ioDispatcher) {
-                    val existing = accountRepo.getAccount(accountId) ?: AccountEntity(id = accountId)
-                    val nextAccount = existing.copy(
-                        autoScanEnabled = current.autoScanEnabledInput,
-                        autoScanIntervalHours = intervalHours,
-                        updatedAt = clockMillis(),
-                    )
-                    accountRepo.updateAccount(nextAccount)
-                    scheduleGateway.rescheduleAll()
-                    val nextScanAt = scheduleGateway.inspectNextAutoScanAt(accountId)
-                    nextAccount to nextScanAt
+                withContext(ioDispatcher) {
+                    val now = clockMillis()
+                    when {
+                        schedule && autoScan -> accountRepo.updateScheduleAndAutoScanConfig(accountId,
+                            draft.enabled, draft.start, draft.end, draft.fixed.ifEmpty { null }, draft.jitter.toInt(),
+                            draft.cooldownMin.toInt(), draft.cooldownMax.toInt(), scanDraft.enabled, scanDraft.hours.toInt(), now)
+                        schedule -> accountRepo.updateScheduleConfig(accountId,
+                            draft.enabled, draft.start, draft.end, draft.fixed.ifEmpty { null }, draft.jitter.toInt(),
+                            draft.cooldownMin.toInt(), draft.cooldownMax.toInt(), now)
+                        else -> accountRepo.updateAutoScanConfig(accountId, scanDraft.enabled, scanDraft.hours.toInt(), now)
+                    }
                 }
-
-                autoScanFormDirty = false
-                val nextScanText = nextAutoScan?.let { formatInstantHhmm(it, updated.timezone) }
-                val message = when {
-                    !updated.autoScanEnabled -> "已保存：官方火花自动同步已关闭"
-                    nextScanText != null -> "已保存自动同步配置（每 ${updated.autoScanIntervalHours} 小时），下次预计同步：$nextScanText"
-                    else -> "已保存官方火花自动同步配置（每 ${updated.autoScanIntervalHours} 小时）"
+                // Commit the baseline before any fallible alarm/inspection work, while retaining newer edits.
+                persisted = true
+                if (schedule) persistedScheduleBaseline = draft
+                if (autoScan) persistedAutoScanBaseline = scanDraft
+                var preferenceFailure: Throwable? = null
+                if (schedule) preferenceFailure = runCatching {
+                    withContext(ioDispatcher) {
+                        schedulePreferencesStore?.setSkipOfficialLitToday(accountId, draft.skipOfficialLit)
+                    }
+                }.exceptionOrNull()
+                if (preferenceFailure != null) {
+                    // The Room columns were saved, but this separate preference was not. Keep it dirty for retry.
+                    persistedScheduleBaseline = draft.copy(skipOfficialLit = schedulePreferencesStore?.isSkipOfficialLitToday(accountId) == true)
+                } else if (schedule) {
+                    // Room can emit before the separate preference write finishes.
+                    persistedScheduleBaseline = draft
                 }
-                _uiState.update {
-                    it.copy(
-                        isSavingAutoScan = false,
-                        autoScanEnabledInput = updated.autoScanEnabled,
-                        autoScanIntervalHoursInput = updated.autoScanIntervalHours.toString(),
-                        hasUnsavedAutoScanChanges = false,
-                        autoScanError = null,
-                        autoScanMessage = message,
-                        nextAutoScanTimeText = nextScanText,
-                    )
+                _uiState.update { recomputeDirty(it) }
+                val (alarmResult, wake, scan) = withContext(ioDispatcher) {
+                    val alarm = runCatching { scheduleGateway.rescheduleAll() }
+                    Triple(alarm, runCatching { scheduleGateway.inspectNextScheduledWakeAt(accountId) }.getOrNull(),
+                        runCatching { scheduleGateway.inspectNextAutoScanAt(accountId) }.getOrNull())
                 }
+                _uiState.update { state ->
+                    var next = state
+                    if (schedule && capturedScheduleVersion == scheduleDraftVersion) next = applyScheduleBaseline(next)
+                    if (autoScan && capturedAutoScanVersion == autoScanDraftVersion) next = applyAutoScanBaseline(next)
+                    val warning = if (alarmResult.isFailure) "配置已保存，但刷新系统闹钟失败，请点击重试或重启应用" else null
+                    recomputeDirty(next.copy(isSavingSchedule = false, isSavingAutoScan = false,
+                        scheduleError = if (schedule && preferenceFailure != null) "调度配置已保存，但跳过策略保存失败，请重试" else next.scheduleError,
+                        scheduleWarning = if (schedule) warning else next.scheduleWarning,
+                        autoScanWarning = if (autoScan) warning else next.autoScanWarning,
+                        scheduleMessage = if (schedule && capturedScheduleVersion == scheduleDraftVersion && warning == null && preferenceFailure == null) "已保存调度配置并刷新定时计划" else null,
+                        autoScanMessage = if (autoScan && capturedAutoScanVersion == autoScanDraftVersion && warning == null) "已保存官方火花自动同步配置" else null,
+                        nextScheduledWakeText = wake?.let { formatInstantHhmm(it, next.accountTimezone) },
+                        nextAutoScanTimeText = scan?.let { formatInstantHhmm(it, next.accountTimezone) }))
+                }
+                completedSuccessfully = preferenceFailure == null
             } catch (ce: CancellationException) {
                 throw ce
             } catch (exc: Throwable) {
-                _uiState.update {
-                    it.copy(
-                        isSavingAutoScan = false,
-                        autoScanError = "保存自动同步配置失败（${exc.javaClass.simpleName}）",
-                    )
-                }
+                _uiState.update { recomputeDirty(it.copy(isSavingSchedule = false, isSavingAutoScan = false,
+                    scheduleError = if (schedule && !persisted) "保存调度配置失败（${exc.javaClass.simpleName}）" else it.scheduleError,
+                    autoScanError = if (autoScan && !persisted) "保存自动同步配置失败（${exc.javaClass.simpleName}）" else it.autoScanError)) }
+                completedSuccessfully = persisted
+            } finally {
+                _uiState.update { it.copy(isSavingSchedule = false, isSavingAutoScan = false) }
             }
+            onComplete?.invoke(completedSuccessfully)
         }
     }
 
@@ -1816,11 +1777,7 @@ class SettingsViewModel(
 
     private suspend fun recoverDomBrokenIfEligible(reason: String): Boolean {
         val recoveredAccount = withContext(ioDispatcher) {
-            val account = accountRepo.getAccount(accountId) ?: return@withContext null
-            if (account.status != AccountStatus.DOM_BROKEN) return@withContext null
-            val next = AccountHealthReducer.recoverFromDomBroken(account, nowEpochMs = clockMillis())
-            if (next == account) return@withContext null
-            accountRepo.updateAccount(next)
+            val next = accountRepo.recoverDomBrokenStatus(accountId, clockMillis()) ?: return@withContext null
             scheduleGateway.rescheduleAll()
             next
         } ?: return false
@@ -2064,6 +2021,63 @@ internal class RoomSettingsAccountRepository(
         database.accountDao().update(account)
     }
 
+    override suspend fun updateScheduleConfig(
+        accountId: String,
+        enabled: Boolean,
+        sendWindowStart: String,
+        sendWindowEnd: String,
+        sendTimeHhmm: String?,
+        jitterMaxMinutes: Int,
+        cooldownMinSec: Int,
+        cooldownMaxSec: Int,
+        updatedAt: Long,
+    ) {
+        database.withTransaction {
+            checkNotNull(database.accountDao().getAccount(accountId)) { "账号不存在" }
+            database.accountDao().updateScheduleConfig(accountId, enabled, sendWindowStart, sendWindowEnd, sendTimeHhmm, jitterMaxMinutes, cooldownMinSec, cooldownMaxSec, updatedAt)
+        }
+    }
+
+    override suspend fun updateAutoScanConfig(
+        accountId: String,
+        autoScanEnabled: Boolean,
+        autoScanIntervalHours: Int,
+        updatedAt: Long,
+    ) {
+        database.withTransaction {
+            checkNotNull(database.accountDao().getAccount(accountId)) { "账号不存在" }
+            database.accountDao().updateAutoScanConfig(accountId, autoScanEnabled, autoScanIntervalHours, updatedAt)
+        }
+    }
+
+    override suspend fun updateScheduleAndAutoScanConfig(
+        accountId: String,
+        enabled: Boolean,
+        sendWindowStart: String,
+        sendWindowEnd: String,
+        sendTimeHhmm: String?,
+        jitterMaxMinutes: Int,
+        cooldownMinSec: Int,
+        cooldownMaxSec: Int,
+        autoScanEnabled: Boolean,
+        autoScanIntervalHours: Int,
+        updatedAt: Long,
+    ) {
+        database.withTransaction {
+            checkNotNull(database.accountDao().getAccount(accountId)) { "账号不存在" }
+            database.accountDao().updateScheduleAndAutoScanConfig(accountId, enabled, sendWindowStart, sendWindowEnd, sendTimeHhmm, jitterMaxMinutes, cooldownMinSec, cooldownMaxSec, autoScanEnabled, autoScanIntervalHours, updatedAt)
+        }
+    }
+
+    override suspend fun recoverDomBrokenStatus(accountId: String, updatedAt: Long): AccountEntity? = database.withTransaction {
+        val dao = database.accountDao()
+        val latest = dao.getAccount(accountId) ?: return@withTransaction null
+        if (latest.status != AccountStatus.DOM_BROKEN) return@withTransaction null
+        val next = AccountHealthReducer.recoverFromDomBroken(latest, updatedAt)
+        if (dao.updateStatusIfMatches(accountId, AccountStatus.DOM_BROKEN, next.status, updatedAt) == 0) return@withTransaction null
+        dao.getAccount(accountId)
+    }
+
     override suspend fun countActiveTargets(accountId: String): Int =
         database.targetDao().countActiveTargets(accountId)
 
@@ -2103,6 +2117,9 @@ internal class AndroidScheduleGateway(
     private val coordinator: ScheduleCoordinator,
 ) : SettingsScheduleGateway {
     override suspend fun rescheduleAll(): Instant? = coordinator.rescheduleAll()
+
+    override suspend fun inspectNextScheduledWakeAt(accountId: String): Instant? =
+        coordinator.inspectNextScheduledWakeAt(accountId)
 
     override suspend fun inspectNextAutoScanAt(accountId: String): Instant? =
         coordinator.inspectNextAutoScanAt(accountId = accountId)

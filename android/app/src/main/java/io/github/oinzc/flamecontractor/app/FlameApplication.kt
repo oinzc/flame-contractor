@@ -188,11 +188,11 @@ class FlameApplication : Application() {
 
             for (account in accountDao.listAll()) {
                 if (account.status == AccountStatus.RUNNING) {
-                    accountDao.update(
-                        account.copy(
-                            status = AccountStatus.HEALTHY,
-                            updatedAt = nowMs,
-                        ),
+                    accountDao.updateStatusIfMatches(
+                        accountId = account.id,
+                        expectedStatus = AccountStatus.RUNNING,
+                        nextStatus = AccountStatus.HEALTHY,
+                        updatedAt = nowMs,
                     )
                 }
             }

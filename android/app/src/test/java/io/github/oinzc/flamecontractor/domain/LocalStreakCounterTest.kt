@@ -313,7 +313,7 @@ class LocalStreakCounterTest {
         override fun inTransaction(): Boolean = txDepth > 0
     }
 
-    private class FakeAccountDao(initial: List<AccountEntity>) : AccountDao {
+    private class FakeAccountDao(initial: List<AccountEntity>) : io.github.oinzc.flamecontractor.data.db.TargetedAccountDaoFake() {
         private val state = MutableStateFlow(initial)
         override fun observeAccount(accountId: String): Flow<AccountEntity?> =
             state.map { list -> list.firstOrNull { it.id == accountId } }

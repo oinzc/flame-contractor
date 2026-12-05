@@ -146,7 +146,13 @@ class RoomTodayRepository(
 
             if (account != null) {
                 val updated = AccountHealthReducer.onSingleSendSucceeded(account, nowEpochMs)
-                accountDao.update(updated)
+                accountDao.updateBatchOutcomeHealth(
+                    accountId = account.id,
+                    status = updated.status,
+                    failureStreak = updated.failureStreak,
+                    lastSuccessAt = updated.lastSuccessAt,
+                    updatedAt = updated.updatedAt,
+                )
             }
             true
         }
@@ -185,7 +191,13 @@ class RoomTodayRepository(
             val current = accountDao.getAccount(accountId) ?: return@withTransaction null
             val recovered = AccountHealthReducer.recoverFromCooldown(current, nowEpochMs)
             if (recovered != current) {
-                accountDao.update(recovered)
+                accountDao.updateBatchOutcomeHealth(
+                    accountId = current.id,
+                    status = recovered.status,
+                    failureStreak = recovered.failureStreak,
+                    lastSuccessAt = recovered.lastSuccessAt,
+                    updatedAt = recovered.updatedAt,
+                )
             }
             recovered
         }

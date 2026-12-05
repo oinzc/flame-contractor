@@ -1411,12 +1411,11 @@ class LoginWebViewActivity : AppCompatActivity() {
 
         if (switchDecision == SwitchDecision.REQUIRE_USER_CHOICE) {
             withContext(Dispatchers.IO) {
-                database.accountDao().update(
-                    account.copy(
-                        status = AccountStatus.PAUSED,
-                        updatedAt = nowMs,
-                    ),
-                )
+                database.withTransaction {
+                    database.accountDao().getAccount(accountId)?.let {
+                        database.accountDao().updateStatus(accountId, AccountStatus.PAUSED, nowMs)
+                    }
+                }
                 ScheduleCoordinator(this@LoginWebViewActivity, database).cancelAllAlarms()
             }
             ExecutionRuntimeBus.update {
@@ -1449,25 +1448,21 @@ class LoginWebViewActivity : AppCompatActivity() {
             if (!inspectedHealthyOnce) {
                 inspectedHealthyOnce = true
                 val syncedName = withContext(Dispatchers.IO) {
-                    val otherNames = database.accountDao().listAll()
-                        .filter { it.id != accountId }
-                        .map { it.displayName }
-                    val nextDisplayName = AccountManager.resolveSyncedDisplayNameAfterLogin(
-                        currentDisplayName = account.displayName,
-                        newDouyinNickname = newNick,
-                        isSwitchedDouyinAccount = false,
-                        otherAccountDisplayNames = otherNames,
-                    )
-                    database.accountDao().update(
-                        account.copy(
-                            displayName = nextDisplayName,
-                            selfUid = newUid ?: account.selfUid,
-                            douyinNickname = newNick ?: account.douyinNickname,
-                            lastVerifiedAt = nowMs,
-                            updatedAt = nowMs,
-                        ),
-                    )
-                    nextDisplayName
+                    database.withTransaction {
+                        val account = checkNotNull(database.accountDao().getAccount(accountId))
+                        val otherNames = database.accountDao().listAll()
+                            .filter { it.id != accountId }
+                            .map { it.displayName }
+                        val nextDisplayName = AccountManager.resolveSyncedDisplayNameAfterLogin(
+                            currentDisplayName = account.displayName,
+                            newDouyinNickname = newNick,
+                            isSwitchedDouyinAccount = false,
+                            otherAccountDisplayNames = otherNames,
+                        )
+                        database.accountDao().updateLoginIdentitySync(accountId, nextDisplayName,
+                            newUid ?: account.selfUid, newNick ?: account.douyinNickname, nowMs, nowMs)
+                        nextDisplayName
+                    }
                 }
                 screenState = screenState.copy(accountDisplayName = syncedName)
             }
@@ -1478,35 +1473,34 @@ class LoginWebViewActivity : AppCompatActivity() {
         }
 
         screenState = screenState.copy(stage = QrVisualStage.CONFIRMED)
-        val isSwitchedAccount = AccountSwitchGuard.checkLoginIdentity(
-            prevUid = account.selfUid,
-            newUid = newUid,
-            prevNick = account.douyinNickname,
-            newNick = newNick,
-            hasTargets = true,
-        ) == SwitchDecision.REQUIRE_USER_CHOICE
         withContext(Dispatchers.IO) {
-            val otherNames = database.accountDao().listAll()
-                .filter { it.id != accountId }
-                .map { it.displayName }
-            val nextDisplayName = AccountManager.resolveSyncedDisplayNameAfterLogin(
-                currentDisplayName = account.displayName,
-                newDouyinNickname = newNick,
-                isSwitchedDouyinAccount = isSwitchedAccount,
-                otherAccountDisplayNames = otherNames,
-            )
-            val updatedIdentity = account.copy(
-                displayName = nextDisplayName,
-                selfUid = newUid ?: account.selfUid,
-                douyinNickname = newNick ?: account.douyinNickname,
-                lastVerifiedAt = nowMs,
-            )
-            val transition = AccountHealthReducer.onAuthProbeResult(
-                account = updatedIdentity,
-                outcome = AuthProbeOutcome.AUTHENTICATED,
-                nowEpochMs = nowMs,
-            )
-            database.accountDao().update(transition.account)
+            database.withTransaction {
+                val account = checkNotNull(database.accountDao().getAccount(accountId))
+                val otherNames = database.accountDao().listAll()
+                    .filter { it.id != accountId }
+                    .map { it.displayName }
+                val nextDisplayName = AccountManager.resolveSyncedDisplayNameAfterLogin(
+                    currentDisplayName = account.displayName,
+                    newDouyinNickname = newNick,
+                    isSwitchedDouyinAccount = AccountSwitchGuard.checkLoginIdentity(
+                        account.selfUid, newUid, account.douyinNickname, newNick, true) == SwitchDecision.REQUIRE_USER_CHOICE,
+                    otherAccountDisplayNames = otherNames,
+                )
+                val updatedIdentity = account.copy(
+                    displayName = nextDisplayName,
+                    selfUid = newUid ?: account.selfUid,
+                    douyinNickname = newNick ?: account.douyinNickname,
+                    lastVerifiedAt = nowMs,
+                )
+                val transition = AccountHealthReducer.onAuthProbeResult(
+                    account = updatedIdentity,
+                    outcome = AuthProbeOutcome.AUTHENTICATED,
+                    nowEpochMs = nowMs,
+                )
+                val next = transition.account
+                database.accountDao().updateLoginAuthenticatedSync(accountId, next.displayName, next.status,
+                    next.authFailCount, next.selfUid, next.douyinNickname, nowMs, nowMs)
+            }
             ScheduleCoordinator(this@LoginWebViewActivity, database).rescheduleAll()
         }
 
@@ -1567,7 +1561,9 @@ class LoginWebViewActivity : AppCompatActivity() {
                                 lastVerifiedAt = nowMs,
                                 updatedAt = nowMs,
                             )
-                            database.accountDao().update(resetAcc)
+                            database.accountDao().updateAccountSwitchReset(accountId, resetAcc.displayName,
+                                resetAcc.status, resetAcc.authFailCount, resetAcc.failureStreak, resetAcc.selfUid,
+                                resetAcc.douyinNickname, nowMs, nowMs)
                         } else {
                             database.targetDao().unbindIdentitiesAndDisableAll(accountId, nowMs)
                             val pausedAcc = acc.copy(
@@ -1579,7 +1575,8 @@ class LoginWebViewActivity : AppCompatActivity() {
                                 lastVerifiedAt = nowMs,
                                 updatedAt = nowMs,
                             )
-                            database.accountDao().update(pausedAcc)
+                            database.accountDao().updateLoginAuthenticatedSync(accountId, pausedAcc.displayName,
+                                pausedAcc.status, pausedAcc.authFailCount, pausedAcc.selfUid, pausedAcc.douyinNickname, nowMs, nowMs)
                         }
                     }
 
