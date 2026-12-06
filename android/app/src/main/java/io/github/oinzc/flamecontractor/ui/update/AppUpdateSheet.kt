@@ -548,17 +548,28 @@ fun AppUpdateSheet(
                             )
                         }
 
+                        var installLaunching by remember(status.apkFilePath) { mutableStateOf(false) }
+
                         fun install(ignoreImminentAlarmWarning: Boolean = false) {
+                            if (installLaunching) return
                             haptics.performFlameLightTick()
-                            when (appUpdateManager.requestSafeInstall(context, ignoreImminentAlarmWarning)) {
-                                AppUpdateInstallOutcome.Launched -> showPermissionGuide = false
-                                AppUpdateInstallOutcome.NeedsUnknownSourcesPermission -> {
-                                    showPermissionGuide = true
-                                    openUnknownSourcesSettingsSafely(context, appUpdateManager)
+                            installLaunching = true
+                            coroutineScope.launch {
+                                try {
+                                    when (appUpdateManager.requestSafeInstall(context, ignoreImminentAlarmWarning)) {
+                                        AppUpdateInstallOutcome.Launched,
+                                        AppUpdateInstallOutcome.Cancelled -> showPermissionGuide = false
+                                        AppUpdateInstallOutcome.NeedsUnknownSourcesPermission -> {
+                                            showPermissionGuide = true
+                                            openUnknownSourcesSettingsSafely(context, appUpdateManager)
+                                        }
+                                        is AppUpdateInstallOutcome.BusySending,
+                                        is AppUpdateInstallOutcome.ImminentAlarmWarning,
+                                        is AppUpdateInstallOutcome.Failed -> Unit
+                                    }
+                                } finally {
+                                    installLaunching = false
                                 }
-                                is AppUpdateInstallOutcome.BusySending,
-                                is AppUpdateInstallOutcome.ImminentAlarmWarning,
-                                is AppUpdateInstallOutcome.Failed -> Unit
                             }
                         }
 
@@ -571,12 +582,28 @@ fun AppUpdateSheet(
                                 )
                                 UpdateSecondaryActionButton(
                                     text = "等本轮续火完再装",
+                                    enabled = !installLaunching,
                                     onClick = appUpdateManager::clearInstallFeedback,
                                 )
                                 UpdatePrimaryActionButton(
-                                    text = "仍立即安装（最多顺延 2 分钟）",
+                                    text = if (installLaunching) "正在准备安装…" else "仍立即安装（最多顺延 2 分钟）",
                                     leadingIcon = Icons.Outlined.SystemUpdate,
+                                    enabled = !installLaunching,
                                     onClick = { install(ignoreImminentAlarmWarning = true) },
+                                )
+                            }
+
+                            AppUpdateInstallOutcome.Cancelled -> {
+                                UpdateInfoBanner(
+                                    message = "已取消安装，定时续火调度已立即恢复。",
+                                    tone = FlameTone.NEUTRAL,
+                                    icon = Icons.Outlined.SystemUpdate,
+                                )
+                                UpdatePrimaryActionButton(
+                                    text = if (installLaunching) "正在准备安装…" else "立即安装更新",
+                                    leadingIcon = Icons.Outlined.SystemUpdate,
+                                    enabled = !installLaunching,
+                                    onClick = { install() },
                                 )
                             }
 
@@ -594,8 +621,13 @@ fun AppUpdateSheet(
                                     )
                                 }
                                 UpdatePrimaryActionButton(
-                                    text = if (message == null) "立即安装更新" else "重试安装",
+                                    text = when {
+                                        installLaunching -> "正在准备安装…"
+                                        message == null -> "立即安装更新"
+                                        else -> "重试安装"
+                                    },
                                     leadingIcon = Icons.Outlined.SystemUpdate,
+                                    enabled = !installLaunching,
                                     onClick = { install() },
                                 )
                             }

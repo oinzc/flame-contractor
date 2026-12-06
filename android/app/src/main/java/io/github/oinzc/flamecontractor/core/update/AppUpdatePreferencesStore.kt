@@ -28,6 +28,13 @@ data class AppUpdatePreferences(
     val cachedManifestEtag: String? = null,
     val cachedManifestJson: String? = null,
     val cachedManifestUrl: String? = null,
+    val wifiPreDownloadEnabled: Boolean = false,
+    val preDownloadedVersionCode: Long = 0L,
+    val preDownloadedSha256: String = "",
+    val preDownloadedFilePath: String = "",
+    val preDownloadedMinVersionCode: Long = 0L,
+    val preDownloadedReleaseJson: String? = null,
+    val installSessionId: Int? = null,
 )
 
 /**
@@ -44,6 +51,34 @@ class AppUpdatePreferencesStore(
 
     fun setAutoCheckEnabled(enabled: Boolean) {
         update { it.copy(autoCheckEnabled = enabled) }
+    }
+
+    fun setWifiPreDownloadEnabled(enabled: Boolean) {
+        update { it.copy(wifiPreDownloadEnabled = enabled) }
+    }
+
+    fun recordPreDownloadedApk(
+        versionCode: Long,
+        sha256: String,
+        filePath: String,
+        minVersionCode: Long,
+        releaseJson: String? = null,
+    ) {
+        update {
+            it.copy(
+                preDownloadedVersionCode = versionCode,
+                preDownloadedSha256 = sha256,
+                preDownloadedFilePath = filePath,
+                preDownloadedMinVersionCode = minVersionCode,
+                preDownloadedReleaseJson = releaseJson,
+            )
+        }
+    }
+
+    fun clearPreDownloadedApk() = recordPreDownloadedApk(0L, "", "", 0L)
+
+    internal fun setInstallSessionId(sessionId: Int?) {
+        update { it.copy(installSessionId = sessionId) }
     }
 
     fun recordCheckAttempt(epochMs: Long) = recordCheckSuccess(epochMs)
@@ -121,7 +156,7 @@ class AppUpdatePreferencesStore(
     }
 
     internal fun setInstallHandoffUntil(epochMs: Long) {
-        update { it.copy(installHandoffUntilEpochMs = epochMs) }
+        update { it.copy(installHandoffUntilEpochMs = epochMs, installSessionId = null) }
     }
 
     fun setIgnoredVersionCode(versionCode: Long) {
@@ -150,9 +185,11 @@ class AppUpdatePreferencesStore(
     fun shouldRunAutoCheck(
         nowEpochMs: Long,
         minSuccessIntervalMs: Long = DEFAULT_AUTO_CHECK_INTERVAL_MS,
+        forWifiPreDownload: Boolean = false,
     ): Boolean {
         val current = _preferences.value
-        if (!current.autoCheckEnabled) return false
+        if (forWifiPreDownload && !current.wifiPreDownloadEnabled) return false
+        if (!forWifiPreDownload && !current.autoCheckEnabled) return false
         if (nowEpochMs >= current.lastFailedCheckAtEpochMs &&
             current.nextRetryAfterEpochMs > nowEpochMs &&
             current.nextRetryAfterEpochMs - nowEpochMs <= DEFAULT_AUTO_CHECK_INTERVAL_MS
@@ -191,6 +228,13 @@ class AppUpdatePreferencesStore(
         private const val KEY_CACHED_MANIFEST_ETAG = "cached_manifest_etag"
         private const val KEY_CACHED_MANIFEST_JSON = "cached_manifest_json"
         private const val KEY_CACHED_MANIFEST_URL = "cached_manifest_url"
+        private const val KEY_WIFI_PRE_DOWNLOAD_ENABLED = "wifi_pre_download_enabled"
+        private const val KEY_PRE_DOWNLOADED_VERSION_CODE = "pre_downloaded_version_code"
+        private const val KEY_PRE_DOWNLOADED_SHA256 = "pre_downloaded_sha256"
+        private const val KEY_PRE_DOWNLOADED_FILE_PATH = "pre_downloaded_file_path"
+        private const val KEY_PRE_DOWNLOADED_MIN_VERSION_CODE = "pre_downloaded_min_version_code"
+        private const val KEY_PRE_DOWNLOADED_RELEASE_JSON = "pre_downloaded_release_json"
+        private const val KEY_INSTALL_SESSION_ID = "install_session_id"
         private val RETRY_DELAYS_MS = longArrayOf(15L, 30L, 60L, 120L, 360L).map { it * 60_000L }
 
         fun fromContext(context: Context): AppUpdatePreferencesStore {
@@ -220,6 +264,13 @@ class AppUpdatePreferencesStore(
                 cachedManifestEtag = prefs.getString(KEY_CACHED_MANIFEST_ETAG, null),
                 cachedManifestJson = prefs.getString(KEY_CACHED_MANIFEST_JSON, null),
                 cachedManifestUrl = prefs.getString(KEY_CACHED_MANIFEST_URL, null),
+                wifiPreDownloadEnabled = prefs.getBoolean(KEY_WIFI_PRE_DOWNLOAD_ENABLED, false),
+                preDownloadedVersionCode = prefs.getLong(KEY_PRE_DOWNLOADED_VERSION_CODE, 0L),
+                preDownloadedSha256 = prefs.getString(KEY_PRE_DOWNLOADED_SHA256, "").orEmpty(),
+                preDownloadedFilePath = prefs.getString(KEY_PRE_DOWNLOADED_FILE_PATH, "").orEmpty(),
+                preDownloadedMinVersionCode = prefs.getLong(KEY_PRE_DOWNLOADED_MIN_VERSION_CODE, 0L),
+                preDownloadedReleaseJson = prefs.getString(KEY_PRE_DOWNLOADED_RELEASE_JSON, null),
+                installSessionId = prefs.getInt(KEY_INSTALL_SESSION_ID, -1).takeIf { it >= 0 },
             )
             return AppUpdatePreferencesStore(
                 initialPreferences = initial,
@@ -242,7 +293,16 @@ class AppUpdatePreferencesStore(
                         .putString(KEY_CACHED_MANIFEST_ETAG, state.cachedManifestEtag)
                         .putString(KEY_CACHED_MANIFEST_JSON, state.cachedManifestJson)
                         .putString(KEY_CACHED_MANIFEST_URL, state.cachedManifestUrl)
-                    if (prefs.getLong(KEY_INSTALL_HANDOFF_UNTIL, 0L) != state.installHandoffUntilEpochMs) {
+                        .putBoolean(KEY_WIFI_PRE_DOWNLOAD_ENABLED, state.wifiPreDownloadEnabled)
+                        .putLong(KEY_PRE_DOWNLOADED_VERSION_CODE, state.preDownloadedVersionCode)
+                        .putString(KEY_PRE_DOWNLOADED_SHA256, state.preDownloadedSha256)
+                        .putString(KEY_PRE_DOWNLOADED_FILE_PATH, state.preDownloadedFilePath)
+                        .putLong(KEY_PRE_DOWNLOADED_MIN_VERSION_CODE, state.preDownloadedMinVersionCode)
+                        .putString(KEY_PRE_DOWNLOADED_RELEASE_JSON, state.preDownloadedReleaseJson)
+                        .putInt(KEY_INSTALL_SESSION_ID, state.installSessionId ?: -1)
+                    if (prefs.getLong(KEY_INSTALL_HANDOFF_UNTIL, 0L) != state.installHandoffUntilEpochMs ||
+                        prefs.getInt(KEY_INSTALL_SESSION_ID, -1) != (state.installSessionId ?: -1)
+                    ) {
                         check(editor.commit()) { "Unable to persist install handoff" }
                     } else {
                         editor.apply()

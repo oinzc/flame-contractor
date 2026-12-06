@@ -50,6 +50,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.lifecycleScope
 import io.github.oinzc.flamecontractor.BuildConfig
 import io.github.oinzc.flamecontractor.app.FlameApplication
 import io.github.oinzc.flamecontractor.core.account.WebViewProfileRegistry
@@ -865,7 +866,9 @@ class MainActivity : AppCompatActivity(), ApkInstallLauncherHost {
     override fun onResume() {
         super.onResume()
         LoginReturnHelper.cancelReturnNotification(applicationContext)
-        (application as FlameApplication).container.appUpdateManager.onHostResumed(this)
+        lifecycleScope.launch {
+            (application as FlameApplication).container.appUpdateManager.onHostResumed(this@MainActivity)
+        }
     }
 
     override fun onStop() {

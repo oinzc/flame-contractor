@@ -125,15 +125,15 @@ class AppUpdateInstallSafetyTest {
                         kotlinx.coroutines.delay(20L)
                     }
                 }
-            }
-            assertEquals(AppUpdateInstallOutcome.Launched, manager.requestSafeInstall(dummyContext))
-            assertEquals(1, launchCount)
-            assertTrue(ExecutionMutex.isInstallHandoffActive())
+                assertEquals(AppUpdateInstallOutcome.Launched, manager.requestSafeInstall(dummyContext))
+                assertEquals(1, launchCount)
+                assertTrue(ExecutionMutex.isInstallHandoffActive())
 
-            // Plain onResume (user switched back to MainActivity while installer is still open) MUST NOT clear lock
-            assertNull(manager.onHostResumed(dummyContext))
-            assertTrue(ExecutionMutex.isInstallHandoffActive())
-            assertEquals(0, cancelledReschedules)
+                // Plain onResume (user switched back to MainActivity while installer is still open) MUST NOT clear lock
+                assertNull(manager.onHostResumed(dummyContext))
+                assertTrue(ExecutionMutex.isInstallHandoffActive())
+                assertEquals(0, cancelledReschedules)
+            }
 
             // Instant RESULT_CANCELED (< 800ms OEM singleTask quirk) keeps handoff lock active
             now += 200L

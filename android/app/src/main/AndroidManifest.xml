@@ -82,6 +82,10 @@
             android:foregroundServiceType="dataSync" />
 
         <receiver
+            android:name=".core.update.AppUpdateInstallResultReceiver"
+            android:exported="false" />
+
+        <receiver
             android:name=".scheduler.AlarmWakeReceiver"
             android:exported="false" />
 

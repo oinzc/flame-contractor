@@ -25,6 +25,8 @@ import io.github.oinzc.flamecontractor.core.theme.ThemePreferencesStore
 import io.github.oinzc.flamecontractor.core.update.AppUpdateManager
 import io.github.oinzc.flamecontractor.core.update.AppUpdateNotificationDispatcher
 import io.github.oinzc.flamecontractor.core.update.AppUpdatePreferencesStore
+import io.github.oinzc.flamecontractor.core.update.AppUpdateScheduler
+import io.github.oinzc.flamecontractor.core.update.AppUpdateUiState
 import io.github.oinzc.flamecontractor.data.db.FlameDatabase
 import io.github.oinzc.flamecontractor.domain.AccountHealthReducer
 import io.github.oinzc.flamecontractor.domain.LocalStreakCounter
@@ -89,6 +91,7 @@ class AppContainer(context: Context) {
         isDebugVariant = BuildConfig.DEBUG,
         cacheDir = appContext.cacheDir,
         onReleaseDiscovered = appUpdateNotifications::onReleaseDiscovered,
+        onPreDownloadStateChanged = ::syncAppUpdatePreDownloadWork,
         cancelAppUpdateNotifications = localNotifier::cancelAppUpdateNotifications,
         nextScheduledWakeAtEpochMs = scheduleCoordinator::nextScheduledWakeAtEpochMs,
         onInstallHandoffCancelled = {
@@ -101,6 +104,13 @@ class AppContainer(context: Context) {
             }.getOrDefault(false)
         },
     )
+
+    internal fun syncAppUpdatePreDownloadWork(state: AppUpdateUiState) {
+        AppUpdateScheduler.syncPreDownloadWork(
+            appContext, state.wifiPreDownloadEnabled, state.isConfigured, state.hasEligiblePreDownload,
+        )
+    }
+
     val feedbackSubmitter: FeedbackSubmitter = FeedbackSubmitter(
         endpointProvider = { BuildConfig.FEEDBACK_ENDPOINT },
     )

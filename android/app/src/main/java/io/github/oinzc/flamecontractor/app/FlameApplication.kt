@@ -56,6 +56,7 @@ class FlameApplication : Application() {
         appContainer.appUpdateManager.handleUpgradeCompletedIfNeeded()
         val updateState = appContainer.appUpdateManager.state.value
         AppUpdateScheduler.syncPeriodicWork(this, updateState.autoCheckEnabled, updateState.isConfigured)
+        appContainer.syncAppUpdatePreDownloadWork(updateState)
 
         appScope.launch {
             var recoverySucceeded = false

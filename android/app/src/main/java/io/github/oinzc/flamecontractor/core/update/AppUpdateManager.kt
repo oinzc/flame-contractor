@@ -3,6 +3,7 @@ package io.github.oinzc.flamecontractor.core.update
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageInstaller
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
@@ -24,12 +25,14 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.Call
@@ -78,6 +81,10 @@ class AppUpdateManager(
     private val nextScheduledWakeAtEpochMs: () -> Long? = { null },
     private val onInstallHandoffCancelled: () -> Unit = {},
     private val hasPreviousInstall: () -> Boolean = { false },
+    private val onPreDownloadStateChanged: (AppUpdateUiState) -> Unit = {},
+    private val usePackageInstallerSession: Boolean = true,
+    private val packageInstallerSessionLauncher: (Context, File, (Int, () -> Unit) -> Unit) -> ApkPackageInstallerOutcome =
+        ApkPackageInstallerSession::launch,
 ) {
     private val manifestClient: OkHttpClient = okHttpClient.newBuilder()
         .connectTimeout(MANIFEST_CONNECT_TIMEOUT_SEC, TimeUnit.SECONDS)
@@ -106,8 +113,11 @@ class AppUpdateManager(
     private var activeDownloadCall: Call? = null
     private var activePartFileName: String? = null
     private var activeDownloadRunId: Long = 0L
+    private var activeDownloadIsPreDownload = false
     private var nextDownloadRunId: Long = 0L
     private var lastInstallLaunchAtEpochMs: Long = 0L
+    private var installRequestInProgress = false
+    private var preferActionView = false
 
     private val updatesDir: File
         get() = File(cacheDir, APK_UPDATES_DIR_NAME)
@@ -117,16 +127,22 @@ class AppUpdateManager(
 
     private fun buildInitialState(): AppUpdateUiState {
         val prefs = preferencesStore.preferences.value
-        val configured = normalizeManifestUrl(manifestUrlProvider(), allowCleartextForTests) != null
+        val manifestUrl = normalizeManifestUrl(manifestUrlProvider(), allowCleartextForTests)
+        val cached = cachedRelease(manifestUrl)
+        val status = restoreReadyApk(cached) ?: cached?.let(::statusForRelease) ?: AppUpdateStatus.Idle
         return AppUpdateUiState(
-            isConfigured = configured,
+            isConfigured = manifestUrl != null,
             autoCheckEnabled = prefs.autoCheckEnabled,
+            wifiPreDownloadEnabled = prefs.wifiPreDownloadEnabled,
             currentVersionName = currentVersionName,
             currentVersionCode = currentVersionCode,
             isDebugVariant = isDebugVariant,
             lastCheckedAtEpochMs = prefs.lastSuccessfulCheckAtEpochMs.takeIf { it > 0L },
             ignoredVersionCode = prefs.ignoredVersionCode.takeIf { it > 0L },
-            status = AppUpdateStatus.Idle,
+            status = status,
+            discoveredRelease = cached,
+            newerReleaseHint = cached?.let { newerHint(status, it) },
+            recentReleases = cached?.let(::resolveHistoryEntries).orEmpty(),
             showDialog = false,
             postUpgradeBannerVersion = prefs.pendingUpgradeToastVersionName,
         )
@@ -137,6 +153,55 @@ class AppUpdateManager(
         _state.update { it.copy(autoCheckEnabled = enabled) }
     }
 
+    fun setWifiPreDownloadEnabled(enabled: Boolean) = synchronized(downloadLock) {
+        preferencesStore.setWifiPreDownloadEnabled(enabled)
+        _state.update { it.copy(wifiPreDownloadEnabled = enabled) }
+        if (!enabled && activeDownloadIsPreDownload) cancelDownload()
+        notifyPreDownloadStateChanged()
+    }
+
+    private fun notifyPreDownloadStateChanged() {
+        runCatching { onPreDownloadStateChanged(_state.value) }
+    }
+
+    suspend fun preDownloadLatestIfEligible(): Boolean = coroutineScope {
+        val initial = _state.value
+        if (!initial.isConfigured || !initial.wifiPreDownloadEnabled) return@coroutineScope false
+        val manifestUrl = normalizeManifestUrl(manifestUrlProvider(), allowCleartextForTests)
+        val prefs = preferencesStore.preferences.value
+        val age = clockMillis() - prefs.lastSuccessfulCheckAtEpochMs
+        if (initial.discoveredRelease == null || prefs.cachedManifestUrl != manifestUrl ||
+            prefs.lastSuccessfulCheckAtEpochMs <= 0L || age !in 0 until minAutoCheckIntervalMs
+        ) {
+            if (checkForUpdates(AppUpdateTrigger.WIFI_PRE_DOWNLOAD) !is AppUpdateCheckResult.UpdateAvailable) {
+                return@coroutineScope false
+            }
+        }
+        val (job, release) = synchronized(downloadLock) {
+            val current = _state.value
+            val ready = current.status as? AppUpdateStatus.ReadyToInstall
+            if (ready != null && verifiedReadyFile(ready) == null) {
+                discardPersistedApk()
+                _state.update { it.copy(status = statusForRelease(it.discoveredRelease ?: ready.release)) }
+            }
+            val state = _state.value
+            val latest = state.discoveredRelease
+            if (!state.isConfigured || !state.wifiPreDownloadEnabled || !state.hasEligiblePreDownload ||
+                latest == null || activeDownloadRunId != 0L || ExecutionMutex.isInstallHandoffActive()
+            ) return@coroutineScope false
+            val download = startDownloadLocked(latest, preDownloadScope = this) ?: return@coroutineScope false
+            download to latest
+        }
+        try {
+            job.join()
+        } finally {
+            if (!currentCoroutineContext().isActive) synchronized(downloadLock) {
+                if (downloadJob === job) cancelDownload()
+            }
+        }
+        (_state.value.status as? AppUpdateStatus.ReadyToInstall)?.release?.sha256 == release.sha256
+    }
+
     suspend fun checkForUpdates(manual: Boolean): AppUpdateCheckResult = checkForUpdates(
         if (manual) AppUpdateTrigger.MANUAL else AppUpdateTrigger.FOREGROUND_RESUME,
     )
@@ -145,18 +210,17 @@ class AppUpdateManager(
         val result = synchronized(downloadLock) {
             val active = inFlightCheck
             if (active != null) {
-                if (trigger == AppUpdateTrigger.MANUAL ||
-                    active.trigger == AppUpdateTrigger.BACKGROUND_WORKER
-                ) active.trigger = trigger
+                if (trigger.priority > active.trigger.priority) active.trigger = trigger
                 return@synchronized active.result
             }
 
             val manual = trigger == AppUpdateTrigger.MANUAL
+            val forWifiPreDownload = trigger == AppUpdateTrigger.WIFI_PRE_DOWNLOAD
             val rawUrl = manifestUrlProvider()
             val manifestUrl = normalizeManifestUrl(rawUrl, allowCleartextForTests)
             if (manifestUrl == null) {
                 if (rawUrl.isNotBlank() &&
-                    (manual || preferencesStore.shouldRunAutoCheck(clockMillis(), minAutoCheckIntervalMs))
+                    (manual || preferencesStore.shouldRunAutoCheck(clockMillis(), minAutoCheckIntervalMs, forWifiPreDownload))
                 ) preferencesStore.recordCheckFailure(clockMillis(), retryable = false)
                 _state.update { it.copy(isConfigured = false) }
                 if (manual) {
@@ -167,9 +231,10 @@ class AppUpdateManager(
                     }
                     diagnosticLog(LOG_CATEGORY, "check_unconfigured", "INFO", "manual=true")
                 }
+                notifyPreDownloadStateChanged()
                 return AppUpdateCheckResult.NotConfigured(UNCONFIGURED_MESSAGE)
             }
-            if (!manual && !preferencesStore.shouldRunAutoCheck(clockMillis(), minAutoCheckIntervalMs)) {
+            if (!manual && !preferencesStore.shouldRunAutoCheck(clockMillis(), minAutoCheckIntervalMs, forWifiPreDownload)) {
                 return AppUpdateCheckResult.Skipped
             }
 
@@ -264,13 +329,25 @@ class AppUpdateManager(
         val ignored = !evaluation.isMandatory && ignoredCode == release.versionCode
         val history = resolveHistoryEntries(release)
         val current = _state.value
+        val rolledBack = current.discoveredRelease?.let { release.versionCode < it.versionCode } == true
+        if (rolledBack) discardPersistedApk()
         val status = when (val active = current.status) {
-            is AppUpdateStatus.Downloading, is AppUpdateStatus.Verifying -> active
-            is AppUpdateStatus.ReadyToInstall -> reconcileReady(active, release)
-            else -> statusForRelease(release)
+            is AppUpdateStatus.Downloading, is AppUpdateStatus.Verifying -> {
+                if (!rolledBack) reconcilePersistedApk(release)
+                active
+            }
+            is AppUpdateStatus.ReadyToInstall -> {
+                if (rolledBack) statusForRelease(release)
+                else reconcileReady(active, release).also {
+                    if (it is AppUpdateStatus.ReadyToInstall) {
+                        if (it.release.versionCode == release.versionCode) recordReadyApk(it, manifest.rawJson)
+                    } else discardPersistedApk()
+                }
+            }
+            else -> restoreReadyApk(release) ?: statusForRelease(release)
         }
         val showDialog = when {
-            trigger == AppUpdateTrigger.BACKGROUND_WORKER -> current.showDialog
+            trigger.isBackground -> current.showDialog
             !evaluation.isUpdateAvailable -> current.showDialog &&
                 (status is AppUpdateStatus.Downloading || status is AppUpdateStatus.Verifying)
             trigger == AppUpdateTrigger.MANUAL -> true
@@ -291,6 +368,7 @@ class AppUpdateManager(
                 installFeedback = it.installFeedback.takeIf { status is AppUpdateStatus.ReadyToInstall },
             )
         }
+        notifyPreDownloadStateChanged()
         if (!evaluation.isUpdateAvailable) {
             diagnosticLog(LOG_CATEGORY, "check_up_to_date", "INFO", "trigger=$trigger remote=${release.versionCode}")
             cancelAppUpdateNotifications()
@@ -318,10 +396,7 @@ class AppUpdateManager(
         discovered: AppUpdateRelease,
     ): AppUpdateStatus {
         val downloaded = ready.release
-        val usable = evaluate(discovered).isUpdateAvailable &&
-            discovered.minVersionCode <= downloaded.versionCode &&
-            (discovered.versionCode != downloaded.versionCode || downloaded.sha256 == discovered.sha256)
-        if (usable && verifiedReadyFile(ready) != null) {
+        if (isReadyAssetAllowed(downloaded.versionCode, downloaded.sha256, discovered) && verifiedReadyFile(ready) != null) {
             return if (downloaded.versionCode == discovered.versionCode) ready.copy(release = discovered)
             else ready
         }
@@ -329,13 +404,77 @@ class AppUpdateManager(
         return statusForRelease(discovered)
     }
 
+    private fun isReadyAssetAllowed(versionCode: Long, sha256: String, discovered: AppUpdateRelease): Boolean =
+        evaluate(discovered).isUpdateAvailable &&
+            versionCode > currentVersionCode &&
+            versionCode in discovered.minVersionCode..discovered.versionCode &&
+            (discovered.versionCode != versionCode || discovered.sha256.equals(sha256, ignoreCase = true))
+
+    private fun parseCachedRelease(json: String?): AppUpdateRelease? =
+        json?.let { runCatching { AppUpdateManifestParser.parse(it, allowCleartextForTests) }.getOrNull() }
+
+    private fun cachedRelease(manifestUrl: String?): AppUpdateRelease? {
+        val prefs = preferencesStore.preferences.value
+        return if (manifestUrl != null && manifestUrl == prefs.cachedManifestUrl) {
+            parseCachedRelease(prefs.cachedManifestJson)
+        } else null
+    }
+
+    private fun recordReadyApk(ready: AppUpdateStatus.ReadyToInstall, releaseJson: String?) {
+        val release = ready.release
+        preferencesStore.recordPreDownloadedApk(
+            release.versionCode, release.sha256, ready.apkFilePath, release.minVersionCode, releaseJson,
+        )
+    }
+
+    private fun managedApkFile(path: String): File? {
+        val file = File(path)
+        if (!file.isAbsolute || !file.name.endsWith(APK_SUFFIX)) return null
+        return resolveExistingInUpdatesDir(file.name)?.takeIf { it.absolutePath == file.absolutePath }
+    }
+
+    private fun discardPersistedApk() {
+        val path = preferencesStore.preferences.value.preDownloadedFilePath
+        preferencesStore.clearPreDownloadedApk()
+        managedApkFile(path)?.let { runCatching { it.delete() } }
+    }
+
+    private fun reconcilePersistedApk(discovered: AppUpdateRelease): File? {
+        val prefs = preferencesStore.preferences.value
+        val file = managedApkFile(prefs.preDownloadedFilePath)
+        if (file != null && isReadyAssetAllowed(prefs.preDownloadedVersionCode, prefs.preDownloadedSha256, discovered)) {
+            return file
+        }
+        discardPersistedApk()
+        return null
+    }
+
+    private fun restoreReadyApk(discovered: AppUpdateRelease?): AppUpdateStatus.ReadyToInstall? {
+        val prefs = preferencesStore.preferences.value
+        if (discovered == null) {
+            discardPersistedApk()
+            return null
+        }
+        val file = reconcilePersistedApk(discovered) ?: return null
+        val release = if (discovered.versionCode == prefs.preDownloadedVersionCode) discovered
+        else parseCachedRelease(prefs.preDownloadedReleaseJson)
+        if (release == null || release.versionCode != prefs.preDownloadedVersionCode ||
+            !release.sha256.equals(prefs.preDownloadedSha256, ignoreCase = true) ||
+            file.length() > maxApkBytes ||
+            !runCatching { computeFileSha256Hex(file).equals(release.sha256, ignoreCase = true) }.getOrDefault(false)
+        ) {
+            discardPersistedApk()
+            return null
+        }
+        return AppUpdateStatus.ReadyToInstall(release, file.absolutePath).also {
+            if (release == discovered) recordReadyApk(it, prefs.cachedManifestJson)
+        }
+    }
+
     private fun newerHint(status: AppUpdateStatus, discovered: AppUpdateRelease): AppUpdateRelease? =
         discovered.takeIf { status is AppUpdateStatus.ReadyToInstall && it.versionCode > status.release.versionCode }
 
-    private fun verifiedReadyFile(ready: AppUpdateStatus.ReadyToInstall): File? {
-        val file = File(ready.apkFilePath)
-        return resolveExistingInUpdatesDir(file.name)?.takeIf { it.absolutePath == file.absolutePath }
-    }
+    private fun verifiedReadyFile(ready: AppUpdateStatus.ReadyToInstall): File? = managedApkFile(ready.apkFilePath)
 
     /**
      * 开始流式下载当前已发现的更新包，下载完成后自动进行 SHA-256 严格校验并清理历史旧包。
@@ -349,7 +488,6 @@ class AppUpdateManager(
             is AppUpdateStatus.ReadyToInstall -> {
                 val newer = _state.value.newerReleaseHint
                 if (newer != null) {
-                    verifiedReadyFile(currentStatus)?.delete()
                     newer
                 } else if (verifiedReadyFile(currentStatus) != null) {
                     _state.update { it.copy(showDialog = true) }
@@ -364,7 +502,12 @@ class AppUpdateManager(
             AppUpdateStatus.Checking,
             AppUpdateStatus.UpToDate -> return
         }
+        startDownloadLocked(release)
+        Unit
+    }
 
+    private fun startDownloadLocked(release: AppUpdateRelease, preDownloadScope: CoroutineScope? = null): Job? {
+        val isPreDownload = preDownloadScope != null
         val validatedUrl = AppUpdateManifestParser.validateDownloadUrl(
             raw = release.downloadUrl,
             allowCleartext = allowCleartextForTests,
@@ -377,11 +520,11 @@ class AppUpdateManager(
                         retryable = false,
                         release = release,
                     ),
-                    showDialog = true,
+                    showDialog = it.showDialog || !isPreDownload,
                 )
             }
             diagnosticLog(LOG_CATEGORY, "download_blocked_url", "WARN", "version=${release.versionName}")
-            return
+            return null
         }
 
         if (release.fileSize > maxApkBytes) {
@@ -392,15 +535,17 @@ class AppUpdateManager(
                         retryable = false,
                         release = release,
                     ),
-                    showDialog = true,
+                    showDialog = it.showDialog || !isPreDownload,
                 )
             }
             diagnosticLog(LOG_CATEGORY, "download_blocked_size", "WARN", "version=${release.versionName}")
-            return
+            return null
         }
 
         val runId = ++nextDownloadRunId
         activeDownloadRunId = runId
+        activeDownloadIsPreDownload = isPreDownload
+        val releaseJson = preferencesStore.preferences.value.cachedManifestJson
         val safeVersion = sanitizeVersionForFileName(release.versionName)
         val partName = "FlameContractor-$safeVersion-$runId$APK_PART_SUFFIX"
         activePartFileName = partName
@@ -414,21 +559,24 @@ class AppUpdateManager(
                     totalBytes = initialTotal,
                     progressPercent = if (initialTotal > 0L) 0 else null,
                 ),
-                showDialog = true,
+                showDialog = it.showDialog || !isPreDownload,
                 pendingInstallAfterPermissionGrant = false,
                 newerReleaseHint = null,
                 installFeedback = null,
             )
         }
 
-        downloadJob = scope.launch {
+        val job = (preDownloadScope ?: scope).launch(Dispatchers.IO) {
             executeDownloadPipeline(
                 runId = runId,
                 release = release,
                 downloadUrl = validatedUrl,
                 safeVersion = safeVersion,
+                releaseJson = releaseJson,
             )
         }
+        downloadJob = job
+        return job
     }
 
     /**
@@ -440,6 +588,7 @@ class AppUpdateManager(
         val release = current.discoveredRelease ?: current.activeRelease ?: return
 
         activeDownloadRunId = 0L
+        activeDownloadIsPreDownload = false
         activeDownloadCall?.cancel()
         downloadJob?.cancel()
         activePartFileName?.let { resolveInUpdatesDir(it)?.let(::deletePartFile) }
@@ -447,9 +596,10 @@ class AppUpdateManager(
         downloadJob = null
         activePartFileName = null
 
-        _state.update {
-            it.copy(status = statusForRelease(release), pendingInstallAfterPermissionGrant = false)
-        }
+        val status = restoreReadyApk(release) ?: statusForRelease(release)
+        _state.update { it.copy(
+            status = status, newerReleaseHint = newerHint(status, release), pendingInstallAfterPermissionGrant = false,
+        ) }
         diagnosticLog(LOG_CATEGORY, "download_cancelled", "INFO", "version=${release.versionName}")
     }
 
@@ -475,6 +625,7 @@ class AppUpdateManager(
                 pendingInstallAfterPermissionGrant = false,
             )
         }
+        notifyPreDownloadStateChanged()
         diagnosticLog(
             LOG_CATEGORY,
             "update_ignored",
@@ -572,13 +723,114 @@ class AppUpdateManager(
         return emptyList()
     }
 
-    fun installReadyApk(context: Context): AppUpdateInstallOutcome = requestSafeInstall(context)
+    suspend fun installReadyApk(context: Context): AppUpdateInstallOutcome = requestSafeInstall(context)
 
-    fun requestSafeInstall(
+    suspend fun requestSafeInstall(
         context: Context,
         ignoreImminentAlarmWarning: Boolean = false,
-    ): AppUpdateInstallOutcome = synchronized(downloadLock) {
-        val outcome = requestSafeInstallLocked(context, ignoreImminentAlarmWarning)
+    ): AppUpdateInstallOutcome {
+        val (ready, verifiedFile, trySession) = synchronized(downloadLock) {
+            if (installRequestInProgress) {
+                return showInstallOutcome(AppUpdateInstallOutcome.BusySending(ExecutionMutex.INSTALL_HANDOFF_MESSAGE))
+            }
+            val ready = _state.value.status as? AppUpdateStatus.ReadyToInstall
+                ?: return showInstallOutcome(AppUpdateInstallOutcome.Failed("安装包尚未下载完成，请先下载更新"))
+            val file = verifiedReadyFile(ready) ?: return showInstallOutcome(failInvalidApk(ready))
+            if (!canRequestPackageInstalls(context)) {
+                return showInstallOutcome(AppUpdateInstallOutcome.NeedsUnknownSourcesPermission)
+            }
+            armInstallHandoff(ignoreImminentAlarmWarning)?.let { return showInstallOutcome(it) }
+            installRequestInProgress = true
+            lastInstallLaunchAtEpochMs = 0L
+            showInstallOutcome(AppUpdateInstallOutcome.Launched)
+            Triple(ready, file, usePackageInstallerSession && !preferActionView)
+        }
+        var launched = false
+        try {
+            val verified = withContext(Dispatchers.IO) {
+                verifiedFile.length() <= maxApkBytes && runCatching {
+                    computeFileSha256Hex(verifiedFile).equals(ready.release.sha256, ignoreCase = true)
+                }.getOrDefault(false)
+            }
+            if (!verified) return synchronized(downloadLock) { showInstallOutcome(failInvalidApk(ready)) }
+
+            if (trySession) {
+                val sessionOutcome = withContext(Dispatchers.IO) {
+                    val caller = currentCoroutineContext()
+                    try {
+                        packageInstallerSessionLauncher(context, verifiedFile) { sessionId, commit ->
+                            caller.ensureActive()
+                            synchronized(downloadLock) {
+                                check(canLaunchArmedInstall(ready)) { "Install handoff or APK is no longer valid" }
+                                preferencesStore.setInstallSessionId(sessionId)
+                                try {
+                                    commit()
+                                } catch (exc: Exception) {
+                                    preferencesStore.setInstallSessionId(null)
+                                    throw exc
+                                }
+                            }
+                        }
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (exc: Exception) {
+                        ApkPackageInstallerOutcome.SessionUnavailable(exc.javaClass.simpleName)
+                    }
+                }
+                when (sessionOutcome) {
+                    is ApkPackageInstallerOutcome.SessionCommitted -> {
+                        launched = true
+                        diagnosticLog(LOG_CATEGORY, "install_session_committed", "INFO", "session=${sessionOutcome.sessionId}")
+                        return AppUpdateInstallOutcome.Launched
+                    }
+                    is ApkPackageInstallerOutcome.SessionUnavailable ->
+                        diagnosticLog(LOG_CATEGORY, "install_session_unavailable", "WARN", "reason=${sessionOutcome.reason}")
+                }
+            }
+
+            return synchronized(downloadLock) {
+                if (!canLaunchArmedInstall(ready)) {
+                    showInstallOutcome(AppUpdateInstallOutcome.Failed("安装预约已失效或更新包已变更，请重新安装"))
+                } else {
+                    // The caller's dispatcher is also used by the ActivityResultLauncher.
+                    lastInstallLaunchAtEpochMs = clockMillis()
+                    installerLauncher(context, verifiedFile)
+                    launched = true
+                    diagnosticLog(LOG_CATEGORY, "install_launched", "INFO", "version=${ready.release.versionName}")
+                    AppUpdateInstallOutcome.Launched
+                }
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (exc: Exception) {
+            diagnosticLog(LOG_CATEGORY, "install_launch_failed", "ERROR", "err=${exc.javaClass.simpleName}")
+            return showInstallOutcome(
+                AppUpdateInstallOutcome.Failed("无法拉起系统安装器，请检查系统安装权限或前往发布页手动安装"),
+            )
+        } finally {
+            synchronized(downloadLock) {
+                installRequestInProgress = false
+                if (!launched && preferencesStore.preferences.value.installSessionId == null) releaseInstallHandoff()
+            }
+        }
+    }
+
+    private fun canLaunchArmedInstall(ready: AppUpdateStatus.ReadyToInstall): Boolean {
+        val current = _state.value.status as? AppUpdateStatus.ReadyToInstall
+        return ExecutionMutex.isInstallHandoffActive() && current?.apkFilePath == ready.apkFilePath &&
+            current.release.sha256 == ready.release.sha256 && verifiedReadyFile(current) != null
+    }
+
+    private fun failInvalidApk(ready: AppUpdateStatus.ReadyToInstall): AppUpdateInstallOutcome.Failed {
+        val message = "缓存的安装包已失效，请重新下载"
+        if ((_state.value.status as? AppUpdateStatus.ReadyToInstall)?.apkFilePath == ready.apkFilePath) {
+            discardPersistedApk()
+            _state.update { it.copy(status = AppUpdateStatus.Error(message, release = ready.release)) }
+        }
+        return AppUpdateInstallOutcome.Failed(message)
+    }
+
+    private fun showInstallOutcome(outcome: AppUpdateInstallOutcome): AppUpdateInstallOutcome {
         _state.update {
             it.copy(
                 pendingInstallAfterPermissionGrant = outcome == AppUpdateInstallOutcome.NeedsUnknownSourcesPermission,
@@ -588,28 +840,14 @@ class AppUpdateManager(
                 },
             )
         }
-        outcome
+        return outcome
     }
 
-    private fun requestSafeInstallLocked(
-        context: Context,
-        ignoreImminentAlarmWarning: Boolean,
-    ): AppUpdateInstallOutcome {
-        val ready = _state.value.status as? AppUpdateStatus.ReadyToInstall
-            ?: return AppUpdateInstallOutcome.Failed("安装包尚未下载完成，请先下载更新")
-        val verifiedFile = verifiedReadyFile(ready)
-        if (verifiedFile == null) {
-            val message = "缓存的安装包已失效或被系统清理，请重新下载"
-            _state.update { it.copy(status = AppUpdateStatus.Error(message, release = ready.release)) }
-            return AppUpdateInstallOutcome.Failed(message)
-        }
-        if (!canRequestPackageInstalls(context)) return AppUpdateInstallOutcome.NeedsUnknownSourcesPermission
-
+    private fun armInstallHandoff(ignoreImminentAlarmWarning: Boolean): AppUpdateInstallOutcome? {
         val now = System.currentTimeMillis()
         var imminentAlarm: AppUpdateInstallOutcome.ImminentAlarmWarning? = null
-        var armed = false
         return try {
-            armed = ExecutionMutex.armInstallHandoffIfIdle(owner = "app_update_install", nowMs = now) {
+            val armed = ExecutionMutex.armInstallHandoffIfIdle(owner = "app_update_install", nowMs = now) {
                 if (!ignoreImminentAlarmWarning) {
                     val untilWake = nextScheduledWakeAtEpochMs()?.minus(now)
                     if (untilWake != null && untilWake in 0L..60_000L) {
@@ -618,18 +856,13 @@ class AppUpdateManager(
                 }
                 imminentAlarm == null
             }
-            if (!armed) return imminentAlarm ?: AppUpdateInstallOutcome.BusySending(
+            if (armed) null else imminentAlarm ?: AppUpdateInstallOutcome.BusySending(
                 if (ExecutionMutex.isInstallHandoffActive()) ExecutionMutex.INSTALL_HANDOFF_MESSAGE
                 else "当前正在执行续火、扫描或登录，请等待完成后再安装",
             )
-            installerLauncher(context, verifiedFile)
-            lastInstallLaunchAtEpochMs = clockMillis()
-            diagnosticLog(LOG_CATEGORY, "install_launched", "INFO", "version=${ready.release.versionName}")
-            AppUpdateInstallOutcome.Launched
         } catch (exc: Exception) {
-            if (armed) releaseInstallHandoff()
-            diagnosticLog(LOG_CATEGORY, "install_launch_failed", "ERROR", "err=${exc.javaClass.simpleName}")
-            AppUpdateInstallOutcome.Failed("无法拉起系统安装器，请检查系统安装权限或前往发布页手动安装")
+            diagnosticLog(LOG_CATEGORY, "install_handoff_failed", "ERROR", "err=${exc.javaClass.simpleName}")
+            AppUpdateInstallOutcome.Failed("无法预约安装，请稍后重试")
         }
     }
 
@@ -640,11 +873,9 @@ class AppUpdateManager(
      * 宿主界面回到前台时仅续接「授权未知来源后的待安装状态」；
      * 严禁仅因用户切回主界面而提前解除 2 分钟安装互斥锁，避免后台系统安装器仍打开时触发续火并被换包中断。
      */
-    fun onHostResumed(context: Context): AppUpdateInstallOutcome? = synchronized(downloadLock) {
-        if (!_state.value.pendingInstallAfterPermissionGrant) {
-            return null
-        }
-        requestSafeInstall(context).takeUnless { it == AppUpdateInstallOutcome.NeedsUnknownSourcesPermission }
+    suspend fun onHostResumed(context: Context): AppUpdateInstallOutcome? {
+        if (!_state.value.pendingInstallAfterPermissionGrant) return null
+        return requestSafeInstall(context).takeUnless { it == AppUpdateInstallOutcome.NeedsUnknownSourcesPermission }
     }
 
     /**
@@ -652,6 +883,7 @@ class AppUpdateManager(
      * 若安装器被系统剥离任务栈或未返回结果，则由 2 分钟 TTL 或 MY_PACKAGE_REPLACED 兜底解除。
      */
     fun onInstallActivityResult(resultCode: Int): Boolean = synchronized(downloadLock) {
+        if (installRequestInProgress || preferencesStore.preferences.value.installSessionId != null) return false
         if (!ExecutionMutex.isInstallHandoffActive()) return false
         val launchedAt = lastInstallLaunchAtEpochMs
         val elapsedMs = if (launchedAt > 0L) clockMillis() - launchedAt else Long.MAX_VALUE
@@ -667,6 +899,41 @@ class AppUpdateManager(
         lastInstallLaunchAtEpochMs = 0L
         releaseInstallHandoff()
         true
+    }
+
+    internal fun launchPackageInstallerConfirmation(sessionId: Int, launch: () -> Boolean): Boolean =
+        synchronized(downloadLock) {
+            if (sessionId != preferencesStore.preferences.value.installSessionId ||
+                !ExecutionMutex.isInstallHandoffActive()
+            ) return false
+            launch()
+        }
+
+    fun onPackageInstallerSessionResult(status: Int, statusMessage: String?, sessionId: Int? = null) {
+        synchronized(downloadLock) {
+            if (sessionId != null && sessionId != preferencesStore.preferences.value.installSessionId) return
+            if (status == PackageInstaller.STATUS_PENDING_USER_ACTION) return
+            releaseInstallHandoff()
+            preferencesStore.setInstallSessionId(null)
+            when (status) {
+                PackageInstaller.STATUS_SUCCESS -> {
+                    cancelAppUpdateNotifications()
+                    _state.update { it.copy(installFeedback = null) }
+                }
+                PackageInstaller.STATUS_FAILURE_ABORTED -> {
+                    diagnosticLog(LOG_CATEGORY, "install_session_cancelled", "INFO", "status=$status")
+                    showInstallOutcome(AppUpdateInstallOutcome.Cancelled)
+                }
+                else -> {
+                    preferActionView = true
+                    diagnosticLog(LOG_CATEGORY, "install_session_failed", "WARN",
+                        "status=$status reason=${statusMessage.orEmpty().take(240)}")
+                    showInstallOutcome(
+                        AppUpdateInstallOutcome.Failed("系统更新安装失败，请重试以使用系统安装界面"),
+                    )
+                }
+            }
+        }
     }
 
     private fun releaseInstallHandoff() {
@@ -703,24 +970,28 @@ class AppUpdateManager(
     suspend fun openUpdateFromNotification(): AppUpdateCheckResult? {
         val hasDiscoveredRelease = synchronized(downloadLock) {
             val current = _state.value
-            if (current.discoveredRelease?.let { evaluate(it).isUpdateAvailable } == true) {
-                reopenUpdateDialog()
-                true
-            } else {
-                val prefs = preferencesStore.preferences.value
-                val manifestUrl = normalizeManifestUrl(manifestUrlProvider(), allowCleartextForTests)
-                if (manifestUrl != null && manifestUrl == prefs.cachedManifestUrl) {
-                    val cached = prefs.cachedManifestJson?.let {
-                        runCatching { AppUpdateManifestParser.parse(it, allowCleartextForTests) }.getOrNull()
-                    }
-                    if (cached != null && evaluate(cached).isUpdateAvailable) {
+            val discovered = current.discoveredRelease
+                ?: cachedRelease(normalizeManifestUrl(manifestUrlProvider(), allowCleartextForTests))
+            if (discovered != null && evaluate(discovered).isUpdateAvailable) {
+                when (val status = current.status) {
+                    is AppUpdateStatus.Downloading, is AppUpdateStatus.Verifying -> Unit
+                    else -> {
+                        val ready = (status as? AppUpdateStatus.ReadyToInstall)?.takeIf { verifiedReadyFile(it) != null }
+                            ?: restoreReadyApk(discovered)
+                        val newStatus = ready ?: statusForRelease(discovered)
                         _state.update {
-                            it.copy(status = statusForRelease(cached), showDialog = true, recentReleases = resolveHistoryEntries(cached))
+                            it.copy(
+                                status = newStatus,
+                                discoveredRelease = discovered,
+                                newerReleaseHint = newerHint(newStatus, discovered),
+                                recentReleases = resolveHistoryEntries(discovered),
+                            )
                         }
                     }
                 }
-                false
-            }
+                reopenUpdateDialog()
+                true
+            } else false
         }
         return if (hasDiscoveredRelease) null else checkForUpdates(AppUpdateTrigger.MANUAL)
     }
@@ -733,8 +1004,7 @@ class AppUpdateManager(
         try {
             val dir = updatesDir
             if (!dir.isDirectory || dir.canonicalFile.parentFile != cacheDir.canonicalFile) return 0
-            val keepApkName = (_state.value.status as? AppUpdateStatus.ReadyToInstall)
-                ?.let { File(it.apkFilePath).name }
+            val keepApkName = managedApkFile(preferencesStore.preferences.value.preDownloadedFilePath)?.name
             val keepPartName = activePartFileName
 
             val files = dir.listFiles() ?: return 0
@@ -835,6 +1105,7 @@ class AppUpdateManager(
         release: AppUpdateRelease,
         downloadUrl: String,
         safeVersion: String,
+        releaseJson: String?,
     ) {
         val dir = updatesDir
         if (!dir.exists() && !dir.mkdirs() && !dir.isDirectory) {
@@ -843,7 +1114,9 @@ class AppUpdateManager(
             return
         }
 
-        val targetName = "FlameContractor-$safeVersion$APK_SUFFIX"
+        val baseName = "FlameContractor-$safeVersion$APK_SUFFIX"
+        val savedName = File(preferencesStore.preferences.value.preDownloadedFilePath).name
+        val targetName = if (savedName == baseName) "FlameContractor-$safeVersion-$runId$APK_SUFFIX" else baseName
         val partName = "FlameContractor-$safeVersion-$runId$APK_PART_SUFFIX"
         val targetFile = resolveInUpdatesDir(targetName)
         val partFile = resolveInUpdatesDir(partName)
@@ -970,7 +1243,11 @@ class AppUpdateManager(
             updateStateIfCurrentRun(runId) { it.copy(status = AppUpdateStatus.Verifying(release)) }
 
             val actualSha256 = withContext(Dispatchers.IO) {
-                computeFileSha256Hex(partFile, runId)
+                val context = currentCoroutineContext()
+                computeFileSha256Hex(partFile) {
+                    context.ensureActive()
+                    if (!isCurrentDownloadRun(runId)) throw CancellationException("Verification cancelled by user")
+                }
             }
             if (!isCurrentDownloadRun(runId)) {
                 throw CancellationException("Download cancelled during verification")
@@ -1004,6 +1281,9 @@ class AppUpdateManager(
                 val ready = AppUpdateStatus.ReadyToInstall(release, targetFile.absolutePath)
                 val status = reconcileReady(ready, latest)
                 if (status is AppUpdateStatus.ReadyToInstall) {
+                    val readyJson = if (status.release == latest) preferencesStore.preferences.value.cachedManifestJson
+                    else releaseJson
+                    recordReadyApk(status, readyJson)
                     cleanupOtherFilesInUpdatesDir(keepFileName = targetFile.name)
                     diagnosticLog(LOG_CATEGORY, "download_verified", "INFO",
                         "version=${release.versionName} bytes=$downloadedBytes")
@@ -1126,6 +1406,7 @@ class AppUpdateManager(
         synchronized(downloadLock) {
             if (activeDownloadRunId == runId) {
                 activeDownloadRunId = 0L
+                activeDownloadIsPreDownload = false
                 activeDownloadCall = null
                 activePartFileName = null
                 downloadJob = null
@@ -1166,15 +1447,12 @@ class AppUpdateManager(
         return if (target.isFile && target.length() > 0L) target else null
     }
 
-    private suspend fun computeFileSha256Hex(file: File, runId: Long): String {
+    private fun computeFileSha256Hex(file: File, checkActive: () -> Unit = {}): String {
         val digest = MessageDigest.getInstance("SHA-256")
         val buffer = ByteArray(STREAM_BUFFER_BYTES)
         FileInputStream(file).use { input ->
             while (true) {
-                currentCoroutineContext().ensureActive()
-                if (!isCurrentDownloadRun(runId)) {
-                    throw CancellationException("Verification cancelled by user")
-                }
+                checkActive()
                 val read = input.read(buffer)
                 if (read < 0) break
                 if (read > 0) {

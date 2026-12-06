@@ -463,7 +463,11 @@ object AppUpdateManifestParser {
 /**
  * 更新引擎当前阶段状态（供 Compose UI 精确渲染按钮、进度条与状态提示）。
  */
-enum class AppUpdateTrigger { FOREGROUND_RESUME, BACKGROUND_WORKER, MANUAL }
+enum class AppUpdateTrigger(val priority: Int) {
+    FOREGROUND_RESUME(1), BACKGROUND_WORKER(0), MANUAL(2), WIFI_PRE_DOWNLOAD(0);
+
+    val isBackground: Boolean get() = priority == 0
+}
 
 sealed interface AppUpdateStatus {
     data object Idle : AppUpdateStatus
@@ -519,6 +523,7 @@ data class AppUpdateUiState(
     val newerReleaseHint: AppUpdateRelease? = null,
     val postUpgradeBannerVersion: String? = null,
     val installFeedback: AppUpdateInstallOutcome? = null,
+    val wifiPreDownloadEnabled: Boolean = false,
 ) {
     /** 当前状态关联的目标更新版本（若已发现新版 / 正在下载 / 校验 / 待安装 / 下载出错）。 */
     val activeRelease: AppUpdateRelease?
@@ -549,6 +554,16 @@ data class AppUpdateUiState(
     /** 是否已有可展示或正在处理的更新任务（用于设置页角标与重开弹窗）。 */
     val hasAvailableUpdate: Boolean
         get() = activeRelease != null
+
+    val hasEligiblePreDownload: Boolean
+        get() {
+            val release = discoveredRelease ?: return false
+            val evaluation = AppVersionComparator.evaluateUpdate(release, currentVersionName, currentVersionCode)
+            val ready = status as? AppUpdateStatus.ReadyToInstall
+            return evaluation.isUpdateAvailable &&
+                (evaluation.isMandatory || ignoredVersionCode != release.versionCode) &&
+                ready?.release?.sha256 != release.sha256
+        }
 
     private fun isReleaseMandatory(release: AppUpdateRelease): Boolean =
         release.minVersionCode > 0L && currentVersionCode < release.minVersionCode
@@ -581,6 +596,8 @@ sealed interface AppUpdateCheckResult {
  */
 sealed interface AppUpdateInstallOutcome {
     data object Launched : AppUpdateInstallOutcome
+
+    data object Cancelled : AppUpdateInstallOutcome
 
     data object NeedsUnknownSourcesPermission : AppUpdateInstallOutcome
 

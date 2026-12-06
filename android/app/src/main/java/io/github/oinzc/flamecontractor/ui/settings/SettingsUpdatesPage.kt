@@ -170,6 +170,10 @@ internal fun SettingsUpdatesPage(
                         AppUpdateScheduler.syncPeriodicWork(context, enabled, manager.state.value.isConfigured)
                     }
                 },
+                onWifiPreDownloadChanged = { enabled ->
+                    haptics.performFlameLightTick()
+                    appUpdateManager?.setWifiPreDownloadEnabled(enabled)
+                },
                 onCheckNow = {
                     val manager = appUpdateManager ?: return@AppUpdateSectionCard
                     haptics.performFlameLightTick()
@@ -450,6 +454,7 @@ private fun AppUpdateSectionCard(
     updateUiState: AppUpdateUiState?,
     canManageUpdates: Boolean,
     onAutoCheckChanged: (Boolean) -> Unit,
+    onWifiPreDownloadChanged: (Boolean) -> Unit,
     onCheckNow: () -> Unit,
     onReopenUpdateDialog: () -> Unit,
     onOpenHistory: () -> Unit,
@@ -639,6 +644,45 @@ private fun AppUpdateSectionCard(
                     onCheckedChange = onAutoCheckChanged,
                     colors = settingsSwitchColors(),
                 )
+            }
+
+            if (isConfigured) {
+                val wifiPreDownloadEnabled = updateUiState?.wifiPreDownloadEnabled ?: false
+                HorizontalDivider(thickness = 1.dp, color = palette.hairline)
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable(enabled = canManageUpdates) {
+                            onWifiPreDownloadChanged(!wifiPreDownloadEnabled)
+                        },
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(end = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        Text(
+                            text = "仅 Wi-Fi 静默预下载",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = palette.ink,
+                        )
+                        Text(
+                            text = "默认关闭；仅在不计费 Wi-Fi、电量与存储充足时后台提前下载并完成校验，点击更新即可秒装",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = palette.inkSecondary,
+                        )
+                    }
+                    Switch(
+                        checked = wifiPreDownloadEnabled,
+                        enabled = canManageUpdates,
+                        onCheckedChange = onWifiPreDownloadChanged,
+                        colors = settingsSwitchColors(),
+                    )
+                }
             }
 
             FlowRow(
