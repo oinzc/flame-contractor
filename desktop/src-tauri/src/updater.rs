@@ -1,0 +1,1461 @@
+use reqwest::blocking::Client;
+use reqwest::header::{ACCEPT, CACHE_CONTROL, ETAG, IF_NONE_MATCH};
+use reqwest::redirect::Policy;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::cmp::Ordering;
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use url::Url;
+
+pub const DEFAULT_AUTO_CHECK_INTERVAL_MS: u64 = 6 * 60 * 60 * 1000;
+pub const MAX_MANIFEST_BYTES: usize = 256 * 1024;
+pub const MAX_INSTALLER_BYTES: u64 = 512 * 1024 * 1024;
+pub const PORTABLE_MARKER_FILENAME: &str = ".flame-portable";
+
+const BACKOFF_STEPS_MS: [u64; 5] = [
+    15 * 60 * 1000,
+    30 * 60 * 1000,
+    60 * 60 * 1000,
+    120 * 60 * 1000,
+    360 * 60 * 1000,
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DistributionKind {
+    Installed,
+    Portable,
+    Unknown,
+}
+
+impl DistributionKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            DistributionKind::Installed => "installed",
+            DistributionKind::Portable => "portable",
+            DistributionKind::Unknown => "unknown",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateHistoryItem {
+    pub version_name: String,
+    pub published_at: Option<String>,
+    pub changelog: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopUpdateAssetInfo {
+    pub filename: String,
+    pub file_size: u64,
+    pub sha256: String,
+    pub download_url: String,
+    pub fallback_url: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopUpdateReleaseInfo {
+    pub version_name: String,
+    pub published_at: Option<String>,
+    pub release_page_url: Option<String>,
+    pub changelog: String,
+    pub recent_releases: Vec<UpdateHistoryItem>,
+    pub installer: DesktopUpdateAssetInfo,
+    pub portable: DesktopUpdateAssetInfo,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopUpdateState {
+    pub current_version: String,
+    pub distribution_kind: DistributionKind,
+    pub configured: bool,
+    pub auto_check_enabled: bool,
+    pub ignored_version: Option<String>,
+    pub status: String,
+    pub last_checked_at: Option<String>,
+    pub update_available: bool,
+    pub latest_release: Option<DesktopUpdateReleaseInfo>,
+    pub downloaded_bytes: u64,
+    pub total_bytes: u64,
+    pub downloaded_file_path: Option<String>,
+    pub downloaded_asset_kind: Option<String>,
+    pub error_message: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopSafeQuitResult {
+    pub exiting: bool,
+    pub active_tasks_count: u64,
+    pub message: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistedUpdatePrefs {
+    #[serde(default = "default_true")]
+    pub auto_check_enabled: bool,
+    #[serde(default)]
+    pub last_successful_check_at_ms: u64,
+    #[serde(default)]
+    pub next_retry_after_ms: u64,
+    #[serde(default)]
+    pub consecutive_failure_count: u32,
+    #[serde(default)]
+    pub ignored_version: Option<String>,
+    #[serde(default)]
+    pub last_seen_installed_version: Option<String>,
+    #[serde(default)]
+    pub etag: Option<String>,
+    #[serde(default)]
+    pub cached_manifest_json: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for PersistedUpdatePrefs {
+    fn default() -> Self {
+        Self {
+            auto_check_enabled: true,
+            last_successful_check_at_ms: 0,
+            next_retry_after_ms: 0,
+            consecutive_failure_count: 0,
+            ignored_version: None,
+            last_seen_installed_version: None,
+            etag: None,
+            cached_manifest_json: None,
+        }
+    }
+}
+
+impl PersistedUpdatePrefs {
+    pub fn should_run_auto_check(&self, now_ms: u64, min_interval_ms: u64) -> bool {
+        if !self.auto_check_enabled {
+            return false;
+        }
+        if self.next_retry_after_ms > 0 {
+            if now_ms < self.next_retry_after_ms {
+                // 时钟回拨保护：若退避时间超前当前时钟超过最大退避间隔 + 1 分钟，放行检查
+                if self.next_retry_after_ms.saturating_sub(now_ms)
+                    <= DEFAULT_AUTO_CHECK_INTERVAL_MS + 60_000
+                {
+                    return false;
+                }
+            }
+        }
+        if self.last_successful_check_at_ms == 0 {
+            return true;
+        }
+        if now_ms < self.last_successful_check_at_ms {
+            return true;
+        }
+        now_ms.saturating_sub(self.last_successful_check_at_ms) >= min_interval_ms
+    }
+
+    pub fn record_success(&mut self, now_ms: u64) {
+        self.last_successful_check_at_ms = now_ms;
+        self.next_retry_after_ms = 0;
+        self.consecutive_failure_count = 0;
+    }
+
+    pub fn record_failure(&mut self, now_ms: u64, retryable: bool) {
+        if !retryable {
+            self.next_retry_after_ms = now_ms.saturating_add(DEFAULT_AUTO_CHECK_INTERVAL_MS);
+            return;
+        }
+        let idx = (self.consecutive_failure_count as usize).min(BACKOFF_STEPS_MS.len() - 1);
+        let backoff_ms = BACKOFF_STEPS_MS[idx];
+        self.consecutive_failure_count = self.consecutive_failure_count.saturating_add(1);
+        self.next_retry_after_ms = now_ms.saturating_add(backoff_ms);
+    }
+}
+
+pub fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+pub fn format_epoch_ms_iso(ms: u64) -> Option<String> {
+    if ms == 0 {
+        return None;
+    }
+    let secs = (ms / 1000) as i64;
+    // 简洁 UTC 格式化（无需额外 chrono 依赖）
+    let days = secs.div_euclid(86400);
+    let rem = secs.rem_euclid(86400);
+    let hour = rem / 3600;
+    let minute = (rem % 3600) / 60;
+    let second = rem % 60;
+    let (year, month, day) = civil_from_days(days);
+    Some(format!(
+        "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z"
+    ))
+}
+
+fn civil_from_days(days_since_unix: i64) -> (i64, u32, u32) {
+    let z = days_since_unix + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = (z - era * 146097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    (year, m as u32, d as u32)
+}
+
+fn normalize_dir_key(path: &Path) -> String {
+    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut text = canonical.to_string_lossy().to_string();
+    if let Some(stripped) = text.strip_prefix(r"\\?\") {
+        text = stripped.to_string();
+    }
+    text = text.replace('/', "\\");
+    while text.ends_with('\\') && text.len() > 3 {
+        text.pop();
+    }
+    text.to_ascii_lowercase()
+}
+
+/// 纯函数发行身份识别：
+/// - EXE 同级存在 `.flame-portable` -> Portable；
+/// - 否则若规范化目录匹配任一 NSIS 安装位置 -> Installed（即使同目录存在 data/）；
+/// - 其余情况保守归为 Unknown。
+pub fn detect_distribution_kind(
+    exe_dir: &Path,
+    installed_locations: &[PathBuf],
+) -> DistributionKind {
+    if exe_dir.join(PORTABLE_MARKER_FILENAME).is_file() {
+        return DistributionKind::Portable;
+    }
+    let current_key = normalize_dir_key(exe_dir);
+    for loc in installed_locations {
+        if normalize_dir_key(loc) == current_key {
+            return DistributionKind::Installed;
+        }
+    }
+    DistributionKind::Unknown
+}
+
+#[cfg(windows)]
+pub fn query_nsis_install_locations() -> Vec<PathBuf> {
+    use winreg::enums::HKEY_CURRENT_USER;
+    use winreg::RegKey;
+
+    let mut out = Vec::new();
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let Ok(uninstall_root) =
+        hkcu.open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Uninstall")
+    else {
+        return out;
+    };
+
+    for key_name in uninstall_root.enum_keys().flatten() {
+        let lower_key = key_name.to_ascii_lowercase();
+        let Ok(sub) = uninstall_root.open_subkey(&key_name) else {
+            continue;
+        };
+        let display_name: String = sub.get_value("DisplayName").unwrap_or_default();
+        let lower_name = display_name.to_ascii_lowercase();
+        let matches_app = lower_key.contains("flame contractor")
+            || lower_key.contains("flame-contractor")
+            || lower_name.contains("flame contractor");
+        if !matches_app {
+            continue;
+        }
+        if let Ok(loc) = sub.get_value::<String, _>("InstallLocation") {
+            let trimmed = loc.trim().trim_matches('"');
+            if !trimmed.is_empty() {
+                out.push(PathBuf::from(trimmed));
+            }
+        }
+        if let Ok(uninst) = sub.get_value::<String, _>("UninstallString") {
+            let trimmed = uninst.trim().trim_matches('"');
+            if let Some(parent) = Path::new(trimmed).parent() {
+                if !parent.as_os_str().is_empty() {
+                    out.push(parent.to_path_buf());
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(not(windows))]
+pub fn query_nsis_install_locations() -> Vec<PathBuf> {
+    Vec::new()
+}
+
+pub fn detect_runtime_distribution_kind() -> DistributionKind {
+    let Ok(exe_path) = std::env::current_exe() else {
+        return DistributionKind::Unknown;
+    };
+    let Some(exe_dir) = exe_path.parent() else {
+        return DistributionKind::Unknown;
+    };
+    let installed_locs = query_nsis_install_locations();
+    detect_distribution_kind(exe_dir, &installed_locs)
+}
+
+fn matches_prefix_with_boundary(url: &str, prefix: &str) -> bool {
+    if !url.starts_with(prefix) {
+        return false;
+    }
+    match url[prefix.len()..].chars().next() {
+        None => true,
+        Some('/' | '?' | '#') => true,
+        _ => false,
+    }
+}
+
+/// 受控外链白名单：仅允许官方 GitHub 仓库、官方独立官网与官方 R2 Windows 路径。
+pub fn is_allowed_project_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty()
+        || trimmed.contains("..")
+        || trimmed.chars().any(|c| {
+            c.is_control() || c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '|')
+        })
+    {
+        return false;
+    }
+    if matches_prefix_with_boundary(trimmed, "https://github.com/oinzc/flame-contractor") {
+        return true;
+    }
+    if matches_prefix_with_boundary(trimmed, "https://flame.20190415.cloud") {
+        return true;
+    }
+    if let Ok(parsed) = Url::parse(trimmed) {
+        if parsed.scheme() == "https"
+            && parsed.host_str() == Some("dl.20190415.cloud")
+            && parsed.path().starts_with("/windows/")
+            && parsed.query().is_none()
+            && parsed.fragment().is_none()
+            && parsed.username().is_empty()
+            && parsed.password().is_none()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn validate_https_url(raw: &str, allow_cleartext: bool) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
+    {
+        return None;
+    }
+    let parsed = Url::parse(trimmed).ok()?;
+    let scheme_ok = if allow_cleartext {
+        parsed.scheme() == "https" || parsed.scheme() == "http"
+    } else {
+        parsed.scheme() == "https"
+    };
+    if !scheme_ok || parsed.host_str().is_none() || !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    Some(parsed.to_string())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedSemver {
+    major: u64,
+    minor: u64,
+    patch: u64,
+    pre: Vec<String>,
+}
+
+fn parse_semver(raw: &str) -> Option<ParsedSemver> {
+    let mut s = raw.trim();
+    if let Some(rest) = s.strip_prefix('v').or_else(|| s.strip_prefix('V')) {
+        s = rest;
+    }
+    if let Some((before_plus, _)) = s.split_once('+') {
+        s = before_plus;
+    }
+    let (core, pre_opt) = match s.split_once('-') {
+        Some((c, p)) if !p.is_empty() => (c, Some(p)),
+        Some(_) => return None,
+        None => (s, None),
+    };
+    let parts: Vec<&str> = core.split('.').collect();
+    if parts.len() != 3 {
+        return None;
+    }
+    let major = parts[0].parse::<u64>().ok()?;
+    let minor = parts[1].parse::<u64>().ok()?;
+    let patch = parts[2].parse::<u64>().ok()?;
+    let pre = match pre_opt {
+        Some(p) => {
+            let items: Vec<String> = p.split('.').map(|x| x.to_string()).collect();
+            if items.iter().any(|x| x.is_empty()) {
+                return None;
+            }
+            items
+        }
+        None => Vec::new(),
+    };
+    Some(ParsedSemver {
+        major,
+        minor,
+        patch,
+        pre,
+    })
+}
+
+pub fn compare_semver(left: &str, right: &str) -> Option<Ordering> {
+    let l = parse_semver(left)?;
+    let r = parse_semver(right)?;
+    match l
+        .major
+        .cmp(&r.major)
+        .then(l.minor.cmp(&r.minor))
+        .then(l.patch.cmp(&r.patch))
+    {
+        Ordering::Equal => {}
+        ord => return Some(ord),
+    }
+    match (l.pre.is_empty(), r.pre.is_empty()) {
+        (true, true) => Some(Ordering::Equal),
+        (true, false) => Some(Ordering::Greater),
+        (false, true) => Some(Ordering::Less),
+        (false, false) => {
+            for (a, b) in l.pre.iter().zip(r.pre.iter()) {
+                if a == b {
+                    continue;
+                }
+                let a_num = a.chars().all(|c| c.is_ascii_digit());
+                let b_num = b.chars().all(|c| c.is_ascii_digit());
+                let ord = match (a_num, b_num) {
+                    (true, true) => a
+                        .parse::<u64>()
+                        .unwrap_or(0)
+                        .cmp(&b.parse::<u64>().unwrap_or(0)),
+                    (true, false) => Ordering::Less,
+                    (false, true) => Ordering::Greater,
+                    (false, false) => a.cmp(b),
+                };
+                if ord != Ordering::Equal {
+                    return Some(ord);
+                }
+            }
+            Some(l.pre.len().cmp(&r.pre.len()))
+        }
+    }
+}
+
+fn is_valid_sha256_hex(raw: &str) -> bool {
+    raw.len() == 64 && raw.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+fn sanitize_filename(raw: &str, fallback: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        .take(120)
+        .collect();
+    if cleaned.is_empty() || cleaned.contains("..") {
+        fallback.to_string()
+    } else {
+        cleaned
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawWindowsAsset {
+    filename: Option<String>,
+    file_size: Option<u64>,
+    sha256: Option<String>,
+    download_url: Option<String>,
+    fallback_url: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawWindowsAssets {
+    installer: Option<RawWindowsAsset>,
+    portable: Option<RawWindowsAsset>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawHistoryEntry {
+    version_name: Option<String>,
+    published_at: Option<String>,
+    changelog: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawWindowsManifest {
+    schema_version: Option<i64>,
+    platform: Option<String>,
+    version_name: Option<String>,
+    published_at: Option<String>,
+    release_page_url: Option<String>,
+    changelog: Option<String>,
+    recent_releases: Option<Vec<RawHistoryEntry>>,
+    assets: Option<RawWindowsAssets>,
+}
+
+fn parse_asset(
+    raw: Option<RawWindowsAsset>,
+    kind_label: &str,
+    default_name: &str,
+    allow_cleartext: bool,
+) -> Result<DesktopUpdateAssetInfo, String> {
+    let asset = raw.ok_or_else(|| format!("更新清单缺少 {kind_label} 资产信息"))?;
+    let filename = sanitize_filename(asset.filename.as_deref().unwrap_or(""), default_name);
+    let file_size = asset.file_size.unwrap_or(0);
+    if file_size == 0 || file_size > MAX_INSTALLER_BYTES {
+        return Err(format!("{kind_label} 文件体积异常（超过 512 MB 上限或为 0）"));
+    }
+    let sha = asset.sha256.unwrap_or_default().trim().to_ascii_lowercase();
+    if !is_valid_sha256_hex(&sha) {
+        return Err(format!("{kind_label} 缺少有效的 SHA-256 摘要"));
+    }
+    let download_url = validate_https_url(
+        asset.download_url.as_deref().unwrap_or(""),
+        allow_cleartext,
+    )
+    .ok_or_else(|| format!("{kind_label} 下载地址不安全（仅支持 HTTPS）"))?;
+    let fallback_url = asset
+        .fallback_url
+        .as_deref()
+        .and_then(|u| validate_https_url(u, allow_cleartext));
+    Ok(DesktopUpdateAssetInfo {
+        filename,
+        file_size,
+        sha256: sha,
+        download_url,
+        fallback_url,
+    })
+}
+
+pub fn parse_windows_manifest(
+    raw_json: &str,
+    allow_cleartext: bool,
+) -> Result<DesktopUpdateReleaseInfo, String> {
+    if raw_json.len() > MAX_MANIFEST_BYTES {
+        return Err("更新清单体积超过 256 KB 上限".to_string());
+    }
+    let parsed: RawWindowsManifest =
+        serde_json::from_str(raw_json).map_err(|_| "更新清单 JSON 格式无效".to_string())?;
+    if parsed.schema_version != Some(1) {
+        return Err("暂不支持该更新清单协议版本".to_string());
+    }
+    if parsed.platform.as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref() != Some("windows") {
+        return Err("更新清单平台标识不匹配".to_string());
+    }
+    let version_name = parsed
+        .version_name
+        .unwrap_or_default()
+        .trim()
+        .trim_start_matches(['v', 'V'])
+        .to_string();
+    if parse_semver(&version_name).is_none() {
+        return Err("更新清单版本号格式无效".to_string());
+    }
+    let assets = parsed.assets.ok_or_else(|| "更新清单缺少 assets 字段".to_string())?;
+    let installer = parse_asset(
+        assets.installer,
+        "installer",
+        &format!("Flame.Contractor_{version_name}_x64-setup.exe"),
+        allow_cleartext,
+    )?;
+    let portable = parse_asset(
+        assets.portable,
+        "portable",
+        &format!("FlameContractor-{version_name}-windows-x64-portable.zip"),
+        allow_cleartext,
+    )?;
+    let release_page_url = parsed
+        .release_page_url
+        .as_deref()
+        .and_then(|u| validate_https_url(u, allow_cleartext));
+    let published_at = parsed
+        .published_at
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let changelog = parsed
+        .changelog
+        .unwrap_or_default()
+        .trim()
+        .chars()
+        .take(16_000)
+        .collect();
+
+    let mut recent_releases = Vec::new();
+    if let Some(entries) = parsed.recent_releases {
+        for item in entries {
+            let ver = item
+                .version_name
+                .unwrap_or_default()
+                .trim()
+                .trim_start_matches(['v', 'V'])
+                .to_string();
+            if parse_semver(&ver).is_none() {
+                continue;
+            }
+            let body: String = item
+                .changelog
+                .unwrap_or_default()
+                .trim()
+                .chars()
+                .take(4000)
+                .collect();
+            if body.is_empty() {
+                continue;
+            }
+            if recent_releases.iter().any(|x: &UpdateHistoryItem| x.version_name == ver) {
+                continue;
+            }
+            recent_releases.push(UpdateHistoryItem {
+                version_name: ver,
+                published_at: item
+                    .published_at
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty()),
+                changelog: body,
+            });
+            if recent_releases.len() >= 12 {
+                break;
+            }
+        }
+    }
+
+    Ok(DesktopUpdateReleaseInfo {
+        version_name,
+        published_at,
+        release_page_url,
+        changelog,
+        recent_releases,
+        installer,
+        portable,
+    })
+}
+
+/// 纯函数流式写入并计算 SHA-256，校验通过原子落盘并删 `.part`，失败或取消立刻删 `.part`。
+pub fn stream_reader_to_verified_file<R: Read, F: FnMut(u64, u64)>(
+    mut reader: R,
+    target_path: &Path,
+    expected_sha256: &str,
+    expected_total_bytes: u64,
+    max_bytes: u64,
+    cancel_flag: &AtomicBool,
+    mut on_progress: F,
+) -> Result<u64, String> {
+    if let Some(parent) = target_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("无法创建下载目录：{e}"))?;
+    }
+    let part_path = PathBuf::from(format!("{}.part", target_path.to_string_lossy()));
+    let _ = fs::remove_file(&part_path);
+
+    let mut file = File::create(&part_path).map_err(|e| format!("无法创建临时文件：{e}"))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 32 * 1024];
+    let mut written: u64 = 0;
+    let mut last_emit = Instant::now();
+
+    let result: Result<u64, String> = (|| {
+        loop {
+            if cancel_flag.load(AtomicOrdering::SeqCst) {
+                return Err("下载已取消".to_string());
+            }
+            let n = reader
+                .read(&mut buf)
+                .map_err(|e| format!("读取下载流失败：{e}"))?;
+            if n == 0 {
+                break;
+            }
+            written = written.saturating_add(n as u64);
+            if written > max_bytes {
+                return Err("安装包体积超过 512 MB 安全上限，已拦截".to_string());
+            }
+            file.write_all(&buf[..n])
+                .map_err(|e| format!("写入临时文件失败：{e}"))?;
+            hasher.update(&buf[..n]);
+            if last_emit.elapsed() >= Duration::from_millis(120) {
+                last_emit = Instant::now();
+                on_progress(written, expected_total_bytes.max(written));
+            }
+        }
+        file.flush().map_err(|e| format!("落盘失败：{e}"))?;
+        drop(file);
+
+        if written == 0 {
+            return Err("下载的文件为空".to_string());
+        }
+        let actual_hex = hex::encode(hasher.finalize());
+        if !actual_hex.eq_ignore_ascii_case(expected_sha256.trim()) {
+            return Err("安装包 SHA-256 校验失败，已删除损坏文件，请重试".to_string());
+        }
+        if target_path.exists() {
+            let _ = fs::remove_file(target_path);
+        }
+        fs::rename(&part_path, target_path).map_err(|e| format!("保存安装包失败：{e}"))?;
+        on_progress(written, expected_total_bytes.max(written));
+        Ok(written)
+    })();
+
+    if result.is_err() {
+        let _ = fs::remove_file(&part_path);
+    }
+    result
+}
+
+pub struct DesktopUpdateCoordinator {
+    manifest_url: Option<String>,
+    current_version: String,
+    distribution_kind: DistributionKind,
+    data_dir: PathBuf,
+    prefs_path: PathBuf,
+    state: Mutex<DesktopUpdateState>,
+    prefs: Mutex<PersistedUpdatePrefs>,
+    check_lock: Mutex<()>,
+    download_cancel: Mutex<Option<Arc<AtomicBool>>>,
+}
+
+impl DesktopUpdateCoordinator {
+    pub fn new(
+        manifest_url_raw: Option<String>,
+        current_version: String,
+        distribution_kind: DistributionKind,
+        data_dir: PathBuf,
+    ) -> Self {
+        let manifest_url = manifest_url_raw
+            .as_deref()
+            .and_then(|raw| validate_https_url(raw, false));
+        let prefs_path = data_dir.join("desktop_update_state.json");
+        let mut prefs = Self::load_prefs(&prefs_path);
+        prefs.last_seen_installed_version = Some(current_version.clone());
+        Self::save_prefs(&prefs_path, &prefs);
+
+        let initial_release = prefs
+            .cached_manifest_json
+            .as_deref()
+            .and_then(|j| parse_windows_manifest(j, false).ok());
+        let update_available = initial_release
+            .as_ref()
+            .and_then(|r| compare_semver(&r.version_name, &current_version))
+            .map(|ord| ord == Ordering::Greater)
+            .unwrap_or(false);
+
+        let initial_status = if initial_release.is_some() {
+            if update_available {
+                "update_available"
+            } else {
+                "up_to_date"
+            }
+        } else {
+            "idle"
+        };
+
+        let state = DesktopUpdateState {
+            current_version: current_version.clone(),
+            distribution_kind,
+            configured: manifest_url.is_some(),
+            auto_check_enabled: prefs.auto_check_enabled,
+            ignored_version: prefs.ignored_version.clone(),
+            status: initial_status.to_string(),
+            last_checked_at: format_epoch_ms_iso(prefs.last_successful_check_at_ms),
+            update_available,
+            latest_release: initial_release,
+            downloaded_bytes: 0,
+            total_bytes: 0,
+            downloaded_file_path: None,
+            downloaded_asset_kind: None,
+            error_message: None,
+        };
+
+        Self {
+            manifest_url,
+            current_version,
+            distribution_kind,
+            data_dir,
+            prefs_path,
+            state: Mutex::new(state),
+            prefs: Mutex::new(prefs),
+            check_lock: Mutex::new(()),
+            download_cancel: Mutex::new(None),
+        }
+    }
+
+    pub fn is_configured(&self) -> bool {
+        self.manifest_url.is_some()
+    }
+
+    pub fn snapshot(&self) -> DesktopUpdateState {
+        self.state.lock().unwrap().clone()
+    }
+
+    pub fn set_settings(
+        &self,
+        auto_check: Option<bool>,
+        ignored_version: Option<String>,
+        clear_ignored_version: bool,
+    ) -> DesktopUpdateState {
+        let mut prefs = self.prefs.lock().unwrap();
+        if let Some(enabled) = auto_check {
+            prefs.auto_check_enabled = enabled;
+        }
+        if clear_ignored_version {
+            prefs.ignored_version = None;
+        } else if let Some(ver) = ignored_version {
+            let cleaned = ver.trim().trim_start_matches(['v', 'V']).to_string();
+            prefs.ignored_version = if cleaned.is_empty() { None } else { Some(cleaned) };
+        }
+        Self::save_prefs(&self.prefs_path, &prefs);
+        let auto_enabled = prefs.auto_check_enabled;
+        let ignored = prefs.ignored_version.clone();
+        drop(prefs);
+
+        let mut st = self.state.lock().unwrap();
+        st.auto_check_enabled = auto_enabled;
+        st.ignored_version = ignored;
+        st.clone()
+    }
+
+    pub fn check_for_updates(&self, manual: bool) -> DesktopUpdateState {
+        let Some(ref manifest_url) = self.manifest_url else {
+            return self.snapshot();
+        };
+        let Ok(_guard) = self.check_lock.try_lock() else {
+            return self.snapshot();
+        };
+
+        let now_ms = now_epoch_ms();
+        {
+            let prefs = self.prefs.lock().unwrap();
+            if !manual && !prefs.should_run_auto_check(now_ms, DEFAULT_AUTO_CHECK_INTERVAL_MS) {
+                return self.snapshot();
+            }
+        }
+
+        let prev_status = {
+            let mut st = self.state.lock().unwrap();
+            if st.status == "downloading" || st.status == "verifying" {
+                return st.clone();
+            }
+            let prev = st.status.clone();
+            if manual {
+                st.status = "checking".to_string();
+                st.error_message = None;
+            }
+            prev
+        };
+
+        let etag = self.prefs.lock().unwrap().etag.clone();
+        let cached_json = self.prefs.lock().unwrap().cached_manifest_json.clone();
+
+        let fetch_outcome = self.fetch_manifest_http(manifest_url, etag.as_deref(), cached_json.as_deref());
+        match fetch_outcome {
+            Ok((release, new_etag, raw_json)) => {
+                let mut prefs = self.prefs.lock().unwrap();
+                prefs.record_success(now_epoch_ms());
+                if let Some(et) = new_etag {
+                    prefs.etag = Some(et);
+                }
+                if let Some(raw) = raw_json {
+                    prefs.cached_manifest_json = Some(raw);
+                }
+                Self::save_prefs(&self.prefs_path, &prefs);
+                let checked_iso = format_epoch_ms_iso(prefs.last_successful_check_at_ms);
+                drop(prefs);
+
+                let available = compare_semver(&release.version_name, &self.current_version)
+                    .map(|ord| ord == Ordering::Greater)
+                    .unwrap_or(false);
+
+                let mut st = self.state.lock().unwrap();
+                st.last_checked_at = checked_iso;
+                st.update_available = available;
+                st.latest_release = Some(release);
+                st.error_message = None;
+                if st.status != "ready" {
+                    st.status = if available {
+                        "update_available".to_string()
+                    } else {
+                        "up_to_date".to_string()
+                    };
+                }
+                st.clone()
+            }
+            Err((msg, retryable)) => {
+                let mut prefs = self.prefs.lock().unwrap();
+                prefs.record_failure(now_epoch_ms(), retryable);
+                Self::save_prefs(&self.prefs_path, &prefs);
+                drop(prefs);
+
+                let mut st = self.state.lock().unwrap();
+                if manual {
+                    st.status = "error".to_string();
+                    st.error_message = Some(msg);
+                } else {
+                    st.status = if prev_status == "checking" {
+                        "idle".to_string()
+                    } else {
+                        prev_status
+                    };
+                }
+                st.clone()
+            }
+        }
+    }
+
+    pub fn start_download<F: Fn(DesktopUpdateState) + Send + 'static>(
+        self: &Arc<Self>,
+        requested_kind: Option<String>,
+        on_emit: F,
+    ) -> DesktopUpdateState {
+        let (release, asset_kind, asset) = {
+            let st = self.state.lock().unwrap();
+            if st.status == "downloading" || st.status == "verifying" {
+                return st.clone();
+            }
+            let Some(rel) = st.latest_release.clone() else {
+                return st.clone();
+            };
+            let kind = match requested_kind.as_deref() {
+                Some("installer") => "installer".to_string(),
+                Some("portable") => "portable".to_string(),
+                _ => {
+                    if self.distribution_kind == DistributionKind::Installed {
+                        "installer".to_string()
+                    } else {
+                        "portable".to_string()
+                    }
+                }
+            };
+            let target_asset = if kind == "installer" {
+                rel.installer.clone()
+            } else {
+                rel.portable.clone()
+            };
+            (rel, kind, target_asset)
+        };
+
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        {
+            let mut slot = self.download_cancel.lock().unwrap();
+            if let Some(old) = slot.replace(cancel_flag.clone()) {
+                old.store(true, AtomicOrdering::SeqCst);
+            }
+        }
+
+        let initial_state = {
+            let mut st = self.state.lock().unwrap();
+            st.status = "downloading".to_string();
+            st.downloaded_bytes = 0;
+            st.total_bytes = asset.file_size;
+            st.downloaded_file_path = None;
+            st.downloaded_asset_kind = Some(asset_kind.clone());
+            st.error_message = None;
+            st.clone()
+        };
+        on_emit(initial_state.clone());
+
+        let this = Arc::clone(self);
+        std::thread::spawn(move || {
+            let updates_dir = this.data_dir.join("updates");
+            let target_path = updates_dir.join(&asset.filename);
+            let client = match Self::build_https_client(Duration::from_secs(30), None) {
+                Ok(c) => c,
+                Err(e) => {
+                    let next = this.finish_download_error(format!("初始化下载客户端失败：{e}"));
+                    on_emit(next);
+                    return;
+                }
+            };
+
+            let resp = match client.get(&asset.download_url).send() {
+                Ok(r) => r,
+                Err(e) => {
+                    let next = this.finish_download_error(format!("连接下载通道失败：{e}"));
+                    on_emit(next);
+                    return;
+                }
+            };
+            if resp.url().scheme() != "https" {
+                let next = this.finish_download_error("安装包下载被重定向到非 HTTPS 地址，已拦截".to_string());
+                on_emit(next);
+                return;
+            }
+            if !resp.status().is_success() {
+                let next = this.finish_download_error(format!("安装包下载失败（HTTP {}）", resp.status().as_u16()));
+                on_emit(next);
+                return;
+            }
+            let total = resp.content_length().unwrap_or(asset.file_size);
+            if total > MAX_INSTALLER_BYTES {
+                let next = this.finish_download_error("安装包体积超过 512 MB 安全上限，已拦截".to_string());
+                on_emit(next);
+                return;
+            }
+
+            let progress_this = Arc::clone(&this);
+            let res = stream_reader_to_verified_file(
+                resp,
+                &target_path,
+                &asset.sha256,
+                total,
+                MAX_INSTALLER_BYTES,
+                &cancel_flag,
+                |done, expected_total| {
+                    let snap = {
+                        let mut st = progress_this.state.lock().unwrap();
+                        st.status = if done >= expected_total && expected_total > 0 {
+                            "verifying".to_string()
+                        } else {
+                            "downloading".to_string()
+                        };
+                        st.downloaded_bytes = done;
+                        st.total_bytes = expected_total;
+                        st.clone()
+                    };
+                    on_emit(snap);
+                },
+            );
+
+            let final_snap = match res {
+                Ok(written) => {
+                    let mut st = this.state.lock().unwrap();
+                    st.status = "ready".to_string();
+                    st.downloaded_bytes = written;
+                    st.total_bytes = written;
+                    st.downloaded_file_path = Some(target_path.to_string_lossy().to_string());
+                    st.downloaded_asset_kind = Some(asset_kind);
+                    st.error_message = None;
+                    st.latest_release = Some(release);
+                    st.clone()
+                }
+                Err(err_msg) => {
+                    if cancel_flag.load(AtomicOrdering::SeqCst) {
+                        let mut st = this.state.lock().unwrap();
+                        st.status = if st.update_available {
+                            "update_available".to_string()
+                        } else {
+                            "idle".to_string()
+                        };
+                        st.downloaded_bytes = 0;
+                        st.total_bytes = 0;
+                        st.downloaded_file_path = None;
+                        st.error_message = None;
+                        st.clone()
+                    } else {
+                        this.finish_download_error(err_msg)
+                    }
+                }
+            };
+            on_emit(final_snap);
+        });
+
+        initial_state
+    }
+
+    pub fn cancel_download(&self) -> DesktopUpdateState {
+        if let Some(flag) = self.download_cancel.lock().unwrap().take() {
+            flag.store(true, AtomicOrdering::SeqCst);
+        }
+        let mut st = self.state.lock().unwrap();
+        if st.status == "downloading" || st.status == "verifying" {
+            st.status = if st.update_available {
+                "update_available".to_string()
+            } else {
+                "idle".to_string()
+            };
+            st.downloaded_bytes = 0;
+            st.total_bytes = 0;
+            st.error_message = None;
+        }
+        st.clone()
+    }
+
+    pub fn downloaded_file_path(&self) -> Option<PathBuf> {
+        self.state
+            .lock()
+            .unwrap()
+            .downloaded_file_path
+            .as_deref()
+            .map(PathBuf::from)
+    }
+
+    fn finish_download_error(&self, message: String) -> DesktopUpdateState {
+        let mut st = self.state.lock().unwrap();
+        st.status = "error".to_string();
+        st.error_message = Some(message);
+        st.downloaded_file_path = None;
+        st.clone()
+    }
+
+    fn build_https_client(
+        connect_timeout: Duration,
+        overall_timeout: Option<Duration>,
+    ) -> Result<Client, reqwest::Error> {
+        let mut builder = Client::builder()
+            .connect_timeout(connect_timeout)
+            .redirect(Policy::custom(|attempt| {
+                if attempt.previous().len() >= 5 {
+                    attempt.error("too many redirects")
+                } else if attempt.url().scheme() != "https" {
+                    attempt.error("insecure redirect blocked")
+                } else {
+                    attempt.follow()
+                }
+            }));
+        if let Some(t) = overall_timeout {
+            builder = builder.timeout(t);
+        }
+        builder.build()
+    }
+
+    fn fetch_manifest_http(
+        &self,
+        manifest_url: &str,
+        etag: Option<&str>,
+        cached_json: Option<&str>,
+    ) -> Result<(DesktopUpdateReleaseInfo, Option<String>, Option<String>), (String, bool)> {
+        let client = Self::build_https_client(Duration::from_secs(10), Some(Duration::from_secs(20)))
+            .map_err(|e| (format!("初始化更新请求失败：{e}"), true))?;
+        let mut req = client
+            .get(manifest_url)
+            .header(ACCEPT, "application/json")
+            .header(CACHE_CONTROL, "no-cache");
+        if let (Some(et), Some(_)) = (etag, cached_json) {
+            req = req.header(IF_NONE_MATCH, et);
+        }
+
+        let resp = req
+            .send()
+            .map_err(|_| ("网络连接失败，无法检查更新，请稍后重试".to_string(), true))?;
+        if resp.url().scheme() != "https" {
+            return Err(("更新源被重定向至非 HTTPS 地址，已拦截".to_string(), false));
+        }
+
+        let status = resp.status().as_u16();
+        if status == 304 {
+            if let Some(cached) = cached_json {
+                let parsed = parse_windows_manifest(cached, false).map_err(|e| (e, false))?;
+                return Ok((parsed, etag.map(|s| s.to_string()), None));
+            }
+        }
+        if !(200..300).contains(&status) {
+            return Err((format!("检查更新失败（HTTP {status}），请稍后重试"), true));
+        }
+        let resp_etag = resp
+            .headers()
+            .get(ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim().to_string());
+        if let Some(len) = resp.content_length() {
+            if len as usize > MAX_MANIFEST_BYTES {
+                return Err(("更新清单体积异常，已拦截解析".to_string(), false));
+            }
+        }
+        let mut buf = Vec::new();
+        resp.take((MAX_MANIFEST_BYTES + 1) as u64)
+            .read_to_end(&mut buf)
+            .map_err(|_| ("读取更新清单失败，请稍后重试".to_string(), true))?;
+        if buf.len() > MAX_MANIFEST_BYTES {
+            return Err(("更新清单体积异常，已拦截解析".to_string(), false));
+        }
+        let raw_text = String::from_utf8(buf).map_err(|_| ("更新清单 UTF-8 编码无效".to_string(), false))?;
+        let parsed = parse_windows_manifest(&raw_text, false).map_err(|e| (e, false))?;
+        Ok((parsed, resp_etag, Some(raw_text)))
+    }
+
+    fn load_prefs(path: &Path) -> PersistedUpdatePrefs {
+        fs::read_to_string(path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<PersistedUpdatePrefs>(&s).ok())
+            .unwrap_or_default()
+    }
+
+    fn save_prefs(path: &Path, prefs: &PersistedUpdatePrefs) {
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Ok(text) = serde_json::to_string_pretty(prefs) {
+            let tmp = PathBuf::from(format!("{}.tmp", path.to_string_lossy()));
+            if fs::write(&tmp, text).is_ok() {
+                let _ = fs::rename(&tmp, path);
+            }
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MaintenanceResponse {
+    active_tasks_count: u64,
+}
+
+/// 通过本机受限维护接口执行原子排空与优雅关闭：
+/// enter -> 等待活跃任务归零（最长 30 秒）-> shutdown；超时未空闲且非 force 则 resume。
+pub fn drain_and_shutdown_backend(
+    api_base_url: &str,
+    desktop_token: &str,
+    force: bool,
+    max_wait: Duration,
+) -> DesktopSafeQuitResult {
+    let Ok(client) = Client::builder()
+        .connect_timeout(Duration::from_secs(2))
+        .timeout(Duration::from_secs(5))
+        .build()
+    else {
+        return DesktopSafeQuitResult {
+            exiting: true,
+            active_tasks_count: 0,
+            message: None,
+        };
+    };
+
+    let base = api_base_url.trim_end_matches('/');
+    let auth_header = format!("Bearer {desktop_token}");
+
+    let enter_resp = client
+        .post(format!("{base}/api/system/maintenance/enter"))
+        .header("Authorization", &auth_header)
+        .send();
+
+    let mut active = match enter_resp {
+        Ok(r) if r.status().is_success() => r
+            .json::<MaintenanceResponse>()
+            .map(|m| m.active_tasks_count)
+            .unwrap_or(0),
+        _ => {
+            // Sidecar 尚未就绪或已失联，允许安全退出由壳兜底回收
+            return DesktopSafeQuitResult {
+                exiting: true,
+                active_tasks_count: 0,
+                message: None,
+            };
+        }
+    };
+
+    let deadline = Instant::now() + max_wait;
+    while active > 0 && !force && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(500));
+        match client
+            .post(format!("{base}/api/system/maintenance/enter"))
+            .header("Authorization", &auth_header)
+            .send()
+        {
+            Ok(r) if r.status().is_success() => {
+                active = r
+                    .json::<MaintenanceResponse>()
+                    .map(|m| m.active_tasks_count)
+                    .unwrap_or(0);
+            }
+            _ => {
+                active = 0;
+                break;
+            }
+        }
+    }
+
+    if active > 0 && !force {
+        let _ = client
+            .post(format!("{base}/api/system/maintenance/resume"))
+            .header("Authorization", &auth_header)
+            .send();
+        return DesktopSafeQuitResult {
+            exiting: false,
+            active_tasks_count: active,
+            message: Some(format!(
+                "当前仍有 {active} 个续火/扫描任务未结束，已恢复正常运行；可稍后再试或点击强制退出。"
+            )),
+        };
+    }
+
+    if active == 0 {
+        let _ = client
+            .post(format!("{base}/api/system/maintenance/shutdown"))
+            .header("Authorization", &auth_header)
+            .send();
+    }
+
+    DesktopSafeQuitResult {
+        exiting: true,
+        active_tasks_count: active,
+        message: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!(
+            "flame_updater_test_{}_{}",
+            name,
+            now_epoch_ms()
+        ));
+        let _ = fs::remove_dir_all(&p);
+        fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    #[test]
+    fn distribution_kind_distinguishes_portable_installed_and_unknown_even_with_data_dir() {
+        let root = temp_dir("dist");
+        let installed_dir = root.join("InstalledApp");
+        let portable_dir = root.join("PortableApp");
+        let unknown_dir = root.join("RandomCopy");
+
+        fs::create_dir_all(installed_dir.join("data")).unwrap();
+        fs::create_dir_all(portable_dir.join("data")).unwrap();
+        fs::write(portable_dir.join(PORTABLE_MARKER_FILENAME), "portable").unwrap();
+        fs::create_dir_all(unknown_dir.join("data")).unwrap();
+
+        let registry_locs = vec![installed_dir.clone()];
+        assert_eq!(
+            detect_distribution_kind(&installed_dir, &registry_locs),
+            DistributionKind::Installed
+        );
+        assert_eq!(
+            detect_distribution_kind(&portable_dir, &registry_locs),
+            DistributionKind::Portable
+        );
+        assert_eq!(
+            detect_distribution_kind(&unknown_dir, &registry_locs),
+            DistributionKind::Unknown
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn allowed_project_urls_accept_official_and_reject_spoofs() {
+        assert!(is_allowed_project_url("https://github.com/oinzc/flame-contractor"));
+        assert!(is_allowed_project_url("https://github.com/oinzc/flame-contractor/releases"));
+        assert!(is_allowed_project_url("https://flame.20190415.cloud"));
+        assert!(is_allowed_project_url("https://flame.20190415.cloud/download/windows"));
+        assert!(is_allowed_project_url(
+            "https://dl.20190415.cloud/windows/releases/Flame.Contractor_0.9.11_x64-setup.exe"
+        ));
+
+        assert!(!is_allowed_project_url("https://flame.20190415.cloud.evil.com/"));
+        assert!(!is_allowed_project_url("http://dl.20190415.cloud/windows/releases/a.exe"));
+        assert!(!is_allowed_project_url("https://dl.20190415.cloud/android/latest.json"));
+        assert!(!is_allowed_project_url("https://dl.20190415.cloud/windows/../secret"));
+        assert!(!is_allowed_project_url("https://github.com/oinzc/flame-contractor-evil"));
+    }
+
+    #[test]
+    fn manifest_parser_validates_https_sha256_size_and_backoff_curve() {
+        let sha = "a".repeat(64);
+        let valid_json = format!(
+            r#"{{
+              "schemaVersion": 1,
+              "platform": "windows",
+              "versionName": "0.9.11",
+              "publishedAt": "2026-12-06T08:00:00Z",
+              "releasePageUrl": "https://github.com/oinzc/flame-contractor/releases/tag/v0.9.11",
+              "changelog": "测试更新",
+              "recentReleases": [{{"versionName": "0.9.11", "publishedAt": "2026-12-06", "changelog": "测试"}}],
+              "assets": {{
+                "installer": {{
+                  "filename": "Flame.Contractor_0.9.11_x64-setup.exe",
+                  "fileSize": 102400,
+                  "sha256": "{sha}",
+                  "downloadUrl": "https://dl.20190415.cloud/windows/releases/Flame.Contractor_0.9.11_x64-setup.exe"
+                }},
+                "portable": {{
+                  "filename": "FlameContractor-0.9.11-windows-x64-portable.zip",
+                  "fileSize": 204800,
+                  "sha256": "{sha}",
+                  "downloadUrl": "https://dl.20190415.cloud/windows/releases/FlameContractor-0.9.11-windows-x64-portable.zip"
+                }}
+              }}
+            }}"#
+        );
+        let parsed = parse_windows_manifest(&valid_json, false).unwrap();
+        assert_eq!(parsed.version_name, "0.9.11");
+        assert_eq!(compare_semver(&parsed.version_name, "0.9.10"), Some(Ordering::Greater));
+
+        // Reject HTTP URL
+        let http_json = valid_json.replace("https://dl.20190415.cloud", "http://dl.20190415.cloud");
+        assert!(parse_windows_manifest(&http_json, false).is_err());
+
+        // Reject oversized installer (> 512 MB)
+        let huge_json = valid_json.replace("102400", "600000000");
+        assert!(parse_windows_manifest(&huge_json, false).is_err());
+
+        // Backoff progression: 15m -> 30m -> 60m -> 120m -> 360m
+        let mut prefs = PersistedUpdatePrefs::default();
+        let t0 = 1_700_000_000_000u64;
+        prefs.record_failure(t0, true);
+        assert_eq!(prefs.next_retry_after_ms, t0 + 15 * 60 * 1000);
+        assert!(!prefs.should_run_auto_check(t0 + 10 * 60 * 1000, DEFAULT_AUTO_CHECK_INTERVAL_MS));
+        assert!(prefs.should_run_auto_check(t0 + 15 * 60 * 1000, DEFAULT_AUTO_CHECK_INTERVAL_MS));
+
+        prefs.record_failure(t0, true);
+        assert_eq!(prefs.next_retry_after_ms, t0 + 30 * 60 * 1000);
+        prefs.record_success(t0 + 1000);
+        assert_eq!(prefs.consecutive_failure_count, 0);
+        assert_eq!(prefs.next_retry_after_ms, 0);
+    }
+
+    #[test]
+    fn stream_download_verifies_sha256_and_deletes_part_on_mismatch() {
+        let root = temp_dir("dl");
+        let payload = b"flame-contractor-windows-installer-bytes";
+        let expected_sha = hex::encode(Sha256::digest(payload));
+        let cancel = AtomicBool::new(false);
+
+        let good_target = root.join("good.exe");
+        let bytes = stream_reader_to_verified_file(
+            Cursor::new(payload),
+            &good_target,
+            &expected_sha,
+            payload.len() as u64,
+            MAX_INSTALLER_BYTES,
+            &cancel,
+            |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(bytes, payload.len() as u64);
+        assert!(good_target.is_file());
+        assert!(!root.join("good.exe.part").exists());
+
+        let bad_target = root.join("bad.exe");
+        let err = stream_reader_to_verified_file(
+            Cursor::new(payload),
+            &bad_target,
+            &"0".repeat(64),
+            payload.len() as u64,
+            MAX_INSTALLER_BYTES,
+            &cancel,
+            |_, _| {},
+        );
+        assert!(err.is_err());
+        assert!(!bad_target.exists());
+        assert!(!root.join("bad.exe.part").exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+}

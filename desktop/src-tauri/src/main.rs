@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod updater;
+
 use rand::RngCore;
 use serde::Serialize;
 use std::env;
@@ -7,11 +9,16 @@ use std::fs;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Manager, RunEvent, State, WindowEvent};
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
+use updater::{
+    detect_runtime_distribution_kind, drain_and_shutdown_backend, is_allowed_project_url,
+    DesktopSafeQuitResult, DesktopUpdateCoordinator, DesktopUpdateState,
+};
 
 #[cfg(windows)]
 use std::os::windows::io::AsRawHandle;
@@ -21,6 +28,8 @@ use std::os::windows::process::CommandExt;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+const TRAY_ID: &str = "flame-main-tray";
+
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct DesktopBootstrap {
@@ -29,6 +38,8 @@ struct DesktopBootstrap {
     desktop_token: String,
     data_dir: String,
     version: String,
+    distribution_kind: String,
+    update_configured: bool,
 }
 
 #[cfg(windows)]
@@ -55,6 +66,28 @@ struct BackendProcess {
 }
 
 impl BackendProcess {
+    fn wait_exit_briefly(&mut self, timeout: Duration) -> bool {
+        let Some(child) = self.child.as_mut() else {
+            return true;
+        };
+        let deadline = std::time::Instant::now() + timeout;
+        while std::time::Instant::now() < deadline {
+            match child.try_wait() {
+                Ok(Some(_)) => {
+                    self.child = None;
+                    #[cfg(windows)]
+                    {
+                        self._job = None;
+                    }
+                    return true;
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(80)),
+                Err(_) => break,
+            }
+        }
+        false
+    }
+
     fn stop(&mut self) {
         if let Some(mut child) = self.child.take() {
             let _ = child.kill();
@@ -68,9 +101,11 @@ impl BackendProcess {
 }
 
 struct DesktopState {
-    bootstrap: DesktopBootstrap,
+    bootstrap: RwLock<DesktopBootstrap>,
     data_dir: PathBuf,
     backend: Mutex<BackendProcess>,
+    updater: Arc<DesktopUpdateCoordinator>,
+    tray_update_item: Mutex<Option<MenuItem<tauri::Wry>>>,
 }
 
 fn generate_handshake_token() -> String {
@@ -126,8 +161,6 @@ fn resolve_data_dir(app: &AppHandle) -> PathBuf {
             return path;
         }
     }
-    // Windows 正式安装版优先跟随软件安装目录存放 data，避免占用 C 盘系统目录；
-    // 若安装到 Program Files 等只读目录，则自动回退到 %LOCALAPPDATA%\FlameContractor。
     #[cfg(all(windows, not(debug_assertions)))]
     if let Ok(cur_exe) = env::current_exe() {
         if let Some(install_dir) = cur_exe.parent() {
@@ -274,6 +307,62 @@ fn focus_main_window(app: &AppHandle) {
     }
 }
 
+fn emit_frontend_event<T: Serialize>(app: &AppHandle, event_type: &str, payload: &T) {
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+    let envelope = serde_json::json!({
+        "type": event_type,
+        "payload": payload,
+    });
+    let Ok(serialized) = serde_json::to_string(&envelope) else {
+        return;
+    };
+    let js = format!(
+        "window.dispatchEvent(new CustomEvent('flame:desktop-event', {{ detail: {serialized} }}));"
+    );
+    let _ = window.eval(&js);
+}
+
+fn sync_tray_update_indicator(app: &AppHandle, state: &DesktopUpdateState) {
+    let unignored_target = if state.update_available {
+        state.latest_release.as_ref().and_then(|rel| {
+            let ignored = state
+                .ignored_version
+                .as_deref()
+                .map(|s| s.trim_start_matches(['v', 'V']))
+                .unwrap_or("");
+            if ignored.eq_ignore_ascii_case(rel.version_name.trim_start_matches(['v', 'V'])) {
+                None
+            } else {
+                Some(rel.version_name.as_str())
+            }
+        })
+    } else {
+        None
+    };
+
+    if let Some(desktop_state) = app.try_state::<DesktopState>() {
+        if let Ok(guard) = desktop_state.tray_update_item.lock() {
+            if let Some(item) = guard.as_ref() {
+                let label = match unignored_target {
+                    Some(ver) => format!("发现新版本 v{ver}"),
+                    None => "检查更新".to_string(),
+                };
+                let _ = item.set_text(label);
+            }
+        }
+    }
+
+    if let Some(tray) = app.tray_by_id(TRAY_ID) {
+        let tip = match unignored_target {
+            Some(ver) => format!("Flame Contractor · 发现新版本 v{ver}"),
+            None => "Flame Contractor · 焰之契约者".to_string(),
+        };
+        let _ = tray.set_tooltip(Some(tip));
+    }
+}
+
 fn open_directory_in_shell(path: &Path) {
     let _ = fs::create_dir_all(path);
     #[cfg(windows)]
@@ -290,9 +379,76 @@ fn open_directory_in_shell(path: &Path) {
     }
 }
 
+fn reveal_file_in_shell(path: &Path) {
+    #[cfg(windows)]
+    {
+        if path.is_file() {
+            let arg = format!("/select,{}", path.to_string_lossy());
+            let _ = Command::new("explorer").arg(arg).spawn();
+            return;
+        }
+    }
+    if let Some(parent) = path.parent() {
+        open_directory_in_shell(parent);
+    }
+}
+
+fn resolve_configured_update_manifest_url() -> Option<String> {
+    if let Ok(runtime_url) = env::var("FLAME_WINDOWS_UPDATE_MANIFEST_URL") {
+        let trimmed = runtime_url.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    option_env!("FLAME_WINDOWS_UPDATE_MANIFEST_URL")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn execute_safe_quit(app: &AppHandle, force: bool) -> DesktopSafeQuitResult {
+    let (api_base_url, token) = {
+        let Some(state) = app.try_state::<DesktopState>() else {
+            app.exit(0);
+            return DesktopSafeQuitResult {
+                exiting: true,
+                active_tasks_count: 0,
+                message: None,
+            };
+        };
+        let guard = state.bootstrap.read().unwrap();
+        (guard.api_base_url.clone(), guard.desktop_token.clone())
+    };
+
+    let outcome = drain_and_shutdown_backend(
+        &api_base_url,
+        &token,
+        force,
+        Duration::from_secs(30),
+    );
+    if !outcome.exiting {
+        return outcome;
+    }
+
+    if let Some(state) = app.try_state::<DesktopState>() {
+        if let Ok(mut guard) = state.backend.lock() {
+            // 给 uvicorn 最多 3 秒完成优雅退出，超时再强杀兜底
+            if !guard.wait_exit_briefly(Duration::from_secs(3)) {
+                guard.stop();
+            }
+        }
+    }
+    let exit_handle = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(80));
+        exit_handle.exit(0);
+    });
+    outcome
+}
+
 #[tauri::command]
 fn get_desktop_bootstrap(state: State<'_, DesktopState>) -> DesktopBootstrap {
-    state.bootstrap.clone()
+    state.bootstrap.read().unwrap().clone()
 }
 
 #[tauri::command]
@@ -316,25 +472,11 @@ fn open_data_dir(state: State<'_, DesktopState>) {
     open_directory_in_shell(&state.data_dir);
 }
 
-fn is_allowed_project_url(url: &str) -> bool {
-    const PREFIX: &str = "https://github.com/oinzc/flame-contractor";
-    if !url.starts_with(PREFIX) {
-        return false;
-    }
-    if let Some(next_ch) = url[PREFIX.len()..].chars().next() {
-        if next_ch != '/' && next_ch != '?' && next_ch != '#' {
-            return false;
-        }
-    }
-    !url.chars()
-        .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '|'))
-}
-
 #[tauri::command]
 fn open_external_url(url: String) -> Result<(), String> {
     let trimmed = url.trim();
     if !is_allowed_project_url(trimmed) {
-        return Err("仅允许打开官方项目仓库链接".to_string());
+        return Err("仅允许打开官方项目、官网与 Windows 下载链接".to_string());
     }
     #[cfg(target_os = "windows")]
     {
@@ -361,6 +503,76 @@ fn open_external_url(url: String) -> Result<(), String> {
     Ok(())
 }
 
+#[tauri::command]
+fn get_desktop_update_state(state: State<'_, DesktopState>) -> DesktopUpdateState {
+    state.updater.snapshot()
+}
+
+#[tauri::command]
+fn check_desktop_updates(
+    app: AppHandle,
+    state: State<'_, DesktopState>,
+    manual: bool,
+) -> DesktopUpdateState {
+    let next = state.updater.check_for_updates(manual);
+    sync_tray_update_indicator(&app, &next);
+    emit_frontend_event(&app, "update-state", &next);
+    next
+}
+
+#[tauri::command]
+fn set_desktop_update_settings(
+    app: AppHandle,
+    state: State<'_, DesktopState>,
+    auto_check: Option<bool>,
+    ignored_version: Option<String>,
+    clear_ignored_version: bool,
+) -> DesktopUpdateState {
+    let next = state
+        .updater
+        .set_settings(auto_check, ignored_version, clear_ignored_version);
+    sync_tray_update_indicator(&app, &next);
+    emit_frontend_event(&app, "update-state", &next);
+    next
+}
+
+#[tauri::command]
+fn download_desktop_update(
+    app: AppHandle,
+    state: State<'_, DesktopState>,
+    asset_kind: Option<String>,
+) -> DesktopUpdateState {
+    let emit_handle = app.clone();
+    state.updater.start_download(asset_kind, move |snap| {
+        sync_tray_update_indicator(&emit_handle, &snap);
+        emit_frontend_event(&emit_handle, "update-state", &snap);
+    })
+}
+
+#[tauri::command]
+fn cancel_desktop_update_download(
+    app: AppHandle,
+    state: State<'_, DesktopState>,
+) -> DesktopUpdateState {
+    let next = state.updater.cancel_download();
+    emit_frontend_event(&app, "update-state", &next);
+    next
+}
+
+#[tauri::command]
+fn reveal_downloaded_update(state: State<'_, DesktopState>) -> Result<(), String> {
+    let Some(path) = state.updater.downloaded_file_path() else {
+        return Err("尚未找到已校验完成的更新包".to_string());
+    };
+    reveal_file_in_shell(&path);
+    Ok(())
+}
+
+#[tauri::command]
+fn safe_quit_desktop(app: AppHandle, force: bool) -> DesktopSafeQuitResult {
+    execute_safe_quit(&app, force)
+}
+
 fn main() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
@@ -376,12 +588,27 @@ fn main() {
             set_autostart,
             open_data_dir,
             open_external_url,
+            get_desktop_update_state,
+            check_desktop_updates,
+            set_desktop_update_settings,
+            download_desktop_update,
+            cancel_desktop_update_download,
+            reveal_downloaded_update,
+            safe_quit_desktop,
         ])
         .setup(|app| {
             let handle = app.handle().clone();
             let data_dir = resolve_data_dir(&handle);
             let port = pick_free_loopback_port();
             let token = generate_handshake_token();
+            let version = app.package_info().version.to_string();
+            let dist_kind = detect_runtime_distribution_kind();
+            let updater = Arc::new(DesktopUpdateCoordinator::new(
+                resolve_configured_update_manifest_url(),
+                version.clone(),
+                dist_kind,
+                data_dir.clone(),
+            ));
 
             let backend_proc = match resolve_backend_executable(&handle) {
                 Some(exe) => match spawn_backend(&exe, port, &data_dir, &token) {
@@ -410,27 +637,38 @@ fn main() {
                 api_base_url: format!("http://127.0.0.1:{port}"),
                 desktop_token: token,
                 data_dir: data_dir.to_string_lossy().to_string(),
-                version: app.package_info().version.to_string(),
+                version,
+                distribution_kind: dist_kind.as_str().to_string(),
+                update_configured: updater.is_configured(),
             };
 
-            app.manage(DesktopState {
-                bootstrap,
-                data_dir: data_dir.clone(),
-                backend: Mutex::new(backend_proc),
-            });
-
-            // 系统托盘菜单：关闭窗口最小化到托盘，只有点「彻底退出」才停后端
+            let update_item = MenuItem::with_id(app, "check_update", "检查更新", true, None::<&str>)?;
             let open_item = MenuItem::with_id(app, "open", "打开主界面", true, None::<&str>)?;
             let dir_item = MenuItem::with_id(app, "data_dir", "打开数据目录", true, None::<&str>)?;
             let sep = PredefinedMenuItem::separator(app)?;
             let quit_item = MenuItem::with_id(app, "quit", "彻底退出", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&open_item, &dir_item, &sep, &quit_item])?;
+            let menu = Menu::with_items(
+                app,
+                &[&update_item, &open_item, &dir_item, &sep, &quit_item],
+            )?;
 
-            let mut tray_builder = TrayIconBuilder::new()
+            app.manage(DesktopState {
+                bootstrap: RwLock::new(bootstrap),
+                data_dir: data_dir.clone(),
+                backend: Mutex::new(backend_proc),
+                updater: Arc::clone(&updater),
+                tray_update_item: Mutex::new(Some(update_item)),
+            });
+
+            let mut tray_builder = TrayIconBuilder::with_id(TRAY_ID)
                 .menu(&menu)
                 .tooltip("Flame Contractor · 焰之契约者")
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, event| match event.id.as_ref() {
+                    "check_update" => {
+                        focus_main_window(app);
+                        emit_frontend_event(app, "open-update-drawer", &serde_json::json!({}));
+                    }
                     "open" => focus_main_window(app),
                     "data_dir" => {
                         if let Some(state) = app.try_state::<DesktopState>() {
@@ -438,12 +676,18 @@ fn main() {
                         }
                     }
                     "quit" => {
-                        if let Some(state) = app.try_state::<DesktopState>() {
-                            if let Ok(mut guard) = state.backend.lock() {
-                                guard.stop();
+                        let quit_handle = app.clone();
+                        std::thread::spawn(move || {
+                            let res = execute_safe_quit(&quit_handle, false);
+                            if !res.exiting {
+                                focus_main_window(&quit_handle);
+                                emit_frontend_event(
+                                    &quit_handle,
+                                    "open-update-drawer",
+                                    &serde_json::json!({}),
+                                );
                             }
-                        }
-                        app.exit(0);
+                        });
                     }
                     _ => {}
                 })
@@ -463,11 +707,23 @@ fn main() {
             }
             tray_builder.build(app)?;
 
+            // 启动后台常驻静默检查线程：5 秒后首查，此后每 1 小时评估 6 小时成功节流与失败退避
+            let bg_handle = handle.clone();
+            let bg_updater = Arc::clone(&updater);
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_secs(5));
+                loop {
+                    let snap = bg_updater.check_for_updates(false);
+                    sync_tray_update_indicator(&bg_handle, &snap);
+                    emit_frontend_event(&bg_handle, "update-state", &snap);
+                    std::thread::sleep(Duration::from_secs(3600));
+                }
+            });
+
             Ok(())
         })
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
-                // 关闭主窗口时最小化到右下角托盘，保持后台定时续火运行
                 api.prevent_close();
                 let _ = window.hide();
             }
