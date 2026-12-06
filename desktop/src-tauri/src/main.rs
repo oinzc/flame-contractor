@@ -17,8 +17,8 @@ use tauri::{AppHandle, Manager, RunEvent, State, WindowEvent};
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
 use updater::{
     detect_runtime_distribution_kind, drain_and_shutdown_backend, is_allowed_project_url,
-    resume_maintenance_backend, DesktopSafeQuitResult, DesktopUpdateCoordinator,
-    DesktopUpdateState,
+    resume_maintenance_backend, wait_backend_health, DesktopSafeQuitResult,
+    DesktopUpdateCoordinator, DesktopUpdateState,
 };
 
 #[cfg(windows)]
@@ -138,7 +138,12 @@ fn generate_handshake_token() -> String {
     out
 }
 
-fn pick_free_loopback_port() -> u16 {
+fn pick_free_loopback_port_preferring(preferred: Option<u16>) -> u16 {
+    if let Some(p) = preferred {
+        if p > 0 && TcpListener::bind(("127.0.0.1", p)).is_ok() {
+            return p;
+        }
+    }
     if let Ok(raw) = env::var("FLAME_DESKTOP_PORT") {
         if let Ok(port) = raw.trim().parse::<u16>() {
             if port > 0 && TcpListener::bind(("127.0.0.1", port)).is_ok() {
@@ -150,6 +155,10 @@ fn pick_free_loopback_port() -> u16 {
         .and_then(|listener| listener.local_addr())
         .map(|addr| addr.port())
         .unwrap_or(18420)
+}
+
+fn pick_free_loopback_port() -> u16 {
+    pick_free_loopback_port_preferring(None)
 }
 
 #[cfg(all(windows, not(debug_assertions)))]
@@ -425,6 +434,153 @@ fn resolve_configured_update_manifest_url() -> Option<String> {
         .map(str::to_string)
 }
 
+fn resolve_configured_updater_public_key() -> Option<String> {
+    if let Ok(runtime_key) = env::var("FLAME_UPDATER_PUBLIC_KEY") {
+        let trimmed = runtime_key.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    option_env!("FLAME_UPDATER_PUBLIC_KEY")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn parse_port_from_url(url: &str) -> Option<u16> {
+    url::Url::parse(url).ok().and_then(|u| u.port())
+}
+
+fn recover_sidecar_after_install_failure(
+    app: &AppHandle,
+    preferred_port: Option<u16>,
+) -> Result<DesktopBootstrap, String> {
+    let state = app
+        .try_state::<DesktopState>()
+        .ok_or_else(|| "桌面状态未初始化".to_string())?;
+    let exe = resolve_backend_executable(app)
+        .ok_or_else(|| "未找到内置后端可执行文件，无法恢复服务".to_string())?;
+    let port = pick_free_loopback_port_preferring(preferred_port);
+    let token = generate_handshake_token();
+    let new_proc = spawn_backend(&exe, port, &state.data_dir, &token)
+        .map_err(|e| format!("重启本地后端失败：{e}"))?;
+    let new_url = format!("http://127.0.0.1:{port}");
+    if wait_backend_health(&new_url, Duration::from_secs(20)).is_none() {
+        let mut proc_mut = new_proc;
+        proc_mut.stop();
+        return Err("恢复的本地后端在 20 秒内未就绪".to_string());
+    }
+
+    if let Ok(mut guard) = state.backend.lock() {
+        *guard = new_proc;
+    }
+    let updated_bootstrap = {
+        let mut guard = state.bootstrap.write().unwrap();
+        guard.api_base_url = new_url;
+        guard.desktop_token = token;
+        guard.clone()
+    };
+    emit_frontend_event(app, "backend-reconnected", &updated_bootstrap);
+    Ok(updated_bootstrap)
+}
+
+fn execute_in_place_install(app: &AppHandle, force: bool) -> DesktopSafeQuitResult {
+    let Some(state) = app.try_state::<DesktopState>() else {
+        return DesktopSafeQuitResult {
+            exiting: false,
+            active_tasks_count: 0,
+            message: Some("桌面应用状态异常，无法执行安装".to_string()),
+        };
+    };
+
+    let installer_path = match state.updater.verified_auto_install_path() {
+        Ok(p) => p,
+        Err(msg) => {
+            return DesktopSafeQuitResult {
+                exiting: false,
+                active_tasks_count: 0,
+                message: Some(msg),
+            };
+        }
+    };
+
+    let (api_base_url, token, sidecar_running) = {
+        let (url, tok) = {
+            let guard = state.bootstrap.read().unwrap();
+            (guard.api_base_url.clone(), guard.desktop_token.clone())
+        };
+        let running = state
+            .backend
+            .lock()
+            .map(|mut g| g.is_running())
+            .unwrap_or(true);
+        (url, tok, running)
+    };
+    let prev_port = parse_port_from_url(&api_base_url);
+
+    // Phase 2 放宽等待上限至 90 秒，保证在途发送完整落库释放 Playwright。
+    let outcome = drain_and_shutdown_backend(
+        &api_base_url,
+        &token,
+        force,
+        Duration::from_secs(90),
+        sidecar_running,
+    );
+    if !outcome.exiting {
+        return outcome;
+    }
+
+    if sidecar_running {
+        if let Ok(mut guard) = state.backend.lock() {
+            if force {
+                if !guard.wait_exit_briefly(Duration::from_secs(2)) {
+                    guard.stop();
+                }
+            } else if !guard.wait_exit_briefly(Duration::from_secs(10)) {
+                drop(guard);
+                resume_maintenance_backend(&api_base_url, &token);
+                return DesktopSafeQuitResult {
+                    exiting: false,
+                    active_tasks_count: 1,
+                    message: Some(
+                        "后台进程在 10 秒内未完成退出，已取消覆盖安装以保护在途任务；可稍后再试或点击强制安装。"
+                            .to_string(),
+                    ),
+                };
+            }
+        }
+    }
+
+    // 仅在 Sidecar 完全退出之后才以 Tauri NSIS passive 模式拉起已验签安装程序（进度条自动覆盖并重启）
+    let mut cmd = Command::new(&installer_path);
+    cmd.args(["/P", "/R", "/UPDATE"]);
+    match cmd.spawn() {
+        Ok(_) => {
+            let exit_handle = app.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(120));
+                exit_handle.exit(0);
+            });
+            DesktopSafeQuitResult {
+                exiting: true,
+                active_tasks_count: 0,
+                message: None,
+            }
+        }
+        Err(spawn_err) => {
+            let recovery_note = match recover_sidecar_after_install_failure(app, prev_port) {
+                Ok(_) => "已自动重启内置服务并恢复页面连接，可重试或打开文件夹手动安装。".to_string(),
+                Err(rec_err) => format!("内置服务自动恢复失败（{rec_err}），请重新启动应用。"),
+            };
+            DesktopSafeQuitResult {
+                exiting: false,
+                active_tasks_count: 0,
+                message: Some(format!("拉起安装程序失败（{spawn_err}）。{recovery_note}")),
+            }
+        }
+    }
+}
+
 fn execute_safe_quit(app: &AppHandle, force: bool) -> DesktopSafeQuitResult {
     let (api_base_url, token, sidecar_running) = {
         let Some(state) = app.try_state::<DesktopState>() else {
@@ -624,6 +780,27 @@ async fn safe_quit_desktop(app: AppHandle, force: bool) -> Result<DesktopSafeQui
         .map_err(|e| format!("安全退出任务异常：{e}"))
 }
 
+#[tauri::command]
+async fn install_desktop_update_now(
+    app: AppHandle,
+    force: bool,
+) -> Result<DesktopSafeQuitResult, String> {
+    let app_clone = app.clone();
+    tauri::async_runtime::spawn_blocking(move || execute_in_place_install(&app_clone, force))
+        .await
+        .map_err(|e| format!("原地安装任务异常：{e}"))
+}
+
+#[tauri::command]
+fn dismiss_desktop_post_upgrade_notice(
+    app: AppHandle,
+    state: State<'_, DesktopState>,
+) -> DesktopUpdateState {
+    let next = state.updater.dismiss_post_upgrade_notice();
+    emit_frontend_event(&app, "update-state", &next);
+    next
+}
+
 fn main() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
@@ -646,6 +823,8 @@ fn main() {
             cancel_desktop_update_download,
             reveal_downloaded_update,
             safe_quit_desktop,
+            install_desktop_update_now,
+            dismiss_desktop_post_upgrade_notice,
         ])
         .setup(|app| {
             let handle = app.handle().clone();
@@ -656,6 +835,7 @@ fn main() {
             let dist_kind = detect_runtime_distribution_kind();
             let updater = Arc::new(DesktopUpdateCoordinator::new(
                 resolve_configured_update_manifest_url(),
+                resolve_configured_updater_public_key(),
                 version.clone(),
                 dist_kind,
                 data_dir.clone(),
@@ -757,6 +937,19 @@ fn main() {
                 tray_builder = tray_builder.icon(icon);
             }
             tray_builder.build(app)?;
+
+            // 重启验活线程：等待内置后端 `/health` 就绪并比对版本号，升级完成时点亮一次性轻提示
+            let verify_handle = handle.clone();
+            let verify_updater = Arc::clone(&updater);
+            let verify_url = format!("http://127.0.0.1:{port}");
+            std::thread::spawn(move || {
+                if let Some(backend_ver) = wait_backend_health(&verify_url, Duration::from_secs(30))
+                {
+                    if let Some(snap) = verify_updater.confirm_backend_health_version(&backend_ver) {
+                        emit_frontend_event(&verify_handle, "update-state", &snap);
+                    }
+                }
+            });
 
             // 启动后台常驻静默检查线程：5 秒后首查，此后每 1 小时评估 6 小时成功节流与失败退避
             let bg_handle = handle.clone();

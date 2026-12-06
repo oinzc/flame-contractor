@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import base64
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -21,6 +23,180 @@ else:
 _SEMVER = re.compile(android.SEMVER_WITH_OPTIONAL_V_RE.pattern, re.ASCII)
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _ARCHITECTURES = {"linux/amd64", "linux/arm64"}
+
+# ---- RFC 8032 Ed25519（纯 Python 标准库，零外部依赖，与 Rust ed25519-dalek 逐字节兼容） ----
+_ED25519_P = (1 << 255) - 19
+_ED25519_L = (1 << 252) + 27742317777372353535851937790883648493
+_ED25519_D = (-121665 * pow(121666, _ED25519_P - 2, _ED25519_P)) % _ED25519_P
+_ED25519_I = pow(2, (_ED25519_P - 1) // 4, _ED25519_P)
+_ED25519_BY = (4 * pow(5, _ED25519_P - 2, _ED25519_P)) % _ED25519_P
+
+
+def _ed25519_xrecover(y: int) -> int:
+    xx = (y * y - 1) * pow(_ED25519_D * y * y + 1, _ED25519_P - 2, _ED25519_P) % _ED25519_P
+    x = pow(xx, (_ED25519_P + 3) // 8, _ED25519_P)
+    if (x * x - xx) % _ED25519_P != 0:
+        x = (x * _ED25519_I) % _ED25519_P
+    if x % 2 != 0:
+        x = _ED25519_P - x
+    return x
+
+
+_ED25519_BX = _ed25519_xrecover(_ED25519_BY)
+_ED25519_B = (_ED25519_BX % _ED25519_P, _ED25519_BY % _ED25519_P, 1, (_ED25519_BX * _ED25519_BY) % _ED25519_P)
+
+
+def _ed25519_point_add(p1: tuple[int, int, int, int], p2: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
+    x1, y1, z1, t1 = p1
+    x2, y2, z2, t2 = p2
+    a = ((y1 - x1) * (y2 - x2)) % _ED25519_P
+    b = ((y1 + x1) * (y2 + x2)) % _ED25519_P
+    c = (2 * _ED25519_D * t1 * t2) % _ED25519_P
+    d = (2 * z1 * z2) % _ED25519_P
+    e = (b - a) % _ED25519_P
+    f = (d - c) % _ED25519_P
+    g = (d + c) % _ED25519_P
+    h = (b + a) % _ED25519_P
+    return (e * f) % _ED25519_P, (g * h) % _ED25519_P, (f * g) % _ED25519_P, (e * h) % _ED25519_P
+
+
+def _ed25519_scalar_mult(s: int, pt: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
+    acc = (0, 1, 1, 0)
+    cur = pt
+    k = s
+    while k > 0:
+        if k & 1:
+            acc = _ed25519_point_add(acc, cur)
+        cur = _ed25519_point_add(cur, cur)
+        k >>= 1
+    return acc
+
+
+def _ed25519_encode_point(pt: tuple[int, int, int, int]) -> bytes:
+    x, y, z, _ = pt
+    z_inv = pow(z, _ED25519_P - 2, _ED25519_P)
+    ax = (x * z_inv) % _ED25519_P
+    ay = (y * z_inv) % _ED25519_P
+    out = bytearray(ay.to_bytes(32, "little"))
+    if ax & 1:
+        out[31] |= 0x80
+    return bytes(out)
+
+
+def _ed25519_decode_point(raw: bytes) -> tuple[int, int, int, int]:
+    if len(raw) != 32:
+        raise ValueError("Ed25519 公钥/点编码长度必须为 32 字节")
+    sign = (raw[31] >> 7) & 1
+    y = int.from_bytes(raw, "little") & ((1 << 255) - 1)
+    if y >= _ED25519_P:
+        raise ValueError("Ed25519 点坐标超出有限域范围")
+    u = (y * y - 1) % _ED25519_P
+    v = (_ED25519_D * y * y + 1) % _ED25519_P
+    v3 = (v * v * v) % _ED25519_P
+    v7 = (v3 * v3 * v) % _ED25519_P
+    x = (u * v3 * pow((u * v7) % _ED25519_P, (_ED25519_P - 5) // 8, _ED25519_P)) % _ED25519_P
+    if (v * x * x) % _ED25519_P != u:
+        if (v * x * x) % _ED25519_P == (-u) % _ED25519_P:
+            x = (x * _ED25519_I) % _ED25519_P
+        else:
+            raise ValueError("无效的 Ed25519 曲线点")
+    if x == 0 and sign == 1:
+        raise ValueError("无效的 Ed25519 点符号位")
+    if (x & 1) != sign:
+        x = _ED25519_P - x
+    return x, y, 1, (x * y) % _ED25519_P
+
+
+def _ed25519_clamp_secret(seed: bytes) -> tuple[int, bytes]:
+    if len(seed) != 32:
+        raise ValueError("Ed25519 私钥种子必须为 32 字节")
+    digest = hashlib.sha512(seed).digest()
+    a_bytes = bytearray(digest[:32])
+    a_bytes[0] &= 248
+    a_bytes[31] &= 127
+    a_bytes[31] |= 64
+    return int.from_bytes(a_bytes, "little"), digest[32:]
+
+
+def parse_ed25519_private_seed(raw_key: str) -> bytes:
+    """支持标准 PKCS#8 Ed25519 PEM 或 32 字节 Base64/Hex 原始种子。"""
+    cleaned = (raw_key or "").strip()
+    if not cleaned:
+        raise ValueError("Ed25519 私钥不能为空")
+    if "BEGIN PRIVATE KEY" in cleaned:
+        body = "".join(
+            line.strip()
+            for line in cleaned.splitlines()
+            if line.strip() and not line.strip().startswith("-----")
+        )
+        der = base64.b64decode(body)
+        # RFC 8410 Ed25519 PKCS#8 DER 前缀: 30 2e 02 01 00 30 05 06 03 2b 65 70 04 22 04 20 + 32-byte seed
+        prefix = bytes.fromhex("302e020100300506032b657004220420")
+        if len(der) == 48 and der.startswith(prefix):
+            return der[16:]
+        raise ValueError("不支持的 PKCS#8 Ed25519 PEM 格式（需无口令 PKCS#8 Ed25519 私钥）")
+    if re.fullmatch(r"[0-9a-fA-F]{64}", cleaned):
+        return bytes.fromhex(cleaned)
+    raw = base64.b64decode(cleaned)
+    if len(raw) == 32:
+        return raw
+    if len(raw) == 64:
+        return raw[:32]
+    raise ValueError("Ed25519 私钥须为 PKCS#8 PEM 或 32 字节 Base64/Hex 种子")
+
+
+def derive_ed25519_public_key_b64(raw_private_key: str) -> str:
+    seed = parse_ed25519_private_seed(raw_private_key)
+    scalar, _ = _ed25519_clamp_secret(seed)
+    pub_bytes = _ed25519_encode_point(_ed25519_scalar_mult(scalar, _ED25519_B))
+    return base64.b64encode(pub_bytes).decode("ascii")
+
+
+def ed25519_sign_bytes(raw_private_key: str, message: bytes) -> str:
+    seed = parse_ed25519_private_seed(raw_private_key)
+    scalar, prefix = _ed25519_clamp_secret(seed)
+    pub_bytes = _ed25519_encode_point(_ed25519_scalar_mult(scalar, _ED25519_B))
+    r = int.from_bytes(hashlib.sha512(prefix + message).digest(), "little") % _ED25519_L
+    r_encoded = _ed25519_encode_point(_ed25519_scalar_mult(r, _ED25519_B))
+    k = int.from_bytes(hashlib.sha512(r_encoded + pub_bytes + message).digest(), "little") % _ED25519_L
+    s = (r + k * scalar) % _ED25519_L
+    return base64.b64encode(r_encoded + s.to_bytes(32, "little")).decode("ascii")
+
+
+def ed25519_verify_bytes(public_key_b64: str, signature_b64: str, message: bytes) -> bool:
+    try:
+        pub_bytes = base64.b64decode(public_key_b64.strip())
+        sig_bytes = base64.b64decode(signature_b64.strip())
+        if len(pub_bytes) != 32 or len(sig_bytes) != 64:
+            return False
+        pub_pt = _ed25519_decode_point(pub_bytes)
+        r_bytes = sig_bytes[:32]
+        r_pt = _ed25519_decode_point(r_bytes)
+        s = int.from_bytes(sig_bytes[32:], "little")
+        if s >= _ED25519_L:
+            return False
+        k = int.from_bytes(hashlib.sha512(r_bytes + pub_bytes + message).digest(), "little") % _ED25519_L
+        lhs = _ed25519_encode_point(_ed25519_scalar_mult(s, _ED25519_B))
+        rhs = _ed25519_encode_point(_ed25519_point_add(r_pt, _ed25519_scalar_mult(k, pub_pt)))
+        return lhs == rhs
+    except Exception:
+        return False
+
+
+def canonical_windows_installer_signing_message(
+    version_name: str, filename: str, file_size: int, sha256_hex: str,
+) -> bytes:
+    clean_ver = version_name.strip().removeprefix("v")
+    clean_sha = sha256_hex.strip().lower()
+    return f"flame-windows-installer-v1\n{clean_ver}\n{filename}\n{int(file_size)}\n{clean_sha}\n".encode("utf-8")
+
+
+def sign_windows_installer_file(raw_private_key: str, version_name: str, installer_path: Path) -> str:
+    if not installer_path.is_file():
+        raise FileNotFoundError(installer_path)
+    sha, size = android.compute_file_sha256_and_size(installer_path)
+    msg = canonical_windows_installer_signing_message(version_name, installer_path.name, size, sha)
+    return ed25519_sign_bytes(raw_private_key, msg)
 
 
 def is_stable_semver_tag(tag: str) -> bool:
@@ -121,6 +297,7 @@ def build_windows_manifest(
     *, installer_path: Path, portable_path: Path, sha256sums_path: Path, version_name: str,
     base_url: str | None, github_repo: str, tag: str, changelog: str,
     recent_releases: list[dict], published_at: str | None = None,
+    installer_signature: str | None = None,
 ) -> dict:
     version = version_name.removeprefix("v")
     if tag != f"v{version}":
@@ -147,6 +324,11 @@ def build_windows_manifest(
         }
         if key != "sha256sums":
             asset["sha256"], asset["fileSize"] = android.compute_file_sha256_and_size(path)
+        if key == "installer" and installer_signature:
+            cleaned_sig = installer_signature.strip()
+            if len(base64.b64decode(cleaned_sig)) != 64:
+                raise ValueError("installer signature 必须为 64 字节 Ed25519 Base64 签名")
+            asset["signature"] = cleaned_sig
         assets[key] = asset
     return {**result, "minVersionName": "", "assets": assets}
 
@@ -286,6 +468,7 @@ def _build_manifest(args: argparse.Namespace) -> dict:
         return build_windows_manifest(
             **common, installer_path=args.installer, portable_path=args.portable,
             sha256sums_path=args.sha256sums, base_url=args.base_url, github_repo=args.github_repo, tag=tag,
+            installer_signature=args.installer_signature,
         )
     return build_docker_manifest(
         **common, image=args.image, stable_tag=tag, digest=args.digest, architectures=args.architectures,
@@ -304,6 +487,8 @@ def main(argv: list[str] | None = None) -> int:
     mode.add_argument("--build-docker-manifest", action="store_true")
     mode.add_argument("--fetch-r2-manifest", metavar="KEY")
     mode.add_argument("--publish-r2-manifest", metavar="KEY")
+    mode.add_argument("--derive-ed25519-pubkey", action="store_true")
+    mode.add_argument("--sign-windows-installer", action="store_true")
     parser.add_argument("--version-name")
     parser.add_argument("--existing-manifest", type=Path)
     parser.add_argument("--git-tags-file", type=Path)
@@ -320,6 +505,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--published-at")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--installer", type=Path)
+    parser.add_argument("--installer-signature")
     parser.add_argument("--portable", type=Path)
     parser.add_argument("--sha256sums", type=Path)
     parser.add_argument("--base-url")
@@ -352,6 +538,17 @@ def main(argv: list[str] | None = None) -> int:
         elif args.publish_r2_manifest is not None:
             require("manifest")
             _publish_r2_manifest(args.publish_r2_manifest, args.manifest, args.existing_manifest)
+        elif args.derive_ed25519_pubkey:
+            print(derive_ed25519_public_key_b64(os.environ.get("TAURI_SIGNING_PRIVATE_KEY", "")))
+        elif args.sign_windows_installer:
+            require("version-name", "installer")
+            print(
+                sign_windows_installer_file(
+                    os.environ.get("TAURI_SIGNING_PRIVATE_KEY", ""),
+                    args.version_name,
+                    args.installer,
+                )
+            )
         else:
             require("version-name", "github-repo")
             if args.build_windows_manifest:

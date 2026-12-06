@@ -1,3 +1,6 @@
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::Engine as _;
+use ed25519_dalek::{Signature, VerifyingKey};
 use reqwest::blocking::Client;
 use reqwest::header::{ACCEPT, CACHE_CONTROL, ETAG, IF_NONE_MATCH};
 use reqwest::redirect::Policy;
@@ -59,6 +62,8 @@ pub struct DesktopUpdateAssetInfo {
     pub sha256: String,
     pub download_url: String,
     pub fallback_url: Option<String>,
+    #[serde(default)]
+    pub signature: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -89,6 +94,12 @@ pub struct DesktopUpdateState {
     pub total_bytes: u64,
     pub downloaded_file_path: Option<String>,
     pub downloaded_asset_kind: Option<String>,
+    #[serde(default)]
+    pub signature_verified: bool,
+    #[serde(default)]
+    pub can_auto_install: bool,
+    #[serde(default)]
+    pub post_upgrade_notice_version: Option<String>,
     pub error_message: Option<String>,
 }
 
@@ -116,6 +127,8 @@ pub struct PersistedUpdatePrefs {
     #[serde(default)]
     pub last_seen_installed_version: Option<String>,
     #[serde(default)]
+    pub pending_upgrade_notice_version: Option<String>,
+    #[serde(default)]
     pub etag: Option<String>,
     #[serde(default)]
     pub cached_manifest_json: Option<String>,
@@ -134,6 +147,7 @@ impl Default for PersistedUpdatePrefs {
             consecutive_failure_count: 0,
             ignored_version: None,
             last_seen_installed_version: None,
+            pending_upgrade_notice_version: None,
             etag: None,
             cached_manifest_json: None,
         }
@@ -490,6 +504,7 @@ struct RawWindowsAsset {
     sha256: Option<String>,
     download_url: Option<String>,
     fallback_url: Option<String>,
+    signature: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -545,13 +560,84 @@ fn parse_asset(
         .fallback_url
         .as_deref()
         .and_then(|u| validate_https_url(u, allow_cleartext));
+    let signature = asset
+        .signature
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     Ok(DesktopUpdateAssetInfo {
         filename,
         file_size,
         sha256: sha,
         download_url,
         fallback_url,
+        signature,
     })
+}
+
+pub fn canonical_windows_installer_signing_message(
+    version_name: &str,
+    filename: &str,
+    file_size: u64,
+    sha256_hex: &str,
+) -> Vec<u8> {
+    let clean_ver = version_name.trim().trim_start_matches(['v', 'V']);
+    let clean_sha = sha256_hex.trim().to_ascii_lowercase();
+    format!("flame-windows-installer-v1\n{clean_ver}\n{filename}\n{file_size}\n{clean_sha}\n")
+        .into_bytes()
+}
+
+pub fn verify_windows_installer_signature(
+    public_key_b64: &str,
+    version_name: &str,
+    filename: &str,
+    file_size: u64,
+    sha256_hex: &str,
+    signature_b64: &str,
+) -> Result<(), String> {
+    let pub_raw = BASE64_STANDARD
+        .decode(public_key_b64.trim())
+        .map_err(|_| "内置公钥 Base64 编码无效".to_string())?;
+    let pub_arr: [u8; 32] = pub_raw
+        .try_into()
+        .map_err(|_| "内置 Ed25519 公钥长度必须为 32 字节".to_string())?;
+    let verifying_key = VerifyingKey::from_bytes(&pub_arr)
+        .map_err(|_| "内置 Ed25519 公钥格式无效".to_string())?;
+
+    let sig_raw = BASE64_STANDARD
+        .decode(signature_b64.trim())
+        .map_err(|_| "安装包签名 Base64 编码无效".to_string())?;
+    let sig_arr: [u8; 64] = sig_raw
+        .try_into()
+        .map_err(|_| "Ed25519 签名长度必须为 64 字节".to_string())?;
+    let signature = Signature::from_bytes(&sig_arr);
+
+    let msg = canonical_windows_installer_signing_message(
+        version_name,
+        filename,
+        file_size,
+        sha256_hex,
+    );
+    verifying_key
+        .verify_strict(&msg, &signature)
+        .map_err(|_| "Ed25519 数字签名与安装包摘要不匹配".to_string())
+}
+
+fn sha256_and_size_of_file(path: &Path) -> Result<(String, u64), String> {
+    let mut file = File::open(path).map_err(|e| format!("无法读取安装包文件：{e}"))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total: u64 = 0;
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("读取安装包文件失败：{e}"))?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        hasher.update(&buf[..n]);
+    }
+    Ok((hex::encode(hasher.finalize()), total))
 }
 
 pub fn parse_windows_manifest(
@@ -769,6 +855,7 @@ struct DownloadControl {
 
 pub struct DesktopUpdateCoordinator {
     manifest_url: Option<String>,
+    public_key_b64: Option<String>,
     current_version: String,
     distribution_kind: DistributionKind,
     data_dir: PathBuf,
@@ -782,6 +869,7 @@ pub struct DesktopUpdateCoordinator {
 impl DesktopUpdateCoordinator {
     pub fn new(
         manifest_url_raw: Option<String>,
+        public_key_b64_raw: Option<String>,
         current_version: String,
         distribution_kind: DistributionKind,
         data_dir: PathBuf,
@@ -789,8 +877,16 @@ impl DesktopUpdateCoordinator {
         let manifest_url = manifest_url_raw
             .as_deref()
             .and_then(|raw| validate_https_url(raw, false));
+        let public_key_b64 = public_key_b64_raw
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         let prefs_path = data_dir.join("desktop_update_state.json");
         let mut prefs = Self::load_prefs(&prefs_path);
+        if let Some(prev) = prefs.last_seen_installed_version.as_deref() {
+            if compare_semver(&current_version, prev) == Some(Ordering::Greater) {
+                prefs.pending_upgrade_notice_version = Some(current_version.clone());
+            }
+        }
         prefs.last_seen_installed_version = Some(current_version.clone());
         Self::save_prefs(&prefs_path, &prefs);
 
@@ -828,11 +924,15 @@ impl DesktopUpdateCoordinator {
             total_bytes: 0,
             downloaded_file_path: None,
             downloaded_asset_kind: None,
+            signature_verified: false,
+            can_auto_install: false,
+            post_upgrade_notice_version: None,
             error_message: None,
         };
 
         Self {
             manifest_url,
+            public_key_b64,
             current_version,
             distribution_kind,
             data_dir,
@@ -842,6 +942,37 @@ impl DesktopUpdateCoordinator {
             check_lock: Mutex::new(()),
             download_control: Mutex::new(DownloadControl::default()),
         }
+    }
+
+    /// 重启验活：当内置后端 `/health` 返回的版本与外壳版本一致且存在待展示升级提示时，点亮一次性升级成功提示。
+    pub fn confirm_backend_health_version(&self, backend_version: &str) -> Option<DesktopUpdateState> {
+        let clean_backend = backend_version.trim().trim_start_matches(['v', 'V']);
+        let clean_shell = self.current_version.trim().trim_start_matches(['v', 'V']);
+        if clean_backend != clean_shell {
+            return None;
+        }
+        let pending = {
+            let prefs = self.prefs.lock().unwrap();
+            prefs.pending_upgrade_notice_version.clone()
+        };
+        let target = pending?;
+        if target.trim().trim_start_matches(['v', 'V']) != clean_shell {
+            return None;
+        }
+        let mut st = self.state.lock().unwrap();
+        st.post_upgrade_notice_version = Some(target);
+        Some(st.clone())
+    }
+
+    pub fn dismiss_post_upgrade_notice(&self) -> DesktopUpdateState {
+        {
+            let mut prefs = self.prefs.lock().unwrap();
+            prefs.pending_upgrade_notice_version = None;
+            Self::save_prefs(&self.prefs_path, &prefs);
+        }
+        let mut st = self.state.lock().unwrap();
+        st.post_upgrade_notice_version = None;
+        st.clone()
     }
 
     pub fn is_configured(&self) -> bool {
@@ -1014,6 +1145,8 @@ impl DesktopUpdateCoordinator {
             st.total_bytes = asset.file_size;
             st.downloaded_file_path = None;
             st.downloaded_asset_kind = Some(asset_kind.clone());
+            st.signature_verified = false;
+            st.can_auto_install = false;
             st.error_message = None;
             (run_id, st.clone())
         };
@@ -1108,21 +1241,55 @@ impl DesktopUpdateCoordinator {
 
             let maybe_final_snap = match res {
                 Ok(written) => {
-                    let mut ctrl = this.download_control.lock().unwrap();
-                    if ctrl.active_run_id != run_id {
-                        None
+                    let sig_check: Result<bool, String> = if asset_kind == "installer" {
+                        match (this.public_key_b64.as_deref(), asset.signature.as_deref()) {
+                            (Some(pk), Some(sig)) => verify_windows_installer_signature(
+                                pk,
+                                &release.version_name,
+                                &asset.filename,
+                                written,
+                                &asset.sha256,
+                                sig,
+                            )
+                            .map(|()| true),
+                            _ => Ok(false),
+                        }
                     } else {
-                        ctrl.active_run_id = 0;
-                        ctrl.cancel_flag = None;
-                        let mut st = this.state.lock().unwrap();
-                        st.status = "ready".to_string();
-                        st.downloaded_bytes = written;
-                        st.total_bytes = written;
-                        st.downloaded_file_path = Some(target_path.to_string_lossy().to_string());
-                        st.downloaded_asset_kind = Some(asset_kind);
-                        st.error_message = None;
-                        st.latest_release = Some(release);
-                        Some(st.clone())
+                        Ok(false)
+                    };
+
+                    match sig_check {
+                        Err(sig_err) => {
+                            let _ = fs::remove_file(&target_path);
+                            this.finish_download_error_for_run(
+                                run_id,
+                                format!("安装包数字签名校验失败，已删除可疑文件：{sig_err}"),
+                            )
+                        }
+                        Ok(sig_verified) => {
+                            let mut ctrl = this.download_control.lock().unwrap();
+                            if ctrl.active_run_id != run_id {
+                                None
+                            } else {
+                                ctrl.active_run_id = 0;
+                                ctrl.cancel_flag = None;
+                                let mut st = this.state.lock().unwrap();
+                                st.status = "ready".to_string();
+                                st.downloaded_bytes = written;
+                                st.total_bytes = written;
+                                st.downloaded_file_path =
+                                    Some(target_path.to_string_lossy().to_string());
+                                st.downloaded_asset_kind = Some(asset_kind.clone());
+                                st.signature_verified = sig_verified;
+                                st.can_auto_install = this.distribution_kind
+                                    == DistributionKind::Installed
+                                    && asset_kind == "installer"
+                                    && sig_verified;
+                                st.error_message = None;
+                                st.latest_release = Some(release);
+                                Some(st.clone())
+                            }
+                        }
                     }
                 }
                 Err(err_msg) => {
@@ -1187,6 +1354,66 @@ impl DesktopUpdateCoordinator {
             .map(PathBuf::from)
     }
 
+    /// 原地静默安装前二次核验：必须为标准安装版、已通过 Ed25519 签名、文件存在且实时重算 SHA-256 与签名一致（防 TOCTOU）。
+    pub fn verified_auto_install_path(&self) -> Result<PathBuf, String> {
+        if self.distribution_kind != DistributionKind::Installed {
+            return Err("当前非 Windows 标准安装版，不支持原地静默覆写，请使用手动解压升级".to_string());
+        }
+        let pk = self
+            .public_key_b64
+            .as_deref()
+            .ok_or_else(|| "当前构建未内置更新验签公钥，请通过文件夹手动运行安装程序".to_string())?;
+        let (path_str, release) = {
+            let st = self.state.lock().unwrap();
+            if st.status != "ready"
+                || !st.can_auto_install
+                || !st.signature_verified
+                || st.downloaded_asset_kind.as_deref() != Some("installer")
+            {
+                return Err("尚未找到通过签名校验的就绪安装包".to_string());
+            }
+            let p = st
+                .downloaded_file_path
+                .clone()
+                .ok_or_else(|| "安装包文件路径缺失".to_string())?;
+            let r = st
+                .latest_release
+                .clone()
+                .ok_or_else(|| "缺少更新清单元数据".to_string())?;
+            (p, r)
+        };
+
+        let path = PathBuf::from(&path_str);
+        if !path.is_file() {
+            return Err("缓存的安装包已不存在，请重新下载".to_string());
+        }
+        let expected_dir = self.data_dir.join("updates");
+        if let (Ok(canon_file), Ok(canon_dir)) = (fs::canonicalize(&path), fs::canonicalize(&expected_dir)) {
+            if !canon_file.starts_with(&canon_dir) {
+                return Err("安装包路径越出受控目录，已拦截".to_string());
+            }
+        }
+        let sig = release
+            .installer
+            .signature
+            .as_deref()
+            .ok_or_else(|| "更新清单缺少安装程序数字签名".to_string())?;
+        let (actual_sha, actual_size) = sha256_and_size_of_file(&path)?;
+        if !actual_sha.eq_ignore_ascii_case(&release.installer.sha256) {
+            let _ = fs::remove_file(&path);
+            return Err("安装前二次校验发现文件 SHA-256 异常，已删除损坏文件".to_string());
+        }
+        verify_windows_installer_signature(
+            pk,
+            &release.version_name,
+            &release.installer.filename,
+            actual_size,
+            &actual_sha,
+            sig,
+        )?;
+        Ok(path)
+    }
+
     fn is_active_download_run(&self, run_id: u64) -> bool {
         let ctrl = self.download_control.lock().unwrap();
         ctrl.active_run_id == run_id
@@ -1203,6 +1430,8 @@ impl DesktopUpdateCoordinator {
         st.status = "error".to_string();
         st.error_message = Some(message);
         st.downloaded_file_path = None;
+        st.signature_verified = false;
+        st.can_auto_install = false;
         Some(st.clone())
     }
 
@@ -1306,6 +1535,39 @@ impl DesktopUpdateCoordinator {
 #[serde(rename_all = "camelCase")]
 struct MaintenanceResponse {
     active_tasks_count: u64,
+}
+
+#[derive(Deserialize)]
+struct HealthResponse {
+    status: Option<String>,
+    database: Option<String>,
+    version: Option<String>,
+}
+
+/// 轮询内置 Sidecar `/health`，就绪时返回后端声明的 `version`。
+pub fn wait_backend_health(api_base_url: &str, max_wait: Duration) -> Option<String> {
+    let client = Client::builder()
+        .connect_timeout(Duration::from_secs(1))
+        .timeout(Duration::from_secs(2))
+        .build()
+        .ok()?;
+    let url = format!("{}/health", api_base_url.trim_end_matches('/'));
+    let deadline = Instant::now() + max_wait;
+    while Instant::now() < deadline {
+        if let Ok(resp) = client.get(&url).send() {
+            if resp.status().is_success() {
+                if let Ok(body) = resp.json::<HealthResponse>() {
+                    if body.status.as_deref() == Some("ok")
+                        && body.database.as_deref() == Some("ready")
+                    {
+                        return body.version;
+                    }
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    None
 }
 
 pub fn resume_maintenance_backend(api_base_url: &str, desktop_token: &str) {
@@ -1732,6 +1994,7 @@ mod tests {
 
         let coord = DesktopUpdateCoordinator::new(
             Some("https://dl.20190415.cloud/windows/latest.json".to_string()),
+            None,
             "0.9.10".to_string(),
             DistributionKind::Portable,
             root.clone(),
@@ -1745,6 +2008,125 @@ mod tests {
             .finish_download_error_for_run(1, "stale timeout".to_string())
             .is_none());
         assert_ne!(coord.snapshot().status, "error");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ed25519_signature_and_post_upgrade_verification_enforce_strict_guards() {
+        use ed25519_dalek::{Signer, SigningKey};
+
+        // Cross-language check with RFC 8032 TEST 1 seed matching Python release_manifest.py
+        let seed: [u8; 32] = hex::decode(
+            "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+        )
+        .unwrap()
+        .try_into()
+        .unwrap();
+        let signing_key = SigningKey::from_bytes(&seed);
+        let pub_b64 = BASE64_STANDARD.encode(signing_key.verifying_key().to_bytes());
+        assert_eq!(
+            hex::encode(signing_key.verifying_key().to_bytes()),
+            "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+        );
+
+        let payload = b"signed-installer-payload";
+        let sha = hex::encode(Sha256::digest(payload));
+        let msg = canonical_windows_installer_signing_message(
+            "0.9.11",
+            "Flame.Contractor_0.9.11_x64-setup.exe",
+            payload.len() as u64,
+            &sha,
+        );
+        let sig_b64 = BASE64_STANDARD.encode(signing_key.sign(&msg).to_bytes());
+
+        assert!(verify_windows_installer_signature(
+            &pub_b64,
+            "0.9.11",
+            "Flame.Contractor_0.9.11_x64-setup.exe",
+            payload.len() as u64,
+            &sha,
+            &sig_b64
+        )
+        .is_ok());
+
+        // Tampered version or size fails verification
+        assert!(verify_windows_installer_signature(
+            &pub_b64,
+            "0.9.12",
+            "Flame.Contractor_0.9.11_x64-setup.exe",
+            payload.len() as u64,
+            &sha,
+            &sig_b64
+        )
+        .is_err());
+
+        // Post-upgrade notice lifecycle: 0.9.10 -> 0.9.11 requires matching backend /health version
+        let root = temp_dir("post-upgrade");
+        let _old = DesktopUpdateCoordinator::new(
+            None,
+            Some(pub_b64.clone()),
+            "0.9.10".to_string(),
+            DistributionKind::Installed,
+            root.clone(),
+        );
+        let upgraded = DesktopUpdateCoordinator::new(
+            None,
+            Some(pub_b64.clone()),
+            "0.9.11".to_string(),
+            DistributionKind::Installed,
+            root.clone(),
+        );
+        assert!(upgraded.snapshot().post_upgrade_notice_version.is_none());
+        assert!(upgraded.confirm_backend_health_version("0.9.10").is_none());
+        let confirmed = upgraded.confirm_backend_health_version("0.9.11").unwrap();
+        assert_eq!(confirmed.post_upgrade_notice_version.as_deref(), Some("0.9.11"));
+        let dismissed = upgraded.dismiss_post_upgrade_notice();
+        assert!(dismissed.post_upgrade_notice_version.is_none());
+        assert!(upgraded.confirm_backend_health_version("0.9.11").is_none());
+
+        // Auto-install guard rejects portable even if signed, and verifies Installed + signed file
+        let updates_dir = root.join("updates");
+        fs::create_dir_all(&updates_dir).unwrap();
+        let file_path = updates_dir.join("Flame.Contractor_0.9.11_x64-setup.exe");
+        fs::write(&file_path, payload).unwrap();
+        {
+            let mut st = upgraded.state.lock().unwrap();
+            st.status = "ready".to_string();
+            st.signature_verified = true;
+            st.can_auto_install = true;
+            st.downloaded_asset_kind = Some("installer".to_string());
+            st.downloaded_file_path = Some(file_path.to_string_lossy().to_string());
+            st.latest_release = Some(DesktopUpdateReleaseInfo {
+                version_name: "0.9.11".to_string(),
+                published_at: None,
+                release_page_url: None,
+                changelog: String::new(),
+                recent_releases: vec![],
+                installer: DesktopUpdateAssetInfo {
+                    filename: "Flame.Contractor_0.9.11_x64-setup.exe".to_string(),
+                    file_size: payload.len() as u64,
+                    sha256: sha.clone(),
+                    download_url: "https://dl.20190415.cloud/windows/releases/a.exe".to_string(),
+                    fallback_url: None,
+                    signature: Some(sig_b64.clone()),
+                },
+                portable: DesktopUpdateAssetInfo {
+                    filename: "FlameContractor-0.9.11-windows-x64-portable.zip".to_string(),
+                    file_size: 10,
+                    sha256: "b".repeat(64),
+                    download_url: "https://dl.20190415.cloud/windows/releases/a.zip".to_string(),
+                    fallback_url: None,
+                    signature: None,
+                },
+            });
+        }
+        assert!(upgraded.verified_auto_install_path().is_ok());
+
+        // Tampering with cached file on disk triggers TOCTOU SHA rejection and removes file
+        fs::write(&file_path, b"tampered-bytes").unwrap();
+        assert!(upgraded.verified_auto_install_path().is_err());
+        assert!(!file_path.exists());
 
         let _ = fs::remove_dir_all(&root);
     }

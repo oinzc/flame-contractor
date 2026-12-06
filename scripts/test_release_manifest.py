@@ -10,11 +10,16 @@ from unittest.mock import patch
 from release_manifest import (
     build_docker_manifest,
     build_windows_manifest,
+    canonical_windows_installer_signing_message,
     check_immutable_sha256_match,
     check_promotion_guard,
     compare_semver,
+    derive_ed25519_public_key_b64,
+    ed25519_sign_bytes,
+    ed25519_verify_bytes,
     is_stable_semver_tag,
     resolve_effective_min_version_code,
+    sign_windows_installer_file,
     store_immutable_r2_asset,
 )
 
@@ -162,3 +167,55 @@ class ReleaseManifestTests(unittest.TestCase):
             manifest = json.loads(output.read_bytes())
             self.assertIn("Improved updates", manifest["changelog"])
             self.assertEqual([item["versionName"] for item in manifest["recentReleases"]], ["0.9.100"])
+
+    def test_ed25519_matches_rfc8032_vectors_and_signs_windows_manifest(self):
+        import base64
+
+        # Official RFC 8032 Section 7.1 TEST 1 (empty message) & TEST 2 (0x72)
+        seed1_hex = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"
+        pub1_hex = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+        sig1_hex = (
+            "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155"
+            "5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+        )
+        pub1_b64 = derive_ed25519_public_key_b64(seed1_hex)
+        self.assertEqual(base64.b64decode(pub1_b64).hex(), pub1_hex)
+        sig1_b64 = ed25519_sign_bytes(seed1_hex, b"")
+        self.assertEqual(base64.b64decode(sig1_b64).hex(), sig1_hex)
+        self.assertTrue(ed25519_verify_bytes(pub1_b64, sig1_b64, b""))
+        self.assertFalse(ed25519_verify_bytes(pub1_b64, sig1_b64, b"x"))
+
+        # PKCS#8 PEM format round-trip + Windows installer canonical message
+        pkcs8_der = bytes.fromhex("302e020100300506032b657004220420") + bytes.fromhex(seed1_hex)
+        pem = (
+            "-----BEGIN PRIVATE KEY-----\n"
+            + base64.b64encode(pkcs8_der).decode("ascii")
+            + "\n-----END PRIVATE KEY-----\n"
+        )
+        self.assertEqual(derive_ed25519_public_key_b64(pem), pub1_b64)
+        with TemporaryDirectory() as tmp:
+            installer = Path(tmp) / "Flame.Contractor_0.9.11_x64-setup.exe"
+            portable = Path(tmp) / "FlameContractor-0.9.11-windows-x64-portable.zip"
+            sums = Path(tmp) / "SHA256SUMS-windows.txt"
+            installer.write_bytes(b"installer-binary")
+            portable.write_bytes(b"portable-zip")
+            sums.write_bytes(b"sums")
+            sig_b64 = sign_windows_installer_file(pem, "0.9.11", installer)
+            manifest = build_windows_manifest(
+                installer_path=installer,
+                portable_path=portable,
+                sha256sums_path=sums,
+                version_name="0.9.11",
+                base_url="https://dl.20190415.cloud",
+                github_repo="oinzc/flame-contractor",
+                tag="v0.9.11",
+                changelog="测试签名",
+                recent_releases=[],
+                installer_signature=sig_b64,
+            )
+            inst_asset = manifest["assets"]["installer"]
+            self.assertEqual(inst_asset["signature"], sig_b64)
+            msg = canonical_windows_installer_signing_message(
+                "0.9.11", inst_asset["filename"], inst_asset["fileSize"], inst_asset["sha256"]
+            )
+            self.assertTrue(ed25519_verify_bytes(pub1_b64, sig_b64, msg))

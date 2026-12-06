@@ -53,6 +53,7 @@ jobs:
                 secrets.CF_R2_SECRET_ACCESS_KEY != '' && secrets.CF_R2_BUCKET != '' &&
                 vars.FLAME_UPDATE_BASE_URL != '' }}
           RAW_UPDATE_BASE_URL: ${{ vars.FLAME_UPDATE_BASE_URL }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
         run: |
           $stable = "false"
           if ($env:GITHUB_REF.StartsWith("refs/tags/v")) {
@@ -71,12 +72,18 @@ jobs:
             $updateBaseUrl = $env:RAW_UPDATE_BASE_URL.Trim().TrimEnd("/")
             $manifestUrl = "$updateBaseUrl/windows/latest.json"
           }
+          $updaterPubKey = ""
+          if ($env:TAURI_SIGNING_PRIVATE_KEY) {
+            $updaterPubKey = (python scripts/release_manifest.py --derive-ed25519-pubkey).Trim()
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
           @(
             "stable=$stable"
             "version=$version"
             "r2_ready=$env:R2_READY"
             "update_base_url=$updateBaseUrl"
             "update_manifest_url=$manifestUrl"
+            "updater_public_key=$updaterPubKey"
           ) | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
       - name: 安装 Node.js 22
@@ -157,6 +164,7 @@ jobs:
         working-directory: desktop
         env:
           FLAME_WINDOWS_UPDATE_MANIFEST_URL: ${{ steps.meta.outputs.update_manifest_url }}
+          FLAME_UPDATER_PUBLIC_KEY: ${{ steps.meta.outputs.updater_public_key }}
         run: |
           npm ci
           npm run build
@@ -167,6 +175,7 @@ jobs:
           VERSION: ${{ steps.meta.outputs.version }}
           STABLE: ${{ steps.meta.outputs.stable }}
           UPDATE_BASE_URL: ${{ steps.meta.outputs.update_base_url }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
         run: |
           $version = $env:VERSION
           $distDir = "desktop/release-dist"
@@ -202,10 +211,16 @@ jobs:
             if ($env:STABLE -eq "true" -and $env:UPDATE_BASE_URL) {
               $baseUrlArgs = @("--base-url", $env:UPDATE_BASE_URL)
             }
+            $sigArgs = @()
+            if ($env:STABLE -eq "true" -and $env:TAURI_SIGNING_PRIVATE_KEY) {
+              $sig = (python scripts/release_manifest.py --sign-windows-installer --version-name $version --installer $installer).Trim()
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              if ($sig) { $sigArgs = @("--installer-signature", $sig) }
+            }
             python scripts/release_manifest.py --build-windows-manifest `
               --installer $installer --portable $portable --sha256sums "$distDir/SHA256SUMS-windows.txt" `
               --version-name $version --github-repo $env:GITHUB_REPOSITORY --tag $env:GITHUB_REF_NAME `
-              --output "$distDir/windows-latest.json" @baseUrlArgs
+              --output "$distDir/windows-latest.json" @baseUrlArgs @sigArgs
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
 
