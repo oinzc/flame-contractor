@@ -18,6 +18,10 @@ jobs:
     name: 发布前单测与构建门禁
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    outputs:
+      r2_ready: ${{ steps.distribution.outputs.r2_ready }}
+      deploy_flavor: ${{ steps.distribution.outputs.deploy_flavor }}
+      update_manifest_url: ${{ steps.distribution.outputs.update_manifest_url }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -25,6 +29,36 @@ jobs:
           python-version: "3.12"
           cache: pip
           cache-dependency-path: backend/requirements*.txt
+      - name: 校验镜像发版版本与标签
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            python3 scripts/bump_version.py --check --tag "${GITHUB_REF_NAME}"
+          else
+            python3 scripts/bump_version.py --check
+          fi
+          python3 -m unittest discover -s scripts/docker -p "test_*.py" -v
+      - name: 解析 Docker 部署标识与 R2 更新源
+        id: distribution
+        env:
+          R2_READY: >-
+            ${{ secrets.CF_R2_ACCOUNT_ID != '' && secrets.CF_R2_ACCESS_KEY_ID != '' &&
+                secrets.CF_R2_SECRET_ACCESS_KEY != '' && secrets.CF_R2_BUCKET != '' &&
+                vars.FLAME_UPDATE_BASE_URL != '' }}
+          UPDATE_BASE_URL: ${{ vars.FLAME_UPDATE_BASE_URL }}
+        run: |
+          set -euo pipefail
+          DEPLOY_FLAVOR=docker-custom
+          UPDATE_MANIFEST_URL=""
+          if [[ "${GITHUB_REPOSITORY}" == oinzc/flame-contractor ]]; then
+            DEPLOY_FLAVOR=docker-official
+            if [[ "${R2_READY}" == true ]]; then
+              UPDATE_MANIFEST_URL="${UPDATE_BASE_URL%/}/docker/latest.json"
+            fi
+          fi
+          echo "r2_ready=${R2_READY}" >> "${GITHUB_OUTPUT}"
+          echo "deploy_flavor=${DEPLOY_FLAVOR}" >> "${GITHUB_OUTPUT}"
+          echo "update_manifest_url=${UPDATE_MANIFEST_URL}" >> "${GITHUB_OUTPUT}"
       - name: 后端依赖与单测
         working-directory: backend
         run: |
@@ -70,11 +104,15 @@ jobs:
         env:
           REPO: ${{ github.repository }}
           COMMIT_SHA: ${{ github.sha }}
+          DEPLOY_FLAVOR: ${{ needs.verify.outputs.deploy_flavor }}
+          UPDATE_MANIFEST_URL: ${{ needs.verify.outputs.update_manifest_url }}
         run: |
           set -euo pipefail
           docker buildx create --name ghcr-builder --driver docker-container --use
           docker buildx build \
             --platform linux/amd64 \
+            --build-arg FLAME_DEPLOY_FLAVOR="${DEPLOY_FLAVOR}" \
+            --build-arg FLAME_UPDATE_MANIFEST_URL="${UPDATE_MANIFEST_URL}" \
             --provenance=false \
             --sbom=false \
             --label "org.opencontainers.image.source=https://github.com/${REPO}" \
@@ -123,12 +161,16 @@ jobs:
           COMMIT_SHA: ${{ github.sha }}
           IMAGE: ${{ steps.meta.outputs.image }}
           SHORT_SHA: ${{ steps.meta.outputs.short_sha }}
+          DEPLOY_FLAVOR: ${{ needs.verify.outputs.deploy_flavor }}
+          UPDATE_MANIFEST_URL: ${{ needs.verify.outputs.update_manifest_url }}
         run: |
           set -euo pipefail
           printf '%s\n' "${GHCR_TOKEN}" | docker login ghcr.io -u "${ACTOR}" --password-stdin
           ARCH_TAG="${IMAGE}:sha-${SHORT_SHA}-amd64"
           docker buildx build \
             --platform linux/amd64 \
+            --build-arg FLAME_DEPLOY_FLAVOR="${DEPLOY_FLAVOR}" \
+            --build-arg FLAME_UPDATE_MANIFEST_URL="${UPDATE_MANIFEST_URL}" \
             --provenance=false \
             --sbom=false \
             --label "org.opencontainers.image.source=https://github.com/${REPO}" \
@@ -168,11 +210,15 @@ jobs:
         env:
           REPO: ${{ github.repository }}
           COMMIT_SHA: ${{ github.sha }}
+          DEPLOY_FLAVOR: ${{ needs.verify.outputs.deploy_flavor }}
+          UPDATE_MANIFEST_URL: ${{ needs.verify.outputs.update_manifest_url }}
         run: |
           set -euo pipefail
           docker buildx create --name ghcr-builder --driver docker-container --use
           docker buildx build \
             --platform linux/arm64 \
+            --build-arg FLAME_DEPLOY_FLAVOR="${DEPLOY_FLAVOR}" \
+            --build-arg FLAME_UPDATE_MANIFEST_URL="${UPDATE_MANIFEST_URL}" \
             --provenance=false \
             --sbom=false \
             --label "org.opencontainers.image.source=https://github.com/${REPO}" \
@@ -221,12 +267,16 @@ jobs:
           COMMIT_SHA: ${{ github.sha }}
           IMAGE: ${{ steps.meta.outputs.image }}
           SHORT_SHA: ${{ steps.meta.outputs.short_sha }}
+          DEPLOY_FLAVOR: ${{ needs.verify.outputs.deploy_flavor }}
+          UPDATE_MANIFEST_URL: ${{ needs.verify.outputs.update_manifest_url }}
         run: |
           set -euo pipefail
           printf '%s\n' "${GHCR_TOKEN}" | docker login ghcr.io -u "${ACTOR}" --password-stdin
           ARCH_TAG="${IMAGE}:sha-${SHORT_SHA}-arm64"
           docker buildx build \
             --platform linux/arm64 \
+            --build-arg FLAME_DEPLOY_FLAVOR="${DEPLOY_FLAVOR}" \
+            --build-arg FLAME_UPDATE_MANIFEST_URL="${UPDATE_MANIFEST_URL}" \
             --provenance=false \
             --sbom=false \
             --label "org.opencontainers.image.source=https://github.com/${REPO}" \
@@ -246,6 +296,11 @@ jobs:
     permissions:
       contents: read
       packages: write
+    outputs:
+      image: ${{ steps.meta.outputs.image }}
+      digest: ${{ steps.index.outputs.digest }}
+      promote_latest: ${{ steps.meta.outputs.promote_latest }}
+      stable_version: ${{ steps.meta.outputs.stable_version }}
     steps:
       - uses: actions/checkout@v7
       - name: 计算目标标签集合
@@ -261,6 +316,7 @@ jobs:
             --sha "${COMMIT_SHA}" \
             --github-output "${GITHUB_OUTPUT}"
       - name: 合并并校验 linux/amd64 + linux/arm64 Manifest
+        id: index
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           ACTOR: ${{ github.actor }}
@@ -268,17 +324,21 @@ jobs:
           COMMIT_SHA: ${{ github.sha }}
           TAGS: ${{ steps.meta.outputs.tags }}
           IMAGE: ${{ steps.meta.outputs.image }}
-          SHORT_SHA: ${{ steps.meta.outputs.short_sha }}
+          PROMOTE_LATEST: ${{ steps.meta.outputs.promote_latest }}
           DIGEST_AMD64: ${{ needs.build-amd64.outputs.digest }}
           DIGEST_ARM64: ${{ needs.build-arm64.outputs.digest }}
         run: |
           set -euo pipefail
+          if [[ "${PROMOTE_LATEST}" == true ]]; then
+            python3 scripts/release_manifest.py --check-stable-tag "${GITHUB_REF_NAME}"
+          fi
           printf '%s\n' "${GHCR_TOKEN}" | docker login ghcr.io -u "${ACTOR}" --password-stdin
           TAG_ARGS=()
           for tag in ${TAGS}; do
             TAG_ARGS+=(-t "${tag}")
           done
-          docker buildx imagetools create \
+          INDEX_METADATA="${RUNNER_TEMP}/image-index.json"
+          docker buildx imagetools create --metadata-file "${INDEX_METADATA}" \
             --annotation "index:org.opencontainers.image.source=https://github.com/${REPO}" \
             --annotation "index:org.opencontainers.image.revision=${COMMIT_SHA}" \
             --annotation "index:org.opencontainers.image.licenses=PolyForm-Noncommercial-1.0.0" \
@@ -286,7 +346,70 @@ jobs:
             "${DIGEST_AMD64}" \
             "${DIGEST_ARM64}"
 
-          INSPECT_OUT="$(docker buildx imagetools inspect "${IMAGE}:sha-${SHORT_SHA}")"
-          echo "${INSPECT_OUT}"
-          echo "${INSPECT_OUT}" | grep -q "linux/amd64"
-          echo "${INSPECT_OUT}" | grep -q "linux/arm64"
+          DIGEST="$(jq -er '."containerimage.descriptor".digest | select(test("^sha256:[0-9a-f]{64}$"))' "${INDEX_METADATA}")"
+          docker buildx imagetools inspect --raw "${IMAGE}@${DIGEST}" |
+            jq -e --arg amd64 "${DIGEST_AMD64##*@}" --arg arm64 "${DIGEST_ARM64##*@}" '
+              .mediaType == "application/vnd.oci.image.index.v1+json" and
+              any(.manifests[]; .platform.os == "linux" and .platform.architecture == "amd64" and .digest == $amd64) and
+              any(.manifests[]; .platform.os == "linux" and .platform.architecture == "arm64" and .digest == $arm64)
+            '
+          echo "digest=${DIGEST}" >> "${GITHUB_OUTPUT}"
+
+  promote-docker-stable:
+    name: 推广 Docker 稳定镜像
+    needs: [verify, publish-manifest]
+    if: needs.publish-manifest.outputs.promote_latest == 'true'
+    concurrency:
+      group: promote-docker-stable
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: 防回拨校验并推广已验证的 OCI index
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACTOR: ${{ github.actor }}
+          CF_R2_ACCOUNT_ID: ${{ secrets.CF_R2_ACCOUNT_ID }}
+          CF_R2_BUCKET: ${{ secrets.CF_R2_BUCKET }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.CF_R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.CF_R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          AWS_EC2_METADATA_DISABLED: 'true'
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+          AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+          R2_READY: ${{ needs.verify.outputs.r2_ready }}
+          IMAGE: ${{ needs.publish-manifest.outputs.image }}
+          VERSION: ${{ needs.publish-manifest.outputs.stable_version }}
+          DIGEST: ${{ needs.publish-manifest.outputs.digest }}
+        run: |
+          set -euo pipefail
+          EXISTING=()
+          if [[ "${R2_READY}" == true ]]; then
+            python3 scripts/release_manifest.py --fetch-r2-manifest docker/latest.json --output current.json
+            if [[ -f current.json ]]; then EXISTING+=(--existing-manifest current.json); fi
+          fi
+          git ls-remote --tags --refs origin 'refs/tags/v*' > remote-tags.txt
+          DECISION="$(python3 scripts/release_manifest.py --check-promotion \
+            --version-name "${VERSION}" --git-tags-file remote-tags.txt "${EXISTING[@]}")"
+          if [[ "${DECISION}" == skip_older ]]; then
+            echo "::notice::Docker ${VERSION} 早于当前稳定版本或仓库正式 Tag，保留现行指针。"
+            exit 0
+          fi
+
+          if [[ "${R2_READY}" == true ]]; then
+            python3 scripts/release_manifest.py --build-docker-manifest \
+              --version-name "${VERSION}" --tag "${GITHUB_REF_NAME}" --github-repo "${GITHUB_REPOSITORY}" \
+              --image "${IMAGE}" --digest "${DIGEST}" --architectures linux/amd64 linux/arm64 --output latest.json
+          fi
+          printf '%s\n' "${GHCR_TOKEN}" | docker login ghcr.io -u "${ACTOR}" --password-stdin
+          LATEST_METADATA="${RUNNER_TEMP}/latest-index.json"
+          docker buildx imagetools create --metadata-file "${LATEST_METADATA}" -t "${IMAGE}:latest" "${IMAGE}@${DIGEST}"
+          jq -e --arg digest "${DIGEST}" '."containerimage.descriptor".digest == $digest' "${LATEST_METADATA}"
+          if [[ "${R2_READY}" == true ]]; then
+            python3 scripts/release_manifest.py --publish-r2-manifest docker/latest.json \
+              --manifest latest.json "${EXISTING[@]}"
+          fi

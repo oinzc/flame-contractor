@@ -18,6 +18,13 @@ jobs:
     name: 构建独立 Android APK (Universal)
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    outputs:
+      stable: ${{ steps.meta.outputs.stable }}
+      signed: ${{ steps.build_apk.outputs.signed }}
+      r2_ready: ${{ steps.meta.outputs.r2_ready }}
+      update_base_url: ${{ steps.meta.outputs.update_base_url }}
+      version: ${{ steps.meta.outputs.version }}
+      version_code: ${{ steps.meta.outputs.version_code }}
     steps:
       - name: 检出代码
         uses: actions/checkout@v4
@@ -49,26 +56,36 @@ jobs:
       - name: 解析版本号与更新源配置
         id: meta
         env:
-          RAW_UPDATE_MANIFEST_URL: ${{ vars.FLAME_UPDATE_MANIFEST_URL }}
+          R2_READY: >-
+            ${{ secrets.CF_R2_ACCOUNT_ID != '' && secrets.CF_R2_ACCESS_KEY_ID != '' &&
+                secrets.CF_R2_SECRET_ACCESS_KEY != '' && secrets.CF_R2_BUCKET != '' &&
+                vars.FLAME_UPDATE_BASE_URL != '' }}
           RAW_UPDATE_BASE_URL: ${{ vars.FLAME_UPDATE_BASE_URL }}
           RUN_NUMBER: ${{ github.run_number }}
         run: |
           set -euo pipefail
+          STABLE=false
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             VERSION="${GITHUB_REF_NAME#v}"
             VERSION_CODE="$(python3 scripts/android_release_manifest.py --compute-version-code "${VERSION}")"
+            if python3 scripts/release_manifest.py --check-stable-tag "${GITHUB_REF_NAME}"; then
+              STABLE=true
+            fi
           else
             SHORT_SHA="$(git rev-parse --short HEAD)"
             VERSION="dev-${SHORT_SHA}"
             VERSION_CODE="${RUN_NUMBER}"
           fi
 
-          UPDATE_BASE_URL="$(printf '%s' "${RAW_UPDATE_BASE_URL}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's:/*$::')"
-          UPDATE_MANIFEST_URL="$(printf '%s' "${RAW_UPDATE_MANIFEST_URL}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
-          if [[ -z "${UPDATE_MANIFEST_URL}" && -n "${UPDATE_BASE_URL}" ]]; then
+          UPDATE_BASE_URL=""
+          UPDATE_MANIFEST_URL=""
+          if [[ "${R2_READY}" == true ]]; then
+            UPDATE_BASE_URL="$(printf '%s' "${RAW_UPDATE_BASE_URL}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's:/*$::')"
             UPDATE_MANIFEST_URL="${UPDATE_BASE_URL}/android/latest.json"
           fi
 
+          echo "stable=${STABLE}" >> "${GITHUB_OUTPUT}"
+          echo "r2_ready=${R2_READY}" >> "${GITHUB_OUTPUT}"
           echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
           echo "version_code=${VERSION_CODE}" >> "${GITHUB_OUTPUT}"
           echo "update_base_url=${UPDATE_BASE_URL}" >> "${GITHUB_OUTPUT}"
@@ -129,16 +146,6 @@ jobs:
             --output build-dist/SHA256SUMS-android.txt \
             --files build-dist/*.apk
 
-      - name: 上传 Android APK 构建产物
-        uses: actions/upload-artifact@v7
-        with:
-          name: flame-contractor-android-apk
-          path: |
-            android/build-dist/*.apk
-            android/build-dist/SHA256SUMS-android.txt
-          retention-days: 30
-          if-no-files-found: error
-
       - name: 发布签名 APK 与 latest.json 到 GitHub Release（仅 Tag 且已配置签名密钥）
         if: startsWith(github.ref, 'refs/tags/v') && steps.build_apk.outputs.signed == 'true'
         env:
@@ -146,6 +153,7 @@ jobs:
           TAG: ${{ github.ref_name }}
           VERSION: ${{ steps.meta.outputs.version }}
           VERSION_CODE: ${{ steps.meta.outputs.version_code }}
+          STABLE: ${{ steps.meta.outputs.stable }}
           FLAME_UPDATE_BASE_URL: ${{ steps.meta.outputs.update_base_url }}
           FLAME_UPDATE_MIN_VERSION_CODE: ${{ vars.FLAME_UPDATE_MIN_VERSION_CODE }}
         run: |
@@ -154,7 +162,7 @@ jobs:
           APK_PATH="android/build-dist/${APK_FILENAME}"
           MANIFEST_PATH="android/build-dist/latest.json"
           RAW_NOTES_FILE="${RUNNER_TEMP}/android-release-raw-notes.md"
-          NOTES_FILE="${RUNNER_TEMP}/android-release-notes.md"
+          NOTES_FILE="android/build-dist/release-notes.md"
 
           python3 scripts/android_release_manifest.py \
             --extract-changelog CHANGELOG.md \
@@ -162,10 +170,12 @@ jobs:
             --output "${RAW_NOTES_FILE}" || true
 
           if ! gh release view "${TAG}" >/dev/null 2>&1; then
+            RELEASE_FLAGS=()
+            if [[ "${STABLE}" != true ]]; then RELEASE_FLAGS+=(--prerelease); fi
             if [[ -s "${RAW_NOTES_FILE}" ]]; then
-              gh release create "${TAG}" --title "${TAG}" --notes-file "${RAW_NOTES_FILE}" || gh release view "${TAG}" >/dev/null 2>&1
+              gh release create "${TAG}" "${RELEASE_FLAGS[@]}" --title "${TAG}" --notes-file "${RAW_NOTES_FILE}" || gh release view "${TAG}" >/dev/null 2>&1
             else
-              gh release create "${TAG}" --generate-notes || gh release view "${TAG}" >/dev/null 2>&1
+              gh release create "${TAG}" "${RELEASE_FLAGS[@]}" --generate-notes || gh release view "${TAG}" >/dev/null 2>&1
             fi
           fi
 
@@ -201,7 +211,7 @@ jobs:
             MIN_VERSION_CODE="0"
           fi
 
-          if [[ -n "${FLAME_UPDATE_BASE_URL}" ]]; then
+          if [[ "${STABLE}" == true && -n "${FLAME_UPDATE_BASE_URL}" ]]; then
             MANIFEST_BASE_URL="${FLAME_UPDATE_BASE_URL}"
             APK_OBJECT_KEY="android/releases/${APK_FILENAME}"
           else
@@ -229,45 +239,70 @@ jobs:
           gh release upload "${TAG}" "${MANIFEST_PATH}" --clobber
           gh release upload "${TAG}" "android/build-dist/SHA256SUMS-android.txt" --clobber
 
-      - name: 同步上传签名 APK 与 latest.json 到 Cloudflare R2（可选）
-        if: startsWith(github.ref, 'refs/tags/v') && steps.build_apk.outputs.signed == 'true'
+      - name: 上传 Android APK 构建产物
+        uses: actions/upload-artifact@v7
+        with:
+          name: flame-contractor-android-apk
+          path: android/build-dist/
+          retention-days: 30
+          if-no-files-found: error
+
+  promote-android-stable:
+    name: 推广 Android 稳定更新
+    needs: build-android
+    if: needs.build-android.outputs.stable == 'true' && needs.build-android.outputs.signed == 'true' && needs.build-android.outputs.r2_ready == 'true'
+    concurrency:
+      group: promote-android-stable
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v7
+        with:
+          name: flame-contractor-android-apk
+          path: dist
+      - name: 校验不可变产物并推广 R2 指针
         env:
           CF_R2_ACCOUNT_ID: ${{ secrets.CF_R2_ACCOUNT_ID }}
-          CF_R2_ACCESS_KEY_ID: ${{ secrets.CF_R2_ACCESS_KEY_ID }}
-          CF_R2_SECRET_ACCESS_KEY: ${{ secrets.CF_R2_SECRET_ACCESS_KEY }}
           CF_R2_BUCKET: ${{ secrets.CF_R2_BUCKET }}
-          FLAME_UPDATE_BASE_URL: ${{ steps.meta.outputs.update_base_url }}
-          VERSION: ${{ steps.meta.outputs.version }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.CF_R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.CF_R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          AWS_EC2_METADATA_DISABLED: 'true'
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+          AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+          UPDATE_BASE_URL: ${{ needs.build-android.outputs.update_base_url }}
+          VERSION: ${{ needs.build-android.outputs.version }}
+          VERSION_CODE: ${{ needs.build-android.outputs.version_code }}
+          MIN_VERSION_CODE: ${{ vars.FLAME_UPDATE_MIN_VERSION_CODE || '0' }}
         run: |
           set -euo pipefail
-          if [[ -z "${CF_R2_ACCOUNT_ID}" || -z "${CF_R2_ACCESS_KEY_ID}" || -z "${CF_R2_SECRET_ACCESS_KEY}" || -z "${CF_R2_BUCKET}" || -z "${FLAME_UPDATE_BASE_URL}" ]]; then
-            echo "::notice::未检测到完整的 Cloudflare R2 Secrets（CF_R2_*）或 FLAME_UPDATE_BASE_URL 变量，本次优雅跳过 R2 同步上传，不影响 GitHub Release 发布。"
+          APK_FILENAME="FlameContractor-${VERSION}-android-universal-release.apk"
+          APK_KEY="android/releases/${APK_FILENAME}"
+          # 只创建缺失对象，写入 x-amz-meta-sha256，再 HEAD 核对长度和摘要。
+          python3 scripts/release_manifest.py --check-immutable-sha \
+            --r2-key "${APK_KEY}" --artifact "dist/${APK_FILENAME}" \
+            --content-type application/vnd.android.package-archive
+          python3 scripts/release_manifest.py --check-immutable-sha \
+            --r2-key "android/releases/SHA256SUMS-android-${VERSION}.txt" \
+            --artifact dist/SHA256SUMS-android.txt --content-type "text/plain; charset=utf-8"
+
+          python3 scripts/release_manifest.py --fetch-r2-manifest android/latest.json --output current.json
+          EXISTING=()
+          if [[ -f current.json ]]; then EXISTING+=(--existing-manifest current.json); fi
+          DECISION="$(python3 scripts/release_manifest.py --check-promotion --version-name "${VERSION}" "${EXISTING[@]}")"
+          if [[ "${DECISION}" == skip_older ]]; then
+            echo "::notice::Android ${VERSION} 早于当前稳定版本，保留现行指针。"
             exit 0
           fi
-
-          APK_FILENAME="FlameContractor-${VERSION}-android-universal-release.apk"
-          APK_PATH="android/build-dist/${APK_FILENAME}"
-          MANIFEST_PATH="android/build-dist/latest.json"
-          R2_ENDPOINT="https://${CF_R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
-
-          export AWS_ACCESS_KEY_ID="${CF_R2_ACCESS_KEY_ID}"
-          export AWS_SECRET_ACCESS_KEY="${CF_R2_SECRET_ACCESS_KEY}"
-          export AWS_DEFAULT_REGION="auto"
-          export AWS_EC2_METADATA_DISABLED="true"
-          export AWS_REQUEST_CHECKSUM_CALCULATION="when_required"
-          export AWS_RESPONSE_CHECKSUM_VALIDATION="when_required"
-
-          # 必须先上传 APK 再覆盖 latest.json，避免客户端读到新清单时 APK 尚未就绪
-          aws s3 cp "${APK_PATH}" \
-            "s3://${CF_R2_BUCKET}/android/releases/${APK_FILENAME}" \
-            --endpoint-url "${R2_ENDPOINT}" \
-            --content-type "application/vnd.android.package-archive" \
-            --cache-control "public, max-age=31536000, immutable" \
-            --no-progress
-
-          aws s3 cp "${MANIFEST_PATH}" \
-            "s3://${CF_R2_BUCKET}/android/latest.json" \
-            --endpoint-url "${R2_ENDPOINT}" \
-            --content-type "application/json; charset=utf-8" \
-            --cache-control "no-cache, max-age=60" \
-            --no-progress
+          python3 scripts/android_release_manifest.py --build-manifest \
+            --apk "dist/${APK_FILENAME}" --version-name "${VERSION}" --version-code "${VERSION_CODE}" \
+            --min-version-code "${MIN_VERSION_CODE}" "${EXISTING[@]}" \
+            --base-url "${UPDATE_BASE_URL}" --apk-object-key "${APK_KEY}" \
+            --release-page-url "https://github.com/${GITHUB_REPOSITORY}/releases/tag/${GITHUB_REF_NAME}" \
+            --changelog-file dist/release-notes.md --changelog-md CHANGELOG.md --output latest.json
+          python3 scripts/release_manifest.py --publish-r2-manifest android/latest.json \
+            --manifest latest.json "${EXISTING[@]}"

@@ -1,11 +1,11 @@
-# Android 应用内自动更新与 Cloudflare R2 分发部署指南
+# Android 应用内更新与多端 Cloudflare R2 分发部署指南
 
 本文档说明如何配置 **Cloudflare R2 + 自有域名**，配合 GitHub Actions（`.github/workflows/release-android.yml`）实现 Android 正式签名 APK 与 `latest.json` 更新清单的自动同步发布，让国内用户无需代理即可在应用内完成检查更新、SHA-256 校验与一键安装。
 
 > **架构要点**
 > 1. **零出口流量费 + 国内直连**：通过自有域名（如 `dl.20190415.cloud`）对外提供 R2 静态下载，避免依赖 GitHub Releases 直连或受限的 `*.r2.dev` 测试域；
-> 2. **原子发版顺序**：CI 严格按照「先上传版本号隔离的 APK（长缓存）→ 再覆盖 `android/latest.json`（短缓存）」执行，防止客户端读到新清单时安装包尚未就绪；
-> 3. **开源 Fork 友好**：未配置 R2 Secrets 或更新域名时，流水线仅打印 `::notice::` 优雅跳过 R2 同步，照常完成 GitHub Release 发布。
+> 2. **发布顺序**：先上传并验证带版本号的安装包与校验和，再推广该平台的稳定清单。Docker 先在 GHCR 核验双架构 OCI index，再用同一 digest 更新 `:latest` 和 R2 清单。
+> 3. **开源 Fork 友好**：R2 配置缺失时，GitHub Release 继续发布，清单下载地址回退到 GitHub，构建时注入的客户端更新源为空。
 
 ---
 
@@ -15,9 +15,13 @@
 
 1. 登录 [Cloudflare Dashboard](https://dash.cloudflare.com/) → 左侧菜单 **R2 Object Storage** → 点击 **Create bucket**。
 2. 填写存储桶名称（例如 `flame-contractor-releases`），Location 保持默认 **Automatic**（或选择 **Asia-Pacific (APAC)**），点击创建。
-3. 本项目在桶内使用的对象路径规划如下（由 CI 自动写入，无需手动建目录）：
-   - 历史/当前正式 APK：`android/releases/FlameContractor-<version>-android-universal-release.apk`（`Cache-Control: public, max-age=31536000, immutable`）
-   - 最新版本清单：`android/latest.json`（`Cache-Control: no-cache, max-age=60`）
+3. CI 会自动写入以下对象路径。稳定清单使用 `Cache-Control: no-cache, max-age=60`，带版本号的文件使用 `Cache-Control: public, max-age=31536000, immutable`。
+
+| 平台 | 稳定清单 | 不可变产物 |
+| --- | --- | --- |
+| Android | `android/latest.json` | `android/releases/FlameContractor-<version>-android-universal-release.apk`、`android/releases/SHA256SUMS-android-<version>.txt` |
+| Windows | `windows/latest.json` | `windows/releases/Flame.Contractor_<version>_x64-setup.exe`、`windows/releases/FlameContractor-<version>-windows-x64-portable.zip`、`windows/releases/SHA256SUMS-windows-<version>.txt` |
+| Docker | `docker/latest.json` | 镜像保存在 GHCR，清单记录双架构 OCI index 的 digest |
 
 ### 第 2 步：绑定自有域名（例如 `dl.20190415.cloud`）
 
@@ -49,8 +53,7 @@
 
 | 变量名 | 必填 | 示例值 | 说明 |
 | --- | --- | --- | --- |
-| `FLAME_UPDATE_BASE_URL` | 推荐必填 | `https://dl.20190415.cloud` | R2 自有域名根地址（必须为 `https://`，建议不带尾斜杠）。CI 会自动拼出 APK 下载地址与默认清单地址 `${FLAME_UPDATE_BASE_URL}/android/latest.json`。 |
-| `FLAME_UPDATE_MANIFEST_URL` | 可选 | `https://dl.20190415.cloud/android/latest.json` | 仅当客户端读取清单的 URL 与 `FLAME_UPDATE_BASE_URL` 默认推导路径不同时填写；配置后优先级高于自动推导。 |
+| `FLAME_UPDATE_BASE_URL` | 启用 R2 时必填 | `https://dl.20190415.cloud` | R2 自有 HTTPS 域名根地址。CI 从该地址推导各平台的清单和文件 URL。 |
 | `FLAME_UPDATE_MIN_VERSION_CODE` | 可选 | `0` | 自动发版时写入 `latest.json` 的 `minVersionCode`，常规发版留空即可（默认 `0`）。 |
 
 #### 2. Repository Secrets（`Secrets` 标签页）
@@ -63,9 +66,9 @@
 | `CF_R2_BUCKET` | 第 1 步创建的存储桶名称（如 `flame-contractor-releases`） |
 
 > **未配置时的回退行为**
-> - 只有同时配置了 4 个 `CF_R2_*` Secrets **且** `FLAME_UPDATE_BASE_URL` 非空时，CI 才会执行 R2 上传；否则仅打印 `::notice::` 跳过，不影响 GitHub Release。
-> - 当 `FLAME_UPDATE_BASE_URL` 非空但未配置 `CF_R2_*` Secrets 时，`latest.json` 中的 `downloadUrl` 仍会指向 `FLAME_UPDATE_BASE_URL`，请务必**成对配置**变量与 Secrets，避免生成指向未上传文件的链接。
-> - 当 `FLAME_UPDATE_BASE_URL` 为空时，`latest.json` 的 `downloadUrl` 自动回退为 GitHub Release 下载链接，客户端内置 `UPDATE_MANIFEST_URL` 为空字符串（不发起网络请求）。
+> - 三个工作流共用 `R2_READY` 准入条件。4 个 `CF_R2_*` Secrets 与 `FLAME_UPDATE_BASE_URL` 全部非空时才启用 R2。
+> - 任一项缺失时，Android 的 GitHub 附件 `latest.json` 和 Windows 的 `windows-latest.json` 均使用 GitHub Release 下载地址，客户端更新源留空。Docker 仍可发布正式版 `:latest`，推广前会检查仓库的正式 Tag。
+> - 只有正式 `vX.Y.Z` 可推广稳定清单和 Docker `:latest`。预发布产物可通过 GitHub Pre-release 或 GHCR 预发布标签获取。
 
 ### 第 5 步：发版验证与本地联调
 
@@ -84,6 +87,15 @@
    update.manifest.url=https://dl.20190415.cloud/android/latest.json
    ```
    或在执行 Gradle 时通过 `-PupdateManifestUrl=https://dl.20190415.cloud/android/latest.json` / 环境变量 `FLAME_UPDATE_MANIFEST_URL` 注入。
+
+---
+
+## 不可变产物与稳定指针
+
+- Android 和 Windows 在上传前对对象执行 HEAD 并核对 `x-amz-meta-sha256`。早期没有元数据的对象通过 R2 源站读取实际内容并计算 SHA-256。哈希相同则跳过上传，哈希冲突则发版失败，新产物需使用新版本号。
+- 对缺失对象使用 `If-None-Match: *` 创建并写入 SHA-256 元数据，再用 HEAD 核验字节数和摘要。全部文件就绪后才读取现行清单并执行 `--check-promotion`。
+- 各平台稳定推广作业使用独立的 GitHub Actions 并发组。旧 Tag 重跑时保留较新的指针。覆盖前同时检查清单 ETag，避免覆盖读取后被运维热改的内容。若 ETag 已变化，重跑推广作业读取最新状态。
+- Docker 比较 R2 清单（启用 R2 时）和仓库最高正式 Tag。推广通过后为已验证的 OCI index digest 打 `:latest`，再以同一 digest 写入 R2。镜像打标成功而 R2 写入失败时，重跑推广作业即可补齐。
 
 ---
 
@@ -151,38 +163,36 @@ isMandatory = isUpdateAvailable && minVersionCode > 0 && currentVersionCode < mi
 
 1. 在 GitHub Repository Variables 中临时将 `FLAME_UPDATE_MIN_VERSION_CODE` 设为目标最低版本码（例如刚修复 `0.6.1` 的问题并发布 `v0.6.2`，则设为 `602`，要求所有 `< 602` 的旧端强制升级）。
 2. 打 Tag 推送（如 `v0.6.2`）完成自动发版。
-3. 确认线上 `latest.json` 生效后，可根据需要保留该基线或在下一次常规发版前改回 `0`。
+3. 确认线上 `latest.json` 生效后，可按下一版本的发布要求配置该变量。同版本重跑会保留 R2 与变量两者中的较高值。
 
 ### 操作方式 B：不重编 APK，直接热更新 R2 上的 `latest.json`
 
 若修复版 `v0.6.2`（`versionCode=602`）已发布在 R2，仅需事后追加强提醒：
 
 ```bash
-# 1. 拉取当前线上的 latest.json 并修改 minVersionCode（必须 <= versionCode）
-curl -fsSL https://dl.20190415.cloud/android/latest.json -o latest.json
-python3 -c '
-import json, pathlib
-p = pathlib.Path("latest.json")
-data = json.loads(p.read_text(encoding="utf-8"))
-data["minVersionCode"] = data["versionCode"]
-p.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-'
-
-# 2. 覆盖上传到 R2（注意设置短缓存头）
+export CF_R2_ACCOUNT_ID="<CF_R2_ACCOUNT_ID>"
+export CF_R2_BUCKET="<CF_R2_BUCKET>"
 export AWS_ACCESS_KEY_ID="<CF_R2_ACCESS_KEY_ID>"
 export AWS_SECRET_ACCESS_KEY="<CF_R2_SECRET_ACCESS_KEY>"
 export AWS_DEFAULT_REGION="auto"
 export AWS_REQUEST_CHECKSUM_CALCULATION="when_required"
 export AWS_RESPONSE_CHECKSUM_VALIDATION="when_required"
 
-aws s3 cp latest.json \
-  "s3://<CF_R2_BUCKET>/android/latest.json" \
-  --endpoint-url "https://<CF_R2_ACCOUNT_ID>.r2.cloudflarestorage.com" \
-  --content-type "application/json; charset=utf-8" \
-  --cache-control "no-cache, max-age=60"
+# 1. 从 R2 源站读取现行清单及 ETag，并修改 minVersionCode。
+python3 scripts/release_manifest.py --fetch-r2-manifest android/latest.json --output current.json
+python3 -c '
+import json, pathlib
+data = json.loads(pathlib.Path("current.json").read_bytes())
+data["minVersionCode"] = data["versionCode"]
+pathlib.Path("latest.json").write_bytes((json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+'
+
+# 2. ETag 匹配时更新清单，并设置短缓存头。
+python3 scripts/release_manifest.py --publish-r2-manifest android/latest.json \
+  --manifest latest.json --existing-manifest current.json
 ```
 
-> 切勿将 `minVersionCode` 设置为大于当前 `versionCode` 的数值；脚本会在生成阶段直接报错拦截。
+> `minVersionCode` 必须在 `0..versionCode` 内。需要主动下调同版本强更阈值时，使用 `android_release_manifest.py --build-manifest --existing-manifest current.json --allow-lower-min-version`，并提供目标最低版本码和其余构建参数，再核对并上传清单。自动推广始终保留同版本较高阈值。
 
 ---
 
@@ -211,8 +221,8 @@ aws s3 cp latest.json \
    ```bash
    curl -fsSI "$(python3 -c 'import json; print(json.load(open("rollback-latest.json"))["downloadUrl"])')"
    ```
-   若 R2 中缺少该稳定版 APK，先用 `aws s3 cp` 上传 APK（带 `application/vnd.android.package-archive` 与 `public, max-age=31536000, immutable`），再执行下一步。
-3. **覆盖上传 `android/latest.json`**：
+   若 R2 中缺少该稳定版 APK，先设置下方的 R2 环境变量，再运行 `python3 scripts/release_manifest.py --check-immutable-sha --r2-key <对象路径> --artifact <APK路径> --content-type application/vnd.android.package-archive` 创建并校验对象。
+3. **读取现行清单并显式批准回拨，然后更新 `android/latest.json`**：
    ```bash
    export AWS_ACCESS_KEY_ID="<CF_R2_ACCESS_KEY_ID>"
    export AWS_SECRET_ACCESS_KEY="<CF_R2_SECRET_ACCESS_KEY>"
@@ -220,11 +230,13 @@ aws s3 cp latest.json \
    export AWS_REQUEST_CHECKSUM_CALCULATION="when_required"
    export AWS_RESPONSE_CHECKSUM_VALIDATION="when_required"
 
-   aws s3 cp rollback-latest.json \
-     "s3://<CF_R2_BUCKET>/android/latest.json" \
-     --endpoint-url "https://<CF_R2_ACCOUNT_ID>.r2.cloudflarestorage.com" \
-     --content-type "application/json; charset=utf-8" \
-     --cache-control "no-cache, max-age=60"
+   export CF_R2_ACCOUNT_ID="<CF_R2_ACCOUNT_ID>"
+   export CF_R2_BUCKET="<CF_R2_BUCKET>"
+   python3 scripts/release_manifest.py --fetch-r2-manifest android/latest.json --output current.json
+   python3 scripts/release_manifest.py --check-promotion --version-name 0.6.0 \
+     --existing-manifest current.json --allow-rollback
+   python3 scripts/release_manifest.py --publish-r2-manifest android/latest.json \
+     --manifest rollback-latest.json --existing-manifest current.json
    ```
 4. **立即清缓存与收尾**：
    - 如需不等 60 秒 TTL，在 Cloudflare Dashboard → 对应域名 → **Caching → Configuration → Purge Cache → Custom Purge**，刷新 `https://dl.20190415.cloud/android/latest.json`。

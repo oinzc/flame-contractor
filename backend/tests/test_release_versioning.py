@@ -33,7 +33,7 @@ def _write_bytes(path: Path, text: str, newline: str) -> None:
 
 
 def _create_fixture_repo(root: Path, version: str = "0.3.0") -> dict[str, bytes]:
-    """在临时目录构造包含全部 10 个版本声明文件的最小夹具仓库。"""
+    """在临时目录构造包含所有版本声明文件的最小夹具仓库。"""
     files: dict[str, tuple[str, str]] = {
         "backend/app/core/config.py": (
             'class Settings:\n    app_name: str = "Flame Contractor"\n    version: str = "'
@@ -128,6 +128,52 @@ def _create_fixture_repo(root: Path, version: str = "0.3.0") -> dict[str, bytes]
             "\n",
         ),
     }
+    repo_url = "https://github.com/oinzc/flame-contractor/releases"
+    release_url = f"{repo_url}/tag/v{version}"
+    assets = {
+        "android": f"FlameContractor-{version}-android-universal-release.apk",
+        "windows": f"Flame.Contractor_{version}_x64-setup.exe",
+        "windows-portable": f"FlameContractor-{version}-windows-x64-portable.zip",
+        "sha256-android": "SHA256SUMS-android.txt",
+        "sha256-windows": "SHA256SUMS-windows.txt",
+    }
+    asset_lines = [
+        f"    '{key}': {{ name: '{name}', version: '{version}', tag: 'v{version}', "
+        f"releaseUrl: '{release_url}', githubUrl: '{repo_url}/download/v{version}/{name}' }},"
+        for key, name in assets.items()
+    ]
+    html_asset_lines = [
+        f'<span data-asset-name="{key}">{assets[key]}</span>'
+        for key in ("android", "windows", "windows-portable")
+    ]
+    files.update({
+        "website/package.json": (files["frontend/package.json"][0], "\n"),
+        "website/package-lock.json": (files["frontend/package-lock.json"][0], "\r\n"),
+        "website/worker/release.ts": (f"export const BASELINE_TAG = 'v{version}'\n", "\n"),
+        "website/src/release.ts": (
+            "export const DEFAULT_RELEASE: ReleaseData = {\n"
+            f"  tag: 'v{version}',\n  version: '{version}',\n  releaseUrl: '{release_url}',\n"
+            "  assets: {\n" + "\n".join(asset_lines) + "\n  },\n}\n"
+            f"const historical = 'v{version}'\n",
+            "\r\n",
+        ),
+        "website/index.html": (
+            f'<span id="nav-version">v{version}</span>\n'
+            f'<span id="hero-version-tag">v{version}</span>\n'
+            f'<code id="dl-version-text">v{version}</code>\n'
+            f'<span id="dl-android-btn-label">国内直连下载 APK（v{version}）</span>\n'
+            + "\n".join(html_asset_lines) + "\n"
+            f'<img alt="实拍 v{version}" data-zoom-caption="实拍 v{version}">\n'
+            f'<span data-asset-name="sha256-windows">历史 v{version}</span>\n',
+            "\n",
+        ),
+        "website/tests/worker.test.ts": (
+            f"test('GET /api/release falls back cleanly to baseline v{version} when upstream is unreachable', async () => {{\n"
+            f"  assert.equal(data.tag, BASELINE_TAG)\n  assert.equal(data.tag, 'v{version}')\n}})\n"
+            f"test('other version', () => {{\n  assert.equal(data.tag, 'v{version}')\n}})\n",
+            "\n",
+        ),
+    })
     raw_before: dict[str, bytes] = {}
     for rel, (content, nl) in files.items():
         path = root / rel
@@ -154,7 +200,7 @@ def test_bump_and_check_updates_only_target_packages_and_preserves_third_party_a
     _create_fixture_repo(tmp_path, version="0.3.0")
 
     updated = mod.bump_repo_versions(tmp_path, "0.5.0")
-    assert len(updated) == 10
+    assert len(updated) == 16
 
     assert mod.check_repo_versions(tmp_path) == "0.5.0"
     assert mod.check_repo_versions(tmp_path, tag="v0.5.0") == "0.5.0"
@@ -164,7 +210,7 @@ def test_bump_and_check_updates_only_target_packages_and_preserves_third_party_a
     assert b'name = "web_atoms"\r\nversion = "0.3.0"' in cargo_lock
     assert b'name = "flame-contractor-desktop"\r\nversion = "0.5.0"' in cargo_lock
 
-    for lock_rel in ("frontend/package-lock.json", "desktop/package-lock.json"):
+    for lock_rel in ("frontend/package-lock.json", "desktop/package-lock.json", "website/package-lock.json"):
         lock_data = json.loads((tmp_path / lock_rel).read_text(encoding="utf-8"))
         assert lock_data["version"] == "0.5.0"
         assert lock_data["packages"][""]["version"] == "0.5.0"
@@ -180,6 +226,45 @@ def test_bump_and_check_updates_only_target_packages_and_preserves_third_party_a
     assert b"\r\n" not in (tmp_path / "backend/app/core/config.py").read_bytes()
     assert b"\r\n" not in (tmp_path / "frontend/package.json").read_bytes()
     assert b"\r\n" not in (tmp_path / "android/app/build.gradle.kts").read_bytes()
+
+    website = tmp_path / "website"
+    assert json.loads((website / "package.json").read_bytes())["version"] == "0.5.0"
+    assert "BASELINE_TAG = 'v0.5.0'" in (website / "worker/release.ts").read_text()
+    fallback = (website / "src/release.ts").read_bytes().decode("utf-8")
+    assert fallback.count("version: '0.5.0'") == 6
+    assert fallback.count("tag: 'v0.5.0'") == 6
+    assert fallback.count("/releases/tag/v0.5.0") == 6
+    assert fallback.count("/releases/download/v0.5.0/") == 5
+    assert "'Flame.Contractor_0.5.0_x64-setup.exe'" in fallback
+    assert "const historical = 'v0.3.0'\r\n" in fallback
+    html = (website / "index.html").read_text(encoding="utf-8")
+    assert html.count("0.5.0") == 7
+    assert 'alt="实拍 v0.3.0" data-zoom-caption="实拍 v0.3.0"' in html
+    assert 'data-asset-name="sha256-windows">历史 v0.3.0' in html
+    worker_tests = (website / "tests/worker.test.ts").read_text()
+    assert "baseline v0.5.0 when upstream is unreachable" in worker_tests
+    assert worker_tests.count("assert.equal(data.tag, 'v0.5.0')") == 1
+    assert worker_tests.count("assert.equal(data.tag, 'v0.3.0')") == 1
+
+
+@pytest.mark.parametrize(("path", "before", "after"), [
+    ("package.json", '"version": "0.3.0"', '"version": "0.3.1"'),
+    ("package-lock.json", '"version": "0.3.0"', '"version": "0.3.1"'),
+    ("worker/release.ts", "'v0.3.0'", "'v0.3.1'"),
+    ("src/release.ts", "download/v0.3.0/Flame.Contractor_0.3.0", "download/v0.3.0/Flame.Contractor_0.3.1"),
+    ("src/release.ts", "version: '0.3.0', tag:", "version: '0.3.1', tag:"),
+    ("index.html", 'data-asset-name="windows">Flame.Contractor_0.3.0', 'data-asset-name="windows">Flame.Contractor_0.3.1'),
+    ("tests/worker.test.ts", "data.tag, 'v0.3.0'", "data.tag, 'v0.3.1'"),
+])
+def test_website_version_drift_is_detected(tmp_path: Path, path: str, before: str, after: str):
+    mod = _load_bump_version_module()
+    _create_fixture_repo(tmp_path)
+    target = tmp_path / "website" / path
+    raw = target.read_bytes()
+    assert before.encode() in raw
+    target.write_bytes(raw.replace(before.encode(), after.encode(), 1))
+    with pytest.raises(ValueError, match=f"website/{path}"):
+        mod.check_repo_versions(tmp_path)
 
 
 def test_check_detects_lockfile_android_and_tag_drift(tmp_path: Path):
@@ -348,11 +433,74 @@ def test_real_repo_versions_and_release_workflows_are_consistent():
     assert "gh release upload" in android_upload_run
     assert "android_release_manifest.py" in android_upload_run
 
-    android_r2_idx, android_r2_step = next(
-        (i, s)
-        for i, s in enumerate(android_steps)
-        if "aws s3 cp" in str(s.get("run", ""))
-    )
-    assert android_upload_idx < android_r2_idx
-    android_r2_run = str(android_r2_step.get("run", ""))
-    assert "latest.json" in android_r2_run
+
+@pytest.mark.parametrize(("platform", "filename"), [
+    ("android", "release-android"),
+    ("windows", "release-desktop"),
+    ("docker", "publish-ghcr"),
+])
+def test_stable_workflow_promotion_contract(platform, filename):
+    jobs = _workflow_jobs(filename)
+    job_name = f"promote-{platform}-stable"
+    promote = jobs[job_name]
+    assert promote["concurrency"] == {"group": job_name, "cancel-in-progress": False}
+    assert "true" in promote["if"]
+    assert "stable" in promote["if"] or "promote_latest" in promote["if"]
+    assert "--check-stable-tag" in _runs(*(job for name, job in jobs.items() if name != job_name))
+
+    readiness_steps = [
+        step for job in jobs.values() for step in job["steps"] if "R2_READY" in step.get("env", {})
+    ]
+    readiness = next(step for step in readiness_steps if "secrets.CF_R2_ACCOUNT_ID" in step["env"]["R2_READY"])
+    for setting in ("secrets.CF_R2_ACCOUNT_ID", "secrets.CF_R2_ACCESS_KEY_ID",
+                    "secrets.CF_R2_SECRET_ACCESS_KEY", "secrets.CF_R2_BUCKET", "vars.FLAME_UPDATE_BASE_URL"):
+        assert f"{setting} != ''" in readiness["env"]["R2_READY"]
+    assert readiness["env"]["R2_READY"].count("&&") == 4
+    assert f"/{platform}/latest.json" in readiness["run"]
+    assert '${R2_READY}' in readiness["run"] or "$env:R2_READY" in readiness["run"]
+
+    run = _runs(promote)
+    current = f"{platform}/latest.json"
+    assert f"--fetch-r2-manifest {current}" in run
+    assert f"--publish-r2-manifest {current}" in run
+    assert run.index("--fetch-r2-manifest") < run.index("--check-promotion") < run.index("--publish-r2-manifest")
+    assert "skip_older" in run
+    assert "--existing-manifest" in run
+    if platform in ("android", "windows"):
+        assert "--check-immutable-sha" in run
+        assert run.index("--check-immutable-sha") < run.index("--check-promotion")
+        assert f"SHA256SUMS-{platform}-" in run
+        assert f"{platform}/releases/" in run
+        build = jobs["build-android" if platform == "android" else "build-windows"]
+        build_url = "FLAME_UPDATE_MANIFEST_URL" if platform == "android" else "FLAME_WINDOWS_UPDATE_MANIFEST_URL"
+        assert any("update_manifest_url" in str(step.get("env", {}).get(build_url)) for step in build["steps"])
+        assert "update_base_url" in _runs(build)
+    else:
+        publish = jobs["publish-manifest"]
+        assert set(publish["needs"]) == {"build-amd64", "build-arm64"}
+        assert publish["outputs"]["digest"] == "${{ steps.index.outputs.digest }}"
+        index = _runs(publish)
+        assert "imagetools inspect --raw" in index
+        assert 'application/vnd.oci.image.index.v1+json' in index
+        assert '.platform.architecture == "amd64"' in index and '.platform.architecture == "arm64"' in index
+        assert '.digest == $amd64' in index and '.digest == $arm64' in index
+        assert '":latest"' not in index and "${IMAGE}:latest" not in index
+        assert run.index("--check-promotion") < run.index("${IMAGE}:latest") < run.index("--publish-r2-manifest")
+        assert '"${IMAGE}@${DIGEST}"' in run
+        assert "git ls-remote --tags" in run
+        for name in ("build-amd64", "build-arm64"):
+            arch = _runs(jobs[name])
+            assert arch.count("--build-arg FLAME_DEPLOY_FLAVOR=") == 2
+            assert arch.count("--build-arg FLAME_UPDATE_MANIFEST_URL=") == 2
+        assert "ARG FLAME_DEPLOY_FLAVOR=docker-custom" in (REPO_ROOT / "Dockerfile").read_text()
+        assert 'ARG FLAME_UPDATE_MANIFEST_URL=""' in (REPO_ROOT / "Dockerfile").read_text()
+
+
+def _workflow_jobs(filename):
+    return yaml.safe_load(
+        (REPO_ROOT / f".github/workflows/{filename}.yml").read_text(encoding="utf-8")
+    )["jobs"]
+
+
+def _runs(*jobs):
+    return "\n".join(step.get("run", "") for job in jobs for step in job["steps"])
