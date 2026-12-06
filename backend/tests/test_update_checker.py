@@ -253,3 +253,115 @@ def test_update_checker_blocks_unsafe_redirects_malformed_urls_and_untrusted_doc
         res = asyncio.run(checker.check_now(manual=True))
         assert res["status"] == "error"
         assert res["updateAvailable"] is False
+
+
+def test_update_checker_bark_passive_notification_claims_atomically_and_never_spams(tmp_path):
+    from app.core.database import build_engine
+    from app.core.migrations import run_migrations
+    from app.notifications import BarkNotifier
+    from app.update_checker import UpdateChecker
+
+    settings = _docker_settings(
+        tmp_path,
+        version="0.9.10",
+        bark_url="https://api.day.app/testkey123456",
+    )
+    run_migrations(settings.database_url)
+    engine = build_engine(settings.database_url)
+
+    sent_events: list[dict] = []
+    fail_next = {"value": False}
+
+    class FakeBarkNotifier(BarkNotifier):
+        async def send(self, title: str, content: str, level: str | None = None) -> bool:
+            sent_events.append({"title": title, "content": content, "level": level})
+            if fail_next["value"]:
+                raise RuntimeError("network timeout")
+            return True
+
+    notifier = FakeBarkNotifier(base_url=settings.bark_url)
+    transport = httpx.MockTransport(
+        lambda _req: httpx.Response(200, json=_valid_docker_manifest("0.9.11"))
+    )
+
+    # Default off: automatic check does not send Bark
+    checker = UpdateChecker(
+        engine=engine,
+        settings=settings,
+        notifier=notifier,
+        http_client_factory=lambda: httpx.AsyncClient(transport=transport, follow_redirects=False),
+        manual_cooldown_seconds=0.0,
+    )
+    checker.load_persisted_settings()
+    assert checker.snapshot()["barkConfigured"] is True
+    assert checker.snapshot()["barkNotifyOnUpdateEnabled"] is False
+    asyncio.run(checker.check_now(manual=False))
+    assert len(sent_events) == 0
+
+    # Enable opt-in Bark release alert: manual check still does NOT buzz phone
+    checker.update_settings(bark_notify_on_update_enabled=True)
+    asyncio.run(checker.check_now(manual=True))
+    assert len(sent_events) == 0
+
+    # Ignored version skips Bark
+    checker.update_settings(ignored_version="0.9.11")
+    asyncio.run(checker.check_now(manual=False))
+    assert len(sent_events) == 0
+
+    # Clear ignore -> automatic check claims (bark, 0.9.11) and sends ONCE with level=passive
+    checker.update_settings(clear_ignored_version=True)
+    asyncio.run(checker.check_now(manual=False))
+    assert len(sent_events) == 1
+    assert sent_events[0]["level"] == "passive"
+    assert "v0.9.11" in sent_events[0]["title"]
+    assert "https://flame.20190415.cloud" in sent_events[0]["content"]
+
+    # Repeated checks or fresh restarted instance against same SQLite DB NEVER re-send v0.9.11
+    asyncio.run(checker.check_now(manual=False))
+    restarted = UpdateChecker(
+        engine=engine,
+        settings=settings,
+        notifier=notifier,
+        http_client_factory=lambda: httpx.AsyncClient(transport=transport, follow_redirects=False),
+        manual_cooldown_seconds=0.0,
+    )
+    restarted.load_persisted_settings()
+    assert restarted.snapshot()["barkNotifyOnUpdateEnabled"] is True
+    asyncio.run(restarted.check_now(manual=False))
+    assert len(sent_events) == 1
+
+    # Newer version v0.9.12 with network error retains claim so subsequent poll will not spam
+    transport_12 = httpx.MockTransport(
+        lambda _req: httpx.Response(200, json=_valid_docker_manifest("0.9.12"))
+    )
+    restarted._http_client_factory = lambda: httpx.AsyncClient(
+        transport=transport_12, follow_redirects=False
+    )
+    fail_next["value"] = True
+    asyncio.run(restarted.check_now(manual=False))
+    assert len(sent_events) == 2
+    fail_next["value"] = False
+    asyncio.run(restarted.check_now(manual=False))
+    assert len(sent_events) == 2  # claim retained!
+
+    engine.dispose()
+
+
+def test_system_update_settings_persists_bark_notify_toggle(tmp_path):
+    settings = _docker_settings(
+        tmp_path,
+        version="0.9.10",
+        bark_url="https://api.day.app/testkey123456",
+    )
+    app = create_app(settings)
+    with TestClient(app) as tc:
+        initial = tc.get("/api/system/update").json()
+        assert initial["barkConfigured"] is True
+        assert initial["barkNotifyOnUpdateEnabled"] is False
+
+        patched = tc.patch(
+            "/api/system/update/settings",
+            json={"barkNotifyOnUpdateEnabled": True},
+        )
+        assert patched.status_code == 200
+        assert patched.json()["barkNotifyOnUpdateEnabled"] is True

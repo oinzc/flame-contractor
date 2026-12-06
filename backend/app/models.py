@@ -382,3 +382,13 @@ class IdentityHydrationTask(SQLModel, table=True):
     started_at: datetime = Field(default_factory=utc_now)
     finished_at: datetime | None = None
     updated_at: datetime = Field(default_factory=utc_now, index=True)
+
+
+class UpdateNotificationClaim(SQLModel, table=True):
+    """新版本发布提醒去重认领表：复合主键 (channel, version) 原子防重推。"""
+
+    __tablename__ = "update_notification_claim"
+
+    channel: str = Field(primary_key=True, max_length=32)
+    version: str = Field(primary_key=True, max_length=64)
+    claimed_at: datetime = Field(default_factory=utc_now)

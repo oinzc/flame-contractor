@@ -20,15 +20,19 @@ from typing import Any, Callable
 from urllib.parse import urljoin, urlsplit
 
 import httpx
+from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session
 
 from .core.config import Settings
-from .models import AppSetting
+from .models import AppSetting, UpdateNotificationClaim
+from .notifications import Notifier
 
 logger = logging.getLogger("flame.update_checker")
 
 UPDATE_AUTO_CHECK_SETTING_KEY = "update.auto_check_enabled"
 UPDATE_IGNORED_VERSION_SETTING_KEY = "update.ignored_version"
+UPDATE_BARK_NOTIFY_SETTING_KEY = "update.bark_notify_enabled"
+OFFICIAL_WEBSITE_URL = "https://flame.20190415.cloud"
 
 MAX_MANIFEST_BYTES = 256 * 1024
 MAX_RECENT_RELEASES = 12
@@ -240,6 +244,7 @@ class UpdateChecker:
         engine: Any,
         settings: Settings,
         *,
+        notifier: Notifier | None = None,
         http_client_factory: Callable[[], httpx.AsyncClient] | None = None,
         clock: Callable[[], datetime] = _utc_now,
         rng: random.Random | None = None,
@@ -250,6 +255,7 @@ class UpdateChecker:
     ) -> None:
         self._engine = engine
         self._settings = settings
+        self._notifier = notifier
         self._http_client_factory = http_client_factory or self._default_client
         self._clock = clock
         self._rng = rng or random.Random()
@@ -263,6 +269,8 @@ class UpdateChecker:
         )
         self._auto_check_enabled: bool = bool(settings.update_check_enabled)
         self._ignored_version: str | None = None
+        self._bark_notify_enabled: bool = False
+        self._in_memory_claims: set[tuple[str, str]] = set()
 
         self._status: str = "idle"
         self._last_checked_at: datetime | None = None
@@ -298,6 +306,14 @@ class UpdateChecker:
                 if ignored_row is not None:
                     cleaned = ignored_row.value.strip().lstrip("vV")
                     self._ignored_version = cleaned or None
+                bark_row = session.get(AppSetting, UPDATE_BARK_NOTIFY_SETTING_KEY)
+                if bark_row is not None:
+                    self._bark_notify_enabled = bark_row.value.strip().lower() in (
+                        "1",
+                        "true",
+                        "yes",
+                        "on",
+                    )
         except Exception as exc:  # noqa: BLE001
             logger.warning("读取更新检查配置失败：%s", exc)
 
@@ -307,6 +323,7 @@ class UpdateChecker:
         auto_check_enabled: bool | None = None,
         ignored_version: str | None = None,
         clear_ignored_version: bool = False,
+        bark_notify_on_update_enabled: bool | None = None,
     ) -> dict[str, Any]:
         if auto_check_enabled is not None:
             self._auto_check_enabled = bool(auto_check_enabled)
@@ -315,6 +332,8 @@ class UpdateChecker:
         elif ignored_version is not None:
             cleaned = ignored_version.strip().lstrip("vV")
             self._ignored_version = cleaned or None
+        if bark_notify_on_update_enabled is not None:
+            self._bark_notify_enabled = bool(bark_notify_on_update_enabled)
 
         if self._engine is not None:
             now = self._clock().replace(tzinfo=None)
@@ -335,6 +354,16 @@ class UpdateChecker:
                     else:
                         row.value = val
                         row.updated_at = now
+                if bark_notify_on_update_enabled is not None:
+                    row = session.get(AppSetting, UPDATE_BARK_NOTIFY_SETTING_KEY)
+                    val = "true" if self._bark_notify_enabled else "false"
+                    if row is None:
+                        session.add(
+                            AppSetting(key=UPDATE_BARK_NOTIFY_SETTING_KEY, value=val, updated_at=now)
+                        )
+                    else:
+                        row.value = val
+                        row.updated_at = now
                 session.commit()
 
         return self.snapshot()
@@ -347,6 +376,7 @@ class UpdateChecker:
 
     def snapshot(self, *, active_tasks_count: int = 0) -> dict[str, Any]:
         update_available = self._is_update_available()
+        bark_configured = bool(self._notifier is not None and self._notifier.enabled)
         return {
             "currentVersion": self._settings.version,
             "deployFlavor": _normalize_deploy_flavor(self._settings),
@@ -354,6 +384,8 @@ class UpdateChecker:
             "configured": self.configured,
             "autoCheckEnabled": self._auto_check_enabled,
             "ignoredVersion": self._ignored_version,
+            "barkConfigured": bark_configured,
+            "barkNotifyOnUpdateEnabled": self._bark_notify_enabled,
             "status": self._status,
             "lastCheckedAt": _format_utc_iso(self._last_checked_at),
             "updateAvailable": update_available,
@@ -361,6 +393,78 @@ class UpdateChecker:
             "activeTasksCount": int(active_tasks_count),
             "errorMessage": self._error_message,
         }
+
+    def _try_claim_notification(self, channel: str, version: str) -> bool:
+        key = (channel, version)
+        if self._engine is None:
+            if key in self._in_memory_claims:
+                return False
+            self._in_memory_claims.add(key)
+            return True
+
+        now = self._clock().replace(tzinfo=None)
+        try:
+            with Session(self._engine) as session:
+                session.add(
+                    UpdateNotificationClaim(
+                        channel=channel,
+                        version=version,
+                        claimed_at=now,
+                    )
+                )
+                session.commit()
+            return True
+        except IntegrityError:
+            return False
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("写入发版通知认领记录失败，已保守跳过推送：%s", exc)
+            return False
+
+    @staticmethod
+    def _format_bark_release_body(flavor: str, release: dict[str, Any]) -> str:
+        flavor_label = {
+            "docker-official": "Docker 官方预构建实例",
+            "docker-custom": "Docker 自建实例",
+            "self-hosted": "Web 自托管实例",
+        }.get(flavor, "服务端实例")
+        raw_notes = str(release.get("changelog") or "").strip()
+        lines = [line.strip().lstrip("-•* ").strip() for line in raw_notes.splitlines() if line.strip()]
+        summary = "；".join(lines[:2])[:180]
+        parts = [f"运行端：{flavor_label}"]
+        if summary:
+            parts.append(f"更新要点：{summary}")
+        parts.append(f"查看与升级：{OFFICIAL_WEBSITE_URL}")
+        return "\n".join(parts)
+
+    async def _maybe_notify_bark_release(self, *, manual: bool) -> None:
+        if manual or self._settings.desktop_mode:
+            return
+        if not self._bark_notify_enabled:
+            return
+        if self._notifier is None or not self._notifier.enabled:
+            return
+        if not self._is_update_available() or not self._latest_release:
+            return
+
+        version = str(self._latest_release.get("versionName") or "").strip().lstrip("vV")
+        if not version:
+            return
+        if self._ignored_version and version == self._ignored_version:
+            return
+
+        # 原子先认领再推送；即使网络结果未知也保留认领记录，宁可少推 1 条绝不重复轰炸。
+        if not self._try_claim_notification("bark", version):
+            return
+
+        title = f"焰之契约者发现新版本 v{version}"
+        body = self._format_bark_release_body(
+            _normalize_deploy_flavor(self._settings),
+            self._latest_release,
+        )
+        try:
+            await self._notifier.send(title, body, level="passive")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("发送新版本 Bark 提醒失败（已保留去重认领）：%s", type(exc).__name__)
 
     async def check_now(
         self,
@@ -427,6 +531,7 @@ class UpdateChecker:
                                 self._status = (
                                     "update_available" if self._is_update_available() else "up_to_date"
                                 )
+                                await self._maybe_notify_bark_release(manual=manual)
                                 return self.snapshot(active_tasks_count=active_tasks_count)
 
                             if response.status_code != 200:
@@ -459,6 +564,7 @@ class UpdateChecker:
                             self._status = (
                                 "update_available" if self._is_update_available() else "up_to_date"
                             )
+                            await self._maybe_notify_bark_release(manual=manual)
                             break
             except asyncio.CancelledError:
                 raise

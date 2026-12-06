@@ -177,7 +177,7 @@ def create_app(
         maintenance_controller.attach(scheduler=sched)
         app.state.scheduler = sched
 
-        update_checker = UpdateChecker(engine=engine, settings=settings)
+        update_checker = UpdateChecker(engine=engine, settings=settings, notifier=notifier)
         update_checker.start()
         app.state.update_checker = update_checker
         yield

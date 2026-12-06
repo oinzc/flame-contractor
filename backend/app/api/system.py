@@ -16,6 +16,9 @@ class UpdateSettingsPatch(BaseModel):
 
     auto_check_enabled: bool | None = Field(default=None, alias="autoCheckEnabled")
     ignored_version: str | None = Field(default=None, alias="ignoredVersion")
+    bark_notify_on_update_enabled: bool | None = Field(
+        default=None, alias="barkNotifyOnUpdateEnabled"
+    )
 
 
 def _require_desktop_handshake(request: Request) -> None:
@@ -109,6 +112,11 @@ def patch_system_update_settings(
         auto_check_enabled=payload.auto_check_enabled if "auto_check_enabled" in fields else None,
         ignored_version=payload.ignored_version if "ignored_version" in fields else None,
         clear_ignored_version=clear_ignored,
+        bark_notify_on_update_enabled=(
+            payload.bark_notify_on_update_enabled
+            if "bark_notify_on_update_enabled" in fields
+            else None
+        ),
     )
     active = request.app.state.maintenance_controller.active_tasks_count()
     return checker.snapshot(active_tasks_count=active)
