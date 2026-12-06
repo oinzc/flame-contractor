@@ -39,9 +39,9 @@
 
 | 运行端 | 适用场景 | 分发产物 / 获取方式 | 核心特点 |
 | :--- | :--- | :--- | :--- |
-| **Android 独立客户端** | 手机 / 平板脱离电脑与服务器独立运行 | [GitHub Releases](https://github.com/oinzc/flame-contractor/releases/latest)：`FlameContractor-*-android-universal-release.apk`<br>（附 `SHA256SUMS-android.txt` 与应用内自动更新） | 默认极简模式 + `极简 \| 标准` 弹簧滑块、5 款原生桌面小组件、手机/平板横竖屏自适应、息屏离屏执行 |
-| **Windows 桌面端** | 电脑日常开机自用、免装 Docker/Python/Node | [GitHub Releases](https://github.com/oinzc/flame-contractor/releases/latest)：`Flame.Contractor_*_x64-setup.exe`（安装版） / `FlameContractor-*-windows-x64-portable.zip`（便携版）<br>（附 `SHA256SUMS-windows.txt`） | 免登随机握手令牌、复用本机 Edge/Chrome、系统托盘最小化保活、升级不丢同目录 `data/` |
-| **Docker 多架构容器** | NAS / 云主机 / 家庭服务器 24 小时常驻 | `ghcr.io/oinzc/flame-contractor:latest`<br>（同时支持 `linux/amd64` 与 `linux/arm64`） | 内置 Chromium 与定时调度、本地仅监听 `127.0.0.1`、与手机/桌面支持 `.zip` 含图无损互迁 |
+| **Android 独立客户端** | 手机 / 平板脱离电脑与服务器独立运行 | [GitHub Releases](https://github.com/oinzc/flame-contractor/releases/latest)：`FlameContractor-*-android-universal-release.apk`<br>（附 `SHA256SUMS-android.txt`、R2 免代理更新与可选 Wi-Fi 预下载） | 默认极简模式 + `极简 \| 标准` 弹簧滑块、5 款原生桌面小组件、手机/平板横竖屏自适应、息屏离屏执行、`PackageInstaller` 闭环安装 |
+| **Windows 桌面端** | 电脑日常开机自用、免装 Docker/Python/Node | [GitHub Releases](https://github.com/oinzc/flame-contractor/releases/latest)：`Flame.Contractor_*_x64-setup.exe`（安装版） / `FlameContractor-*-windows-x64-portable.zip`（便携版）<br>（附 `SHA256SUMS-windows.txt` 与 Ed25519 更新签名） | 免登随机握手令牌、复用本机 Edge/Chrome、系统托盘保活与新版提醒、Ed25519 验签原地安装、升级不丢同目录 `data/` |
+| **Docker 多架构容器** | NAS / 云主机 / 家庭服务器 24 小时常驻 | `ghcr.io/oinzc/flame-contractor:latest`（仅指向正式版）<br>（同时支持 `linux/amd64` 与 `linux/arm64`） | 内置 Chromium 与定时调度、本地仅监听 `127.0.0.1`、支持 Bark 新版本低打扰提醒与 `.zip` 含图无损互迁 |
 
 ---
 
@@ -69,7 +69,7 @@
 
 - **极简 / 标准双模式顶栏直切**：默认**极简模式**专注日常核心动线（今日待续计数、点亮进度圆点与单手主按钮一键续火）；点击顶栏 `极简 | 标准` 双段胶囊即可丝滑切换至完整四栏工作台（今日 / 好友 / 模板 / 记录），并在手机与平板横竖屏间自适应分栏。
 - **7 步强制新手向导 & 熄屏定时唤醒**：逐项引导并实时检测权限（含小米 / HyperOS「自启动 `10008`」与「后台弹出界面 `10021`」），一次设置即可熄屏日常运行；原生支持跳转本机抖音确认登录并极速回跳，多账号按 WebView Profile 并发隔离且自动同步真实昵称。
-- **免代理自动更新与历史日志**：支持冷启动静默检测更新与「设置 → 应用版本与更新」手动检查，可直连展开跨版本跳过历史变更；流式校验 SHA-256 后调起系统覆盖安装，完整保留账号与好友数据。
+- **免代理自动更新、Wi-Fi 预下载与闭环秒装**：支持冷启动与后台 6 小时低频检查，可选开启「仅 Wi-Fi 静默预下载」在闲时自动完成 SHA-256 校验，点击更新通过 `PackageInstaller` Session 闭环安装并自动避让执行中与临近闹钟，升级后自动清理旧包并恢复全部定时续火。
 
 ![Android 5 款多尺寸原生桌面小组件实机渲染：2×2 进度圆环、4×1 极简状态条、4×2 圆环全景卡 / 7 日连胜卡 / 好友火花榜](docs/assets/screenshots/android-widgets.png)
 

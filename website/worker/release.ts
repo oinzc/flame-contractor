@@ -100,8 +100,8 @@ interface R2WindowsManifestRaw {
 }
 
 export const DEFAULT_REPO = 'oinzc/flame-contractor'
-export const BASELINE_TAG = 'v0.9.10'
-export const BASELINE_PUBLISHED_AT = '2026-12-05T11:20:00Z'
+export const BASELINE_TAG = 'v0.10.0'
+export const BASELINE_PUBLISHED_AT = '2026-12-06T09:20:00Z'
 
 const RELEASE_CACHE_KEY = 'https://internal.flame.cache/v2/release'
 const RELEASE_CACHE_TTL_SEC = 900
