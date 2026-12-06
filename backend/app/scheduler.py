@@ -234,6 +234,7 @@ class Scheduler:
         self._auto_scan_not_before: datetime | None = None
         self._last_artifact_prune_at: datetime | None = None
         self._stopping = False
+        self._maintenance_controller = None
         # M6-2 重试/延迟状态（进程内）：重启即清零，重新计数；
         # 发送幂等由 SendJob 唯一键兜底，重复派发不会导致重复发送。
         self._retries: dict[str, int] = {}
@@ -246,6 +247,18 @@ class Scheduler:
         # 好友级准点因「今日抖音已亮火花」跳过后的当日记忆：(account_id, target_id, business_date)，
         # 防止开启跳过开关后同一好友在宽限期内每 60 秒被重复派发并反复启动浏览器预检。
         self._official_lit_skipped_today: set[tuple[str, str, date]] = set()
+
+    def attach_maintenance_controller(self, controller) -> None:
+        self._maintenance_controller = controller
+
+    def _is_maintenance_draining(self) -> bool:
+        controller = self._maintenance_controller
+        return bool(controller is not None and controller.is_draining)
+
+    def active_tasks_count(self) -> int:
+        active_send = sum(1 for t in self._send_tasks if not t.done())
+        active_scan = sum(1 for t in self._auto_scan_tasks if not t.done())
+        return max(active_send, len(self._running)) + max(active_scan, len(self._auto_scan_running))
 
     @property
     def enabled(self) -> bool:
@@ -645,7 +658,7 @@ class Scheduler:
     async def tick(self, now: datetime | None = None) -> dict:
         """一轮调度：恢复游离计划 → 定期清理过期产物 → 生成当日 → 好友级准点先发 → 账号批量 → 自动扫描。"""
         now = self._utc_naive(now or self._clock())
-        if self._paused:
+        if self._paused or self._is_maintenance_draining():
             self._maybe_prune_artifacts(now)
             return {"dispatched": 0}
         recovered = self._recover_expired(now)
@@ -678,7 +691,7 @@ class Scheduler:
 
         dispatched = 0
         for schedule in due:
-            if self._stopping:
+            if self._stopping or self._is_maintenance_draining():
                 break
             if schedule.id in self._gave_up:
                 continue  # 重试已耗尽，保持终态
@@ -717,7 +730,8 @@ class Scheduler:
             dispatched += 1
             self._spawn_send(schedule.id, schedule.account_id)
         # 自动扫描最后检查账号租约，避免与发送同时抢同一浏览器。
-        self._dispatch_auto_scans(now)
+        if not self._is_maintenance_draining():
+            self._dispatch_auto_scans(now)
         return {"dispatched": dispatched}
 
     def _account_ready(self, account: Account) -> bool:
@@ -1747,10 +1761,23 @@ class Scheduler:
             return
         self.load_persisted_state()
         self._stopping = False
+        self._maintenance_controller = None
         self._auto_scan_not_before = self._utc_naive(self._clock()) + timedelta(
             seconds=self._auto_scan_initial_delay
         )
         self._task = asyncio.create_task(self._loop())
+
+    async def stop_after_drain(self) -> None:
+        """停止后续调度循环，但绝不取消已在途的发送/扫描任务，等待其自然完成落库。"""
+        self._stopping = True
+        if self._task is not None:
+            self._task.cancel()
+            try:
+                await self._task
+            except (asyncio.CancelledError, Exception):
+                pass
+            self._task = None
+        await self.wait_idle()
 
     async def stop(self) -> None:
         self._stopping = True

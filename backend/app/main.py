@@ -11,6 +11,7 @@ from .core.artifacts import collect_review_artifact_refs, prune_old_artifacts
 from .core.conflicts import DeletionConflict
 from .core.config import Settings, get_settings
 from .core.database import build_engine
+from .core.maintenance import MaintenanceController, MaintenanceDrainingError
 from .core.migrations import run_migrations
 from .core.security import hash_password
 from .execution import selectors as selector_bundle
@@ -122,6 +123,11 @@ def create_app(
         app.state.browser_manager = browser_manager
         app.state.operation_lock = getattr(browser_manager, "_operation_lock", None)
         app.state.settings = settings
+        maintenance_controller = MaintenanceController(browser_manager=browser_manager)
+        attach_bm_maint = getattr(browser_manager, "attach_maintenance_controller", None)
+        if callable(attach_bm_maint):
+            attach_bm_maint(maintenance_controller)
+        app.state.maintenance_controller = maintenance_controller
         run_migrations(settings.database_url)
         claim_legacy_data(app.state.settings, engine)
         if settings.desktop_mode and settings.desktop_token:
@@ -164,10 +170,17 @@ def create_app(
         else:
             # 注入测试/自定义调度器时也恢复数据库中的全局暂停状态。
             sched.load_persisted_state()
+        attach_sched_maint = getattr(sched, "attach_maintenance_controller", None)
+        if callable(attach_sched_maint):
+            attach_sched_maint(maintenance_controller)
+        maintenance_controller.attach(scheduler=sched)
         app.state.scheduler = sched
         yield
         if sched is not None:
-            await sched.stop()
+            if maintenance_controller.is_shutting_down:
+                await sched.stop_after_drain()
+            else:
+                await sched.stop()
         await browser_manager.aclose()
         engine.dispose()
 
@@ -180,6 +193,10 @@ def create_app(
 
     @app.exception_handler(DeletionConflict)
     async def deletion_conflict_handler(_request, exc: DeletionConflict):
+        return exc.response()
+
+    @app.exception_handler(MaintenanceDrainingError)
+    async def maintenance_draining_handler(_request, exc: MaintenanceDrainingError):
         return exc.response()
 
     app.add_middleware(

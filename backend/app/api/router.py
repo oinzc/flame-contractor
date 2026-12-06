@@ -9,6 +9,7 @@ from .jobs import router as jobs_router
 from .scheduler import router as scheduler_router
 from .selectors import router as selectors_router
 from .stats import router as stats_router
+from .system import router as system_router
 from .targets import router as targets_router
 from .templates import router as templates_router
 
@@ -24,3 +25,4 @@ api_router.include_router(dashboard_router)
 api_router.include_router(scheduler_router)
 api_router.include_router(selectors_router)
 api_router.include_router(stats_router)
+api_router.include_router(system_router)

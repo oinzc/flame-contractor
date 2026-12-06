@@ -269,6 +269,7 @@ class BrowserManager:
         self._notifier: Notifier = notifier or NullNotifier()
         self._flows: dict[str, LoginFlow] = {}
         self._operation_lock = threading.RLock()
+        self._maintenance_controller = None
         self._active_checks: dict[str, str] = {}
         self._send_progress: dict[str, SendProgress] = {}
         self._scan_progress: dict[str, ScanProgress] = {}
@@ -306,6 +307,33 @@ class BrowserManager:
         self._qr_login_timeout = qr_login_timeout
         self._qr_screenshot_interval = qr_screenshot_interval
         self._sleep = sleep
+
+    def attach_maintenance_controller(self, controller) -> None:
+        with self._operation_lock:
+            self._maintenance_controller = controller
+
+    def _assert_accepting_work(self) -> None:
+        controller = self._maintenance_controller
+        if controller is not None:
+            controller.assert_accepting_work()
+
+    def active_tasks_count(self) -> int:
+        with self._operation_lock:
+            count = 0
+            for account_id in list(self._flows.keys()):
+                if self._active_flow(account_id) is not None:
+                    count += 1
+            count += len(self._active_checks)
+            for account_id in list(self._send_progress.keys()):
+                if self._active_send(account_id) is not None:
+                    count += 1
+            for account_id in list(self._scan_progress.keys()):
+                if self._active_scan(account_id) is not None:
+                    count += 1
+            for account_id in list(self._identity_hydration_progress.keys()):
+                if self._active_identity_hydration(account_id) is not None:
+                    count += 1
+            return count
 
     def _cooldown_delay(self) -> float:
         """好友间冷却时长：下限 + 随机抖动。
@@ -568,6 +596,7 @@ class BrowserManager:
         if source not in ("manual", "automatic"):
             raise ValueError("扫描任务来源无效")
         with self._operation_lock:
+            self._assert_accepting_work()
             if self._active_flow(account_id) is not None:
                 raise HTTPException(status_code=409, detail="账号正在登录流程中，暂不能扫描会话")
             if self._active_check(account_id) is not None:
@@ -882,6 +911,7 @@ class BrowserManager:
     ) -> dict:
         """为已存在的普通好友逐个打开会话，补采并安全回填稳定身份。"""
         with self._operation_lock:
+            self._assert_accepting_work()
             if self._active_flow(account_id) is not None:
                 raise HTTPException(status_code=409, detail="账号正在登录流程中，暂不能补采身份")
             if self._active_check(account_id) is not None:
@@ -1344,6 +1374,7 @@ class BrowserManager:
         让接口状态依赖运行环境。
         """
         with self._operation_lock:
+            self._assert_accepting_work()
             if self._active_flow(account_id) is not None:
                 raise HTTPException(status_code=409, detail="该账号已有登录流程进行中")
             if self._active_check(account_id) is not None:
@@ -1534,6 +1565,7 @@ class BrowserManager:
         只有真正可读后才切到 `waiting_scan`，前端据此避免展示空白/过期画面。
         """
         with self._operation_lock:
+            self._assert_accepting_work()
             if self._active_flow(account_id) is not None:
                 raise HTTPException(status_code=409, detail="该账号已有登录流程进行中")
             if self._active_check(account_id) is not None:
@@ -2102,6 +2134,7 @@ class BrowserManager:
         """执行一次全量扫描；progress 存在时把真实扫描阶段写入内存快照。"""
         sync_claimed = False
         with self._operation_lock:
+            self._assert_accepting_work()
             if self._active_flow(account_id) is not None:
                 raise HTTPException(status_code=409, detail="账号正在登录流程中，暂不能扫描会话")
             if self._active_check(account_id) is not None:
@@ -2312,6 +2345,7 @@ class BrowserManager:
 
     async def run_dry_run(self, account_id: str) -> dict:
         with self._operation_lock:
+            self._assert_accepting_work()
             if self._active_flow(account_id) is not None:
                 raise HTTPException(status_code=409, detail="账号正在登录流程中，暂不能执行 Dry Run")
             if self._active_check(account_id) is not None:
@@ -2437,6 +2471,7 @@ class BrowserManager:
         from . import selectors as _sel_mod
 
         with self._operation_lock:
+            self._assert_accepting_work()
             if self._active_flow(account_id) is not None:
                 raise HTTPException(status_code=409, detail="账号正在登录流程中，暂不能执行页面结构体检")
             if self._active_check(account_id) is not None:
@@ -2616,6 +2651,7 @@ class BrowserManager:
         后定时任务忽略当天已发送记录再发一遍，而重试复用同一槽位不会重复发送。
         """
         with self._operation_lock:
+            self._assert_accepting_work()
             if self._active_flow(account_id) is not None:
                 raise HTTPException(status_code=409, detail="账号正在登录流程中，暂不能发送")
             if self._active_check(account_id) is not None:
@@ -2682,6 +2718,7 @@ class BrowserManager:
         后缀，使同一好友当天已发过也照发一遍，而重试复用同一槽位不会重复发送。
         """
         with self._operation_lock:
+            self._assert_accepting_work()
             if self._active_flow(account_id) is not None:
                 raise HTTPException(status_code=409, detail="账号正在登录流程中，暂不能发送")
             if self._active_check(account_id) is not None:
@@ -2730,6 +2767,7 @@ class BrowserManager:
     ) -> dict:
         """对单个好友强制发送：可指定模板或直接输入文本（二选一），始终绕过当天成功记录。"""
         with self._operation_lock:
+            self._assert_accepting_work()
             if self._active_flow(account_id) is not None:
                 raise HTTPException(status_code=409, detail="账号正在登录流程中，暂不能发送")
             if self._active_check(account_id) is not None:

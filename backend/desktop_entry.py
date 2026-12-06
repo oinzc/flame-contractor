@@ -69,13 +69,16 @@ def main() -> None:
     )
     app = create_app(settings=settings)
     # --noconsole 模式下 sys.stdout/stderr 可能为 None，禁用 uvicorn 默认 tty 色彩配置。
-    uvicorn.run(
+    config = uvicorn.Config(
         app,
         host="127.0.0.1",
         port=port,
         log_config=None,
         access_log=False,
     )
+    server = uvicorn.Server(config)
+    app.state.shutdown_hook = lambda: setattr(server, "should_exit", True)
+    server.run()
 
 
 if __name__ == "__main__":
