@@ -325,3 +325,270 @@ test('non-API paths delegate cleanly to static ASSETS binding', async () => {
   assert.equal(res.status, 200)
   assert.equal(assetHitUrl, 'https://flame.20190415.cloud/')
 })
+
+test('GET /api/release prefers R2 per-platform manifests and keeps platform versions isolated when Windows lags Android', async () => {
+  const { cache } = createMemoryCache()
+  const { ctx, pending } = createCtx()
+  const env: ReleaseEnv = {
+    ...createBaseEnv(),
+    UPDATE_BASE_URL: 'https://dl.20190415.cloud',
+  }
+
+  const androidSha = 'a'.repeat(64)
+  const winInstallerSha = 'b'.repeat(64)
+  const winPortableSha = 'c'.repeat(64)
+
+  const fetchFn: typeof fetch = async (input) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+    if (url === 'https://dl.20190415.cloud/android/latest.json') {
+      return Response.json({
+        schemaVersion: 1,
+        platform: 'android',
+        versionName: '0.9.11',
+        versionCode: 911,
+        minVersionCode: 0,
+        publishedAt: '2026-12-06T08:00:00Z',
+        fileSize: 15500000,
+        sha256: androidSha,
+        downloadUrl: 'https://dl.20190415.cloud/android/releases/FlameContractor-0.9.11-android-universal-release.apk',
+        releasePageUrl: 'https://github.com/oinzc/flame-contractor/releases/tag/v0.9.11',
+        changelog: 'Android 更新',
+      })
+    }
+    if (url === 'https://dl.20190415.cloud/windows/latest.json') {
+      return Response.json({
+        schemaVersion: 1,
+        platform: 'windows',
+        versionName: '0.9.10',
+        publishedAt: '2026-12-05T11:54:00Z',
+        releasePageUrl: 'https://github.com/oinzc/flame-contractor/releases/tag/v0.9.10',
+        changelog: 'Windows 上一稳版',
+        assets: {
+          installer: {
+            filename: 'Flame.Contractor_0.9.10_x64-setup.exe',
+            fileSize: 48000000,
+            sha256: winInstallerSha,
+            downloadUrl: 'https://dl.20190415.cloud/windows/releases/Flame.Contractor_0.9.10_x64-setup.exe',
+            fallbackUrl: 'https://github.com/oinzc/flame-contractor/releases/download/v0.9.10/Flame.Contractor_0.9.10_x64-setup.exe',
+          },
+          portable: {
+            filename: 'FlameContractor-0.9.10-windows-x64-portable.zip',
+            fileSize: 64000000,
+            sha256: winPortableSha,
+            downloadUrl: 'https://dl.20190415.cloud/windows/releases/FlameContractor-0.9.10-windows-x64-portable.zip',
+            fallbackUrl: 'https://github.com/oinzc/flame-contractor/releases/download/v0.9.10/FlameContractor-0.9.10-windows-x64-portable.zip',
+          },
+          sha256sums: {
+            filename: 'SHA256SUMS-windows.txt',
+            downloadUrl: 'https://dl.20190415.cloud/windows/releases/SHA256SUMS-windows-0.9.10.txt',
+            fallbackUrl: 'https://github.com/oinzc/flame-contractor/releases/download/v0.9.10/SHA256SUMS-windows.txt',
+          },
+        },
+      })
+    }
+    if (url === 'https://api.github.com/repos/oinzc/flame-contractor') {
+      return Response.json({ stargazers_count: 88 })
+    }
+    throw new Error(`unexpected fetch url: ${url}`)
+  }
+
+  const res = await handleWebsiteRequest(new Request('https://flame.20190415.cloud/api/release'), env, ctx, {
+    cache,
+    fetchFn,
+  })
+  await Promise.all(pending)
+
+  assert.equal(res.status, 200)
+  assert.equal(res.headers.get('Cache-Control'), 'public, max-age=120')
+  const data = (await res.json()) as any
+  assert.equal(data.source, 'r2')
+  assert.equal(data.tag, 'v0.9.11')
+  assert.equal(data.version, '0.9.11')
+  assert.equal(data.stars, 88)
+
+  assert.equal(data.assets.android.version, '0.9.11')
+  assert.equal(data.assets.android.tag, 'v0.9.11')
+  assert.equal(data.assets.android.sha256, androidSha)
+  assert.equal(
+    data.assets.android.r2Url,
+    'https://dl.20190415.cloud/android/releases/FlameContractor-0.9.11-android-universal-release.apk',
+  )
+  assert.equal(data.assets.android.directDownloadUrl, data.assets.android.r2Url)
+
+  // Windows lags at 0.9.10: buttons, R2 direct URL, GitHub fallback, and SHA256SUMS must stay pinned to 0.9.10
+  assert.equal(data.assets.windows.version, '0.9.10')
+  assert.equal(data.assets.windows.tag, 'v0.9.10')
+  assert.equal(data.assets.windows.name, 'Flame.Contractor_0.9.10_x64-setup.exe')
+  assert.equal(data.assets.windows.sha256, winInstallerSha)
+  assert.equal(
+    data.assets.windows.r2Url,
+    'https://dl.20190415.cloud/windows/releases/Flame.Contractor_0.9.10_x64-setup.exe',
+  )
+  assert.equal(data.assets['windows-portable'].version, '0.9.10')
+  assert.equal(data.assets['windows-portable'].sha256, winPortableSha)
+  assert.equal(data.assets['sha256-windows'].version, '0.9.10')
+  assert.equal(
+    data.assets['sha256-windows'].r2Url,
+    'https://dl.20190415.cloud/windows/releases/SHA256SUMS-windows-0.9.10.txt',
+  )
+})
+
+test('GET /download/android redirects 302 to immutable R2 URL when r2Url is allowlisted', async () => {
+  const { cache } = createMemoryCache()
+  const { ctx, pending } = createCtx()
+  const env: ReleaseEnv = {
+    ...createBaseEnv(),
+    UPDATE_BASE_URL: 'https://dl.20190415.cloud',
+  }
+
+  const fetchFn: typeof fetch = async (input) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+    if (url === 'https://dl.20190415.cloud/android/latest.json') {
+      return Response.json({
+        schemaVersion: 1,
+        platform: 'android',
+        versionName: '0.9.11',
+        versionCode: 911,
+        minVersionCode: 0,
+        publishedAt: '2026-12-06T08:00:00Z',
+        fileSize: 15500000,
+        sha256: 'a'.repeat(64),
+        downloadUrl: 'https://dl.20190415.cloud/android/releases/FlameContractor-0.9.11-android-universal-release.apk',
+        releasePageUrl: 'https://github.com/oinzc/flame-contractor/releases/tag/v0.9.11',
+      })
+    }
+    if (url === 'https://dl.20190415.cloud/windows/latest.json') {
+      return new Response('not found', { status: 404 })
+    }
+    return new Response('rate limited', { status: 403 })
+  }
+
+  const res = await handleWebsiteRequest(
+    new Request('https://flame.20190415.cloud/download/android'),
+    env,
+    ctx,
+    { cache, fetchFn },
+  )
+  await Promise.all(pending)
+
+  assert.equal(res.status, 302)
+  assert.equal(
+    res.headers.get('Location'),
+    'https://dl.20190415.cloud/android/releases/FlameContractor-0.9.11-android-universal-release.apk',
+  )
+  assert.equal(res.headers.get('Cache-Control'), 'public, max-age=120')
+})
+
+test('GET /download/windows falls back to GitHub proxy and preserves HTTP 206 Range headers when R2 unavailable', async () => {
+  const { cache } = createMemoryCache()
+  const { ctx, pending } = createCtx()
+  let forwardedRange: string | null = null
+
+  const fetchFn: typeof fetch = async (input, init) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+    if (url.endsWith('/releases/latest')) {
+      return Response.json({
+        tag_name: 'v0.9.10',
+        published_at: '2026-12-05T11:54:00Z',
+        assets: [
+          {
+            name: 'Flame.Contractor_0.9.10_x64-setup.exe',
+            size: 100,
+            browser_download_url: 'https://github.com/oinzc/flame-contractor/releases/download/v0.9.10/Flame.Contractor_0.9.10_x64-setup.exe',
+          },
+        ],
+      })
+    }
+    if (url.startsWith('https://api.github.com/repos/')) {
+      return Response.json({ stargazers_count: 15 })
+    }
+    const reqHeaders = new Headers(init?.headers)
+    forwardedRange = reqHeaders.get('Range')
+    return new Response('PARTIAL', {
+      status: 206,
+      headers: {
+        'Content-Length': '7',
+        'Content-Range': 'bytes 0-6/100',
+        'Accept-Ranges': 'bytes',
+        ETag: '"win-etag"',
+      },
+    })
+  }
+
+  const res = await handleWebsiteRequest(
+    new Request('https://flame.20190415.cloud/download/windows', {
+      headers: { Range: 'bytes=0-6' },
+    }),
+    createBaseEnv(),
+    ctx,
+    { cache, fetchFn },
+  )
+  await Promise.all(pending)
+
+  assert.equal(forwardedRange, 'bytes=0-6')
+  assert.equal(res.status, 206)
+  assert.equal(res.headers.get('Content-Range'), 'bytes 0-6/100')
+  assert.equal(res.headers.get('Accept-Ranges'), 'bytes')
+  assert.equal(res.headers.get('Content-Length'), '7')
+  assert.equal(await res.text(), 'PARTIAL')
+})
+
+test('GET /api/release falls back to GitHub only for verified assets without fabricating 404 filenames when R2 fails for one platform', async () => {
+  const { cache } = createMemoryCache()
+  const { ctx, pending } = createCtx()
+  const env: ReleaseEnv = {
+    ...createBaseEnv(),
+    UPDATE_BASE_URL: 'https://dl.20190415.cloud',
+  }
+
+  const fetchFn: typeof fetch = async (input) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+    if (url === 'https://dl.20190415.cloud/android/latest.json') {
+      return Response.json({
+        schemaVersion: 1,
+        platform: 'android',
+        versionName: '0.9.11',
+        versionCode: 911,
+        minVersionCode: 0,
+        publishedAt: '2026-12-06T08:00:00Z',
+        fileSize: 15500000,
+        sha256: 'd'.repeat(64),
+        downloadUrl: 'https://dl.20190415.cloud/android/releases/FlameContractor-0.9.11-android-universal-release.apk',
+        releasePageUrl: 'https://github.com/oinzc/flame-contractor/releases/tag/v0.9.11',
+      })
+    }
+    if (url === 'https://dl.20190415.cloud/windows/latest.json') {
+      return new Response('unavailable', { status: 503 })
+    }
+    if (url.endsWith('/releases/latest')) {
+      // Latest GitHub release is v0.9.11, but Windows assets are NOT uploaded yet!
+      return Response.json({
+        tag_name: 'v0.9.11',
+        published_at: '2026-12-06T08:00:00Z',
+        assets: [
+          {
+            name: 'FlameContractor-0.9.11-android-universal-release.apk',
+            size: 15500000,
+            browser_download_url: 'https://github.com/oinzc/flame-contractor/releases/download/v0.9.11/FlameContractor-0.9.11-android-universal-release.apk',
+          },
+        ],
+      })
+    }
+    return Response.json({ stargazers_count: 50 })
+  }
+
+  const res = await handleWebsiteRequest(new Request('https://flame.20190415.cloud/api/release'), env, ctx, {
+    cache,
+    fetchFn,
+  })
+  await Promise.all(pending)
+
+  assert.equal(res.status, 200)
+  const data = (await res.json()) as any
+  assert.equal(data.source, 'r2-partial')
+  assert.equal(data.assets.android.version, '0.9.11')
+  // Windows asset did not exist in GitHub v0.9.11 assets[], so must NOT fabricate v0.9.11 exe; falls back to verified baseline v0.9.10
+  assert.equal(data.assets.windows.tag, BASELINE_TAG)
+  assert.equal(data.assets.windows.name, `Flame.Contractor_${BASELINE_TAG.slice(1)}_x64-setup.exe`)
+  assert.equal(data.assets['windows-portable'].tag, BASELINE_TAG)
+})

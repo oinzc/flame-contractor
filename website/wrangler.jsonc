@@ -18,7 +18,8 @@
     }
   ],
   "vars": {
-    "GITHUB_REPO": "oinzc/flame-contractor"
+    "GITHUB_REPO": "oinzc/flame-contractor",
+    "UPDATE_BASE_URL": "https://dl.20190415.cloud"
   },
   "observability": {
     "enabled": true,

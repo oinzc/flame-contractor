@@ -8,7 +8,13 @@ export type DownloadPlatform =
 export interface ReleaseAsset {
   name: string
   size: number | null
+  version?: string
+  tag?: string
+  sha256?: string | null
+  r2Url?: string | null
   githubUrl: string
+  directDownloadUrl?: string
+  releaseUrl?: string
   proxyUrl: `/download/${DownloadPlatform}`
   contentType?: string
 }
@@ -19,7 +25,7 @@ export interface ReleaseData {
   publishedAt: string | null
   releaseUrl: string
   stars: number | null
-  source: 'github-api' | 'github-redirect' | 'fallback'
+  source: 'r2' | 'r2-partial' | 'github-api' | 'github-redirect' | 'fallback'
   assets: Record<DownloadPlatform, ReleaseAsset>
 }
 
@@ -113,9 +119,10 @@ export function applyReleaseToDom(release: ReleaseData): void {
     if (el) el.textContent = release.tag
   }
 
+  const androidTag = release.assets.android?.tag || release.tag
   const androidBtnLabel = document.getElementById('dl-android-btn-label')
   if (androidBtnLabel) {
-    androidBtnLabel.textContent = `国内直连下载 APK（${release.tag}）`
+    androidBtnLabel.textContent = `国内直连下载 APK（${androidTag}）`
   }
 
   const starsEl = document.getElementById('hero-stars')
@@ -148,15 +155,20 @@ export function applyReleaseToDom(release: ReleaseData): void {
   })
 
   document.querySelectorAll<HTMLAnchorElement>('[data-release-link]').forEach((a) => {
-    a.href = release.releaseUrl
+    const targetPlatform = a.getAttribute('data-release-link') as DownloadPlatform | null
+    const platformReleaseUrl =
+      targetPlatform && release.assets[targetPlatform]?.releaseUrl
+        ? release.assets[targetPlatform].releaseUrl
+        : null
+    a.href = platformReleaseUrl || release.releaseUrl
   })
 
   const shaAndroid = document.getElementById('sha-android-link') as HTMLAnchorElement | null
   if (shaAndroid && release.assets['sha256-android']) {
-    shaAndroid.href = release.assets['sha256-android'].proxyUrl
+    shaAndroid.href = release.assets['sha256-android'].directDownloadUrl || release.assets['sha256-android'].proxyUrl
   }
   const shaWindows = document.getElementById('sha-windows-link') as HTMLAnchorElement | null
   if (shaWindows && release.assets['sha256-windows']) {
-    shaWindows.href = release.assets['sha256-windows'].proxyUrl
+    shaWindows.href = release.assets['sha256-windows'].directDownloadUrl || release.assets['sha256-windows'].proxyUrl
   }
 }

@@ -330,21 +330,26 @@ function triggerDownload(platformRaw: string, trigger?: HTMLElement | null): voi
   const asset = latestRelease.assets[platform]
   const checksumAsset = latestRelease.assets[meta.checksumKey]
 
+  const assetTag = asset.tag || latestRelease.tag
+  const downloadHref = asset.directDownloadUrl || asset.proxyUrl
+  const checksumHref = checksumAsset ? checksumAsset.directDownloadUrl || checksumAsset.proxyUrl : ''
+
   setMenuOpen(false)
-  startBrowserDownload(asset.proxyUrl, asset.name)
+  startBrowserDownload(downloadHref, asset.name)
 
   const sizeLabel = formatByteSize(asset.size)
-  if (dlTitle) dlTitle.textContent = `${meta.title}（${latestRelease.tag}）`
+  if (dlTitle) dlTitle.textContent = `${meta.title}（${assetTag}）`
   if (dlDesc) {
-    dlDesc.textContent = `正在通过 flame.20190415.cloud 国内加速节点为您下载${sizeLabel ? `（约 ${sizeLabel}）` : ''}：`
+    const channelLabel = asset.r2Url ? 'dl.20190415.cloud 国内高速直连节点' : 'flame.20190415.cloud 国内加速节点'
+    dlDesc.textContent = `正在通过 ${channelLabel}为您下载${sizeLabel ? `（约 ${sizeLabel}）` : ''}：`
   }
   if (dlFilename) dlFilename.textContent = asset.name
   if (dlDirect) {
-    dlDirect.href = asset.proxyUrl
+    dlDirect.href = downloadHref
     dlDirect.download = asset.name
   }
   if (dlChecksum && checksumAsset) {
-    dlChecksum.href = checksumAsset.proxyUrl
+    dlChecksum.href = checksumHref
     dlChecksum.textContent = `${checksumAsset.name} ↓`
   }
   if (dlGithub) {
