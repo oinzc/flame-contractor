@@ -56,7 +56,6 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
@@ -239,6 +238,9 @@ internal fun canDismissUpdateSheetByScrim(uiState: AppUpdateUiState): Boolean {
     }
 }
 
+internal fun shouldShowInstallPermissionGuide(uiState: AppUpdateUiState): Boolean =
+    uiState.pendingInstallAfterPermissionGrant && uiState.status is AppUpdateStatus.ReadyToInstall
+
 /**
  * 全局应用内自动检查更新弹窗（基于现有 [FlameModalSheet]）。
  * 支持更新提示、流式下载进度、SHA-256 完整性校验、未知来源安装权限引导及错误降级外链。
@@ -263,18 +265,8 @@ fun AppUpdateSheet(
 
     val isMandatory = uiState.isMandatoryUpdate
     val canDismissByScrim = canDismissUpdateSheetByScrim(uiState)
-    var showPermissionGuide by remember(release?.versionCode) {
-        mutableStateOf(uiState.pendingInstallAfterPermissionGrant)
-    }
+    val showPermissionGuide = shouldShowInstallPermissionGuide(uiState)
     var blockedDismissNonce by remember { mutableIntStateOf(0) }
-
-    LaunchedEffect(uiState.pendingInstallAfterPermissionGrant, status) {
-        if (uiState.pendingInstallAfterPermissionGrant) {
-            showPermissionGuide = true
-        } else if (status !is AppUpdateStatus.ReadyToInstall) {
-            showPermissionGuide = false
-        }
-    }
 
     val sheetTitle = when (status) {
         is AppUpdateStatus.Downloading -> "正在下载更新"
@@ -557,12 +549,11 @@ fun AppUpdateSheet(
                             coroutineScope.launch {
                                 try {
                                     when (appUpdateManager.requestSafeInstall(context, ignoreImminentAlarmWarning)) {
-                                        AppUpdateInstallOutcome.Launched,
-                                        AppUpdateInstallOutcome.Cancelled -> showPermissionGuide = false
                                         AppUpdateInstallOutcome.NeedsUnknownSourcesPermission -> {
-                                            showPermissionGuide = true
                                             openUnknownSourcesSettingsSafely(context, appUpdateManager)
                                         }
+                                        AppUpdateInstallOutcome.Launched,
+                                        AppUpdateInstallOutcome.Cancelled,
                                         is AppUpdateInstallOutcome.BusySending,
                                         is AppUpdateInstallOutcome.ImminentAlarmWarning,
                                         is AppUpdateInstallOutcome.Failed -> Unit

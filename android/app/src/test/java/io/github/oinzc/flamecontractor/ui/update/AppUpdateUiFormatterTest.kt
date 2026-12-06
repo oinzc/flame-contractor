@@ -355,4 +355,29 @@ class AppUpdateUiFormatterTest {
         assertTrue(sequential.skippedVersions.isEmpty())
         assertEquals(listOf(800L, 702L, 700L, 602L), sequential.earlierVersions.map { it.versionCode })
     }
+
+    @Test
+    fun `shouldShowInstallPermissionGuide clears immediately once permission grant resumes ReadyToInstall`() {
+        val release = sampleRelease(versionName = "0.9.10", versionCode = 910L)
+        val ready = AppUpdateStatus.ReadyToInstall(
+            release = release,
+            apkFilePath = "/cache/apk_updates/FlameContractor-0.9.10.apk",
+        )
+        val awaitingPermission = sampleUiState(status = ready).copy(
+            pendingInstallAfterPermissionGrant = true,
+        )
+        assertTrue(shouldShowInstallPermissionGuide(awaitingPermission))
+
+        // 返回宿主完成授权并自动续接安装（或取消系统安装）后，状态仍为 ReadyToInstall 但标记已清零
+        val resumedOrCancelled = awaitingPermission.copy(
+            pendingInstallAfterPermissionGrant = false,
+        )
+        assertFalse(shouldShowInstallPermissionGuide(resumedOrCancelled))
+
+        // 非 ReadyToInstall 状态绝不展示安装权限引导
+        val notReady = sampleUiState(status = AppUpdateStatus.UpdateAvailable(release, isMandatory = false)).copy(
+            pendingInstallAfterPermissionGrant = true,
+        )
+        assertFalse(shouldShowInstallPermissionGuide(notReady))
+    }
 }

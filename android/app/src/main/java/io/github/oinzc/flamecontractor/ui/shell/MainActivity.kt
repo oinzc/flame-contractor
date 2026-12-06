@@ -21,17 +21,34 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.CheckCircle
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
@@ -628,11 +645,25 @@ class MainActivity : AppCompatActivity(), ApkInstallLauncherHost {
                             },
                             settingsContent = if (useEmbeddedSettings) renderSettingsContent else null,
                             todayContent = {
+                                val postUpgradeVersion = updateUiState.postUpgradeBannerVersion
                                 Column(Modifier.fillMaxSize()) {
-                                    updateUiState.postUpgradeBannerVersion?.let { version ->
-                                        PostUpgradeBanner(version, container.appUpdateManager::dismissPostUpgradeBanner)
+                                    postUpgradeVersion?.let { version ->
+                                        PostUpgradeBanner(
+                                            version = version,
+                                            onDismiss = container.appUpdateManager::dismissPostUpgradeBanner,
+                                        )
                                     }
-                                    Box(Modifier.weight(1f)) {
+                                    Box(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .then(
+                                                if (postUpgradeVersion != null) {
+                                                    Modifier.consumeWindowInsets(WindowInsets.statusBars)
+                                                } else {
+                                                    Modifier
+                                                },
+                                            ),
+                                    ) {
                                         TodayRoute(
                                             container = container,
                                             onOpenTab = { targetTab ->
@@ -911,22 +942,48 @@ class MainActivity : AppCompatActivity(), ApkInstallLauncherHost {
 
 @Composable
 private fun PostUpgradeBanner(version: String, onDismiss: () -> Unit) {
-    Surface(
-        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
-        color = MaterialTheme.colorScheme.secondaryContainer,
-        shape = MaterialTheme.shapes.medium,
+    val palette = FlameThemeTokens.palette
+    val semantics = FlameThemeTokens.semanticColors
+    val label = formatSidebarVersionShortLabel(version)
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(palette.canvas)
+            .statusBarsPadding()
+            .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))
+            .padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 2.dp),
     ) {
-        Row(
-            modifier = Modifier.padding(start = 12.dp, end = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            color = semantics.healthyContainer,
+            border = BorderStroke(1.dp, semantics.healthy.copy(alpha = 0.25f)),
+            shape = RoundedCornerShape(14.dp),
         ) {
-            val label = formatSidebarVersionShortLabel(version)
-            Text(
-                text = "已升级至 $label，全部定时续火闹钟已自动恢复",
-                modifier = Modifier.weight(1f),
-                style = MaterialTheme.typography.bodySmall,
-            )
-            TextButton(onClick = onDismiss) { Text("关闭") }
+            Row(
+                modifier = Modifier.padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.CheckCircle,
+                    contentDescription = null,
+                    tint = semantics.healthy,
+                    modifier = Modifier.size(16.dp),
+                )
+                Text(
+                    text = "已升级至 $label，全部定时续火闹钟已自动恢复",
+                    modifier = Modifier.weight(1f),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = semantics.onHealthyContainer,
+                )
+                TextButton(onClick = onDismiss) {
+                    Text(
+                        text = "关闭",
+                        color = semantics.healthy,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+            }
         }
     }
 }

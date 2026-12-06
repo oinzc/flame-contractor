@@ -510,24 +510,14 @@ private fun AppUpdateSectionCard(
                     modifier = Modifier.weight(1f),
                     verticalArrangement = Arrangement.spacedBy(3.dp),
                 ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        Text(
-                            text = "应用版本与自动更新",
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.Bold,
-                            color = palette.ink,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f, fill = false),
-                        )
-                        FlameMiniTag(
-                            text = versionLabel,
-                            tone = FlameTone.NEUTRAL,
-                        )
-                    }
+                    Text(
+                        text = "应用版本与自动更新",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = palette.ink,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                     Text(
                         text = statusSummary,
                         style = MaterialTheme.typography.bodySmall,
@@ -595,12 +585,23 @@ private fun AppUpdateSectionCard(
                 }
             }
 
-            if (updateUiState != null && isConfigured) {
-                Text(
-                    text = "最近检查：$lastCheckedLabel",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = palette.inkTertiary,
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                FlameMiniTag(
+                    text = versionLabel,
+                    tone = FlameTone.NEUTRAL,
                 )
+                if (updateUiState != null && isConfigured) {
+                    Text(
+                        text = "最近检查：$lastCheckedLabel",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = palette.inkTertiary,
+                        modifier = Modifier.align(Alignment.CenterVertically),
+                    )
+                }
             }
 
             if (status is AppUpdateStatus.Error && status.release == null) {
