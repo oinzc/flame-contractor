@@ -603,3 +603,498 @@ def test_qr_verification_skips_auto_click_when_only_face_or_outbound_sms(setting
 
     assert notifier.sent
     assert "手动选择" in notifier.sent[-1][1]
+
+
+def test_backend_verification_js_guards_against_footer_leaf_and_area_code_input():
+    """回归：新版抖音验证弹窗带 <p class='uc-ui-verify_footer'>，后端 JS 不得选偏叶子节点或背景区号框。"""
+    from app.execution.douyin_chat import _VERIFY_ROOT_HELPER_JS
+
+    assert "uc_verification_component_layout" in _VERIFY_ROOT_HELPER_JS
+    assert "isVerifySubPartClass" in _VERIFY_ROOT_HELPER_JS
+    assert "_footer" in _VERIFY_ROOT_HELPER_JS
+    assert "pickBestVerifyContainer" in _VERIFY_ROOT_HELPER_JS
+    assert "expandToVerifyDialog" in _VERIFY_ROOT_HELPER_JS
+    assert "isCodeInputCandidate" in _VERIFY_ROOT_HELPER_JS
+    assert "isNonSubmitButtonText" in _VERIFY_ROOT_HELPER_JS
+
+
+def test_is_verification_required_ignores_hidden_premounted_layout():
+    """阻断回归：页面预挂载 display:none 的 uc_verification_component_layout 或隐藏「身份验证」文案均不得误报正在验证。"""
+    from app.execution.douyin_chat import DouyinChat
+
+    class _HiddenLayoutLocator:
+        def __init__(self, marker: str):
+            self._marker = marker
+
+        async def count(self) -> int:
+            return 1 if ("uc_verification_component_layout" in self._marker or self._marker == "text=身份验证") else 0
+
+        def nth(self, _index: int):
+            return self
+
+        async def is_visible(self) -> bool:
+            return False
+
+    class _HiddenLayoutPage(FakePage):
+        def locator(self, selector: str):
+            return _HiddenLayoutLocator(selector)
+
+    chat = DouyinChat(_HiddenLayoutPage(logged_in=False))
+    assert asyncio.run(chat.is_verification_required()) is False
+
+
+def test_submit_verification_locator_fallback_skips_class_area_code_and_submits_in_filled_frame():
+    """阻断回归：主文档区号框仅通过 class='area-code' 标识时，兜底填充不得误填并提前结束，须在后续 iframe 填码并仅在该 frame 提交。"""
+    from app.execution.douyin_chat import DouyinChat
+
+    class _AttrInputLocator:
+        def __init__(self, attrs: dict[str, str], fills: list[str]):
+            self._attrs = attrs
+            self._fills = fills
+
+        async def get_attribute(self, key: str):
+            return self._attrs.get(key)
+
+        async def fill(self, value: str) -> None:
+            self._fills.append(value)
+
+    class _InputListLocator:
+        def __init__(self, items: list[_AttrInputLocator]):
+            self._items = items
+
+        async def count(self) -> int:
+            return len(self._items)
+
+        def nth(self, index: int):
+            return self._items[index]
+
+        @property
+        def first(self):
+            return self
+
+    class _ButtonLocator:
+        def __init__(self, label: str, clicks: list[str]):
+            self._label = label
+            self._clicks = clicks
+
+        async def count(self) -> int:
+            return 1 if self._label == "确定" else 0
+
+        @property
+        def first(self):
+            return self
+
+        async def click(self) -> None:
+            self._clicks.append(self._label)
+
+    class _StubFrame:
+        def __init__(self, name: str, inputs: list[dict[str, str]]):
+            self.name = name
+            self.fills: list[str] = []
+            self.clicks: list[str] = []
+            self._inputs = [_AttrInputLocator(a, self.fills) for a in inputs]
+
+        async def evaluate(self, _script, *_args, **_kwargs):
+            # 模拟 JS 路径无法直接命中，触发 Locator 兜底
+            return False
+
+        def locator(self, selector: str):
+            if selector == "input:visible":
+                return _InputListLocator(self._inputs)
+            if selector.startswith("text="):
+                return _ButtonLocator(selector[5:], self.clicks)
+            return _InputListLocator([])
+
+    main_frame = _StubFrame(
+        "main",
+        [{"class": "area-code", "type": "text", "name": "country", "placeholder": ""}],
+    )
+    verify_iframe = _StubFrame(
+        "verify_iframe",
+        [{"class": "sms-code-field", "type": "tel", "placeholder": "请输入验证码", "maxlength": "6"}],
+    )
+
+    class _MultiFramePage(FakePage):
+        @property
+        def frames(self):
+            return [main_frame, verify_iframe]
+
+        async def evaluate(self, _script, *_args, **_kwargs):
+            return False
+
+        def locator(self, selector: str):
+            return main_frame.locator(selector)
+
+    chat = DouyinChat(_MultiFramePage(logged_in=False))
+    assert asyncio.run(chat.submit_verification_code("246810")) is True
+    assert main_frame.fills == []
+    assert main_frame.clicks == []
+    assert verify_iframe.fills == ["246810"]
+    assert verify_iframe.clicks == ["确定"]
+
+
+def test_submit_verification_js_first_across_all_frames_before_locator_fallback():
+    """阻断回归：主文档有普通登录页「请输入验证码」时，须先在全部 frame 尝试严格 JS 填码，命中后续 iframe 后不走主文档 Locator 兜底。"""
+    from app.execution.douyin_chat import DouyinChat
+
+    class _LoginSmsInputLocator:
+        def __init__(self, fills: list[str]):
+            self._fills = fills
+
+        async def count(self) -> int:
+            return 1
+
+        def nth(self, _index: int):
+            return self
+
+        async def get_attribute(self, key: str):
+            return {"placeholder": "请输入验证码", "type": "tel", "maxlength": "6"}.get(key)
+
+        async def fill(self, value: str) -> None:
+            self._fills.append(value)
+
+    class _FrameStub:
+        def __init__(self, js_fill_ok: bool):
+            self.js_fill_ok = js_fill_ok
+            self.locator_fills: list[str] = []
+            self.js_filled: list[str] = []
+            self.js_submitted: int = 0
+
+        async def evaluate(self, script, arg=None, *_args, **_kwargs):
+            s = str(script)
+            if "codeVal" in s and arg is not None:
+                if self.js_fill_ok:
+                    self.js_filled.append(str(arg))
+                    return True
+                return False
+            if "primarySel" in s:
+                if self.js_fill_ok:
+                    self.js_submitted += 1
+                    return {"status": "clicked"}
+                return {"status": "not_found"}
+            return None
+
+        def locator(self, selector: str):
+            if selector == "input:visible":
+                return _LoginSmsInputLocator(self.locator_fills)
+            return _LoginSmsInputLocator([])
+
+    main_frame = _FrameStub(js_fill_ok=False)
+    verify_iframe = _FrameStub(js_fill_ok=True)
+
+    class _MultiFramePage(FakePage):
+        @property
+        def frames(self):
+            return [main_frame, verify_iframe]
+
+        async def evaluate(self, script, *args, **kwargs):
+            return await main_frame.evaluate(script, *args, **kwargs)
+
+        def locator(self, selector: str):
+            return main_frame.locator(selector)
+
+    chat = DouyinChat(_MultiFramePage(logged_in=False))
+    assert asyncio.run(chat.submit_verification_code("889900")) is True
+    assert main_frame.locator_fills == []
+    assert verify_iframe.js_filled == ["889900"]
+    assert verify_iframe.js_submitted == 1
+
+
+def test_verification_js_dom_behavior_via_node_harness():
+    """真实 DOM 行为回归：用 Node 轻量 DOM 树实际执行后端与 Android 验证脚本，覆盖全部 4 类真实 DOM 边界。"""
+    import inspect
+    import json
+    import pathlib
+    import shutil
+    import subprocess
+
+    if not shutil.which("node"):
+        return
+
+    from app.execution import douyin_chat as dc
+
+    py_src = pathlib.Path(inspect.getsourcefile(dc)).read_text(encoding="utf-8")
+    kt_path = pathlib.Path(__file__).resolve().parents[2] / "android" / "app" / "src" / "main" / "java" / "io" / "github" / "oinzc" / "flamecontractor" / "execution" / "DouyinJsScripts.kt"
+    kt_src = kt_path.read_text(encoding="utf-8")
+
+    def _between(text: str, start: str, end: str) -> str:
+        i = text.index(start) + len(start)
+        j = text.index(end, i)
+        return text[i:j]
+
+    py_helper = _between(py_src, '_VERIFY_ROOT_HELPER_JS = """', '"""')
+    kt_dom_helpers = _between(kt_src, 'private const val DOM_HELPERS_JS = """', '"""')
+    kt_ver_helpers = _between(kt_src, 'private const val VERIFICATION_DOM_HELPERS_JS = """', '"""')
+    kt_submit_body = _between(kt_src, 'fun buildClickVerificationSubmitJs(): String = """', '""".trimIndent()')
+    kt_submit_js = kt_submit_body.replace("$DOM_HELPERS_JS", kt_dom_helpers).replace(
+        "$VERIFICATION_DOM_HELPERS_JS", kt_ver_helpers
+    ).strip()
+    kt_fill_body = _between(kt_src, 'fun buildFillVerificationCodeJs(code: String): String {', '""".trimIndent()')
+    kt_fill_body = kt_fill_body[kt_fill_body.index('"""') + 3 :]
+    kt_fill_js = (
+        kt_fill_body.replace("$DOM_HELPERS_JS", kt_dom_helpers)
+        .replace("$VERIFICATION_DOM_HELPERS_JS", kt_ver_helpers)
+        .replace("$codeLit", '"654321"')
+        .strip()
+    )
+
+    harness = r"""
+const payload = JSON.parse(require('fs').readFileSync(0, 'utf8'));
+
+class El {
+  constructor(tag, attrs = {}, rect = { width: 100, height: 30 }, opts = {}) {
+    this.tagName = tag.toUpperCase();
+    this.attrs = { ...attrs };
+    this.className = attrs.class || '';
+    this.id = attrs.id || '';
+    this.type = attrs.type || '';
+    this.name = attrs.name || '';
+    this.placeholder = attrs.placeholder || '';
+    this.disabled = !!opts.disabled;
+    this.readOnly = !!opts.readOnly;
+    this.style = { display: opts.display || 'block', visibility: opts.visibility || 'visible', opacity: opts.opacity || '1', cursor: opts.cursor || 'pointer', pointerEvents: opts.pointerEvents || 'auto' };
+    this._rect = rect;
+    this._text = opts.text || '';
+    this._value = opts.value || '';
+    this.children = [];
+    this.parentElement = null;
+    this.events = [];
+    this.trackerHistory = [];
+    this._valueTracker = { setValue: (v) => this.trackerHistory.push(v) };
+  }
+  get value() { return this._value; }
+  set value(v) { this._value = String(v); }
+  get innerText() {
+    if (this.children.length === 0) return this._text;
+    return [this._text, ...this.children.map((c) => c.innerText)].filter(Boolean).join('\n');
+  }
+  get textContent() { return this.innerText; }
+  append(...kids) {
+    for (const k of kids) { k.parentElement = this; this.children.push(k); }
+    return this;
+  }
+  getAttribute(k) {
+    if (k === 'class') return this.className;
+    if (k === 'id') return this.id;
+    return this.attrs[k] ?? null;
+  }
+  getBoundingClientRect() {
+    if (this.style.display === 'none') return { left: 0, top: 0, width: 0, height: 0 };
+    return { left: 0, top: 0, width: this._rect.width, height: this._rect.height };
+  }
+  contains(other) {
+    let cur = other;
+    while (cur) { if (cur === this) return true; cur = cur.parentElement; }
+    return false;
+  }
+  matchesSingle(sel) {
+    sel = sel.trim();
+    if (!sel) return false;
+    if (sel.includes(':not(')) {
+      const m = /^(.*?):not\(([^)]+)\)(.*)$/.exec(sel);
+      if (m) {
+        const beforeAfter = (m[1] + m[3]).trim();
+        return (!beforeAfter || this.matchesSingle(beforeAfter)) && !this.matchesSingle(m[2]);
+      }
+    }
+    let rest = sel;
+    const tagM = /^([a-zA-Z0-9]+)/.exec(rest);
+    if (tagM) {
+      if (this.tagName !== tagM[1].toUpperCase()) return false;
+      rest = rest.slice(tagM[1].length);
+    }
+    const tokenRe = /(#[\w-]+)|(\.[\w-]+)|(\[([^\]]+)\])/g;
+    let m;
+    while ((m = tokenRe.exec(rest)) !== null) {
+      if (m[1]) { if (this.id !== m[1].slice(1)) return false; }
+      else if (m[2]) {
+        const cls = m[2].slice(1);
+        if (!this.className.split(/\s+/).includes(cls)) return false;
+      } else if (m[4]) {
+        const attrExpr = m[4];
+        const eq = /^([\w-]+)(\*?)=["']?([^"']+)["']?$/.exec(attrExpr);
+        if (!eq) return false;
+        const val = String(this.getAttribute(eq[1]) || '');
+        if (eq[2] === '*') { if (!val.includes(eq[3])) return false; }
+        else { if (val !== eq[3]) return false; }
+      }
+    }
+    return true;
+  }
+  matches(selectorList) {
+    return selectorList.split(',').some((part) => this.matchesSingle(part));
+  }
+  closest(selectorList) {
+    let cur = this;
+    while (cur) { if (cur.matches(selectorList)) return cur; cur = cur.parentElement; }
+    return null;
+  }
+  querySelectorAll(selectorList) {
+    const out = [];
+    const walk = (node) => {
+      for (const ch of node.children) {
+        if (ch.matches(selectorList)) out.push(ch);
+        walk(ch);
+      }
+    };
+    walk(this);
+    return out;
+  }
+  querySelector(selectorList) { return this.querySelectorAll(selectorList)[0] || null; }
+  focus() { this.events.push('focus'); }
+  scrollIntoView() {}
+  dispatchEvent(ev) { this.events.push(ev.type || 'event'); return true; }
+}
+
+function makeDoc(body) {
+  return {
+    title: '抖音',
+    body,
+    documentElement: body,
+    querySelectorAll: (s) => body.querySelectorAll(s),
+    querySelector: (s) => body.querySelector(s),
+  };
+}
+
+function runInDom(doc, fnSrc) {
+  const win = {
+    location: { origin: 'https://www.douyin.com', href: 'https://www.douyin.com/chat' },
+    getComputedStyle: (el) => el.style,
+    HTMLInputElement: { prototype: El.prototype },
+  };
+  const fn = new Function('window', 'document', 'getComputedStyle', 'HTMLInputElement', 'PointerEvent', 'MouseEvent', 'InputEvent', 'Event', 'KeyboardEvent', fnSrc);
+  class Ev { constructor(t) { this.type = t; } }
+  return fn(win, doc, win.getComputedStyle, win.HTMLInputElement, Ev, Ev, Ev, Ev, Ev);
+}
+
+// 场景 1: 真机新版弹窗（<p class="uc-ui-verify_footer"> + <article class="uc_verification_component_layout-TEQY6j"> + 背景登录框）
+{
+  const body = new El('body', {}, { width: 1440, height: 900 });
+  const bgLogin = new El('div', { role: 'dialog', class: 'login-modal' }, { width: 500, height: 420 }, { text: '扫码登录\n验证码登录' });
+  const bgAreaCode = new El('input', { class: 'area-code', name: 'web-login-area-code-input', type: 'text' }, { width: 31, height: 22 });
+  const bgPhone = new El('input', { name: 'normal-input', placeholder: '请输入手机号', type: 'tel' }, { width: 168, height: 22 });
+  const bgSms = new El('input', { name: 'button-input', placeholder: '请输入验证码', type: 'tel', maxlength: '6' }, { width: 159, height: 19 });
+  bgLogin.append(bgAreaCode, bgPhone, bgSms);
+
+  const footer = new El('p', { class: 'uc-ui-typography_description uc-ui-verify_footer' }, { width: 177, height: 20 }, { text: '选择其他验证方式' });
+  const layout = new El('article', { class: 'uc_verification_component_layout-TEQY6j layout-uJnbX9' }, { width: 726, height: 483 });
+  const inputWrap = new El('div', { class: 'uc_verification_component_button_input-mnqApA' }, { width: 360, height: 52 });
+  const realCodeInput = new El('input', { class: 'input-lrnhMm', name: 'button-input', placeholder: '请输入验证码', type: 'tel', maxlength: '6' }, { width: 231, height: 19 });
+  inputWrap.append(realCodeInput);
+  const cancelBtn = new El('div', { class: 'uc_verification_component_btn-EQNDAT secondary-ognLhF' }, { width: 176, height: 44 }, { text: '取消' });
+  const submitBtn = new El('div', { class: 'uc_verification_component_btn-EQNDAT primary-Npo6wt' }, { width: 176, height: 44 }, { text: '验证' });
+  layout.append(inputWrap, cancelBtn, submitBtn, footer);
+  body.append(bgLogin, layout);
+
+  const doc = makeDoc(body);
+  const res = runInDom(doc, `
+    const isVisible = (el) => {
+      if (!el) return false;
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0 && getComputedStyle(el).display !== 'none';
+    };
+    ${payload.py_helper}
+    const root = findVerifyRoot();
+    const cands = [...root.querySelectorAll('input')].filter((i) => isCodeInputCandidate(i));
+    return { rootTag: root.tagName, rootCls: root.className, candCls: cands.map((i) => i.className) };
+  `);
+  if (res.rootTag !== 'ARTICLE' || !res.rootCls.includes('uc_verification_component_layout')) {
+    throw new Error('Scenario1 wrong root: ' + JSON.stringify(res));
+  }
+  if (JSON.stringify(res.candCls) !== JSON.stringify(['input-lrnhMm'])) {
+    throw new Error('Scenario1 wrong input: ' + JSON.stringify(res));
+  }
+  const fillRes = runInDom(doc, 'return ' + payload.kt_fill_js.trim());
+  if (!fillRes.filled || realCodeInput.value !== '654321' || realCodeInput.trackerHistory.length === 0 || bgAreaCode.value !== '' || bgSms.value !== '') {
+    throw new Error('Scenario1 fill failed: ' + JSON.stringify({ fillRes, realVal: realCodeInput.value, tracker: realCodeInput.trackerHistory, bgArea: bgAreaCode.value, bgSms: bgSms.value }));
+  }
+  const submitRes = runInDom(doc, 'return ' + payload.kt_submit_js.trim());
+  if (!submitRes.clicked || submitBtn.events.indexOf('click') === -1 || cancelBtn.events.length > 0) {
+    throw new Error('Scenario1 submit failed: ' + JSON.stringify({ submitRes, subEv: submitBtn.events, canEv: cancelBtn.events }));
+  }
+}
+
+// 场景 2: layout 只包输入区 + 外层 [role="dialog"] 页脚有普通「确定」按钮 + 弹窗外另有 primary「选择其他验证方式」按钮
+{
+  const body = new El('body', {}, { width: 1440, height: 900 });
+  const outerOtherBtn = new El('div', { class: 'uc_verification_component_btn primary' }, { width: 160, height: 40 }, { text: '选择其他验证方式' });
+  const dialog = new El('div', { role: 'dialog', class: 'verify-shell-dialog' }, { width: 520, height: 420 });
+  const layoutBody = new El('div', { class: 'uc_verification_component_layout-body' }, { width: 480, height: 220 }, { text: '身份验证' });
+  const codeInp = new El('input', { class: 'code-box', placeholder: '请输入验证码', maxlength: '6', type: 'tel' }, { width: 200, height: 32 });
+  layoutBody.append(codeInp);
+  const dialogFooter = new El('div', { class: 'dialog-footer-bar' }, { width: 480, height: 60 });
+  const confirmBtn = new El('button', { class: 'plain-confirm' }, { width: 100, height: 36 }, { text: '确定' });
+  dialogFooter.append(confirmBtn);
+  dialog.append(layoutBody, dialogFooter);
+  body.append(outerOtherBtn, dialog);
+
+  const doc = makeDoc(body);
+  const submitRes = runInDom(doc, 'return ' + payload.kt_submit_js.trim());
+  if (!submitRes.clicked || confirmBtn.events.indexOf('click') === -1 || outerOtherBtn.events.length > 0) {
+    throw new Error('Scenario2 failed: ' + JSON.stringify({ submitRes, confirmEv: confirmBtn.events, outerEv: outerOtherBtn.events }));
+  }
+}
+
+// 场景 3: 预挂载 display:none 或祖先 opacity:0（子节点 opacity:1）的 layout，不得把普通登录页判为 verificationRequired
+{
+  const body = new El('body', {}, { width: 1440, height: 900 }, { text: '扫码登录\n验证码登录' });
+  const hiddenWrap = new El('div', { class: 'premount-wrap' }, { width: 726, height: 483 }, { opacity: '0' });
+  const hiddenLayout = new El('article', { class: 'uc_verification_component_layout-premount' }, { width: 726, height: 483 }, { opacity: '1' });
+  const hiddenBtn = new El('div', { class: 'uc-ui-verify_sms-verify_button primary' }, { width: 120, height: 40 }, { opacity: '1', text: '验证' });
+  hiddenLayout.append(hiddenBtn);
+  hiddenWrap.append(hiddenLayout);
+  const bgSms = new El('input', { name: 'button-input', placeholder: '请输入验证码', type: 'tel', maxlength: '6' }, { width: 159, height: 19 });
+  body.append(hiddenWrap, bgSms);
+  const doc = makeDoc(body);
+  const res = runInDom(doc, `
+    const isVisible = (el) => {
+      if (!el) return false;
+      const r = el.getBoundingClientRect();
+      const st = getComputedStyle(el);
+      return r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden' && st.opacity !== '0';
+    };
+    ${payload.py_helper}
+    const root = findVerifyRoot();
+    const hasUcDom = [...document.querySelectorAll('.uc-ui-verify_sms-verify_button, .uc-ui-input_textbox, [class*="uc_verification_component_layout"]')].some((n) => isEffectivelyVisible(n));
+    const isVerifyScoped = !!(root && (root !== document.body || hasUcDom));
+    const inputs = isVerifyScoped ? [...root.querySelectorAll('input')].filter((i) => isCodeInputCandidate(i)) : [];
+    return { hasUcDom, isVerifyScoped, inputCount: inputs.length };
+  `);
+  if (res.hasUcDom || res.isVerifyScoped || res.inputCount !== 0) {
+    throw new Error('Scenario3 failed: ' + JSON.stringify(res));
+  }
+}
+
+// 场景 4: 主文档无验证弹窗仅回退 body 且存在外部 primary 按钮，验证弹窗在同源 iframe 内 -> 提交时跳过主文档命中 iframe 按钮
+{
+  const mainBody = new El('body', {}, { width: 1440, height: 900 });
+  const outerPrimary = new El('div', { class: 'uc_verification_component_btn primary' }, { width: 140, height: 40 }, { text: '验证' });
+  const ifrBody = new El('body', {}, { width: 480, height: 360 });
+  const ifrLayout = new El('article', { class: 'uc_verification_component_layout-ifr' }, { width: 420, height: 300 }, { text: '身份验证' });
+  const ifrInput = new El('input', { class: 'ifr-code', placeholder: '请输入验证码', maxlength: '6', type: 'tel' }, { width: 200, height: 32 });
+  const ifrSubmit = new El('div', { class: 'uc_verification_component_btn primary' }, { width: 140, height: 40 }, { text: '验证' });
+  ifrLayout.append(ifrInput, ifrSubmit);
+  ifrBody.append(ifrLayout);
+  const ifrDoc = makeDoc(ifrBody);
+  const ifrEl = new El('iframe', { src: 'https://www.douyin.com/verify/sms' }, { width: 480, height: 360 });
+  ifrEl.contentDocument = ifrDoc;
+  mainBody.append(outerPrimary, ifrEl);
+  const mainDoc = makeDoc(mainBody);
+  const submitRes = runInDom(mainDoc, 'return ' + payload.kt_submit_js.trim());
+  if (!submitRes.clicked || ifrSubmit.events.indexOf('click') === -1 || outerPrimary.events.length > 0) {
+    throw new Error('Scenario4 failed: ' + JSON.stringify({ submitRes, ifrEv: ifrSubmit.events, outerEv: outerPrimary.events }));
+  }
+}
+
+console.log('ALL_DOM_SCENARIOS_PASSED');
+"""
+
+    proc = subprocess.run(
+        ["node", "-e", harness],
+        input=json.dumps({"py_helper": py_helper, "kt_submit_js": kt_submit_js, "kt_fill_js": kt_fill_js}),
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"Node DOM harness failed:\nstdout={proc.stdout}\nstderr={proc.stderr}"
+    assert "ALL_DOM_SCENARIOS_PASSED" in proc.stdout

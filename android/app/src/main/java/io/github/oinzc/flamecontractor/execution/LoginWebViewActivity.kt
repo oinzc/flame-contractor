@@ -1128,6 +1128,23 @@ class LoginWebViewActivity : AppCompatActivity() {
             VerificationStepAction.FALLBACK_TO_WEB -> {
                 submitWatchdogJob?.cancel()
                 submitWatchdogJob = null
+                if (screenState.verificationPhase != NativeVerificationPhase.FALLBACK_WEB) {
+                    val safeStage = when (snapshot.stage) {
+                        "none", "choose", "code", "captcha", "unknown" -> snapshot.stage
+                        else -> "other"
+                    }
+                    val safeSig = when (snapshot.verificationSignal) {
+                        "none", "iframe_verify", "dom_captcha", "text_verify" -> snapshot.verificationSignal
+                        else -> "other"
+                    }
+                    Log.i(
+                        TAG,
+                        "VERIFY_FALLBACK stage=$safeStage sig=$safeSig " +
+                            "captcha=${snapshot.captchaRequired} iframeOnly=${snapshot.verifyIframeOnly} " +
+                            "hasInput=${snapshot.hasCodeInput} availCount=${snapshot.availableOptions.size} " +
+                            "optClicks=$autoVerifyOptionClicks",
+                    )
+                }
                 syncSubresourceFilterFlag(LoginDisplayMode.WEB_FALLBACK, verificationRequired = true)
                 screenState = screenState.copy(
                     verificationRequired = true,

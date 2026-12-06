@@ -156,6 +156,211 @@ LOGIN_VERIFICATION_CAPTCHA_SELECTORS = (
     '[class*="secsdk-captcha"]',
     '[class*="bdturing"]',
 )
+_VERIFY_ROOT_HELPER_JS = """
+          const isEffectivelyVisible = (el) => {
+            if (!isVisible(el)) return false;
+            let cur = el.parentElement;
+            let depth = 0;
+            while (cur && cur.tagName !== 'HTML' && depth < 12) {
+              if (cur.getAttribute && cur.getAttribute('aria-hidden') === 'true') return false;
+              const st = getComputedStyle(cur);
+              if (st && (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0')) return false;
+              cur = cur.parentElement;
+              depth += 1;
+            }
+            return true;
+          };
+          const isVerifyContainerTag = (el) => {
+            if (!el || !el.tagName) return false;
+            const tag = String(el.tagName).toUpperCase();
+            return !['P', 'SPAN', 'A', 'BUTTON', 'INPUT', 'LABEL', 'IMG', 'SVG', 'I'].includes(tag);
+          };
+          const isVerifySubPartClass = (cls) => {
+            const c = String(cls || '').toLowerCase();
+            return c.includes('_footer') || c.includes('-footer') ||
+              c.includes('_header') || c.includes('-header') ||
+              c.includes('_btn') || c.includes('_button') ||
+              c.includes('_typography') || c.includes('_avatar') ||
+              c.includes('_list_item') || c.includes('_button_input');
+          };
+          const hasVerifyContent = (el) => {
+            if (!el) return false;
+            try {
+              if (el.querySelector && el.querySelector(
+                '[class*="uc_verification"], [class*="uc-ui-verify"], .uc-ui-input_textbox, .uc-ui-verify_sms-verify_button'
+              )) return true;
+              const txt = String(el.innerText || el.textContent || '');
+              return ['身份验证', '安全验证', '为了你的账号安全', '请选择验证方式', '接收短信验证码', '接收短信验证', '手机验证码验证', '选择其他验证方式', '短信已发送', '验证码已发送', '已发送至']
+                .some((k) => txt.includes(k));
+            } catch (_) {
+              return false;
+            }
+          };
+          const rectMetrics = (el) => {
+            try {
+              const r = el && el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+              if (!r || r.width <= 0 || r.height <= 0) return { w: 0, h: 0, area: 0 };
+              return { w: r.width, h: r.height, area: r.width * r.height };
+            } catch (_) {
+              return { w: 0, h: 0, area: 0 };
+            }
+          };
+          const pickBestVerifyContainer = (candidates) => {
+            const unique = [...new Set(candidates.filter(Boolean))];
+            if (!unique.length) return null;
+            const outermost = unique.filter((node) => !unique.some((other) => other !== node && other.contains && other.contains(node)));
+            const pool = outermost.length ? outermost : unique;
+            let best = pool[0];
+            let bestScore = -1;
+            for (const el of pool) {
+              const m = rectMetrics(el);
+              const cls = typeof el.className === 'string' ? el.className.toLowerCase() : '';
+              let hasInputs = false;
+              try { hasInputs = el.querySelectorAll('input').length > 0; } catch (_) {}
+              let score = m.area;
+              if (cls.includes('uc_verification_component_layout')) score += 2000000;
+              else if (cls.includes('uc_verification_component')) score += 1500000;
+              if (hasInputs) score += 500000;
+              if (score >= bestScore) { bestScore = score; best = el; }
+            }
+            return best;
+          };
+          const isNonSubmitButtonText = (txt) => {
+            const t = String(txt || '').replace(/\\s+/g, '').trim();
+            if (!t) return false;
+            return t.includes('其他验证') || t.includes('切换验证') ||
+              t.includes('获取验证码') || t.includes('发送验证码') ||
+              t.includes('重新发送') || t.includes('重新获取') ||
+              t.includes('刷新') || t === '取消' || t === '返回' || t === '关闭';
+          };
+          const containsBackgroundLoginForm = (el) => {
+            if (!el) return false;
+            try {
+              for (const inp of (el.querySelectorAll ? el.querySelectorAll('input') : [])) {
+                if (!isEffectivelyVisible(inp)) continue;
+                const meta = `${inp.getAttribute('name') || ''} ${inp.getAttribute('placeholder') || ''} ${inp.className || ''}`.toLowerCase();
+                if (meta.includes('area-code') || meta.includes('areacode') ||
+                    meta.includes('请输入手机号') || meta.includes('phone') || meta.includes('mobile')) {
+                  return true;
+                }
+              }
+              const txt = String(el.innerText || el.textContent || '');
+              if (txt.includes('扫码登录') && txt.includes('验证码登录')) return true;
+            } catch (_) {}
+            return false;
+          };
+          const expandToVerifyDialog = (el) => {
+            if (!el) return el;
+            let cur = el.parentElement;
+            let depth = 0;
+            while (cur && cur !== document.body && cur !== document.documentElement && depth < 4) {
+              const cls = typeof cur.className === 'string' ? cur.className.toLowerCase() : '';
+              const isDialog = (cur.getAttribute && cur.getAttribute('role') === 'dialog') ||
+                cls.includes('semi-modal') || cls.includes('verify-modal') ||
+                cls.includes('verifydialog') || cls.includes('modal') || cls.includes('dialog');
+              if (isDialog && isEffectivelyVisible(cur) && isVerifyContainerTag(cur) &&
+                  !isVerifySubPartClass(cls) && !containsBackgroundLoginForm(cur)) {
+                const m = rectMetrics(cur);
+                if (m.w >= 160 && m.h >= 80) return cur;
+              }
+              cur = cur.parentElement;
+              depth += 1;
+            }
+            return el;
+          };
+          const isCodeInputCandidate = (inp) => {
+            if (!inp || !isEffectivelyVisible(inp) || inp.disabled || inp.readOnly) return false;
+            const tp = String(inp.type || '').toLowerCase();
+            if (['hidden', 'password', 'checkbox', 'radio', 'file', 'submit', 'button'].includes(tp)) return false;
+            const ph = String(inp.getAttribute ? (inp.getAttribute('placeholder') || '') : (inp.placeholder || ''));
+            const nm = String(inp.getAttribute ? (inp.getAttribute('name') || '') : (inp.name || '')).toLowerCase();
+            const aria = String(inp.getAttribute ? (inp.getAttribute('aria-label') || '') : '').toLowerCase();
+            const cls = typeof inp.className === 'string' ? inp.className.toLowerCase() : '';
+            const combined = `${ph} ${nm} ${aria} ${cls}`.toLowerCase();
+            if (combined.includes('搜索') || combined.includes('search') || combined.includes('手机号') ||
+                combined.includes('phone') || combined.includes('mobile') || combined.includes('邮箱') ||
+                combined.includes('area-code') || combined.includes('areacode') ||
+                combined.includes('country-code') || combined.includes('区号')) return false;
+            const ac = String(inp.getAttribute ? (inp.getAttribute('autocomplete') || '') : '').toLowerCase();
+            const ml = String(inp.getAttribute ? (inp.getAttribute('maxlength') || '') : '');
+            return !!(inp.closest && inp.closest('.uc-ui-input_textbox, [class*="uc-ui-verify"], [class*="uc_verification_component_button_input"], [class*="uc_verification_component_layout"]')) ||
+              ac === 'one-time-code' || ph.includes('验证码') || aria.includes('验证码') ||
+              nm.includes('code') || nm.includes('sms') ||
+              (tp === 'number' && ['4', '6', '8'].includes(ml)) || ml === '1';
+          };
+          const findVerifyRoot = () => {
+            const explicitSelectors = [
+              '[class*="uc_verification_component_layout"]',
+              '.uc_verification_component',
+              '[class*="uc-ui-verify"][class*="container"]',
+              '[class*="uc-ui-verify"][class*="modal"]',
+              '[class*="uc-ui-verify"][class*="dialog"]',
+              '[class*="uc-ui-verify"][class*="wrapper"]',
+              '[class*="uc-ui-verify"][class*="layout"]',
+              '[class*="verify-modal"]',
+              '[class*="verifyDialog"]',
+            ];
+            const explicitHits = [];
+            for (const sel of explicitSelectors) {
+              try {
+                for (const n of document.querySelectorAll(sel)) {
+                  const cls = typeof n.className === 'string' ? n.className : '';
+                  const m = rectMetrics(n);
+                  if (isEffectivelyVisible(n) && isVerifyContainerTag(n) && !isVerifySubPartClass(cls) && m.w >= 120 && m.h >= 60) {
+                    explicitHits.push(n);
+                  }
+                }
+              } catch (_) {}
+            }
+            if (explicitHits.length) return expandToVerifyDialog(pickBestVerifyContainer(explicitHits));
+            const ucHits = [];
+            try {
+              for (const el of document.querySelectorAll('[class*="uc_verification"], [class*="uc-ui-verify"]')) {
+                if (!isEffectivelyVisible(el)) continue;
+                const elCls = typeof el.className === 'string' ? el.className : '';
+                const elM = rectMetrics(el);
+                if (isVerifyContainerTag(el) && !isVerifySubPartClass(elCls) && elM.w >= 120 && elM.h >= 60) {
+                  ucHits.push(el);
+                  continue;
+                }
+                let cur = el.parentElement;
+                let depth = 0;
+                while (cur && cur !== document.body && cur !== document.documentElement && depth < 8) {
+                  const pCls = typeof cur.className === 'string' ? cur.className : '';
+                  const pm = rectMetrics(cur);
+                  if (isEffectivelyVisible(cur) && isVerifyContainerTag(cur) && !isVerifySubPartClass(pCls) &&
+                      pm.w >= 200 && pm.h >= 120 && !containsBackgroundLoginForm(cur)) {
+                    const low = pCls.toLowerCase();
+                    const hasDialogHint = cur.tagName === 'ARTICLE' || cur.getAttribute('role') === 'dialog' ||
+                      low.includes('uc_verification') || low.includes('uc-ui-verify') ||
+                      low.includes('verify') || low.includes('modal') || low.includes('dialog');
+                    let hasInnerInput = false;
+                    try { hasInnerInput = cur.querySelectorAll('input').length > 0; } catch (_) {}
+                    if (hasDialogHint || hasInnerInput) {
+                      ucHits.push(cur);
+                      break;
+                    }
+                  }
+                  cur = cur.parentElement;
+                  depth += 1;
+                }
+              }
+            } catch (_) {}
+            if (ucHits.length) return expandToVerifyDialog(pickBestVerifyContainer(ucHits));
+            const dialogHits = [];
+            try {
+              for (const dlg of document.querySelectorAll('[role="dialog"], .semi-modal, [class*="modal"]')) {
+                const dm = rectMetrics(dlg);
+                if (isEffectivelyVisible(dlg) && isVerifyContainerTag(dlg) && !containsBackgroundLoginForm(dlg) &&
+                    dm.w >= 160 && dm.h >= 80 && hasVerifyContent(dlg)) {
+                  dialogHits.push(dlg);
+                }
+              }
+            } catch (_) {}
+            if (dialogHits.length) return dialogHits[dialogHits.length - 1];
+            return document.body || null;
+          };
+"""
 SCAN_IDLE_ROUNDS = 3
 IDENTITY_RESPONSE_PATHS = (
     "/aweme/v1/web/im/user/info",
@@ -923,10 +1128,20 @@ class DouyinChat:
                 "text=手机验证码验证",
                 ".uc-ui-verify_sms-verify_button",
                 ".uc-ui-input_textbox",
+                '[class*="uc_verification_component_layout"]',
             ):
                 try:
-                    if await frame.locator(marker).count() > 0:
-                        return True
+                    locator = frame.locator(marker)
+                    count = await locator.count()
+                    if count <= 0:
+                        continue
+                    for idx in range(count):
+                        item = locator.nth(idx)
+                        if hasattr(item, "is_visible"):
+                            if await item.is_visible():
+                                return True
+                        else:
+                            return True
                 except Exception:  # noqa: BLE001
                     continue
         return await self.is_captcha_required()
@@ -967,8 +1182,8 @@ class DouyinChat:
             if (cls.includes('disabled')) return true;
             const st = getComputedStyle(el);
             return st.cursor === 'not-allowed' || st.pointerEvents === 'none';
-          };
-          const root = document.querySelector('[class*="uc-ui-verify"], .uc_verification_component, [role="dialog"], [class*="modal"]') || document.body;
+          };""" + _VERIFY_ROOT_HELPER_JS + """
+          const root = findVerifyRoot();
           const bodyText = String(document.body ? (document.body.innerText || '') : '');
           const rootText = String(root ? (root.innerText || '') : bodyText);
 
@@ -992,28 +1207,24 @@ class DouyinChat:
           }
           const smsOption = smsOptions.find((o) => seen.has(o)) || null;
 
-          const inputs = [...(root || document).querySelectorAll('input')].filter((inp) => {
-            if (!isVisible(inp) || inp.disabled || inp.readOnly) return false;
-            const tp = String(inp.type || '').toLowerCase();
-            if (['hidden', 'password', 'checkbox', 'radio', 'file', 'submit', 'button'].includes(tp)) return false;
-            const ph = String(inp.placeholder || '');
-            const nm = String(inp.name || '').toLowerCase();
-            if (ph.includes('搜索') || ph.includes('手机号') || nm.includes('phone') || nm.includes('mobile')) return false;
-            const ac = String(inp.getAttribute('autocomplete') || '').toLowerCase();
-            const ml = String(inp.getAttribute('maxlength') || '');
-            return !!inp.closest('.uc-ui-input_textbox, [class*="uc-ui-verify"]') ||
-              ac === 'one-time-code' || ph.includes('验证码') || nm.includes('code') ||
-              (tp === 'number' && ['4', '6', '8'].includes(ml)) || ml === '1';
-          });
+          const hasUcDom = [...document.querySelectorAll('.uc-ui-verify_sms-verify_button, .uc-ui-input_textbox, [class*="uc_verification_component_layout"]')].some((n) => isEffectivelyVisible(n));
+          const hasSecondaryText = ['身份验证', '安全验证', '为了你的账号安全', '请选择验证方式', '接收短信验证码', '接收短信验证', '手机验证码验证', '手机刷脸验证', '手机刷脸认证', '发送短信验证', '发送短信验证码']
+            .some((t) => bodyText.includes(t));
+          const isVerifyScoped = !!(root && (root !== document.body || hasUcDom || hasSecondaryText));
+          const inputs = isVerifyScoped
+            ? [...root.querySelectorAll('input')].filter((inp) => isCodeInputCandidate(inp))
+            : [];
           const hasCodeInput = inputs.length > 0;
 
           let hasSendButton = false;
-          for (const el of (root || document).querySelectorAll('p, span, div, button, a')) {
-            if (!isVisible(el) || isDisabled(el)) continue;
-            const txt = (el.innerText || el.textContent || '').replace(/\\s+/g, '').trim();
-            if (sendLabels.includes(txt) || resendLabels.includes(txt)) {
-              hasSendButton = true;
-              break;
+          if (isVerifyScoped) {
+            for (const el of root.querySelectorAll('p, span, div, button, a')) {
+              if (!isVisible(el) || isDisabled(el)) continue;
+              const txt = (el.innerText || el.textContent || '').replace(/\\s+/g, '').trim();
+              if (sendLabels.includes(txt) || resendLabels.includes(txt)) {
+                hasSendButton = true;
+                break;
+              }
             }
           }
 
@@ -1036,9 +1247,6 @@ class DouyinChat:
             line && line.length <= 80 && /(验证码.*(?:错误|不正确|有误|无效|过期|失效)|验证失败|发送.*频繁|操作.*频繁|请稍后再试|次数.*过多|已达上限)/.test(line)
           ) || null;
 
-          const hasSecondaryText = ['身份验证', '安全验证', '为了你的账号安全', '请选择验证方式', '接收短信验证码', '接收短信验证', '手机验证码验证', '手机刷脸验证', '手机刷脸认证', '发送短信验证', '发送短信验证码']
-            .some((t) => bodyText.includes(t));
-          const hasUcDom = !!(document.querySelector('.uc-ui-verify_sms-verify_button, .uc-ui-input_textbox'));
           const verificationRequired = captchaRequired || hasSecondaryText || hasUcDom || hasCodeInput || options.length > 0;
           const stage = captchaRequired ? 'captcha' : (hasCodeInput ? 'code' : (options.length > 0 ? 'choose' : (verificationRequired ? 'unknown' : 'none')));
           return {
@@ -1128,8 +1336,8 @@ class DouyinChat:
             if (!el) return false;
             const r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
             return !!(r && r.width > 0 && r.height > 0);
-          };
-          const root = document.querySelector('[class*="uc-ui-verify"], .uc_verification_component, [role="dialog"], [class*="modal"]') || document.body;
+          };""" + _VERIFY_ROOT_HELPER_JS + """
+          const root = findVerifyRoot();
           if (!root) return false;
           for (const el of root.querySelectorAll('button, [role="button"], li, a, div, p, span')) {
             if (!isVisible(el)) continue;
@@ -1189,10 +1397,10 @@ class DouyinChat:
             if (cls.includes('disabled')) return true;
             const st = getComputedStyle(el);
             return st.cursor === 'not-allowed' || st.pointerEvents === 'none';
-          };
-          const root = document.querySelector('[class*="uc-ui-verify"], .uc_verification_component, [role="dialog"], [class*="modal"]') || document.body;
+          };""" + _VERIFY_ROOT_HELPER_JS + """
+          const root = findVerifyRoot();
           if (!root) return false;
-          const scopes = [...root.querySelectorAll('.uc-ui-input_right, [class*="input_right"]'), root];
+          const scopes = [...root.querySelectorAll('.uc-ui-input_right, [class*="input_right"], [class*="uc_verification_component_button_input"]'), root];
           for (const scope of scopes) {
             for (const el of scope.querySelectorAll('p, span, div, button, a')) {
               if (!isVisible(el) || isDisabled(el)) continue;
@@ -1239,22 +1447,22 @@ class DouyinChat:
             if (!el) return false;
             const r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
             return !!(r && r.width > 0 && r.height > 0 && getComputedStyle(el).visibility !== 'hidden');
-          };
-          const root = document.querySelector('[class*="uc-ui-verify"], .uc_verification_component, [role="dialog"], [class*="modal"]') || document.body;
+          };""" + _VERIFY_ROOT_HELPER_JS + """
+          const root = findVerifyRoot();
           if (!root) return false;
-          const allInputs = [...root.querySelectorAll('input')].filter((inp) => {
-            if (!isVisible(inp) || inp.disabled || inp.readOnly) return false;
-            const tp = String(inp.type || '').toLowerCase();
-            if (['hidden', 'password', 'checkbox', 'radio', 'file', 'submit', 'button'].includes(tp)) return false;
-            const ph = String(inp.placeholder || '');
-            const nm = String(inp.name || '').toLowerCase();
-            return !(ph.includes('搜索') || ph.includes('手机号') || nm.includes('phone') || nm.includes('mobile'));
-          });
+          const isVerifyScoped = root !== document.body || hasVerifyContent(document.body);
+          if (!isVerifyScoped) return false;
+          const allInputs = [...root.querySelectorAll('input')].filter((inp) => isCodeInputCandidate(inp));
           if (!allInputs.length) return false;
           const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
           const setVal = (el, v) => {
             el.focus();
+            const prevVal = String(el.value || '');
             if (setter) setter.call(el, v); else el.value = v;
+            try {
+              const tracker = el._valueTracker;
+              if (tracker && typeof tracker.setValue === 'function') tracker.setValue(prevVal);
+            } catch (_) {}
             el.dispatchEvent(new InputEvent('input', { bubbles: true, cancelable: true, data: v, inputType: 'insertText' }));
             el.dispatchEvent(new Event('change', { bubbles: true }));
           };
@@ -1297,61 +1505,115 @@ class DouyinChat:
                 el.dispatchEvent(new C(ev, opts));
               } catch (_) {}
             }
-          };
-          for (const btn of document.querySelectorAll('.uc-ui-verify_sms-verify_button.primary:not(.second)')) {
-            if (!isVisible(btn)) continue;
+          };""" + _VERIFY_ROOT_HELPER_JS + """
+          const root = findVerifyRoot();
+          if (!root) return { status: 'not_found' };
+          const hasInputsInRoot = [...root.querySelectorAll('input')].some((inp) => isCodeInputCandidate(inp));
+          if (root === document.body && !hasInputsInRoot) return { status: 'not_found' };
+          const primarySel = '.uc-ui-verify_sms-verify_button.primary:not(.second), [class*="uc_verification_component_btn"][class*="primary"]:not([class*="secondary"])';
+          for (const btn of root.querySelectorAll(primarySel)) {
+            if (!isEffectivelyVisible(btn)) continue;
             const txt = (btn.innerText || btn.textContent || '').replace(/\\s+/g, '').trim();
-            if (isCancel(btn, txt)) continue;
+            if (isCancel(btn, txt) || isNonSubmitButtonText(txt)) continue;
             if (isDisabled(btn)) return { status: 'disabled' };
             dispatch(btn);
             return { status: 'clicked' };
           }
-          const root = document.querySelector('[class*="uc-ui-verify"], .uc_verification_component, [role="dialog"], [class*="modal"]') || document.body;
-          if (root) {
-            for (const label of ['验证', '验证并登录', '确定', '提交', '下一步', '确认']) {
-              for (const el of root.querySelectorAll('button, [role="button"], div, span, a')) {
-                if (!isVisible(el)) continue;
-                const txt = (el.innerText || el.textContent || '').replace(/\\s+/g, '').trim();
-                if (txt !== label || isCancel(el, txt)) continue;
-                if ([...el.children].some((c) => (c.innerText || c.textContent || '').replace(/\\s+/g, '').trim() === txt)) continue;
-                if (isDisabled(el)) return { status: 'disabled' };
-                dispatch(el);
-                return { status: 'clicked' };
-              }
+          for (const label of ['验证', '验证并登录', '确定', '提交', '下一步', '确认']) {
+            for (const el of root.querySelectorAll('button, [role="button"], div, span, a')) {
+              if (!isEffectivelyVisible(el)) continue;
+              const txt = (el.innerText || el.textContent || '').replace(/\\s+/g, '').trim();
+              if (txt !== label || isCancel(el, txt)) continue;
+              if ([...el.children].some((c) => (c.innerText || c.textContent || '').replace(/\\s+/g, '').trim() === txt)) continue;
+              if (isDisabled(el)) return { status: 'disabled' };
+              dispatch(el);
+              return { status: 'clicked' };
             }
           }
           return { status: 'not_found' };
         }"""
         try:
+            frames = list(self._iter_frames())
             filled = False
-            for frame in self._iter_frames():
+            filled_frame = None
+            filled_via_locator = False
+            # 第一轮：优先在所有 frame 内通过严格容器作用域的 JS 填码，
+            # 防止主文档不存在验证弹窗时过早走 Locator 兜底误填普通登录框而跳过后续 iframe。
+            for frame in frames:
                 try:
                     if await frame.evaluate(fill_js, cleaned) is True:
                         filled = True
+                        filled_frame = frame
                         break
                 except Exception:  # noqa: BLE001
                     pass
-                try:
-                    inputs = frame.locator("input:visible")
-                    for index in range(await inputs.count()):
-                        element = inputs.nth(index)
-                        try:
-                            await element.fill(cleaned)
-                            filled = True
-                            break
-                        except Exception:  # noqa: BLE001
-                            continue
-                except Exception:  # noqa: BLE001
-                    pass
-                if filled:
-                    break
+            # 第二轮：仅当所有 frame 的 JS 均未命中（如 FakePage 或极简无容器页面）时才走 Locator 兜底。
+            if not filled:
+                for frame in frames:
+                    try:
+                        inputs = frame.locator("input:visible")
+                        for index in range(await inputs.count()):
+                            element = inputs.nth(index)
+                            try:
+                                if hasattr(element, "get_attribute"):
+                                    name_attr = ((await element.get_attribute("name")) or "").lower()
+                                    ph_attr = (await element.get_attribute("placeholder")) or ""
+                                    aria_attr = (await element.get_attribute("aria-label")) or ""
+                                    cls_attr = ((await element.get_attribute("class")) or "").lower()
+                                    tp_attr = ((await element.get_attribute("type")) or "").lower()
+                                    ac_attr = ((await element.get_attribute("autocomplete")) or "").lower()
+                                    ml_attr = (await element.get_attribute("maxlength")) or ""
+                                    if tp_attr in ("hidden", "password", "checkbox", "radio", "file", "submit", "button"):
+                                        continue
+                                    meta = f"{ph_attr} {name_attr} {aria_attr} {cls_attr}".lower()
+                                    if any(
+                                        bad in meta
+                                        for bad in (
+                                            "搜索",
+                                            "search",
+                                            "手机号",
+                                            "phone",
+                                            "mobile",
+                                            "邮箱",
+                                            "area-code",
+                                            "areacode",
+                                            "country-code",
+                                            "区号",
+                                        )
+                                    ):
+                                        continue
+                                    is_code_like = (
+                                        ac_attr == "one-time-code"
+                                        or "验证码" in ph_attr
+                                        or "验证码" in aria_attr
+                                        or "code" in name_attr
+                                        or "sms" in name_attr
+                                        or "uc-ui-input" in cls_attr
+                                        or "uc_verification" in cls_attr
+                                        or ml_attr == "1"
+                                        or (tp_attr == "number" and ml_attr in ("4", "6", "8"))
+                                    )
+                                    if not is_code_like:
+                                        continue
+                                await element.fill(cleaned)
+                                filled = True
+                                filled_frame = frame
+                                filled_via_locator = True
+                                break
+                            except Exception:  # noqa: BLE001
+                                continue
+                    except Exception:  # noqa: BLE001
+                        pass
+                    if filled:
+                        break
             if not filled:
                 return False
 
+            target_frames = [filled_frame] if filled_frame is not None else frames
             saw_disabled = False
             for attempt in range(6):
                 saw_disabled = False
-                for frame in self._iter_frames():
+                for frame in target_frames:
                     try:
                         res = await frame.evaluate(submit_js)
                         if isinstance(res, dict):
@@ -1370,15 +1632,16 @@ class DouyinChat:
             if saw_disabled:
                 return False
 
-            for frame in self._iter_frames():
-                for text in ("验证", "验证并登录", "确定", "提交", "下一步", "确认"):
-                    button = frame.locator(f"text={text}").first
-                    try:
-                        if await button.count() > 0:
-                            await button.click()
-                            return True
-                    except Exception:  # noqa: BLE001 - 尝试下一个文案
-                        continue
+            if filled_via_locator:
+                for frame in target_frames:
+                    for text in ("验证", "验证并登录", "确定", "提交", "下一步", "确认"):
+                        button = frame.locator(f"text={text}").first
+                        try:
+                            if await button.count() > 0:
+                                await button.click()
+                                return True
+                        except Exception:  # noqa: BLE001 - 尝试下一个文案
+                            continue
             await self.page.keyboard.press("Enter")
             return True
         except Exception:  # noqa: BLE001 - 提交失败如实上报，不猜测成功

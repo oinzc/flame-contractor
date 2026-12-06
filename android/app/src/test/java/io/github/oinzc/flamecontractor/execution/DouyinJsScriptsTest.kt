@@ -1496,11 +1496,25 @@ class DouyinJsScriptsTest {
 
         val submitJs = DouyinJsScripts.buildClickVerificationSubmitJs()
         assertTrue(submitJs.contains(".uc-ui-verify_sms-verify_button.primary:not(.second)"))
+        assertTrue(submitJs.contains("""[class*="uc_verification_component_btn"][class*="primary"]:not([class*="secondary"])"""))
         assertTrue(submitJs.contains("验证并登录"))
         assertTrue(submitJs.contains("__flameIsCancelControl"))
         assertTrue(submitJs.contains("取消"))
         assertTrue(submitJs.contains("button_disabled"))
         assertTrue(submitJs.contains("enter_fallback"))
+
+        // 回归：抖音新版验证弹窗含 <p class="uc-ui-verify_footer"> 与背景区号框，
+        // 必须优先定位外层 uc_verification_component_layout 容器（并可按需扩展到紧邻验证 dialog 页脚），
+        // 排除 _footer 叶子节点与 area-code 输入框，且提交按钮限定在验证弹窗内并过滤非提交文案。
+        assertTrue(inspectJs.contains("uc_verification_component_layout"))
+        assertTrue(inspectJs.contains("__flameIsVerifySubPartClass"))
+        assertTrue(inspectJs.contains("__flameExpandToVerifyDialog"))
+        assertTrue(inspectJs.contains("__flameContainsBackgroundLoginForm"))
+        assertTrue(inspectJs.contains("_footer"))
+        assertTrue(inspectJs.contains("area-code"))
+        assertTrue(fillJs.contains("_valueTracker"))
+        assertTrue(sendJs.contains("uc_verification_component_button_input"))
+        assertTrue(submitJs.contains("__flameIsNonSubmitButtonText"))
     }
 
     private class InMemoryAccountDao : io.github.oinzc.flamecontractor.data.db.TargetedAccountDaoFake() {
