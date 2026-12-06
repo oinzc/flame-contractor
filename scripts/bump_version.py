@@ -286,6 +286,11 @@ _REGEX_TARGETS: tuple[_RegexTarget, ...] = (
         ),
         suffix="-dev",
     ),
+    _RegexTarget(
+        rel_path="website/worker/release.ts",
+        span_fn=lambda txt, _rel: (0, len(txt)),
+        pattern=re.compile(r"""(?m)^(export const BASELINE_TAG\s*=\s*['"]v)([^'"]+)(['"])"""),
+    ),
 )
 
 _JSON_TARGETS: tuple[tuple[str, tuple[tuple[str, ...], ...]], ...] = (
@@ -294,11 +299,103 @@ _JSON_TARGETS: tuple[tuple[str, tuple[tuple[str, ...], ...]], ...] = (
     ("desktop/package.json", (("version",),)),
     ("desktop/package-lock.json", (("version",), ("packages", "", "version"))),
     ("desktop/src-tauri/tauri.conf.json", (("version",),)),
+    ("website/package.json", (("version",),)),
+    ("website/package-lock.json", (("version",), ("packages", "", "version"))),
 )
 
 
+_WEBSITE_VERSION = r"([0-9A-Za-z.+-]+)"
+_WEBSITE_ASSET_NAMES = {
+    "android": ("FlameContractor-", "-android-universal-release.apk"),
+    "windows": ("Flame.Contractor_", "_x64-setup.exe"),
+    "windows-portable": ("FlameContractor-", "-windows-x64-portable.zip"),
+}
+_WEBSITE_CONTENT_TARGETS = (
+    "website/src/release.ts",
+    "website/index.html",
+    "website/tests/worker.test.ts",
+)
+
+
+def _website_versions(
+    text: str, rel_path: str, new_version: str | None,
+) -> tuple[dict[str, str], str]:
+    matches: list[tuple[str, int, int, str]] = []
+
+    def collect(label: str, pattern: str, span: tuple[int, int], *, count: int | None = 1) -> None:
+        start, end = span
+        found = list(re.finditer(pattern, text[start:end]))
+        if count is not None and len(found) != count:
+            raise ValueError(f"{rel_path} 中 {label} 预期匹配 {count} 处，实际匹配 {len(found)} 处")
+        for index, match in enumerate(found, 1):
+            matches.append((f"{rel_path}#{label}[{index}]", start + match.start(1),
+                            start + match.end(1), match[1]))
+
+    whole_file = (0, len(text))
+    version = _WEBSITE_VERSION
+    if rel_path == "website/index.html":
+        targets = [
+            (f'id="{element}"', "v", "")
+            for element in ("nav-version", "hero-version-tag", "dl-version-text")
+        ]
+        targets.append(('id="dl-android-btn-label"', "国内直连下载 APK（v", "）"))
+        targets.extend((f'data-asset-name="{key}"', *parts) for key, parts in _WEBSITE_ASSET_NAMES.items())
+        for attribute, prefix, suffix in targets:
+            collect(
+                attribute,
+                rf"<[\w-]+\s+[^<>]*?\s?{attribute}(?=\s|>)[^<>]*>\s*"
+                rf"{re.escape(prefix)}{version}{re.escape(suffix)}\s*</[\w-]+>",
+                whole_file,
+            )
+    elif rel_path == "website/tests/worker.test.ts":
+        fallback = re.search(
+            r"""(?ms)^test\(['"]GET /api/release falls back cleanly to baseline [^\r\n]+\r?\n.*?^\}\)""",
+            text,
+        )
+        if fallback is None or not re.search(r"assert\.equal\(data\.tag,\s*BASELINE_TAG\)", fallback[0]):
+            raise ValueError(f"{rel_path} 中找不到 BASELINE_TAG 对应的 fallback 用例")
+        collect("fallback 用例标题", rf"baseline v{version}\s+when upstream is unreachable", fallback.span())
+        collect("fallback tag 断言", rf"""assert\.equal\(data\.tag,\s*['"]v{version}['"]\)""", fallback.span())
+    else:
+        default = re.search(
+            r"(?ms)^export const DEFAULT_RELEASE\b[^\r\n]*=\s*\{(.*?)^\}", text,
+        )
+        if default is None:
+            raise ValueError(f"{rel_path} 中缺少 DEFAULT_RELEASE 对象")
+        assets = re.search(r"(?m)^[ \t]+assets:\s*\{", default[1])
+        if assets is None:
+            raise ValueError(f"{rel_path} 的 DEFAULT_RELEASE 缺少 assets")
+        header_span = (default.start(1), default.start(1) + assets.start())
+        assets_span = (default.start(1) + assets.end(), default.end(1))
+        release_base = r"https://github\.com/[^/'\"]+/[^/'\"]+/releases/"
+        for field, prefix in (("tag", "v"), ("version", ""), ("releaseUrl", release_base + "tag/v")):
+            pattern = rf"""\b{field}:\s*['"]{prefix}{version}['"]"""
+            collect(field, pattern, header_span)
+            collect(f"asset.{field}", pattern, assets_span, count=None)
+
+        for key, (prefix, suffix) in _WEBSITE_ASSET_NAMES.items():
+            filename = rf"{re.escape(prefix)}{version}{re.escape(suffix)}"
+            collect(f"asset.{key}.name", rf"""\bname:\s*['"]{filename}['"]""", assets_span)
+            collect(
+                f"asset.{key}.githubUrl.filename",
+                rf"""\bgithubUrl:\s*['"]{release_base}download/v[^/'"]+/{filename}['"]""",
+                assets_span,
+            )
+        collect(
+            "asset.githubUrl.tag",
+            rf"""\bgithubUrl:\s*['"]{release_base}download/v{version}/[^'"]+['"]""",
+            assets_span, count=len(_WEBSITE_ASSET_NAMES) + 2,
+        )
+
+    versions = {label: old_version for label, _, _, old_version in matches}
+    if new_version is not None:
+        for _, start, end, _ in sorted(matches, key=lambda match: match[1], reverse=True):
+            text = text[:start] + new_version + text[end:]
+    return versions, text
+
+
 def read_repo_versions(repo_root: Path) -> dict[str, str]:
-    """读取仓库内全部 10 个版本声明文件中的版本号（共 12 个检查点）。"""
+    """读取仓库客户端、服务端与官网的版本声明。"""
     versions: dict[str, str] = {}
     for target in _REGEX_TARGETS:
         text = _read_utf8_exact(repo_root / target.rel_path)
@@ -307,6 +404,10 @@ def read_repo_versions(repo_root: Path) -> dict[str, str]:
     for rel_path, json_paths in _JSON_TARGETS:
         text = _read_utf8_exact(repo_root / rel_path)
         extracted, _ = _read_and_maybe_update_json(text, rel_path, json_paths, None)
+        versions.update(extracted)
+    for rel_path in _WEBSITE_CONTENT_TARGETS:
+        text = _read_utf8_exact(repo_root / rel_path)
+        extracted, _ = _website_versions(text, rel_path, None)
         versions.update(extracted)
     return versions
 
@@ -339,7 +440,7 @@ def check_repo_versions(repo_root: Path, tag: str | None = None) -> str:
 
 
 def bump_repo_versions(repo_root: Path, new_version: str) -> list[Path]:
-    """原子同步全仓库全部 10 个版本声明文件到指定版本号。"""
+    """验证全部目标文件后同步至指定版本号。"""
     validate_semver(new_version)
     planned_writes: list[tuple[Path, bytes]] = []
 
@@ -353,6 +454,12 @@ def bump_repo_versions(repo_root: Path, new_version: str) -> list[Path]:
         path = repo_root / rel_path
         text = _read_utf8_exact(path)
         _, updated = _read_and_maybe_update_json(text, rel_path, json_paths, new_version)
+        planned_writes.append((path, updated.encode("utf-8")))
+
+    for rel_path in _WEBSITE_CONTENT_TARGETS:
+        path = repo_root / rel_path
+        text = _read_utf8_exact(path)
+        _, updated = _website_versions(text, rel_path, new_version)
         planned_writes.append((path, updated.encode("utf-8")))
 
     # 所有解析与新内容生成全部成功后才落盘，避免部分写入污染工作区。

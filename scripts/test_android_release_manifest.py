@@ -360,6 +360,24 @@ class TestCli(unittest.TestCase):
             exit_code = manifest_mod.main(argv)
         return exit_code, stdout_buf.getvalue(), stderr_buf.getvalue()
 
+    def test_cli_preserves_same_version_remote_minimum_by_default(self) -> None:
+        existing = self.tmp_dir / "existing.json"
+        output = self.tmp_dir / "latest.json"
+        existing.write_text('{"versionName":"0.6.1","versionCode":601,"minVersionCode":600}')
+        args = [
+            "--build-manifest", "--apk", str(self.apk_path), "--version-name", "0.6.1",
+            "--download-url", "https://example.com/app.apk", "--min-version-code", "501",
+            "--existing-manifest", str(existing), "--output", str(output),
+        ]
+        for extra, expected in (([], 600), (["--allow-lower-min-version"], 501)):
+            code, _, stderr = self._run_main(args + extra)
+            self.assertEqual(code, 0, stderr)
+            self.assertEqual(json.loads(output.read_bytes())["minVersionCode"], expected)
+        existing.write_text('{"versionName":"0.6.1","versionCode":601,"minVersionCode":602}')
+        code, _, stderr = self._run_main(args)
+        self.assertEqual(code, 1)
+        self.assertIn("minVersionCode", stderr)
+
     def test_cli_compute_version_code_success_and_failure(self) -> None:
         code, out, err = self._run_main(["--compute-version-code", "0.6.1"])
         self.assertEqual(code, 0)

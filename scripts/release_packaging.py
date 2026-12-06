@@ -79,6 +79,10 @@ def build_windows_portable_zip(
             rel_posix = item.relative_to(backend_dir).as_posix()
             zf.write(item, arcname=f"{root_folder}/backend/{rel_posix}")
         zf.writestr(
+            f"{root_folder}/.flame-portable",
+            "焰之契约者 Windows 便携版标记，请保留此文件。\n".encode("utf-8"),
+        )
+        zf.writestr(
             f"{root_folder}/README-portable.txt",
             PORTABLE_README_TEXT.encode("utf-8"),
         )

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Iterator
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -19,7 +20,7 @@ MAX_PATCH = 99
 MAX_ANDROID_VERSION_CODE = 2_100_000_000
 HASH_CHUNK_SIZE = 1024 * 1024
 DEFAULT_MAX_RECENT_RELEASES = 8
-MAX_RECENT_RELEASES_LIMIT = 20
+MAX_RECENT_RELEASES_LIMIT = 12
 
 SEMVER_WITH_OPTIONAL_V_RE = re.compile(
     r"\Av?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)"
@@ -200,6 +201,21 @@ def _validate_recent_published_at(published_at: object) -> str:
     return _validate_published_at(trimmed)
 
 
+def normalize_recent_release(item: object) -> dict[str, str]:
+    if not isinstance(item, dict):
+        raise ValueError("recentReleases 每项必须为对象")
+    version, _, _, _ = _parse_semver_components(item.get("versionName"))
+    published_at = _validate_recent_published_at(item.get("publishedAt", ""))
+    changelog = item.get("changelog")
+    if not isinstance(changelog, str):
+        raise ValueError("recentReleases.changelog 必须为字符串")
+    return {
+        "versionName": version,
+        "publishedAt": published_at,
+        "changelog": changelog.replace("\r\n", "\n").replace("\r", "\n").strip(),
+    }
+
+
 def _validate_recent_releases(recent_releases: object) -> list[dict[str, object]]:
     if not isinstance(recent_releases, list):
         raise ValueError(f"recentReleases 必须为列表，实际为：{type(recent_releases).__name__}")
@@ -207,15 +223,10 @@ def _validate_recent_releases(recent_releases: object) -> list[dict[str, object]
     deduped: list[dict[str, object]] = []
     seen_codes: set[int] = set()
     for idx, item in enumerate(recent_releases):
-        if not isinstance(item, dict):
-            raise ValueError(f"recentReleases[{idx}] 必须为对象，实际为：{type(item).__name__}")
-
-        raw_version = item.get("versionName")
-        normalized_version, _, _, _ = _parse_semver_components(raw_version)  # type: ignore[arg-type]
-
+        entry = normalize_recent_release(item)
         raw_code = item.get("versionCode")
         if raw_code is None:
-            resolved_code = compute_version_code(normalized_version)
+            resolved_code = compute_version_code(entry["versionName"])
         else:
             resolved_code = _validate_int_field(raw_code, field_name=f"recentReleases[{idx}].versionCode")
             if not (0 < resolved_code <= MAX_ANDROID_VERSION_CODE):
@@ -223,28 +234,10 @@ def _validate_recent_releases(recent_releases: object) -> list[dict[str, object]
                     f"recentReleases[{idx}].versionCode 越界：{resolved_code}（允许范围 1..{MAX_ANDROID_VERSION_CODE}）"
                 )
 
-        published_at = _validate_recent_published_at(item.get("publishedAt", ""))
-
-        raw_changelog = item.get("changelog")
-        if not isinstance(raw_changelog, str):
-            raise ValueError(
-                f"recentReleases[{idx}].changelog 必须为字符串，实际为：{type(raw_changelog).__name__}"
-            )
-        normalized_changelog = raw_changelog.replace("\r\n", "\n").replace("\r", "\n").strip()
-        if not normalized_changelog:
-            continue
-
-        if resolved_code in seen_codes:
+        if not entry["changelog"] or resolved_code in seen_codes:
             continue
         seen_codes.add(resolved_code)
-        deduped.append(
-            {
-                "versionName": normalized_version,
-                "versionCode": resolved_code,
-                "publishedAt": published_at,
-                "changelog": normalized_changelog,
-            }
-        )
+        deduped.append({**entry, "versionCode": resolved_code})
 
     deduped.sort(key=lambda entry: int(entry["versionCode"]), reverse=True)
     return deduped[:MAX_RECENT_RELEASES_LIMIT]
@@ -263,8 +256,15 @@ def build_android_latest_manifest(
     min_version_code: int = 0,
     published_at: str | None = None,
     recent_releases: list[dict[str, object]] | None = None,
+    existing_manifest: dict | None = None,
+    allow_lower_min_version: bool = False,
 ) -> dict[str, object]:
     """基于真实 APK 文件构建符合 Android 客户端契约的 latest.json 清单对象。"""
+    if __package__:
+        from .release_manifest import resolve_effective_min_version_code
+    else:
+        from release_manifest import resolve_effective_min_version_code
+
     normalized_version_name, _, _, _ = _parse_semver_components(version_name)
 
     if version_code is None:
@@ -276,16 +276,13 @@ def build_android_latest_manifest(
                 f"versionCode 越界：{resolved_version_code}（允许范围 1..{MAX_ANDROID_VERSION_CODE}）"
             )
 
-    resolved_min_version_code = _validate_int_field(
+    resolved_min_version_code = resolve_effective_min_version_code(
+        normalized_version_name,
         min_version_code,
-        field_name="minVersionCode",
+        existing_manifest,
+        allow_lower=allow_lower_min_version,
+        version_code=resolved_version_code,
     )
-    if resolved_min_version_code < 0:
-        raise ValueError(f"minVersionCode 不能为负数：{resolved_min_version_code}")
-    if resolved_min_version_code > resolved_version_code:
-        raise ValueError(
-            f"minVersionCode ({resolved_min_version_code}) 不能大于当前 versionCode ({resolved_version_code})"
-        )
 
     resolved_published_at = _validate_published_at(published_at)
     sha256_hex, file_size = compute_file_sha256_and_size(apk_path)
@@ -377,20 +374,19 @@ _RECENT_HEADING_RE = re.compile(
 )
 
 
-def _parse_version_h2_header(line: str) -> tuple[bool, str | None, int | None, str]:
-    """判定二级标题是否为版本段落分界。返回 (是否为版本分界, 归一化版本名, versionCode, 发布日期)。"""
+def _parse_version_h2_header(line: str) -> tuple[bool, str | None, str]:
+    """识别版本段落分界，返回归一化版本名和发布日期。"""
     match = _RECENT_HEADING_RE.match(line)
     if match is None:
-        return False, None, None, ""
+        return False, None, ""
     raw_token = match.group(1)
     if raw_token.lower() == "unreleased":
-        return True, None, None, ""
+        return True, None, ""
     raw_date = match.group(2) or ""
     try:
         normalized_version, _, _, _ = _parse_semver_components(raw_token)
-        version_code = compute_version_code(normalized_version)
     except ValueError:
-        return False, None, None, ""
+        return False, None, ""
 
     published_at = ""
     if raw_date and DATE_YYYY_MM_DD_RE.fullmatch(raw_date):
@@ -399,7 +395,24 @@ def _parse_version_h2_header(line: str) -> tuple[bool, str | None, int | None, s
             published_at = raw_date
         except ValueError:
             published_at = ""
-    return True, normalized_version, version_code, published_at
+    return True, normalized_version, published_at
+
+
+def iter_user_facing_changelog_entries(changelog_md: str) -> Iterator[dict[str, str]]:
+    """遍历 CHANGELOG 中带用户向说明的 SemVer 版本段落。"""
+    lines = changelog_md.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    boundaries = []
+    for idx, line in enumerate(lines):
+        is_boundary, version, published_at = _parse_version_h2_header(line)
+        if is_boundary:
+            boundaries.append((idx, version, published_at))
+    for pos, (start, version, published_at) in enumerate(boundaries):
+        if version is None:
+            continue
+        end = boundaries[pos + 1][0] if pos + 1 < len(boundaries) else len(lines)
+        changelog = format_user_facing_changelog("\n".join(lines[start + 1 : end]).strip())
+        if changelog:
+            yield {"versionName": version, "publishedAt": published_at, "changelog": changelog}
 
 
 def extract_recent_changelog_entries(
@@ -416,39 +429,19 @@ def extract_recent_changelog_entries(
     if up_to_version is not None:
         max_code = compute_version_code(up_to_version)
 
-    lines = changelog_md.replace("\r\n", "\n").replace("\r", "\n").split("\n")
-    boundaries: list[tuple[int, str | None, int | None, str]] = []
-    for idx, line in enumerate(lines):
-        is_boundary, normalized_version, version_code, published_at = _parse_version_h2_header(line)
-        if is_boundary:
-            boundaries.append((idx, normalized_version, version_code, published_at))
-
     entries: list[dict[str, object]] = []
     seen_codes: set[int] = set()
-    for pos, (start_line_idx, normalized_version, version_code, published_at) in enumerate(boundaries):
-        if normalized_version is None or version_code is None:
+    for entry in iter_user_facing_changelog_entries(changelog_md):
+        try:
+            version_code = compute_version_code(entry["versionName"])
+        except ValueError:
             continue
-
         if max_code is not None and version_code > max_code:
             continue
-
-        end_line_idx = boundaries[pos + 1][0] if pos + 1 < len(boundaries) else len(lines)
-        raw_body = "\n".join(lines[start_line_idx + 1 : end_line_idx]).strip()
-        cleaned_body = format_user_facing_changelog(raw_body)
-        if not cleaned_body:
-            continue
-
         if version_code in seen_codes:
             continue
         seen_codes.add(version_code)
-        entries.append(
-            {
-                "versionName": normalized_version,
-                "versionCode": version_code,
-                "publishedAt": published_at,
-                "changelog": cleaned_body,
-            }
-        )
+        entries.append({**entry, "versionCode": version_code})
 
     entries.sort(key=lambda item: int(item["versionCode"]), reverse=True)
     return entries[:max_entries]
@@ -638,6 +631,8 @@ def _build_parser() -> argparse.ArgumentParser:
         help="仅与 --extract-changelog 同用：输出面向弹窗展示的清洗后纯文本",
     )
     parser.add_argument("--min-version-code", type=int, default=0, help="强制更新最低版本码（默认 0）")
+    parser.add_argument("--existing-manifest", type=Path, help="保留同版本现行清单中较高的最低版本码")
+    parser.add_argument("--allow-lower-min-version", action="store_true", help="允许下调同版本最低版本码")
     parser.add_argument(
         "--published-at",
         default=None,
@@ -713,6 +708,12 @@ def main(argv: list[str] | None = None) -> int:
                 max_entries=args.max_recent_releases,
             )
 
+        existing_manifest = None
+        if args.existing_manifest is not None:
+            existing_manifest = json.loads(args.existing_manifest.read_bytes())
+            if not isinstance(existing_manifest, dict):
+                raise ValueError("--existing-manifest 必须包含 JSON 对象")
+
         manifest = build_android_latest_manifest(
             apk_path=args.apk,
             version_name=args.version_name,
@@ -725,6 +726,8 @@ def main(argv: list[str] | None = None) -> int:
             min_version_code=args.min_version_code,
             published_at=args.published_at,
             recent_releases=recent_releases,
+            existing_manifest=existing_manifest,
+            allow_lower_min_version=args.allow_lower_min_version,
         )
 
         rendered = json.dumps(manifest, ensure_ascii=False, indent=2) + "\n"

@@ -55,6 +55,7 @@ class TestWindowsPortableZip(unittest.TestCase):
                         "FlameContractor-0.9.2-portable/WebView2Loader.dll",
                         "FlameContractor-0.9.2-portable/backend/_internal/lib.dll",
                         "FlameContractor-0.9.2-portable/backend/flame-backend.exe",
+                        "FlameContractor-0.9.2-portable/.flame-portable",
                         "FlameContractor-0.9.2-portable/README-portable.txt",
                     ],
                 )
@@ -71,6 +72,8 @@ class TestWindowsPortableZip(unittest.TestCase):
                 ).decode("utf-8")
                 self.assertIn("Flame Contractor.exe", readme)
                 self.assertIn("data/", readme)
+                marker = zf.read("FlameContractor-0.9.2-portable/.flame-portable").decode("utf-8")
+                self.assertIn("便携版", marker)
 
     def test_rejects_invalid_version_or_missing_sidecar(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
