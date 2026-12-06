@@ -85,25 +85,32 @@ export function partitionSkippedReleases(
   return { skipped, earlier }
 }
 
+const OFFICIAL_DOCKER_IMAGE = 'ghcr.io/oinzc/flame-contractor'
+const SAFE_DOCKER_TAG_RE = /^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?$/
+
 export function resolveDockerUpgradeGuide(
   deployFlavor: DeployFlavor,
   configuredImage: string | null | undefined,
   stableTag: string,
-  imageRepo = 'ghcr.io/oinzc/flame-contractor',
+  imageRepo = OFFICIAL_DOCKER_IMAGE,
 ): DockerUpgradeGuide {
-  const cleanTag = stableTag.startsWith('v') ? stableTag : `v${stableTag}`
+  const rawTag = stableTag.trim()
+  const safeTagValid = SAFE_DOCKER_TAG_RE.test(rawTag)
+  const cleanTag = safeTagValid ? (rawTag.startsWith('v') ? rawTag : `v${rawTag}`) : ''
+  const safeRepo = imageRepo.trim().toLowerCase() === OFFICIAL_DOCKER_IMAGE ? OFFICIAL_DOCKER_IMAGE : OFFICIAL_DOCKER_IMAGE
   const cleanImage = (configuredImage ?? '').trim()
 
   if (deployFlavor === 'docker-custom' || deployFlavor === 'self-hosted') {
+    const tagHint = cleanTag || '最新正式版 Tag'
     return {
       canCopyCommand: false,
       isPinnedOrEdge: false,
       primaryCommand: '',
       pinnedCommand: null,
-      hint: `当前为源码自建部署，请先 git pull 至 ${cleanTag} 并按自有构建流程重新构建并重启服务。`,
+      hint: `当前为源码自建部署，请先 git pull 至 ${tagHint} 并按自有构建流程重新构建并重启服务。`,
       steps: [
         '确认上方活跃发送与扫描任务为 0，避免中断进行中的续火任务。',
-        `在代码目录执行 git fetch --tags && git checkout ${cleanTag} 并按自有构建命令重新部署。`,
+        `在代码目录执行 git fetch --tags && git checkout ${tagHint} 并按自有构建命令重新部署。`,
         '重启完成后访问 /health 确认返回的新版本号与 database=ready。',
       ],
     }
@@ -116,17 +123,33 @@ export function resolveDockerUpgradeGuide(
     Boolean(imageTag) &&
     imageTag !== 'latest' &&
     !isEdge &&
+    safeTagValid &&
     compareSemver(imageTag, cleanTag) < 0
   const isPinnedOrEdge = isEdge || isFixedOldTag
-  const pinnedCommand = `FLAME_IMAGE=${imageRepo}:${cleanTag} docker compose pull app && FLAME_IMAGE=${imageRepo}:${cleanTag} docker compose up -d app`
+  const pinnedCommand = safeTagValid
+    ? `FLAME_IMAGE=${safeRepo}:${cleanTag} docker compose pull app && FLAME_IMAGE=${safeRepo}:${cleanTag} docker compose up -d app`
+    : null
 
   if (isPinnedOrEdge) {
+    if (!pinnedCommand) {
+      return {
+        canCopyCommand: false,
+        isPinnedOrEdge: true,
+        primaryCommand: '',
+        pinnedCommand: null,
+        hint: '未能从更新清单解析出合法版本号标签，请前往 GitHub Releases 核对官方标签后再升级。',
+        steps: [
+          '确认上方无正在执行的续火/扫描任务。',
+          '在 GitHub Releases 核对最新正式版版本号后更新 compose.yaml 或 .env 中的 FLAME_IMAGE。',
+        ],
+      }
+    }
     return {
       canCopyCommand: true,
       isPinnedOrEdge: true,
       primaryCommand: pinnedCommand,
       pinnedCommand,
-      hint: `检测到当前部署已指定镜像标签（${cleanImage}），请先更新 compose.yaml 或 .env 中的 FLAME_IMAGE 为 ${imageRepo}:${cleanTag}，或直接运行下方锁定版本命令。`,
+      hint: `检测到当前部署已指定镜像标签（${cleanImage}），请先更新 compose.yaml 或 .env 中的 FLAME_IMAGE 为 ${safeRepo}:${cleanTag}，或直接运行下方锁定版本命令。`,
       steps: [
         '确认上方无正在执行的续火/扫描任务。',
         '在原 compose.yaml 所在目录执行下方命令（切勿执行 docker compose down -v，以免清空数据卷）。',

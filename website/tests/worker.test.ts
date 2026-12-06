@@ -592,3 +592,122 @@ test('GET /api/release falls back to GitHub only for verified assets without fab
   assert.equal(data.assets.windows.name, `Flame.Contractor_${BASELINE_TAG.slice(1)}_x64-setup.exe`)
   assert.equal(data.assets['windows-portable'].tag, BASELINE_TAG)
 })
+
+test('GET /api/release keeps Windows installer, portable, and SHA256SUMS atomically on one tag when GitHub upload is partial', async () => {
+  const { cache } = createMemoryCache()
+  const { ctx, pending } = createCtx()
+  const env: ReleaseEnv = {
+    ...createBaseEnv(),
+    UPDATE_BASE_URL: 'https://dl.20190415.cloud',
+  }
+
+  const fetchFn: typeof fetch = async (input) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+    if (url === 'https://dl.20190415.cloud/android/latest.json') {
+      return Response.json({
+        schemaVersion: 1,
+        platform: 'android',
+        versionName: '0.9.11',
+        versionCode: 911,
+        minVersionCode: 0,
+        publishedAt: '2026-12-06T08:00:00Z',
+        fileSize: 15500000,
+        sha256: 'e'.repeat(64),
+        downloadUrl: 'https://dl.20190415.cloud/android/releases/FlameContractor-0.9.11-android-universal-release.apk',
+        sha256sumsUrl: 'https://dl.20190415.cloud/android/releases/SHA256SUMS-android-0.9.11.txt',
+        releasePageUrl: 'https://github.com/oinzc/flame-contractor/releases/tag/v0.9.11',
+      })
+    }
+    if (url === 'https://dl.20190415.cloud/windows/latest.json') {
+      return new Response('unavailable', { status: 503 })
+    }
+    if (url.endsWith('/releases/latest')) {
+      // Partial upload: v0.9.11 installer exists, but portable & SHA256SUMS-windows.txt are NOT uploaded yet
+      return Response.json({
+        tag_name: 'v0.9.11',
+        published_at: '2026-12-06T08:00:00Z',
+        assets: [
+          {
+            name: 'Flame.Contractor_0.9.11_x64-setup.exe',
+            size: 50000000,
+            browser_download_url: 'https://github.com/oinzc/flame-contractor/releases/download/v0.9.11/Flame.Contractor_0.9.11_x64-setup.exe',
+          },
+        ],
+      })
+    }
+    return Response.json({ stargazers_count: 50 })
+  }
+
+  const res = await handleWebsiteRequest(new Request('https://flame.20190415.cloud/api/release'), env, ctx, {
+    cache,
+    fetchFn,
+  })
+  await Promise.all(pending)
+
+  const data = (await res.json()) as any
+  // All 3 Windows assets must stay atomically on BASELINE_TAG rather than pairing v0.9.11 exe with v0.9.10 SHA256SUMS
+  assert.equal(data.assets.windows.tag, BASELINE_TAG)
+  assert.equal(data.assets['windows-portable'].tag, BASELINE_TAG)
+  assert.equal(data.assets['sha256-windows'].tag, BASELINE_TAG)
+  // Android SHA256SUMS uses R2 URL when manifest provides sha256sumsUrl
+  assert.equal(
+    data.assets['sha256-android'].r2Url,
+    'https://dl.20190415.cloud/android/releases/SHA256SUMS-android-0.9.11.txt',
+  )
+})
+
+test('GET /download/windows forwards If-Range and passes through 416 Content-Range on unsatisfiable range', async () => {
+  const { cache } = createMemoryCache()
+  const { ctx, pending } = createCtx()
+  let forwardedIfRange: string | null = null
+
+  const fetchFn: typeof fetch = async (input, init) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+    if (url.endsWith('/releases/latest')) {
+      return Response.json({
+        tag_name: 'v0.9.10',
+        published_at: '2026-12-05T11:54:00Z',
+        assets: [
+          {
+            name: 'Flame.Contractor_0.9.10_x64-setup.exe',
+            size: 100,
+            browser_download_url: 'https://github.com/oinzc/flame-contractor/releases/download/v0.9.10/Flame.Contractor_0.9.10_x64-setup.exe',
+          },
+          {
+            name: 'FlameContractor-0.9.10-windows-x64-portable.zip',
+            size: 200,
+            browser_download_url: 'https://github.com/oinzc/flame-contractor/releases/download/v0.9.10/FlameContractor-0.9.10-windows-x64-portable.zip',
+          },
+          {
+            name: 'SHA256SUMS-windows.txt',
+            size: 120,
+            browser_download_url: 'https://github.com/oinzc/flame-contractor/releases/download/v0.9.10/SHA256SUMS-windows.txt',
+          },
+        ],
+      })
+    }
+    if (url.startsWith('https://api.github.com/repos/')) {
+      return Response.json({ stargazers_count: 15 })
+    }
+    const reqHeaders = new Headers(init?.headers)
+    forwardedIfRange = reqHeaders.get('If-Range')
+    return new Response(null, {
+      status: 416,
+      headers: { 'Content-Range': 'bytes */100' },
+    })
+  }
+
+  const res = await handleWebsiteRequest(
+    new Request('https://flame.20190415.cloud/download/windows', {
+      headers: { Range: 'bytes=500-600', 'If-Range': '"old-etag"' },
+    }),
+    createBaseEnv(),
+    ctx,
+    { cache, fetchFn },
+  )
+  await Promise.all(pending)
+
+  assert.equal(forwardedIfRange, '"old-etag"')
+  assert.equal(res.status, 416)
+  assert.equal(res.headers.get('Content-Range'), 'bytes */100')
+})

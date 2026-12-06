@@ -327,11 +327,11 @@ class BrowserManager:
             for account_id in list(self._send_progress.keys()):
                 if self._active_send(account_id) is not None:
                     count += 1
-            for account_id in list(self._scan_progress.keys()):
-                if self._active_scan(account_id) is not None:
+            for progress in self._scan_progress.values():
+                if progress.status == "running":
                     count += 1
-            for account_id in list(self._identity_hydration_progress.keys()):
-                if self._active_identity_hydration(account_id) is not None:
+            for progress in self._identity_hydration_progress.values():
+                if progress.status == "running":
                     count += 1
             return count
 

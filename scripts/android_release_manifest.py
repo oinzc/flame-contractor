@@ -250,6 +250,7 @@ def build_android_latest_manifest(
     version_code: int | None = None,
     base_url: str | None = None,
     apk_object_key: str | None = None,
+    sha256sums_object_key: str | None = None,
     download_url: str | None = None,
     release_page_url: str = "",
     changelog: str = "",
@@ -317,6 +318,13 @@ def build_android_latest_manifest(
         "releasePageUrl": resolved_release_page_url,
         "changelog": normalized_changelog,
     }
+    if sha256sums_object_key is not None:
+        if base_url is None:
+            raise ValueError("指定 --sha256sums-object-key 时必须同时提供 --base-url")
+        manifest["sha256sumsUrl"] = build_download_url(
+            base_url=base_url,
+            apk_object_key=sha256sums_object_key,
+        )
     if recent_releases is not None:
         validated_recent = _validate_recent_releases(recent_releases)
         if validated_recent:
@@ -606,6 +614,11 @@ def _build_parser() -> argparse.ArgumentParser:
         help="APK 相对对象键（如 android/releases/FlameContractor-0.6.1-android-universal-release.apk）",
     )
     parser.add_argument(
+        "--sha256sums-object-key",
+        default=None,
+        help="可选 SHA256SUMS 相对对象键（如 android/releases/SHA256SUMS-android-0.6.1.txt）",
+    )
+    parser.add_argument(
         "--download-url",
         default=None,
         help="可选直填 HTTPS APK 下载链接（与 --base-url/--apk-object-key 互斥）",
@@ -720,6 +733,7 @@ def main(argv: list[str] | None = None) -> int:
             version_code=args.version_code,
             base_url=args.base_url,
             apk_object_key=args.apk_object_key,
+            sha256sums_object_key=args.sha256sums_object_key,
             download_url=args.download_url,
             release_page_url=args.release_page_url,
             changelog=changelog_text,

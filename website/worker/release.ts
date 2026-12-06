@@ -323,6 +323,11 @@ function buildAssetInfo(
   }
 }
 
+const PLATFORM_GROUPS: ReadonlyArray<ReadonlyArray<DownloadPlatform>> = [
+  ['android', 'sha256-android'],
+  ['windows', 'windows-portable', 'sha256-windows'],
+]
+
 function buildAssetsForTag(
   repo: string,
   tag: string,
@@ -342,31 +347,37 @@ function buildAssetsForTag(
   const requireVerified =
     options.strictExistingOnly === true || (Array.isArray(rawAssets) && rawAssets.length > 0)
   const out = {} as Record<DownloadPlatform, ReleaseAssetInfo>
-  const platforms = Object.keys(PLATFORM_SPECS) as DownloadPlatform[]
 
-  for (const platform of platforms) {
-    const spec = PLATFORM_SPECS[platform]
-    const defaultName = spec.filename(version)
-    const matched = byName.get(defaultName)
+  for (const group of PLATFORM_GROUPS) {
+    const allMatched = group.every((platform) => byName.has(PLATFORM_SPECS[platform].filename(version)))
+    const canFallbackGroup = Boolean(options.fallbackAssets && group.every((p) => options.fallbackAssets?.[p]))
 
-    if (requireVerified && !matched && options.fallbackAssets?.[platform]) {
-      out[platform] = options.fallbackAssets[platform]
+    if (requireVerified && !allMatched && canFallbackGroup) {
+      for (const platform of group) {
+        out[platform] = options.fallbackAssets![platform]
+      }
       continue
     }
 
-    const candidateUrl =
-      matched &&
-      typeof matched.browser_download_url === 'string' &&
-      isAllowedDownloadUrl(matched.browser_download_url, repo)
-        ? matched.browser_download_url
-        : buildGithubDownloadUrl(repo, tag, defaultName)
+    for (const platform of group) {
+      const spec = PLATFORM_SPECS[platform]
+      const defaultName = spec.filename(version)
+      const matched = byName.get(defaultName)
 
-    out[platform] = buildAssetInfo(platform, repo, tag, {
-      name: defaultName,
-      size: normalizeSize(matched?.size),
-      githubUrl: candidateUrl,
-      r2Url: null,
-    })
+      const candidateUrl =
+        matched &&
+        typeof matched.browser_download_url === 'string' &&
+        isAllowedDownloadUrl(matched.browser_download_url, repo)
+          ? matched.browser_download_url
+          : buildGithubDownloadUrl(repo, tag, defaultName)
+
+      out[platform] = buildAssetInfo(platform, repo, tag, {
+        name: defaultName,
+        size: normalizeSize(matched?.size),
+        githubUrl: candidateUrl,
+        r2Url: null,
+      })
+    }
   }
 
   return out
@@ -876,6 +887,10 @@ export async function handleWebsiteRequest(
       const rawRange = request.headers.get('Range')?.trim()
       if (rawRange && SAFE_RANGE_HEADER_REGEX.test(rawRange)) {
         upstreamHeaders.Range = rawRange
+        const rawIfRange = request.headers.get('If-Range')?.trim()
+        if (rawIfRange && rawIfRange.length <= 256 && !/[\r\n]/.test(rawIfRange)) {
+          upstreamHeaders['If-Range'] = rawIfRange
+        }
       }
 
       try {
@@ -884,6 +899,20 @@ export async function handleWebsiteRequest(
           redirect: 'follow',
           headers: upstreamHeaders,
         })
+
+        if (upstream.status === 416) {
+          const rangeHeaders = new Headers()
+          rangeHeaders.set('X-Content-Type-Options', 'nosniff')
+          rangeHeaders.set('Cache-Control', 'no-store')
+          const contentRange = upstream.headers.get('Content-Range')
+          if (contentRange) {
+            rangeHeaders.set('Content-Range', contentRange)
+          }
+          return new Response(null, {
+            status: 416,
+            headers: rangeHeaders,
+          })
+        }
 
         if (!upstream.ok && upstream.status !== 206) {
           console.warn(
@@ -907,7 +936,13 @@ export async function handleWebsiteRequest(
         headers.set('Content-Disposition', `attachment; filename="${asset.name}"`)
         headers.set('X-Content-Type-Options', 'nosniff')
         headers.set('Cache-Control', 'public, max-age=3600')
-        const passthroughHeaders = ['Content-Length', 'Content-Range', 'Accept-Ranges', 'ETag'] as const
+        const passthroughHeaders = [
+          'Content-Length',
+          'Content-Range',
+          'Accept-Ranges',
+          'ETag',
+          'Last-Modified',
+        ] as const
         for (const name of passthroughHeaders) {
           const val = upstream.headers.get(name)
           if (val) {

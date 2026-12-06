@@ -1,5 +1,6 @@
 package io.github.oinzc.flamecontractor.core.update
 
+import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -34,6 +35,10 @@ import kotlinx.coroutines.withContext
 import okhttp3.Call
 import okhttp3.OkHttpClient
 import okhttp3.Request
+
+interface ApkInstallLauncherHost {
+    fun launchApkInstallerForResult(intent: Intent)
+}
 
 /**
  * Android 应用内自动检查更新核心引擎：
@@ -102,6 +107,7 @@ class AppUpdateManager(
     private var activePartFileName: String? = null
     private var activeDownloadRunId: Long = 0L
     private var nextDownloadRunId: Long = 0L
+    private var lastInstallLaunchAtEpochMs: Long = 0L
 
     private val updatesDir: File
         get() = File(cacheDir, APK_UPDATES_DIR_NAME)
@@ -617,6 +623,7 @@ class AppUpdateManager(
                 else "当前正在执行续火、扫描或登录，请等待完成后再安装",
             )
             installerLauncher(context, verifiedFile)
+            lastInstallLaunchAtEpochMs = clockMillis()
             diagnosticLog(LOG_CATEGORY, "install_launched", "INFO", "version=${ready.release.versionName}")
             AppUpdateInstallOutcome.Launched
         } catch (exc: Exception) {
@@ -629,12 +636,37 @@ class AppUpdateManager(
     fun createUnknownSourcesSettingsIntent(context: Context): Intent =
         Companion.createUnknownSourcesSettingsIntent(context)
 
+    /**
+     * 宿主界面回到前台时仅续接「授权未知来源后的待安装状态」；
+     * 严禁仅因用户切回主界面而提前解除 2 分钟安装互斥锁，避免后台系统安装器仍打开时触发续火并被换包中断。
+     */
     fun onHostResumed(context: Context): AppUpdateInstallOutcome? = synchronized(downloadLock) {
         if (!_state.value.pendingInstallAfterPermissionGrant) {
-            releaseInstallHandoff()
             return null
         }
         requestSafeInstall(context).takeUnless { it == AppUpdateInstallOutcome.NeedsUnknownSourcesPermission }
+    }
+
+    /**
+     * 仅在同任务栈拉起的系统安装器明确返回结果（且非 OEM singleTask 瞬时假取消）时解除安装互斥锁；
+     * 若安装器被系统剥离任务栈或未返回结果，则由 2 分钟 TTL 或 MY_PACKAGE_REPLACED 兜底解除。
+     */
+    fun onInstallActivityResult(resultCode: Int): Boolean = synchronized(downloadLock) {
+        if (!ExecutionMutex.isInstallHandoffActive()) return false
+        val launchedAt = lastInstallLaunchAtEpochMs
+        val elapsedMs = if (launchedAt > 0L) clockMillis() - launchedAt else Long.MAX_VALUE
+        if (resultCode == Activity.RESULT_CANCELED && elapsedMs in 0L until MIN_INSTALLER_RESULT_GUARD_MS) {
+            diagnosticLog(
+                LOG_CATEGORY,
+                "install_result_deferred",
+                "INFO",
+                "elapsedMs=$elapsedMs",
+            )
+            return false
+        }
+        lastInstallLaunchAtEpochMs = 0L
+        releaseInstallHandoff()
+        true
     }
 
     private fun releaseInstallHandoff() {
@@ -1272,18 +1304,38 @@ class AppUpdateManager(
             }
         }
 
-        internal fun defaultLaunchApkInstaller(context: Context, apkFile: File) {
+        private const val MIN_INSTALLER_RESULT_GUARD_MS: Long = 800L
+
+        internal fun buildInstallApkIntent(
+            context: Context,
+            apkFile: File,
+            inSameTask: Boolean,
+        ): Intent {
             val apkUri = FileProvider.getUriForFile(
                 context,
                 "${context.packageName}.fileprovider",
                 apkFile,
             )
-            val intent = Intent(Intent.ACTION_VIEW).apply {
+            return Intent(Intent.ACTION_VIEW).apply {
                 setDataAndType(apkUri, APK_MIME_TYPE)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                if (inSameTask) {
+                    putExtra(Intent.EXTRA_RETURN_RESULT, true)
+                } else {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
             }
-            context.startActivity(intent)
+        }
+
+        internal fun defaultLaunchApkInstaller(context: Context, apkFile: File) {
+            if (context is ApkInstallLauncherHost) {
+                context.launchApkInstallerForResult(
+                    buildInstallApkIntent(context, apkFile, inSameTask = true),
+                )
+                return
+            }
+            val inSameTask = context is Activity
+            context.startActivity(buildInstallApkIntent(context, apkFile, inSameTask = inSameTask))
         }
     }
 }

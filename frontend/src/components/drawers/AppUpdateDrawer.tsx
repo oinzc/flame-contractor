@@ -273,7 +273,7 @@ export function AppUpdateDrawer({
                 </div>
                 <code className="fc-update-path fc-mono">{dState.downloadedFilePath}</code>
                 <ol className="fc-update-steps">
-                  {update.distributionKind === 'installed' ? (
+                  {(dState.downloadedAssetKind ?? preferredDesktopAsset) === 'installer' ? (
                     <>
                       <li>点击下方「安全退出托盘」，系统会先封锁新发送并等待在途任务落库后退出。</li>
                       <li>在打开的文件夹中双击新版 <code>.exe</code> 覆盖安装，所有账号与数据完整保留。</li>

@@ -7,7 +7,12 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.core.config import Settings
-from app.execution.browser_manager import BrowserManager, SendProgress
+from app.execution.browser_manager import (
+    BrowserManager,
+    IdentityHydrationProgress,
+    ScanProgress,
+    SendProgress,
+)
 from app.main import create_app
 from app.models import Account, AccountStatus, ContractTarget
 from app.scheduler import Scheduler
@@ -124,6 +129,49 @@ def test_maintenance_shutdown_conflicts_while_active_and_exits_cleanly_when_idle
         ok_shutdown = tc.post("/api/system/maintenance/shutdown", headers=headers)
         assert ok_shutdown.status_code == 202
         assert ok_shutdown.json()["shuttingDown"] is True
+        assert shutdown_called["count"] == 1
+
+
+def test_maintenance_counts_running_manual_scan_and_identity_hydration_by_task_id(tmp_path):
+    app = create_app(_desktop_settings(tmp_path))
+    app.state.disable_test_auto_auth = True
+    shutdown_called = {"count": 0}
+    app.state.shutdown_hook = lambda: shutdown_called.__setitem__(
+        "count", shutdown_called["count"] + 1
+    )
+    headers = {"Authorization": f"Bearer {DESKTOP_TOKEN}"}
+
+    with TestClient(app) as tc:
+        manager: BrowserManager = app.state.browser_manager
+        with manager._operation_lock:
+            manager._scan_progress["scan-task-uuid-1"] = ScanProgress(
+                task_id="scan-task-uuid-1",
+                account_id="acct-scan",
+                status="running",
+            )
+            manager._identity_hydration_progress["hydrate-task-uuid-2"] = IdentityHydrationProgress(
+                task_id="hydrate-task-uuid-2",
+                account_id="acct-hydrate",
+                target_ids=["t1", "t2", "t3"],
+                total=3,
+                status="running",
+            )
+
+        enter = tc.post("/api/system/maintenance/enter", headers=headers)
+        assert enter.status_code == 200
+        assert enter.json() == {"draining": True, "activeTasksCount": 2}
+        assert tc.post("/api/system/maintenance/shutdown", headers=headers).status_code == 409
+        assert shutdown_called["count"] == 0
+
+        with manager._operation_lock:
+            manager._scan_progress["scan-task-uuid-1"].status = "completed"
+        assert tc.post("/api/system/maintenance/enter", headers=headers).json()["activeTasksCount"] == 1
+        assert tc.post("/api/system/maintenance/shutdown", headers=headers).status_code == 409
+
+        with manager._operation_lock:
+            manager._identity_hydration_progress["hydrate-task-uuid-2"].status = "completed"
+        assert tc.post("/api/system/maintenance/enter", headers=headers).json()["activeTasksCount"] == 0
+        assert tc.post("/api/system/maintenance/shutdown", headers=headers).status_code == 202
         assert shutdown_called["count"] == 1
 
 

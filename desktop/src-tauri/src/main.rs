@@ -17,7 +17,8 @@ use tauri::{AppHandle, Manager, RunEvent, State, WindowEvent};
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
 use updater::{
     detect_runtime_distribution_kind, drain_and_shutdown_backend, is_allowed_project_url,
-    DesktopSafeQuitResult, DesktopUpdateCoordinator, DesktopUpdateState,
+    resume_maintenance_backend, DesktopSafeQuitResult, DesktopUpdateCoordinator,
+    DesktopUpdateState,
 };
 
 #[cfg(windows)]
@@ -66,6 +67,24 @@ struct BackendProcess {
 }
 
 impl BackendProcess {
+    fn is_running(&mut self) -> bool {
+        let Some(child) = self.child.as_mut() else {
+            return false;
+        };
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                self.child = None;
+                #[cfg(windows)]
+                {
+                    self._job = None;
+                }
+                false
+            }
+            Ok(None) => true,
+            Err(_) => true,
+        }
+    }
+
     fn wait_exit_briefly(&mut self, timeout: Duration) -> bool {
         let Some(child) = self.child.as_mut() else {
             return true;
@@ -407,7 +426,7 @@ fn resolve_configured_update_manifest_url() -> Option<String> {
 }
 
 fn execute_safe_quit(app: &AppHandle, force: bool) -> DesktopSafeQuitResult {
-    let (api_base_url, token) = {
+    let (api_base_url, token, sidecar_running) = {
         let Some(state) = app.try_state::<DesktopState>() else {
             app.exit(0);
             return DesktopSafeQuitResult {
@@ -416,8 +435,16 @@ fn execute_safe_quit(app: &AppHandle, force: bool) -> DesktopSafeQuitResult {
                 message: None,
             };
         };
-        let guard = state.bootstrap.read().unwrap();
-        (guard.api_base_url.clone(), guard.desktop_token.clone())
+        let (url, tok) = {
+            let guard = state.bootstrap.read().unwrap();
+            (guard.api_base_url.clone(), guard.desktop_token.clone())
+        };
+        let running = state
+            .backend
+            .lock()
+            .map(|mut g| g.is_running())
+            .unwrap_or(true);
+        (url, tok, running)
     };
 
     let outcome = drain_and_shutdown_backend(
@@ -425,16 +452,31 @@ fn execute_safe_quit(app: &AppHandle, force: bool) -> DesktopSafeQuitResult {
         &token,
         force,
         Duration::from_secs(30),
+        sidecar_running,
     );
     if !outcome.exiting {
         return outcome;
     }
 
-    if let Some(state) = app.try_state::<DesktopState>() {
-        if let Ok(mut guard) = state.backend.lock() {
-            // 给 uvicorn 最多 3 秒完成优雅退出，超时再强杀兜底
-            if !guard.wait_exit_briefly(Duration::from_secs(3)) {
-                guard.stop();
+    if sidecar_running {
+        if let Some(state) = app.try_state::<DesktopState>() {
+            if let Ok(mut guard) = state.backend.lock() {
+                if force {
+                    if !guard.wait_exit_briefly(Duration::from_secs(1)) {
+                        guard.stop();
+                    }
+                } else if !guard.wait_exit_briefly(Duration::from_secs(8)) {
+                    drop(guard);
+                    resume_maintenance_backend(&api_base_url, &token);
+                    return DesktopSafeQuitResult {
+                        exiting: false,
+                        active_tasks_count: 1,
+                        message: Some(
+                            "后台进程在 8 秒内未自然退出，已取消强杀以保护在途任务；可稍后再试或点击强制退出。"
+                                .to_string(),
+                        ),
+                    };
+                }
             }
         }
     }
@@ -509,15 +551,21 @@ fn get_desktop_update_state(state: State<'_, DesktopState>) -> DesktopUpdateStat
 }
 
 #[tauri::command]
-fn check_desktop_updates(
+async fn check_desktop_updates(
     app: AppHandle,
     state: State<'_, DesktopState>,
     manual: bool,
-) -> DesktopUpdateState {
-    let next = state.updater.check_for_updates(manual);
-    sync_tray_update_indicator(&app, &next);
-    emit_frontend_event(&app, "update-state", &next);
-    next
+) -> Result<DesktopUpdateState, String> {
+    let updater = Arc::clone(&state.updater);
+    let app_clone = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let next = updater.check_for_updates(manual);
+        sync_tray_update_indicator(&app_clone, &next);
+        emit_frontend_event(&app_clone, "update-state", &next);
+        next
+    })
+    .await
+    .map_err(|e| format!("后台检查更新任务失败：{e}"))
 }
 
 #[tauri::command]
@@ -569,8 +617,11 @@ fn reveal_downloaded_update(state: State<'_, DesktopState>) -> Result<(), String
 }
 
 #[tauri::command]
-fn safe_quit_desktop(app: AppHandle, force: bool) -> DesktopSafeQuitResult {
-    execute_safe_quit(&app, force)
+async fn safe_quit_desktop(app: AppHandle, force: bool) -> Result<DesktopSafeQuitResult, String> {
+    let app_clone = app.clone();
+    tauri::async_runtime::spawn_blocking(move || execute_safe_quit(&app_clone, force))
+        .await
+        .map_err(|e| format!("安全退出任务异常：{e}"))
 }
 
 fn main() {

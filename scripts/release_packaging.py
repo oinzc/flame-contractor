@@ -43,6 +43,21 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+DETERMINISTIC_ZIP_DATE_TIME = (2026, 1, 1, 0, 0, 0)
+
+
+def _write_deterministic_bytes(zf: zipfile.ZipFile, arcname: str, data: bytes) -> None:
+    info = zipfile.ZipInfo(filename=arcname, date_time=DETERMINISTIC_ZIP_DATE_TIME)
+    info.compress_type = zipfile.ZIP_DEFLATED
+    info.create_system = 3
+    info.external_attr = 0o644 << 16
+    zf.writestr(info, data, compress_type=zipfile.ZIP_DEFLATED, compresslevel=6)
+
+
+def _write_deterministic_file(zf: zipfile.ZipFile, src_path: Path, arcname: str) -> None:
+    _write_deterministic_bytes(zf, arcname, src_path.read_bytes())
+
+
 def build_windows_portable_zip(
     exe_path: Path,
     backend_dir: Path,
@@ -71,18 +86,24 @@ def build_windows_portable_zip(
     with zipfile.ZipFile(
         zip_path, mode="w", compression=zipfile.ZIP_DEFLATED, compresslevel=6
     ) as zf:
-        zf.write(exe_path, arcname=f"{root_folder}/Flame Contractor.exe")
+        _write_deterministic_file(zf, exe_path, f"{root_folder}/Flame Contractor.exe")
         webview_loader = exe_path.parent / "WebView2Loader.dll"
         if webview_loader.is_file():
-            zf.write(webview_loader, arcname=f"{root_folder}/WebView2Loader.dll")
+            _write_deterministic_file(
+                zf, webview_loader, f"{root_folder}/WebView2Loader.dll"
+            )
         for item in backend_files:
             rel_posix = item.relative_to(backend_dir).as_posix()
-            zf.write(item, arcname=f"{root_folder}/backend/{rel_posix}")
-        zf.writestr(
+            _write_deterministic_file(
+                zf, item, f"{root_folder}/backend/{rel_posix}"
+            )
+        _write_deterministic_bytes(
+            zf,
             f"{root_folder}/.flame-portable",
             "焰之契约者 Windows 便携版标记，请保留此文件。\n".encode("utf-8"),
         )
-        zf.writestr(
+        _write_deterministic_bytes(
+            zf,
             f"{root_folder}/README-portable.txt",
             PORTABLE_README_TEXT.encode("utf-8"),
         )

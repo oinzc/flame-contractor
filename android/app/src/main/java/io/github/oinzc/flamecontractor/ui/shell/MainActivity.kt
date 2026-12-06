@@ -59,6 +59,7 @@ import io.github.oinzc.flamecontractor.core.setup.SetupOnboardingStore
 import io.github.oinzc.flamecontractor.core.support.FeedbackPreFillDraft
 import io.github.oinzc.flamecontractor.core.theme.ThemePreferencesStore
 import io.github.oinzc.flamecontractor.core.theme.UiDisplayMode
+import io.github.oinzc.flamecontractor.core.update.ApkInstallLauncherHost
 import io.github.oinzc.flamecontractor.core.update.AppUpdateCheckResult
 import io.github.oinzc.flamecontractor.core.update.AppUpdateTrigger
 import io.github.oinzc.flamecontractor.data.db.AccountStatus
@@ -101,10 +102,21 @@ private data class LaunchIntentSignal(
     val nonce: Long,
 )
 
-class MainActivity : AppCompatActivity() {
+class MainActivity : AppCompatActivity(), ApkInstallLauncherHost {
 
     private var pendingLaunchSignal by mutableStateOf<LaunchIntentSignal?>(null)
     private var signalCounter: Long = 0L
+
+    private val apkInstallLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult(),
+    ) { result ->
+        (application as FlameApplication).container.appUpdateManager
+            .onInstallActivityResult(result.resultCode)
+    }
+
+    override fun launchApkInstallerForResult(intent: Intent) {
+        apkInstallLauncher.launch(intent)
+    }
 
     @OptIn(ExperimentalCoroutinesApi::class)
     override fun onCreate(savedInstanceState: Bundle?) {

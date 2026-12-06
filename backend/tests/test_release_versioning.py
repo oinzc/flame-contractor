@@ -443,7 +443,11 @@ def test_stable_workflow_promotion_contract(platform, filename):
     jobs = _workflow_jobs(filename)
     job_name = f"promote-{platform}-stable"
     promote = jobs[job_name]
-    assert promote["concurrency"] == {"group": job_name, "cancel-in-progress": False}
+    assert promote["concurrency"] == {
+        "group": job_name,
+        "cancel-in-progress": False,
+        "queue": "max",
+    }
     assert "true" in promote["if"]
     assert "stable" in promote["if"] or "promote_latest" in promote["if"]
     assert "--check-stable-tag" in _runs(*(job for name, job in jobs.items() if name != job_name))
@@ -471,6 +475,11 @@ def test_stable_workflow_promotion_contract(platform, filename):
         assert run.index("--check-immutable-sha") < run.index("--check-promotion")
         assert f"SHA256SUMS-{platform}-" in run
         assert f"{platform}/releases/" in run
+        if platform == "windows":
+            assert "gh release upload" in run
+            assert run.index("--check-immutable-sha") < run.index("gh release upload") < run.index("--publish-r2-manifest")
+        if platform == "android":
+            assert "--sha256sums-object-key" in run
         build = jobs["build-android" if platform == "android" else "build-windows"]
         build_url = "FLAME_UPDATE_MANIFEST_URL" if platform == "android" else "FLAME_WINDOWS_UPDATE_MANIFEST_URL"
         assert any("update_manifest_url" in str(step.get("env", {}).get(build_url)) for step in build["steps"])

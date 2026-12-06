@@ -497,7 +497,7 @@ class AppUpdateManagerTest {
         }
 
     @Test
-    fun `install rechecks sending and imminent alarms after permission and clears handoff on return or failure`() =
+    fun `install rechecks sending and imminent alarms after permission and clears handoff on explicit result or failure`() =
         runBlocking {
             val apkBytes = "valid-apk-content".toByteArray(Charsets.UTF_8)
             server.enqueue(
@@ -516,10 +516,12 @@ class AppUpdateManagerTest {
             val launchedFiles = mutableListOf<File>()
             val prefsStore = AppUpdatePreferencesStore()
             val alarmAt = AtomicLong(0L)
+            var nowMs = 1_700_000_000_000L
             var cancelled = 0
             var failLaunch = false
             val manager = createManager(
                 prefsStore = prefsStore,
+                clockMs = { nowMs },
                 canRequestPackageInstalls = { permissionGranted.get() },
                 installerLauncher = { _, file ->
                     check(ExecutionMutex.isInstallHandoffActive())
@@ -568,6 +570,11 @@ class AppUpdateManagerTest {
                 assertNull(ExecutionMutex.tryAcquireSession("login", "account-b"))
 
                 assertNull(manager.onHostResumed(fakeContext))
+                assertEquals(0, cancelled)
+                assertTrue(ExecutionMutex.isInstallHandoffActive())
+
+                nowMs += 1_000L
+                assertTrue(manager.onInstallActivityResult(android.app.Activity.RESULT_CANCELED))
                 assertEquals(1, cancelled)
                 assertFalse(ExecutionMutex.isInstallHandoffActive())
                 assertEquals(0L, prefsStore.preferences.value.installHandoffUntilEpochMs)

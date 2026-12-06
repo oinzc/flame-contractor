@@ -74,6 +74,22 @@ class TestWindowsPortableZip(unittest.TestCase):
                 self.assertIn("data/", readme)
                 marker = zf.read("FlameContractor-0.9.2-portable/.flame-portable").decode("utf-8")
                 self.assertIn("便携版", marker)
+                self.assertTrue(
+                    all(info.date_time == rp.DETERMINISTIC_ZIP_DATE_TIME for info in zf.infolist())
+                )
+
+            # Re-packing with altered file mtimes must produce identical bytes & SHA-256
+            import os
+
+            os.utime(exe_path, (1_700_000_000, 1_700_000_000))
+            os.utime(backend_dir / "flame-backend.exe", (1_710_000_000, 1_710_000_000))
+            zip_path_2 = rp.build_windows_portable_zip(
+                exe_path=exe_path,
+                backend_dir=backend_dir,
+                version="0.9.2",
+                out_dir=root / "dist2",
+            )
+            self.assertEqual(zip_path.read_bytes(), zip_path_2.read_bytes())
 
     def test_rejects_invalid_version_or_missing_sidecar(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -11,12 +11,13 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timezone
+import ipaddress
 import json
 import logging
 import random
 import re
 from typing import Any, Callable
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 import httpx
 from sqlmodel import Session
@@ -37,6 +38,8 @@ DEFAULT_POLL_MIN_SECONDS = 3 * 3600.0
 DEFAULT_POLL_MAX_SECONDS = 6 * 3600.0
 DEFAULT_MANUAL_COOLDOWN_SECONDS = 30.0
 HTTP_TIMEOUT_SECONDS = 10.0
+MAX_REDIRECT_HOPS = 5
+OFFICIAL_DOCKER_IMAGE = "ghcr.io/oinzc/flame-contractor"
 
 _SEMVER_RE = re.compile(
     r"^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)"
@@ -58,6 +61,26 @@ def _format_utc_iso(dt: datetime | None) -> str | None:
     return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _is_safe_public_host(hostname: str) -> bool:
+    host = hostname.strip().rstrip(".").lower()
+    if not host:
+        return False
+    if host == "localhost" or host.endswith((".localhost", ".local", ".internal")):
+        return False
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return True
+    return not (
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+    )
+
+
 def validate_https_url(raw: str | None) -> str | None:
     if not isinstance(raw, str):
         return None
@@ -66,10 +89,16 @@ def validate_https_url(raw: str | None) -> str | None:
         return None
     if not cleaned.startswith("https://"):
         return None
-    parsed = urlsplit(cleaned)
+    try:
+        parsed = urlsplit(cleaned)
+        _ = parsed.port
+    except ValueError:
+        return None
     if parsed.scheme != "https" or not parsed.netloc or not parsed.hostname:
         return None
     if parsed.username is not None or parsed.password is not None:
+        return None
+    if not _is_safe_public_host(parsed.hostname):
         return None
     return cleaned
 
@@ -128,13 +157,17 @@ def parse_docker_manifest(raw_text: str) -> dict[str, Any]:
     if _parse_semver(version_name) is None:
         raise ValueError("更新清单版本号格式无效")
 
-    image = str(data.get("image") or "").strip()
-    if not image or any(ch.isspace() for ch in image):
-        raise ValueError("更新清单缺少有效镜像名称")
+    image = str(data.get("image") or "").strip().lower()
+    if image != OFFICIAL_DOCKER_IMAGE:
+        raise ValueError("更新清单镜像仓库与官方地址不匹配")
 
-    stable_tag = str(data.get("stableTag") or f"v{version_name}").strip()
-    if not stable_tag or any(ch.isspace() for ch in stable_tag):
-        raise ValueError("更新清单稳定标签无效")
+    expected_tag = f"v{version_name}"
+    raw_stable_tag = data.get("stableTag")
+    if raw_stable_tag is not None:
+        cleaned_tag = str(raw_stable_tag).strip()
+        if cleaned_tag and cleaned_tag != expected_tag:
+            raise ValueError("更新清单稳定标签与版本号不一致")
+    stable_tag = expected_tag
 
     digest = str(data.get("digest") or "").strip().lower()
     if digest and not _DIGEST_RE.fullmatch(digest):
@@ -245,7 +278,7 @@ class UpdateChecker:
     @staticmethod
     def _default_client() -> httpx.AsyncClient:
         return httpx.AsyncClient(
-            follow_redirects=True,
+            follow_redirects=False,
             timeout=httpx.Timeout(HTTP_TIMEOUT_SECONDS),
         )
 
@@ -360,40 +393,73 @@ class UpdateChecker:
 
             try:
                 async with self._http_client_factory() as client:
-                    async with client.stream("GET", self._manifest_url, headers=headers) as response:
-                        if response.url.scheme != "https":
-                            raise ValueError("更新源链接被重定向至非 HTTPS 地址，已拦截")
+                    current_url = self._manifest_url
+                    origin_host = urlsplit(current_url).hostname
+                    for hop in range(MAX_REDIRECT_HOPS + 1):
+                        hop_headers = dict(headers)
+                        if urlsplit(current_url).hostname != origin_host:
+                            hop_headers.pop("If-None-Match", None)
+                        async with client.stream(
+                            "GET",
+                            current_url,
+                            headers=hop_headers,
+                            follow_redirects=False,
+                        ) as response:
+                            if response.status_code in (301, 302, 303, 307, 308):
+                                if hop >= MAX_REDIRECT_HOPS:
+                                    raise ValueError("更新源重定向次数超过安全上限，已拦截")
+                                location = response.headers.get("location")
+                                if not location:
+                                    raise ValueError("更新源重定向缺少目标地址")
+                                next_url = urljoin(current_url, location.strip())
+                                validated_next = validate_https_url(next_url)
+                                if validated_next is None:
+                                    raise ValueError("更新源链接被重定向至非 HTTPS 或受限地址，已拦截")
+                                current_url = validated_next
+                                continue
 
-                        if response.status_code == 304 and self._latest_release is not None:
+                            if response.url.scheme != "https":
+                                raise ValueError("更新源链接被重定向至非 HTTPS 地址，已拦截")
+
+                            if response.status_code == 304 and self._latest_release is not None:
+                                self._last_checked_at = self._clock()
+                                self._error_message = None
+                                self._status = (
+                                    "update_available" if self._is_update_available() else "up_to_date"
+                                )
+                                return self.snapshot(active_tasks_count=active_tasks_count)
+
+                            if response.status_code != 200:
+                                raise ValueError(f"更新服务响应异常（HTTP {response.status_code}）")
+
+                            content_len_raw = response.headers.get("content-length")
+                            if (
+                                content_len_raw
+                                and content_len_raw.isdigit()
+                                and int(content_len_raw) > MAX_MANIFEST_BYTES
+                            ):
+                                raise ValueError("更新清单体积超过安全上限（256 KB）")
+
+                            chunks: list[bytes] = []
+                            total_bytes = 0
+                            async for chunk in response.aiter_bytes():
+                                total_bytes += len(chunk)
+                                if total_bytes > MAX_MANIFEST_BYTES:
+                                    raise ValueError("更新清单体积超过安全上限（256 KB）")
+                                chunks.append(chunk)
+
+                            raw_text = b"".join(chunks).decode("utf-8")
+                            parsed = parse_docker_manifest(raw_text)
+                            etag = response.headers.get("etag")
+                            if etag:
+                                self._etag = etag.strip()
+                            self._latest_release = parsed
                             self._last_checked_at = self._clock()
                             self._error_message = None
-                            self._status = "update_available" if self._is_update_available() else "up_to_date"
-                            return self.snapshot(active_tasks_count=active_tasks_count)
-
-                        if response.status_code != 200:
-                            raise ValueError(f"更新服务响应异常（HTTP {response.status_code}）")
-
-                        content_len_raw = response.headers.get("content-length")
-                        if content_len_raw and content_len_raw.isdigit() and int(content_len_raw) > MAX_MANIFEST_BYTES:
-                            raise ValueError("更新清单体积超过安全上限（256 KB）")
-
-                        chunks: list[bytes] = []
-                        total_bytes = 0
-                        async for chunk in response.aiter_bytes():
-                            total_bytes += len(chunk)
-                            if total_bytes > MAX_MANIFEST_BYTES:
-                                raise ValueError("更新清单体积超过安全上限（256 KB）")
-                            chunks.append(chunk)
-
-                        raw_text = b"".join(chunks).decode("utf-8")
-                        parsed = parse_docker_manifest(raw_text)
-                        etag = response.headers.get("etag")
-                        if etag:
-                            self._etag = etag.strip()
-                        self._latest_release = parsed
-                        self._last_checked_at = self._clock()
-                        self._error_message = None
-                        self._status = "update_available" if self._is_update_available() else "up_to_date"
+                            self._status = (
+                                "update_available" if self._is_update_available() else "up_to_date"
+                            )
+                            break
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001

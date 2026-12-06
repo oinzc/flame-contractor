@@ -254,6 +254,7 @@ jobs:
     concurrency:
       group: promote-android-stable
       cancel-in-progress: false
+      queue: max
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -302,6 +303,7 @@ jobs:
             --apk "dist/${APK_FILENAME}" --version-name "${VERSION}" --version-code "${VERSION_CODE}" \
             --min-version-code "${MIN_VERSION_CODE}" "${EXISTING[@]}" \
             --base-url "${UPDATE_BASE_URL}" --apk-object-key "${APK_KEY}" \
+            --sha256sums-object-key "android/releases/SHA256SUMS-android-${VERSION}.txt" \
             --release-page-url "https://github.com/${GITHUB_REPOSITORY}/releases/tag/${GITHUB_REF_NAME}" \
             --changelog-file dist/release-notes.md --changelog-md CHANGELOG.md --output latest.json
           python3 scripts/release_manifest.py --publish-r2-manifest android/latest.json \
