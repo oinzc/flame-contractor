@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
+import android.os.Build
 import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
 import io.github.oinzc.flamecontractor.app.FlameApplication
@@ -29,7 +30,8 @@ class AppUpdatePreDownloadWorker(context: Context, parameters: WorkerParameters)
 
     private fun resolveVerifiedUnmeteredWifiNetwork(): Network? {
         val cm = applicationContext.getSystemService(ConnectivityManager::class.java) ?: return null
-        val candidate = this.network ?: cm.activeNetwork ?: return null
+        val workerNetwork = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) this.network else null
+        val candidate = workerNetwork ?: cm.activeNetwork ?: return null
         val caps = cm.getNetworkCapabilities(candidate) ?: return null
         val isUnmeteredWifi = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
             caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) &&
