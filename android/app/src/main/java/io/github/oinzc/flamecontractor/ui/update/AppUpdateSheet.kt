@@ -536,27 +536,70 @@ fun AppUpdateSheet(
                             )
                         }
 
-                        UpdatePrimaryActionButton(
-                            text = "立即安装更新",
-                            leadingIcon = Icons.Outlined.SystemUpdate,
-                            onClick = {
-                                haptics.performFlameLightTick()
-                                when (val outcome = appUpdateManager.installReadyApk(context)) {
-                                    AppUpdateInstallOutcome.Launched -> {
-                                        showPermissionGuide = false
-                                    }
+                        uiState.newerReleaseHint?.let { newer ->
+                            UpdateInfoBanner(
+                                message = "已有更新版本 ${formatPrefixedVersion(newer.versionName)}，可重新下载",
+                                tone = FlameTone.WARNING,
+                                icon = Icons.Outlined.SystemUpdate,
+                            )
+                            UpdateSecondaryActionButton(
+                                text = "下载更新的版本",
+                                onClick = appUpdateManager::startDownload,
+                            )
+                        }
 
-                                    AppUpdateInstallOutcome.NeedsUnknownSourcesPermission -> {
-                                        showPermissionGuide = true
-                                        openUnknownSourcesSettingsSafely(context, appUpdateManager)
-                                    }
-
-                                    is AppUpdateInstallOutcome.Failed -> {
-                                        Toast.makeText(context, outcome.message, Toast.LENGTH_LONG).show()
-                                    }
+                        fun install(ignoreImminentAlarmWarning: Boolean = false) {
+                            haptics.performFlameLightTick()
+                            when (appUpdateManager.requestSafeInstall(context, ignoreImminentAlarmWarning)) {
+                                AppUpdateInstallOutcome.Launched -> showPermissionGuide = false
+                                AppUpdateInstallOutcome.NeedsUnknownSourcesPermission -> {
+                                    showPermissionGuide = true
+                                    openUnknownSourcesSettingsSafely(context, appUpdateManager)
                                 }
-                            },
-                        )
+                                is AppUpdateInstallOutcome.BusySending,
+                                is AppUpdateInstallOutcome.ImminentAlarmWarning,
+                                is AppUpdateInstallOutcome.Failed -> Unit
+                            }
+                        }
+
+                        when (val feedback = uiState.installFeedback) {
+                            is AppUpdateInstallOutcome.ImminentAlarmWarning -> {
+                                UpdateInfoBanner(
+                                    message = "距下次定时续火约 ${feedback.nextWakeInSeconds} 秒，建议等待本轮完成",
+                                    tone = FlameTone.WARNING,
+                                    icon = Icons.Outlined.WarningAmber,
+                                )
+                                UpdateSecondaryActionButton(
+                                    text = "等本轮续火完再装",
+                                    onClick = appUpdateManager::clearInstallFeedback,
+                                )
+                                UpdatePrimaryActionButton(
+                                    text = "仍立即安装（最多顺延 2 分钟）",
+                                    leadingIcon = Icons.Outlined.SystemUpdate,
+                                    onClick = { install(ignoreImminentAlarmWarning = true) },
+                                )
+                            }
+
+                            else -> {
+                                val message = when (feedback) {
+                                    is AppUpdateInstallOutcome.BusySending -> feedback.message
+                                    is AppUpdateInstallOutcome.Failed -> feedback.message
+                                    else -> null
+                                }
+                                if (message != null) {
+                                    UpdateInfoBanner(
+                                        message = message,
+                                        tone = FlameTone.WARNING,
+                                        icon = Icons.Outlined.WarningAmber,
+                                    )
+                                }
+                                UpdatePrimaryActionButton(
+                                    text = if (message == null) "立即安装更新" else "重试安装",
+                                    leadingIcon = Icons.Outlined.SystemUpdate,
+                                    onClick = { install() },
+                                )
+                            }
+                        }
 
                         if (showPermissionGuide) {
                             UpdateSecondaryActionButton(

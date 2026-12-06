@@ -1,6 +1,7 @@
 package io.github.oinzc.flamecontractor.execution
 
 import io.github.oinzc.flamecontractor.core.account.WebViewProfileRegistry
+import io.github.oinzc.flamecontractor.core.update.AppUpdatePreferencesStore
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.withTimeoutOrNull
@@ -16,6 +17,8 @@ import kotlinx.coroutines.withTimeoutOrNull
 object ExecutionMutex {
 
     const val GLOBAL_SCOPE: String = "__global__"
+    const val INSTALL_HANDOFF_MESSAGE = "正在安装应用更新，请稍后再试"
+    private const val INSTALL_HANDOFF_TTL_MS = 120_000L
 
     class SessionToken internal constructor(
         val owner: String,
@@ -28,6 +31,64 @@ object ExecutionMutex {
     private var globalToken: SessionToken? = null
     private val scopedTokens = LinkedHashMap<String, SessionToken>()
     private val waiters = ArrayList<CompletableDeferred<Unit>>()
+    private var handoffStore: AppUpdatePreferencesStore? = null
+    private var installHandoffUntilEpochMs = 0L
+    private var activeDispatches = 0
+
+    internal fun attachInstallHandoffStore(store: AppUpdatePreferencesStore) = synchronized(stateLock) {
+        handoffStore = store
+        installHandoffUntilEpochMs = store.preferences.value.installHandoffUntilEpochMs
+    }
+
+    fun armInstallHandoffIfIdle(
+        owner: String,
+        ttlMs: Long = INSTALL_HANDOFF_TTL_MS,
+        nowMs: Long = System.currentTimeMillis(),
+        canArm: () -> Boolean = { true },
+    ): Boolean = synchronized(stateLock) {
+        // Keep the alarm check inside the same global exclusion used to admit executions.
+        if (activeDispatches != 0 || !canAcquireLocked(GLOBAL_SCOPE, nowMs = nowMs)) return false
+        val token = allocateTokenLocked(owner, GLOBAL_SCOPE)
+        try {
+            if (!canArm()) return false
+            val until = nowMs + ttlMs.coerceIn(1L, INSTALL_HANDOFF_TTL_MS)
+            handoffStore?.setInstallHandoffUntil(until)
+            installHandoffUntilEpochMs = until
+            true
+        } finally {
+            globalToken = null
+            token.released = true
+        }
+    }
+
+    fun isInstallHandoffActive(nowMs: Long = System.currentTimeMillis()): Boolean =
+        installHandoffRemainingMs(nowMs) > 0L
+
+    fun installHandoffRemainingMs(nowMs: Long = System.currentTimeMillis()): Long = synchronized(stateLock) {
+        (installHandoffUntilEpochMs - nowMs).takeIf { it in 1L..INSTALL_HANDOFF_TTL_MS } ?: 0L
+    }
+
+    fun clearInstallHandoff(): Boolean {
+        val signals = synchronized(stateLock) {
+            if (installHandoffUntilEpochMs == 0L) return false
+            handoffStore?.setInstallHandoffUntil(0L)
+            installHandoffUntilEpochMs = 0L
+            ArrayList(waiters).also { waiters.clear() }
+        }
+        signals.forEach { it.complete(Unit) }
+        return true
+    }
+
+    /** Reserve entry before schedule evaluation or SQL claims that precede the account lock. */
+    internal fun tryEnterExecutionDispatch(): Boolean = synchronized(stateLock) {
+        if (isInstallHandoffActive()) return false
+        activeDispatches++
+        true
+    }
+
+    internal fun leaveExecutionDispatch() = synchronized(stateLock) {
+        activeDispatches--
+    }
 
     fun scopeKeyForAccount(
         accountId: String,
@@ -91,9 +152,14 @@ object ExecutionMutex {
         owner: String,
         timeoutMs: Long = 10_000L,
         scopeKey: String = GLOBAL_SCOPE,
+        allowDuringInstallHandoff: Boolean = false,
     ): SessionToken? {
         val normalizedScope = normalizeScopeKey(scopeKey)
-        tryAcquireSession(owner = owner, scopeKey = normalizedScope)?.let { return it }
+        synchronized(stateLock) {
+            if (canAcquireLocked(normalizedScope, allowDuringInstallHandoff)) {
+                return allocateTokenLocked(owner, normalizedScope)
+            }
+        }
         if (timeoutMs <= 0L) return null
 
         var acquired: SessionToken? = null
@@ -101,11 +167,13 @@ object ExecutionMutex {
             withTimeoutOrNull(timeoutMs) {
                 while (true) {
                     var waiter: CompletableDeferred<Unit>? = null
+                    var handoffRemaining = 0L
                     val token = synchronized(stateLock) {
-                        if (canAcquireLocked(normalizedScope)) {
+                        if (canAcquireLocked(normalizedScope, allowDuringInstallHandoff)) {
                             allocateTokenLocked(owner = owner, normalizedScope = normalizedScope)
                         } else {
                             waiter = CompletableDeferred<Unit>().also { waiters.add(it) }
+                            handoffRemaining = installHandoffRemainingMs()
                             null
                         }
                     }
@@ -115,7 +183,7 @@ object ExecutionMutex {
                     }
                     val signal = waiter ?: continue
                     try {
-                        signal.await()
+                        awaitAvailability(signal, handoffRemaining)
                     } finally {
                         synchronized(stateLock) {
                             waiters.remove(signal)
@@ -199,18 +267,20 @@ object ExecutionMutex {
     ): SessionToken {
         while (true) {
             var waiter: CompletableDeferred<Unit>? = null
+            var handoffRemaining = 0L
             val token = synchronized(stateLock) {
                 if (canAcquireLocked(normalizedScope)) {
                     allocateTokenLocked(owner = owner, normalizedScope = normalizedScope)
                 } else {
                     waiter = CompletableDeferred<Unit>().also { waiters.add(it) }
+                    handoffRemaining = installHandoffRemainingMs()
                     null
                 }
             }
             if (token != null) return token
             val signal = waiter ?: continue
             try {
-                signal.await()
+                awaitAvailability(signal, handoffRemaining)
             } finally {
                 synchronized(stateLock) {
                     waiters.remove(signal)
@@ -219,11 +289,20 @@ object ExecutionMutex {
         }
     }
 
+    private suspend fun awaitAvailability(signal: CompletableDeferred<Unit>, handoffRemainingMs: Long) {
+        if (handoffRemainingMs > 0L) withTimeoutOrNull(handoffRemainingMs) { signal.await() }
+        else signal.await()
+    }
+
     private fun normalizeScopeKey(scopeKey: String): String =
         scopeKey.trim().ifEmpty { GLOBAL_SCOPE }
 
-    private fun canAcquireLocked(normalizedScope: String): Boolean {
-        if (globalToken != null) return false
+    private fun canAcquireLocked(
+        normalizedScope: String,
+        allowDuringInstallHandoff: Boolean = false,
+        nowMs: Long = System.currentTimeMillis(),
+    ): Boolean {
+        if (globalToken != null || (!allowDuringInstallHandoff && isInstallHandoffActive(nowMs))) return false
         if (normalizedScope == GLOBAL_SCOPE) {
             return scopedTokens.isEmpty()
         }

@@ -7,6 +7,7 @@ import android.os.Build
 import android.provider.Settings
 import androidx.core.content.FileProvider
 import io.github.oinzc.flamecontractor.core.diagnostics.DiagnosticLogStore
+import io.github.oinzc.flamecontractor.execution.ExecutionMutex
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -14,11 +15,14 @@ import java.io.IOException
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.concurrent.TimeUnit
+import kotlin.random.Random
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -26,7 +30,6 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
 import okhttp3.Call
 import okhttp3.OkHttpClient
@@ -64,6 +67,12 @@ class AppUpdateManager(
             )
         },
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
+    private val retryJitterRatio: () -> Double = { Random.nextDouble(-0.2, 0.2) },
+    private val onReleaseDiscovered: (AppUpdateRelease, Boolean, AppUpdateTrigger) -> Unit = { _, _, _ -> },
+    private val cancelAppUpdateNotifications: () -> Unit = {},
+    private val nextScheduledWakeAtEpochMs: () -> Long? = { null },
+    private val onInstallHandoffCancelled: () -> Unit = {},
+    private val hasPreviousInstall: () -> Boolean = { false },
 ) {
     private val manifestClient: OkHttpClient = okHttpClient.newBuilder()
         .connectTimeout(MANIFEST_CONNECT_TIMEOUT_SEC, TimeUnit.SECONDS)
@@ -81,8 +90,12 @@ class AppUpdateManager(
         .followSslRedirects(allowCleartextForTests)
         .build()
 
-    private val checkMutex = Mutex()
     private val downloadLock = Any()
+    private var inFlightCheck: InFlightCheck? = null
+
+    private class InFlightCheck(var trigger: AppUpdateTrigger) {
+        val result = CompletableDeferred<AppUpdateCheckResult>()
+    }
 
     private var downloadJob: Job? = null
     private var activeDownloadCall: Call? = null
@@ -105,225 +118,239 @@ class AppUpdateManager(
             currentVersionName = currentVersionName,
             currentVersionCode = currentVersionCode,
             isDebugVariant = isDebugVariant,
-            lastCheckedAtEpochMs = prefs.lastAutoCheckAtEpochMs.takeIf { it > 0L },
+            lastCheckedAtEpochMs = prefs.lastSuccessfulCheckAtEpochMs.takeIf { it > 0L },
             ignoredVersionCode = prefs.ignoredVersionCode.takeIf { it > 0L },
             status = AppUpdateStatus.Idle,
             showDialog = false,
-            pendingInstallAfterPermissionGrant = false,
+            postUpgradeBannerVersion = prefs.pendingUpgradeToastVersionName,
         )
     }
 
-    fun setAutoCheckEnabled(enabled: Boolean) {
+    fun setAutoCheckEnabled(enabled: Boolean) = synchronized(downloadLock) {
         preferencesStore.setAutoCheckEnabled(enabled)
         _state.update { it.copy(autoCheckEnabled = enabled) }
     }
 
-    /**
-     * 执行版本更新检查：
-     * - `manual = false`：遵循自动检查开关与 6h 节流，断网/超时/解析失败静默吞掉不弹错；
-     * - `manual = true`：绕过节流与忽略版本，立即展示明确结果。
-     */
-    suspend fun checkForUpdates(manual: Boolean): AppUpdateCheckResult {
-        val currentStatus = _state.value.status
-        if (currentStatus is AppUpdateStatus.Downloading || currentStatus is AppUpdateStatus.Verifying) {
-            if (manual) {
-                _state.update { it.copy(showDialog = true) }
+    suspend fun checkForUpdates(manual: Boolean): AppUpdateCheckResult = checkForUpdates(
+        if (manual) AppUpdateTrigger.MANUAL else AppUpdateTrigger.FOREGROUND_RESUME,
+    )
+
+    suspend fun checkForUpdates(trigger: AppUpdateTrigger): AppUpdateCheckResult {
+        val result = synchronized(downloadLock) {
+            val active = inFlightCheck
+            if (active != null) {
+                if (trigger == AppUpdateTrigger.MANUAL ||
+                    active.trigger == AppUpdateTrigger.BACKGROUND_WORKER
+                ) active.trigger = trigger
+                return@synchronized active.result
             }
-            return AppUpdateCheckResult.Skipped
-        }
 
-        if (!checkMutex.tryLock()) {
-            return AppUpdateCheckResult.Skipped
-        }
-
-        try {
-            val manifestUrl = normalizeManifestUrl(manifestUrlProvider(), allowCleartextForTests)
+            val manual = trigger == AppUpdateTrigger.MANUAL
+            val rawUrl = manifestUrlProvider()
+            val manifestUrl = normalizeManifestUrl(rawUrl, allowCleartextForTests)
             if (manifestUrl == null) {
+                if (rawUrl.isNotBlank() &&
+                    (manual || preferencesStore.shouldRunAutoCheck(clockMillis(), minAutoCheckIntervalMs))
+                ) preferencesStore.recordCheckFailure(clockMillis(), retryable = false)
                 _state.update { it.copy(isConfigured = false) }
-                return if (manual) {
-                    _state.update {
-                        it.copy(
-                            isConfigured = false,
-                            status = AppUpdateStatus.Error(
-                                message = UNCONFIGURED_MESSAGE,
-                                retryable = false,
-                                release = null,
-                            ),
-                            showDialog = false,
-                        )
+                if (manual) {
+                    if (_state.value.activeRelease == null) {
+                        _state.update {
+                            it.copy(status = AppUpdateStatus.Error(UNCONFIGURED_MESSAGE, retryable = false))
+                        }
                     }
                     diagnosticLog(LOG_CATEGORY, "check_unconfigured", "INFO", "manual=true")
-                    AppUpdateCheckResult.NotConfigured(UNCONFIGURED_MESSAGE)
-                } else {
-                    AppUpdateCheckResult.NotConfigured(UNCONFIGURED_MESSAGE)
                 }
+                return AppUpdateCheckResult.NotConfigured(UNCONFIGURED_MESSAGE)
             }
-
-            val nowMs = clockMillis()
-            if (!manual && !preferencesStore.shouldRunAutoCheck(nowMs, minAutoCheckIntervalMs)) {
+            if (!manual && !preferencesStore.shouldRunAutoCheck(clockMillis(), minAutoCheckIntervalMs)) {
                 return AppUpdateCheckResult.Skipped
             }
 
+            val flight = InFlightCheck(trigger)
             val previousStatus = _state.value.status
-            preferencesStore.recordCheckAttempt(nowMs)
-            _state.update {
-                it.copy(
-                    isConfigured = true,
-                    lastCheckedAtEpochMs = nowMs,
-                    status = AppUpdateStatus.Checking,
-                )
+            inFlightCheck = flight
+            if (_state.value.activeRelease == null) {
+                _state.update { it.copy(status = AppUpdateStatus.Checking, isConfigured = true) }
             }
-
-            val release = try {
-                fetchAndParseManifest(manifestUrl)
-            } catch (ce: CancellationException) {
-                if (_state.value.status == AppUpdateStatus.Checking) {
-                    _state.update { it.copy(status = fallbackRestoredStatus(previousStatus)) }
+            scope.async {
+                val outcome = fetchCheckOutcome(manifestUrl)
+                synchronized(downloadLock) {
+                    val result = when (outcome) {
+                        is ManifestCheck.Success -> applyManifest(outcome, manifestUrl, flight.trigger)
+                        is ManifestCheck.Failure -> applyCheckFailure(outcome, previousStatus, flight.trigger)
+                    }
+                    inFlightCheck = null
+                    flight.result.complete(result)
                 }
-                throw ce
-            } catch (exc: AppUpdateManifestException) {
-                diagnosticLog(
-                    LOG_CATEGORY,
-                    "check_manifest_invalid",
-                    "WARN",
-                    "manual=$manual reason=${exc.reasonCode}",
-                )
-                return handleCheckFailure(
-                    manual = manual,
-                    previousStatus = previousStatus,
-                    message = exc.userMessage,
-                    retryable = exc.retryable,
-                )
-            } catch (exc: HttpStatusException) {
-                diagnosticLog(
-                    LOG_CATEGORY,
-                    "check_http_error",
-                    "WARN",
-                    "manual=$manual code=${exc.statusCode}",
-                )
-                val msg = when (exc.statusCode) {
-                    404 -> "更新清单暂不可用（HTTP 404），请稍后再试"
-                    in 500..599 -> "更新服务暂时繁忙（HTTP ${exc.statusCode}），请稍后重试"
-                    else -> "检查更新失败（HTTP ${exc.statusCode}），请稍后重试"
+            }.invokeOnCompletion { cause ->
+                if (cause != null) synchronized(downloadLock) {
+                    if (inFlightCheck === flight) {
+                        inFlightCheck = null
+                        _state.update {
+                            if (it.status == AppUpdateStatus.Checking) it.copy(status = previousStatus) else it
+                        }
+                    }
+                    flight.result.completeExceptionally(cause)
                 }
-                return handleCheckFailure(
-                    manual = manual,
-                    previousStatus = previousStatus,
-                    message = msg,
-                    retryable = true,
-                )
-            } catch (exc: IOException) {
-                diagnosticLog(
-                    LOG_CATEGORY,
-                    "check_network_error",
-                    "WARN",
-                    "manual=$manual err=${exc.javaClass.simpleName}",
-                )
-                return handleCheckFailure(
-                    manual = manual,
-                    previousStatus = previousStatus,
-                    message = "网络连接失败，无法检查更新，请检查网络后重试",
-                    retryable = true,
-                )
-            } catch (exc: Throwable) {
-                diagnosticLog(
-                    LOG_CATEGORY,
-                    "check_unexpected_error",
-                    "WARN",
-                    "manual=$manual err=${exc.javaClass.simpleName}",
-                )
-                return handleCheckFailure(
-                    manual = manual,
-                    previousStatus = previousStatus,
-                    message = "检查更新时发生异常，请稍后重试",
-                    retryable = true,
-                )
             }
-
-            preferencesStore.recordKnownLatestRelease(release.versionName, release.versionCode)
-            val resolvedHistory = resolveHistoryEntries(release)
-            val evaluation = AppVersionComparator.evaluateUpdate(
-                release = release,
-                currentVersionName = currentVersionName,
-                currentVersionCode = currentVersionCode,
-            )
-
-            if (!evaluation.isUpdateAvailable) {
-                _state.update {
-                    it.copy(
-                        isConfigured = true,
-                        status = AppUpdateStatus.UpToDate,
-                        showDialog = false,
-                        pendingInstallAfterPermissionGrant = false,
-                        recentReleases = resolvedHistory,
-                    )
-                }
-                diagnosticLog(
-                    LOG_CATEGORY,
-                    "check_up_to_date",
-                    "INFO",
-                    "manual=$manual current=$currentVersionName($currentVersionCode) remote=${release.versionName}(${release.versionCode})",
-                )
-                return AppUpdateCheckResult.UpToDate
-            }
-
-            val ignoredCode = preferencesStore.preferences.value.ignoredVersionCode
-            val isIgnored = !evaluation.isMandatory &&
-                ignoredCode > 0L &&
-                ignoredCode == release.versionCode
-            val shouldOpenDialog = manual || evaluation.isMandatory || !isIgnored
-
-            val preservedReady = (previousStatus as? AppUpdateStatus.ReadyToInstall)?.takeIf { ready ->
-                ready.release.versionCode == release.versionCode &&
-                    ready.release.sha256.equals(release.sha256, ignoreCase = true) &&
-                    File(ready.apkFilePath).let { it.isFile && it.length() > 0L }
-            }
-
-            val nextStatus = preservedReady ?: AppUpdateStatus.UpdateAvailable(
-                release = release,
-                isMandatory = evaluation.isMandatory,
-            )
-
-            _state.update {
-                it.copy(
-                    isConfigured = true,
-                    ignoredVersionCode = ignoredCode.takeIf { code -> code > 0L },
-                    status = nextStatus,
-                    showDialog = shouldOpenDialog,
-                    recentReleases = resolvedHistory,
-                )
-            }
-            diagnosticLog(
-                LOG_CATEGORY,
-                "check_update_available",
-                "INFO",
-                "manual=$manual remote=${release.versionName}(${release.versionCode}) mandatory=${evaluation.isMandatory} ignored=$isIgnored",
-            )
-            return AppUpdateCheckResult.UpdateAvailable(
-                release = release,
-                isMandatory = evaluation.isMandatory,
-                ignoredByUser = if (manual) false else isIgnored,
-            )
-        } finally {
-            checkMutex.unlock()
+            flight.result
         }
+        return result.await()
+    }
+
+    private sealed interface ManifestCheck {
+        data class Success(val release: AppUpdateRelease, val rawJson: String, val etag: String?) : ManifestCheck
+        data class Failure(val message: String, val retryable: Boolean) : ManifestCheck
+    }
+
+    private suspend fun fetchCheckOutcome(manifestUrl: String): ManifestCheck = try {
+        fetchAndParseManifest(manifestUrl, useConditionalRequest = true)
+    } catch (ce: CancellationException) {
+        throw ce
+    } catch (exc: AppUpdateManifestException) {
+        diagnosticLog(LOG_CATEGORY, "check_manifest_invalid", "WARN", "reason=${exc.reasonCode}")
+        ManifestCheck.Failure(exc.userMessage, retryable = false)
+    } catch (exc: HttpStatusException) {
+        diagnosticLog(LOG_CATEGORY, "check_http_error", "WARN", "code=${exc.statusCode}")
+        val message = when (exc.statusCode) {
+            404 -> "更新清单暂不可用（HTTP 404），请稍后再试"
+            in 500..599 -> "更新服务暂时繁忙（HTTP ${exc.statusCode}），请稍后重试"
+            else -> "检查更新失败（HTTP ${exc.statusCode}），请稍后重试"
+        }
+        ManifestCheck.Failure(message, retryable = exc.statusCode == 429 || exc.statusCode in 500..599)
+    } catch (exc: IOException) {
+        diagnosticLog(LOG_CATEGORY, "check_network_error", "WARN", "err=${exc.javaClass.simpleName}")
+        ManifestCheck.Failure("网络连接失败，无法检查更新，请检查网络后重试", retryable = true)
+    } catch (exc: Exception) {
+        diagnosticLog(LOG_CATEGORY, "check_unexpected_error", "WARN", "err=${exc.javaClass.simpleName}")
+        ManifestCheck.Failure("检查更新时发生异常，请稍后重试", retryable = true)
+    }
+
+    private fun applyCheckFailure(
+        failure: ManifestCheck.Failure,
+        previousStatus: AppUpdateStatus,
+        trigger: AppUpdateTrigger,
+    ): AppUpdateCheckResult.Error {
+        preferencesStore.recordCheckFailure(clockMillis(), failure.retryable, retryJitterRatio())
+        _state.update {
+            if (it.status != AppUpdateStatus.Checking) return@update it
+            val status = if (trigger == AppUpdateTrigger.MANUAL) {
+                AppUpdateStatus.Error(failure.message, failure.retryable)
+            } else {
+                previousStatus
+            }
+            it.copy(status = status)
+        }
+        return AppUpdateCheckResult.Error(failure.message, failure.retryable)
+    }
+
+    private fun applyManifest(
+        manifest: ManifestCheck.Success,
+        manifestUrl: String,
+        trigger: AppUpdateTrigger,
+    ): AppUpdateCheckResult {
+        val release = manifest.release
+        val now = clockMillis()
+        preferencesStore.recordManifestCheckSuccess(now, manifestUrl, manifest.etag, manifest.rawJson, release)
+        val evaluation = evaluate(release)
+        val ignoredCode = preferencesStore.preferences.value.ignoredVersionCode
+        val ignored = !evaluation.isMandatory && ignoredCode == release.versionCode
+        val history = resolveHistoryEntries(release)
+        val current = _state.value
+        val status = when (val active = current.status) {
+            is AppUpdateStatus.Downloading, is AppUpdateStatus.Verifying -> active
+            is AppUpdateStatus.ReadyToInstall -> reconcileReady(active, release)
+            else -> statusForRelease(release)
+        }
+        val showDialog = when {
+            trigger == AppUpdateTrigger.BACKGROUND_WORKER -> current.showDialog
+            !evaluation.isUpdateAvailable -> current.showDialog &&
+                (status is AppUpdateStatus.Downloading || status is AppUpdateStatus.Verifying)
+            trigger == AppUpdateTrigger.MANUAL -> true
+            else -> current.showDialog || !ignored
+        }
+        _state.update {
+            it.copy(
+                isConfigured = true,
+                lastCheckedAtEpochMs = now,
+                ignoredVersionCode = ignoredCode.takeIf { code -> code > 0L },
+                discoveredRelease = release,
+                status = status,
+                newerReleaseHint = newerHint(status, release),
+                showDialog = showDialog,
+                recentReleases = history,
+                pendingInstallAfterPermissionGrant = it.pendingInstallAfterPermissionGrant &&
+                    status is AppUpdateStatus.ReadyToInstall,
+                installFeedback = it.installFeedback.takeIf { status is AppUpdateStatus.ReadyToInstall },
+            )
+        }
+        if (!evaluation.isUpdateAvailable) {
+            diagnosticLog(LOG_CATEGORY, "check_up_to_date", "INFO", "trigger=$trigger remote=${release.versionCode}")
+            cancelAppUpdateNotifications()
+            return AppUpdateCheckResult.UpToDate
+        }
+        diagnosticLog(LOG_CATEGORY, "check_update_available", "INFO",
+            "trigger=$trigger remote=${release.versionCode} mandatory=${evaluation.isMandatory} ignored=$ignored")
+        runCatching { onReleaseDiscovered(release, evaluation.isMandatory, trigger) }
+        return AppUpdateCheckResult.UpdateAvailable(
+            release, evaluation.isMandatory, ignoredByUser = ignored && trigger != AppUpdateTrigger.MANUAL,
+        )
+    }
+
+    private fun evaluate(release: AppUpdateRelease): AppUpdateEvaluation =
+        AppVersionComparator.evaluateUpdate(release, currentVersionName, currentVersionCode)
+
+    private fun statusForRelease(release: AppUpdateRelease): AppUpdateStatus {
+        val evaluation = evaluate(release)
+        return if (evaluation.isUpdateAvailable) AppUpdateStatus.UpdateAvailable(release, evaluation.isMandatory)
+        else AppUpdateStatus.UpToDate
+    }
+
+    private fun reconcileReady(
+        ready: AppUpdateStatus.ReadyToInstall,
+        discovered: AppUpdateRelease,
+    ): AppUpdateStatus {
+        val downloaded = ready.release
+        val usable = evaluate(discovered).isUpdateAvailable &&
+            discovered.minVersionCode <= downloaded.versionCode &&
+            (discovered.versionCode != downloaded.versionCode || downloaded.sha256 == discovered.sha256)
+        if (usable && verifiedReadyFile(ready) != null) {
+            return if (downloaded.versionCode == discovered.versionCode) ready.copy(release = discovered)
+            else ready
+        }
+        verifiedReadyFile(ready)?.let { runCatching { it.delete() } }
+        return statusForRelease(discovered)
+    }
+
+    private fun newerHint(status: AppUpdateStatus, discovered: AppUpdateRelease): AppUpdateRelease? =
+        discovered.takeIf { status is AppUpdateStatus.ReadyToInstall && it.versionCode > status.release.versionCode }
+
+    private fun verifiedReadyFile(ready: AppUpdateStatus.ReadyToInstall): File? {
+        val file = File(ready.apkFilePath)
+        return resolveExistingInUpdatesDir(file.name)?.takeIf { it.absolutePath == file.absolutePath }
     }
 
     /**
      * 开始流式下载当前已发现的更新包，下载完成后自动进行 SHA-256 严格校验并清理历史旧包。
      */
-    fun startDownload() {
+    fun startDownload() = synchronized(downloadLock) {
+        if (activeDownloadRunId != 0L || ExecutionMutex.isInstallHandoffActive()) return
         val currentStatus = _state.value.status
         val release = when (currentStatus) {
             is AppUpdateStatus.UpdateAvailable -> currentStatus.release
             is AppUpdateStatus.Error -> currentStatus.release ?: return
             is AppUpdateStatus.ReadyToInstall -> {
-                val existing = File(currentStatus.apkFilePath)
-                if (existing.isFile && existing.length() > 0L) {
+                val newer = _state.value.newerReleaseHint
+                if (newer != null) {
+                    verifiedReadyFile(currentStatus)?.delete()
+                    newer
+                } else if (verifiedReadyFile(currentStatus) != null) {
                     _state.update { it.copy(showDialog = true) }
                     return
+                } else {
+                    currentStatus.release
                 }
-                currentStatus.release
             }
             is AppUpdateStatus.Downloading,
             is AppUpdateStatus.Verifying,
@@ -366,101 +393,75 @@ class AppUpdateManager(
             return
         }
 
-        synchronized(downloadLock) {
-            if (downloadJob?.isActive == true && activeDownloadRunId != 0L) {
-                return
-            }
-            val runId = ++nextDownloadRunId
-            activeDownloadRunId = runId
-            val safeVersion = sanitizeVersionForFileName(release.versionName)
-            val partName = "FlameContractor-$safeVersion$APK_PART_SUFFIX"
-            activePartFileName = partName
+        val runId = ++nextDownloadRunId
+        activeDownloadRunId = runId
+        val safeVersion = sanitizeVersionForFileName(release.versionName)
+        val partName = "FlameContractor-$safeVersion-$runId$APK_PART_SUFFIX"
+        activePartFileName = partName
 
-            val initialTotal = release.fileSize.coerceAtLeast(0L)
-            _state.update {
-                it.copy(
-                    status = AppUpdateStatus.Downloading(
-                        release = release,
-                        downloadedBytes = 0L,
-                        totalBytes = initialTotal,
-                        progressPercent = if (initialTotal > 0L) 0 else null,
-                    ),
-                    showDialog = true,
-                    pendingInstallAfterPermissionGrant = false,
-                )
-            }
-
-            downloadJob = scope.launch {
-                executeDownloadPipeline(
-                    runId = runId,
+        val initialTotal = release.fileSize.coerceAtLeast(0L)
+        _state.update {
+            it.copy(
+                status = AppUpdateStatus.Downloading(
                     release = release,
-                    downloadUrl = validatedUrl,
-                    safeVersion = safeVersion,
-                )
-            }
+                    downloadedBytes = 0L,
+                    totalBytes = initialTotal,
+                    progressPercent = if (initialTotal > 0L) 0 else null,
+                ),
+                showDialog = true,
+                pendingInstallAfterPermissionGrant = false,
+                newerReleaseHint = null,
+                installFeedback = null,
+            )
+        }
+
+        downloadJob = scope.launch {
+            executeDownloadPipeline(
+                runId = runId,
+                release = release,
+                downloadUrl = validatedUrl,
+                safeVersion = safeVersion,
+            )
         }
     }
 
     /**
      * 取消正在进行的下载任务并立即清理 `.part` 临时文件，回退到可重新下载状态。
      */
-    fun cancelDownload() {
-        val activeRelease = _state.value.activeRelease
-        val callToCancel: Call?
-        val jobToCancel: Job?
-        val partNameToDelete: String?
-        synchronized(downloadLock) {
-            activeDownloadRunId = 0L
-            callToCancel = activeDownloadCall
-            jobToCancel = downloadJob
-            partNameToDelete = activePartFileName
-            activeDownloadCall = null
-            downloadJob = null
-            activePartFileName = null
-        }
+    fun cancelDownload() = synchronized(downloadLock) {
+        val current = _state.value
+        if (current.status !is AppUpdateStatus.Downloading && current.status !is AppUpdateStatus.Verifying) return
+        val release = current.discoveredRelease ?: current.activeRelease ?: return
 
-        runCatching { callToCancel?.cancel() }
-        jobToCancel?.cancel()
+        activeDownloadRunId = 0L
+        activeDownloadCall?.cancel()
+        downloadJob?.cancel()
+        activePartFileName?.let { resolveInUpdatesDir(it)?.let(::deletePartFile) }
+        activeDownloadCall = null
+        downloadJob = null
+        activePartFileName = null
 
-        partNameToDelete?.let { name ->
-            resolveInUpdatesDir(name)?.let { file ->
-                runCatching { if (file.exists()) file.delete() }
-            }
+        _state.update {
+            it.copy(status = statusForRelease(release), pendingInstallAfterPermissionGrant = false)
         }
-        deleteAllPartFiles(excludeFileName = null)
-
-        val currentStatus = _state.value.status
-        if ((currentStatus is AppUpdateStatus.Downloading || currentStatus is AppUpdateStatus.Verifying) &&
-            activeRelease != null
-        ) {
-            val isMandatory = activeRelease.minVersionCode > 0L &&
-                currentVersionCode < activeRelease.minVersionCode
-            _state.update {
-                it.copy(
-                    status = AppUpdateStatus.UpdateAvailable(
-                        release = activeRelease,
-                        isMandatory = isMandatory,
-                    ),
-                    pendingInstallAfterPermissionGrant = false,
-                )
-            }
-            diagnosticLog(LOG_CATEGORY, "download_cancelled", "INFO", "version=${activeRelease.versionName}")
-        }
+        diagnosticLog(LOG_CATEGORY, "download_cancelled", "INFO", "version=${release.versionName}")
     }
 
     /**
      * 忽略当前更新版本（仅非强制更新生效；强制更新严禁忽略）。
      */
-    fun ignoreCurrentUpdate() {
+    fun ignoreCurrentUpdate() = synchronized(downloadLock) {
         val current = _state.value
-        val release = current.activeRelease ?: return
-        if (current.isMandatoryUpdate) {
+        val release = current.discoveredRelease?.takeIf { evaluate(it).isUpdateAvailable }
+            ?: current.activeRelease ?: return
+        if (current.isMandatoryUpdate || evaluate(release).isMandatory) {
             return
         }
         if (current.status is AppUpdateStatus.Downloading || current.status is AppUpdateStatus.Verifying) {
             cancelDownload()
         }
         preferencesStore.setIgnoredVersionCode(release.versionCode)
+        cancelAppUpdateNotifications()
         _state.update {
             it.copy(
                 ignoredVersionCode = release.versionCode,
@@ -481,7 +482,7 @@ class AppUpdateManager(
      * - 非下载/校验中默认允许关闭；
      * - 下载/校验中默认保持弹窗避免误触丢失进度，传入 `allowDuringDownload = true` 时允许后台继续下载。
      */
-    fun dismissDialog(allowDuringDownload: Boolean = false) {
+    fun dismissDialog(allowDuringDownload: Boolean = false) = synchronized(downloadLock) {
         val currentStatus = _state.value.status
         val isBusy = currentStatus is AppUpdateStatus.Downloading || currentStatus is AppUpdateStatus.Verifying
         if (isBusy && !allowDuringDownload) {
@@ -491,6 +492,7 @@ class AppUpdateManager(
             it.copy(
                 showDialog = false,
                 pendingInstallAfterPermissionGrant = false,
+                installFeedback = null,
             )
         }
     }
@@ -498,7 +500,7 @@ class AppUpdateManager(
     /**
      * 设置页点击“发现新版本”或后台下载入口时重新弹出更新 BottomSheet。
      */
-    fun reopenUpdateDialog() {
+    fun reopenUpdateDialog() = synchronized(downloadLock) {
         if (_state.value.hasAvailableUpdate) {
             _state.update { it.copy(showDialog = true) }
         }
@@ -519,7 +521,7 @@ class AppUpdateManager(
             ?: return Result.failure(IllegalStateException(UNCONFIGURED_MESSAGE))
 
         return try {
-            val release = fetchAndParseManifest(manifestUrl)
+            val release = fetchAndParseManifest(manifestUrl).release
             val entries = resolveHistoryEntries(release)
             _state.update {
                 it.copy(
@@ -564,98 +566,144 @@ class AppUpdateManager(
         return emptyList()
     }
 
-    /**
-     * 拉起系统 APK 安装器：
-     * - 未开启“安装未知应用”权限时标记 `pendingInstallAfterPermissionGrant = true` 并返回 [AppUpdateInstallOutcome.NeedsUnknownSourcesPermission]；
-     * - 已授权时通过 `FileProvider` 生成授权 URI 并启动系统安装界面。
-     */
-    fun installReadyApk(context: Context): AppUpdateInstallOutcome {
+    fun installReadyApk(context: Context): AppUpdateInstallOutcome = requestSafeInstall(context)
+
+    fun requestSafeInstall(
+        context: Context,
+        ignoreImminentAlarmWarning: Boolean = false,
+    ): AppUpdateInstallOutcome = synchronized(downloadLock) {
+        val outcome = requestSafeInstallLocked(context, ignoreImminentAlarmWarning)
+        _state.update {
+            it.copy(
+                pendingInstallAfterPermissionGrant = outcome == AppUpdateInstallOutcome.NeedsUnknownSourcesPermission,
+                installFeedback = when (outcome) {
+                    AppUpdateInstallOutcome.Launched, AppUpdateInstallOutcome.NeedsUnknownSourcesPermission -> null
+                    else -> outcome
+                },
+            )
+        }
+        outcome
+    }
+
+    private fun requestSafeInstallLocked(
+        context: Context,
+        ignoreImminentAlarmWarning: Boolean,
+    ): AppUpdateInstallOutcome {
         val ready = _state.value.status as? AppUpdateStatus.ReadyToInstall
             ?: return AppUpdateInstallOutcome.Failed("安装包尚未下载完成，请先下载更新")
-
-        val apkFile = File(ready.apkFilePath)
-        val verifiedFile = resolveExistingInUpdatesDir(apkFile.name)
-        val canonicalReadyPath = runCatching { apkFile.canonicalFile.absolutePath }.getOrNull()
-        if (verifiedFile == null || verifiedFile.absolutePath != canonicalReadyPath) {
-            _state.update {
-                it.copy(
-                    status = AppUpdateStatus.Error(
-                        message = "缓存的安装包已失效或被系统清理，请重新下载",
-                        retryable = true,
-                        release = ready.release,
-                    ),
-                    pendingInstallAfterPermissionGrant = false,
-                )
-            }
-            return AppUpdateInstallOutcome.Failed("缓存的安装包已失效或被系统清理，请重新下载")
+        val verifiedFile = verifiedReadyFile(ready)
+        if (verifiedFile == null) {
+            val message = "缓存的安装包已失效或被系统清理，请重新下载"
+            _state.update { it.copy(status = AppUpdateStatus.Error(message, release = ready.release)) }
+            return AppUpdateInstallOutcome.Failed(message)
         }
+        if (!canRequestPackageInstalls(context)) return AppUpdateInstallOutcome.NeedsUnknownSourcesPermission
 
-        if (!canRequestPackageInstalls(context)) {
-            _state.update { it.copy(pendingInstallAfterPermissionGrant = true) }
-            diagnosticLog(
-                LOG_CATEGORY,
-                "install_needs_permission",
-                "INFO",
-                "version=${ready.release.versionName}",
-            )
-            return AppUpdateInstallOutcome.NeedsUnknownSourcesPermission
-        }
-
-        _state.update { it.copy(pendingInstallAfterPermissionGrant = false) }
+        val now = System.currentTimeMillis()
+        var imminentAlarm: AppUpdateInstallOutcome.ImminentAlarmWarning? = null
+        var armed = false
         return try {
+            armed = ExecutionMutex.armInstallHandoffIfIdle(owner = "app_update_install", nowMs = now) {
+                if (!ignoreImminentAlarmWarning) {
+                    val untilWake = nextScheduledWakeAtEpochMs()?.minus(now)
+                    if (untilWake != null && untilWake in 0L..60_000L) {
+                        imminentAlarm = AppUpdateInstallOutcome.ImminentAlarmWarning((untilWake + 999L) / 1_000L)
+                    }
+                }
+                imminentAlarm == null
+            }
+            if (!armed) return imminentAlarm ?: AppUpdateInstallOutcome.BusySending(
+                if (ExecutionMutex.isInstallHandoffActive()) ExecutionMutex.INSTALL_HANDOFF_MESSAGE
+                else "当前正在执行续火、扫描或登录，请等待完成后再安装",
+            )
             installerLauncher(context, verifiedFile)
-            diagnosticLog(
-                LOG_CATEGORY,
-                "install_launched",
-                "INFO",
-                "version=${ready.release.versionName}",
-            )
+            diagnosticLog(LOG_CATEGORY, "install_launched", "INFO", "version=${ready.release.versionName}")
             AppUpdateInstallOutcome.Launched
-        } catch (exc: Throwable) {
-            diagnosticLog(
-                LOG_CATEGORY,
-                "install_launch_failed",
-                "ERROR",
-                "version=${ready.release.versionName} err=${exc.javaClass.simpleName}",
-            )
+        } catch (exc: Exception) {
+            if (armed) releaseInstallHandoff()
+            diagnosticLog(LOG_CATEGORY, "install_launch_failed", "ERROR", "err=${exc.javaClass.simpleName}")
             AppUpdateInstallOutcome.Failed("无法拉起系统安装器，请检查系统安装权限或前往发布页手动安装")
         }
     }
 
-    /**
-     * 构造跳转系统“允许安装未知来源应用”设置页的 Intent。
-     */
     fun createUnknownSourcesSettingsIntent(context: Context): Intent =
         Companion.createUnknownSourcesSettingsIntent(context)
 
-    /**
-     * 宿主 Activity `onResume` 回调：若此前等待未知来源授权且现已授权，自动清除标记并续接安装。
-     */
-    fun onHostResumed(context: Context): AppUpdateInstallOutcome? {
-        val current = _state.value
-        if (!current.pendingInstallAfterPermissionGrant) return null
-        if (current.status !is AppUpdateStatus.ReadyToInstall) {
-            _state.update { it.copy(pendingInstallAfterPermissionGrant = false) }
+    fun onHostResumed(context: Context): AppUpdateInstallOutcome? = synchronized(downloadLock) {
+        if (!_state.value.pendingInstallAfterPermissionGrant) {
+            releaseInstallHandoff()
             return null
         }
-        if (!canRequestPackageInstalls(context)) {
-            return null
+        requestSafeInstall(context).takeUnless { it == AppUpdateInstallOutcome.NeedsUnknownSourcesPermission }
+    }
+
+    private fun releaseInstallHandoff() {
+        if (ExecutionMutex.clearInstallHandoff()) onInstallHandoffCancelled()
+    }
+
+    fun clearInstallFeedback() {
+        _state.update { it.copy(installFeedback = null) }
+    }
+
+    fun handleUpgradeCompletedIfNeeded(packageReplaced: Boolean = false) = synchronized(downloadLock) {
+        val previousCode = preferencesStore.preferences.value.lastSeenInstalledVersionCode
+        if (previousCode >= currentVersionCode) {
+            if (packageReplaced) ExecutionMutex.clearInstallHandoff()
+            return
         }
-        _state.update { it.copy(pendingInstallAfterPermissionGrant = false) }
-        return installReadyApk(context)
+        // PackageManager timestamps identify an existing installation when migrating old preferences.
+        val upgraded = previousCode > 0L || hasPreviousInstall()
+        if (upgraded) {
+            ExecutionMutex.clearInstallHandoff()
+            cancelAppUpdateNotifications()
+            cleanupStaleApks()
+        }
+        val banner = currentVersionName.takeIf { upgraded }
+        preferencesStore.recordInstalledVersion(currentVersionCode, banner)
+        _state.update { it.copy(postUpgradeBannerVersion = banner) }
+    }
+
+    fun dismissPostUpgradeBanner() = synchronized(downloadLock) {
+        preferencesStore.clearPendingUpgradeToast()
+        _state.update { it.copy(postUpgradeBannerVersion = null) }
+    }
+
+    suspend fun openUpdateFromNotification(): AppUpdateCheckResult? {
+        val hasDiscoveredRelease = synchronized(downloadLock) {
+            val current = _state.value
+            if (current.discoveredRelease?.let { evaluate(it).isUpdateAvailable } == true) {
+                reopenUpdateDialog()
+                true
+            } else {
+                val prefs = preferencesStore.preferences.value
+                val manifestUrl = normalizeManifestUrl(manifestUrlProvider(), allowCleartextForTests)
+                if (manifestUrl != null && manifestUrl == prefs.cachedManifestUrl) {
+                    val cached = prefs.cachedManifestJson?.let {
+                        runCatching { AppUpdateManifestParser.parse(it, allowCleartextForTests) }.getOrNull()
+                    }
+                    if (cached != null && evaluate(cached).isUpdateAvailable) {
+                        _state.update {
+                            it.copy(status = statusForRelease(cached), showDialog = true, recentReleases = resolveHistoryEntries(cached))
+                        }
+                    }
+                }
+                false
+            }
+        }
+        return if (hasDiscoveredRelease) null else checkForUpdates(AppUpdateTrigger.MANUAL)
     }
 
     /**
      * 清理 `cacheDir/apk_updates/` 下的历史旧 `.apk` 与残留 `.part` 文件（保留当前就绪或正在下载的文件）。
      * 返回实际删除的文件数量。
      */
-    fun cleanupStaleApks(): Int {
-        return try {
+    fun cleanupStaleApks(): Int = synchronized(downloadLock) {
+        try {
             val dir = updatesDir
-            if (!dir.isDirectory) return 0
+            if (!dir.isDirectory || dir.canonicalFile.parentFile != cacheDir.canonicalFile) return 0
             val keepApkName = (_state.value.status as? AppUpdateStatus.ReadyToInstall)
                 ?.let { File(it.apkFilePath).name }
-            val keepPartName = synchronized(downloadLock) { activePartFileName }
+            val keepPartName = activePartFileName
 
             val files = dir.listFiles() ?: return 0
             var deleted = 0
@@ -678,53 +726,77 @@ class AppUpdateManager(
         }
     }
 
-    private suspend fun fetchAndParseManifest(manifestUrl: String): AppUpdateRelease =
-        withContext(Dispatchers.IO) {
-            val request = Request.Builder()
-                .url(manifestUrl)
-                .header("Accept", "application/json")
-                .header("Cache-Control", "no-cache")
-                .get()
-                .build()
+    private suspend fun fetchAndParseManifest(
+        manifestUrl: String,
+        useConditionalRequest: Boolean = false,
+    ): ManifestCheck.Success = withContext(Dispatchers.IO) {
+        val prefs = preferencesStore.preferences.value
+        val cachedJson = prefs.cachedManifestJson?.takeIf {
+            useConditionalRequest && prefs.cachedManifestUrl == manifestUrl
+        }
+        val cachedRelease = cachedJson?.let {
+            runCatching { AppUpdateManifestParser.parse(it, allowCleartextForTests) }.getOrNull()
+        }
+        val etag = prefs.cachedManifestEtag?.takeIf { cachedRelease != null && it.isNotBlank() }
+        val request = Request.Builder()
+            .url(manifestUrl)
+            .header("Accept", "application/json")
+            .header("Cache-Control", "no-cache")
+            .apply { if (etag != null) header("If-None-Match", etag) }
+            .get()
+            .build()
 
-            manifestClient.newCall(request).execute().use { response ->
-                if (!allowCleartextForTests && !response.request.url.isHttps) {
-                    throw AppUpdateManifestException(
-                        userMessage = "更新源链接被重定向到非 HTTPS 地址，已拦截",
-                        reasonCode = "insecure_redirect",
-                        retryable = false,
-                    )
-                }
-                if (!response.isSuccessful) {
-                    throw HttpStatusException(response.code)
-                }
-                val body = response.body ?: throw AppUpdateManifestException(
-                    userMessage = "更新清单响应为空，请稍后重试",
-                    reasonCode = "empty_body",
+        manifestClient.newCall(request).execute().use { response ->
+            if (!allowCleartextForTests && !response.request.url.isHttps) {
+                throw AppUpdateManifestException(
+                    userMessage = "更新源链接被重定向到非 HTTPS 地址，已拦截",
+                    reasonCode = "insecure_redirect",
+                    retryable = false,
                 )
-                val declaredLen = body.contentLength()
-                if (declaredLen > AppUpdateManifestParser.MAX_MANIFEST_BYTES) {
+            }
+            if (response.code == 304) {
+                val responseTag = response.header("ETag")
+                if (etag == null || cachedJson == null || cachedRelease == null ||
+                    (responseTag != null && responseTag.removePrefix("W/") != etag.removePrefix("W/"))
+                ) {
                     throw AppUpdateManifestException(
-                        userMessage = "更新清单体积异常，已拦截解析",
-                        reasonCode = "manifest_too_large",
-                        retryable = false,
+                        userMessage = "更新源未返回清单，且本地没有对应缓存，请稍后重试",
+                        reasonCode = "manifest_cache_missing",
                     )
                 }
-                val rawBytes = readBoundedBytes(
-                    input = body.byteStream(),
-                    maxBytes = AppUpdateManifestParser.MAX_MANIFEST_BYTES,
-                ) ?: throw AppUpdateManifestException(
+                return@withContext ManifestCheck.Success(cachedRelease, cachedJson, responseTag ?: etag)
+            }
+            if (!response.isSuccessful) {
+                throw HttpStatusException(response.code)
+            }
+            val body = response.body ?: throw AppUpdateManifestException(
+                userMessage = "更新清单响应为空，请稍后重试",
+                reasonCode = "empty_body",
+            )
+            val declaredLen = body.contentLength()
+            if (declaredLen > AppUpdateManifestParser.MAX_MANIFEST_BYTES) {
+                throw AppUpdateManifestException(
                     userMessage = "更新清单体积异常，已拦截解析",
                     reasonCode = "manifest_too_large",
                     retryable = false,
                 )
-                val rawText = rawBytes.toString(Charsets.UTF_8)
-                AppUpdateManifestParser.parse(
-                    rawJson = rawText,
-                    allowCleartext = allowCleartextForTests,
-                )
             }
+            val rawBytes = readBoundedBytes(
+                input = body.byteStream(),
+                maxBytes = AppUpdateManifestParser.MAX_MANIFEST_BYTES,
+            ) ?: throw AppUpdateManifestException(
+                userMessage = "更新清单体积异常，已拦截解析",
+                reasonCode = "manifest_too_large",
+                retryable = false,
+            )
+            val rawText = rawBytes.toString(Charsets.UTF_8)
+            ManifestCheck.Success(
+                AppUpdateManifestParser.parse(rawText, allowCleartextForTests),
+                rawText,
+                response.header("ETag"),
+            )
         }
+    }
 
     private suspend fun executeDownloadPipeline(
         runId: Long,
@@ -740,7 +812,7 @@ class AppUpdateManager(
         }
 
         val targetName = "FlameContractor-$safeVersion$APK_SUFFIX"
-        val partName = "FlameContractor-$safeVersion$APK_PART_SUFFIX"
+        val partName = "FlameContractor-$safeVersion-$runId$APK_PART_SUFFIX"
         val targetFile = resolveInUpdatesDir(targetName)
         val partFile = resolveInUpdatesDir(partName)
         if (targetFile == null || partFile == null) {
@@ -872,8 +944,7 @@ class AppUpdateManager(
                 throw CancellationException("Download cancelled during verification")
             }
             if (!actualSha256.equals(release.sha256, ignoreCase = true)) {
-                deletePartFileIfNoNewerRun(runId, partFile)
-                runCatching { if (targetFile.exists()) targetFile.delete() }
+                deletePartFile(partFile)
                 diagnosticLog(
                     LOG_CATEGORY,
                     "sha256_mismatch",
@@ -889,49 +960,47 @@ class AppUpdateManager(
                 return
             }
 
-            val renamed = moveAtomically(partFile, targetFile)
-            if (!renamed || !targetFile.isFile) {
-                deletePartFileIfNoNewerRun(runId, partFile)
-                setDownloadError(
-                    runId = runId,
-                    release = release,
-                    message = "安装包保存失败，请检查设备存储空间后重试",
-                    retryable = true,
-                )
-                return
-            }
+            synchronized(downloadLock) {
+                if (activeDownloadRunId != runId) return
+                val renamed = moveAtomically(partFile, targetFile)
+                if (!renamed || !targetFile.isFile) {
+                    setDownloadError(runId, release, "安装包保存失败，请检查设备存储空间后重试", retryable = true)
+                    return
+                }
 
-            succeeded = true
-            cleanupOtherFilesInUpdatesDir(keepFileName = targetFile.name)
-            diagnosticLog(
-                LOG_CATEGORY,
-                "download_verified",
-                "INFO",
-                "version=${release.versionName} bytes=$downloadedBytes",
-            )
-            updateStateIfCurrentRun(runId) {
-                it.copy(
-                    status = AppUpdateStatus.ReadyToInstall(
-                        release = release,
-                        apkFilePath = targetFile.absolutePath,
-                    ),
-                )
+                val latest = _state.value.discoveredRelease ?: release
+                val ready = AppUpdateStatus.ReadyToInstall(release, targetFile.absolutePath)
+                val status = reconcileReady(ready, latest)
+                if (status is AppUpdateStatus.ReadyToInstall) {
+                    cleanupOtherFilesInUpdatesDir(keepFileName = targetFile.name)
+                    diagnosticLog(LOG_CATEGORY, "download_verified", "INFO",
+                        "version=${release.versionName} bytes=$downloadedBytes")
+                }
+                succeeded = true
+                clearActiveDownloadHandles(runId)
+                _state.update {
+                    it.copy(
+                        status = status,
+                        newerReleaseHint = newerHint(status, latest),
+                        showDialog = it.showDialog && status != AppUpdateStatus.UpToDate,
+                    )
+                }
             }
         } catch (ce: CancellationException) {
-            deletePartFileIfNoNewerRun(runId, partFile)
+            deletePartFile(partFile)
             if (isCurrentDownloadRun(runId)) {
                 throw ce
             }
         } catch (exc: DownloadSecurityException) {
-            deletePartFileIfNoNewerRun(runId, partFile)
+            deletePartFile(partFile)
             diagnosticLog(LOG_CATEGORY, "download_insecure_redirect", "WARN", "version=${release.versionName}")
             setDownloadError(runId = runId, release = release, message = exc.message ?: "下载地址不安全，已拦截", retryable = false)
         } catch (_: DownloadSizeLimitException) {
-            deletePartFileIfNoNewerRun(runId, partFile)
+            deletePartFile(partFile)
             diagnosticLog(LOG_CATEGORY, "download_size_exceeded", "WARN", "version=${release.versionName}")
             setDownloadError(runId = runId, release = release, message = SIZE_LIMIT_EXCEEDED_MESSAGE, retryable = false)
         } catch (exc: HttpStatusException) {
-            deletePartFileIfNoNewerRun(runId, partFile)
+            deletePartFile(partFile)
             diagnosticLog(
                 LOG_CATEGORY,
                 "download_http_error",
@@ -945,7 +1014,7 @@ class AppUpdateManager(
                 retryable = true,
             )
         } catch (exc: Throwable) {
-            deletePartFileIfNoNewerRun(runId, partFile)
+            deletePartFile(partFile)
             if (!isCurrentDownloadRun(runId)) {
                 return
             }
@@ -963,7 +1032,7 @@ class AppUpdateManager(
             )
         } finally {
             if (!succeeded) {
-                deletePartFileIfNoNewerRun(runId, partFile)
+                deletePartFile(partFile)
             }
             clearActiveDownloadHandles(runId)
         }
@@ -976,55 +1045,13 @@ class AppUpdateManager(
     private fun updateStateIfCurrentRun(
         runId: Long,
         transform: (AppUpdateUiState) -> AppUpdateUiState,
-    ) {
-        if (!isCurrentDownloadRun(runId)) return
-        _state.update { current ->
-            if (isCurrentDownloadRun(runId)) transform(current) else current
-        }
+    ) = synchronized(downloadLock) {
+        if (activeDownloadRunId == runId) _state.update(transform)
     }
 
-    private fun deletePartFileIfNoNewerRun(runId: Long, partFile: File) {
-        val canDelete = synchronized(downloadLock) {
-            activeDownloadRunId == runId || activeDownloadRunId == 0L
-        }
-        if (canDelete) {
-            runCatching { if (partFile.exists()) partFile.delete() }
-        }
+    private fun deletePartFile(partFile: File) {
+        runCatching { partFile.delete() }
     }
-
-    private fun handleCheckFailure(
-        manual: Boolean,
-        previousStatus: AppUpdateStatus,
-        message: String,
-        retryable: Boolean,
-    ): AppUpdateCheckResult.Error {
-        if (manual) {
-            _state.update {
-                it.copy(
-                    status = AppUpdateStatus.Error(
-                        message = message,
-                        retryable = retryable,
-                        release = null,
-                    ),
-                    showDialog = false,
-                )
-            }
-        } else {
-            _state.update {
-                it.copy(
-                    status = fallbackRestoredStatus(previousStatus),
-                    showDialog = false,
-                )
-            }
-        }
-        return AppUpdateCheckResult.Error(
-            message = message,
-            retryable = retryable,
-        )
-    }
-
-    private fun fallbackRestoredStatus(previousStatus: AppUpdateStatus): AppUpdateStatus =
-        if (previousStatus == AppUpdateStatus.Checking) AppUpdateStatus.Idle else previousStatus
 
     private fun emitDownloadingState(
         runId: Long,
@@ -1052,13 +1079,14 @@ class AppUpdateManager(
         retryable: Boolean,
     ) {
         updateStateIfCurrentRun(runId) {
-            it.copy(
-                status = AppUpdateStatus.Error(
-                    message = message,
-                    retryable = retryable,
-                    release = release,
-                ),
-            )
+            val latest = it.discoveredRelease ?: release
+            val sameAsset = latest.versionCode == release.versionCode && latest.sha256 == release.sha256
+            val status = if (sameAsset && evaluate(latest).isUpdateAvailable) {
+                AppUpdateStatus.Error(message, retryable, latest)
+            } else {
+                statusForRelease(latest)
+            }
+            it.copy(status = status)
         }
     }
 
@@ -1089,24 +1117,10 @@ class AppUpdateManager(
         }
     }
 
-    private fun deleteAllPartFiles(excludeFileName: String?) {
-        runCatching {
-            val dir = updatesDir
-            if (!dir.isDirectory) return
-            val files = dir.listFiles() ?: return
-            for (file in files) {
-                if (!file.isFile) continue
-                if (file.name == excludeFileName) continue
-                if (file.name.endsWith(APK_PART_SUFFIX)) {
-                    file.delete()
-                }
-            }
-        }
-    }
-
     private fun resolveInUpdatesDir(fileName: String): File? {
         return try {
             val canonicalRoot = updatesDir.canonicalFile
+            if (canonicalRoot.parentFile != cacheDir.canonicalFile) return null
             val candidate = File(canonicalRoot, fileName).canonicalFile
             val rootPrefix = canonicalRoot.path.trimEnd(File.separatorChar) + File.separator
             if (!candidate.path.startsWith(rootPrefix)) null else candidate

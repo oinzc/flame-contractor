@@ -12,6 +12,7 @@ import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import android.util.Log
+import android.widget.Toast
 import android.webkit.CookieManager
 import androidx.annotation.RequiresApi
 import androidx.core.app.NotificationCompat
@@ -337,6 +338,7 @@ class ExecutionForegroundService : Service() {
         val reason = intent.getStringExtra(ExecutionDispatchContract.EXTRA_TRIGGER_REASON)
             ?: action
 
+        var admitted = false
         try {
             // Self-test must branch before recovery, account access or any business/WebView logic.
             if (action == ExecutionDispatchContract.ACTION_RUN_WAKE_SELF_TEST) {
@@ -350,6 +352,28 @@ class ExecutionForegroundService : Service() {
                 }
                 return
             }
+            admitted = ExecutionMutex.tryEnterExecutionDispatch()
+            if (!admitted) {
+                val scheduled = action == ExecutionDispatchContract.ACTION_EVALUATE_SCHEDULE ||
+                    action == ExecutionDispatchContract.ACTION_RUN_SCHEDULED ||
+                    action == ExecutionDispatchContract.ACTION_RUN_AUTO_SCAN ||
+                    action == ExecutionDispatchContract.ACTION_AUTH_RECHECK
+                if (scheduled) {
+                    withContext(Dispatchers.IO) {
+                        val coordinator = ScheduleCoordinator(this@ExecutionForegroundService, database)
+                        if (!coordinator.deferForInstallHandoff()) {
+                            coordinator.rescheduleAll(source = "install_handoff_cancelled")
+                        }
+                    }
+                } else {
+                    withContext(Dispatchers.Main.immediate) {
+                        Toast.makeText(this@ExecutionForegroundService, ExecutionMutex.INSTALL_HANDOFF_MESSAGE, Toast.LENGTH_SHORT).show()
+                    }
+                    ExecutionRuntimeBus.update { it.copy(lastMessage = ExecutionMutex.INSTALL_HANDOFF_MESSAGE) }
+                }
+                return
+            }
+
             if (!ProcessSessionRuntime.awaitColdStartRecovery()) {
                 DiagnosticLogStore.recordGlobal("SERVICE", "cold_recovery_not_ready", "WARN")
                 return // fail closed: do not evaluate or send after a recovery timeout/failure
@@ -419,6 +443,8 @@ class ExecutionForegroundService : Service() {
                     lastUpdatedAtEpochMs = System.currentTimeMillis(),
                 )
             }
+        } finally {
+            if (admitted) ExecutionMutex.leaveExecutionDispatch()
         }
     }
 

@@ -3,7 +3,9 @@ package io.github.oinzc.flamecontractor.scheduler
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import io.github.oinzc.flamecontractor.app.FlameApplication
 import io.github.oinzc.flamecontractor.core.diagnostics.DiagnosticLogStore
+import io.github.oinzc.flamecontractor.core.update.AppUpdateScheduler
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -23,6 +25,13 @@ class SystemTimeBootReceiver : BroadcastReceiver() {
             val job = CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
                 try {
                     val completed = withTimeoutOrNull(8_000L) {
+                        (app as? FlameApplication)?.container?.appUpdateManager?.let { manager ->
+                            if (action == Intent.ACTION_MY_PACKAGE_REPLACED) {
+                                manager.handleUpgradeCompletedIfNeeded(packageReplaced = true)
+                            }
+                            val state = manager.state.value
+                            AppUpdateScheduler.syncPeriodicWork(app, state.autoCheckEnabled, state.isConfigured)
+                        }
                         val coordinator = ScheduleCoordinator(app)
                         executeSystemRescheduleWork(
                             action = action,

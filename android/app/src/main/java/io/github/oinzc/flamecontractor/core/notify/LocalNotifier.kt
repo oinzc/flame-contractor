@@ -13,6 +13,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import io.github.oinzc.flamecontractor.data.db.DEFAULT_ACCOUNT_ID
+import io.github.oinzc.flamecontractor.ui.shell.MainActivity
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 
@@ -66,6 +67,63 @@ class LocalNotifier(context: Context) {
             }
             manager.createNotificationChannel(feedbackChannel)
         }
+        manager.createNotificationChannels(
+            listOf(
+                NotificationChannel(CHANNEL_APP_UPDATES, "应用版本更新", NotificationManager.IMPORTANCE_LOW).apply {
+                    description = "静默提醒可用的应用版本"
+                    setSound(null, null)
+                    enableVibration(false)
+                },
+                NotificationChannel(CHANNEL_APP_UPDATES_URGENT, "重要安全与适配更新", NotificationManager.IMPORTANCE_HIGH).apply {
+                    description = "当前版本低于最低兼容要求时提醒更新"
+                    enableVibration(true)
+                },
+            ),
+        )
+    }
+
+    @SuppressLint("MissingPermission")
+    fun notifyAppUpdate(versionName: String, versionCode: Long, summary: String, isMandatory: Boolean): Boolean {
+        if (!canPostNotifications()) return false
+        val channel = if (isMandatory) CHANNEL_APP_UPDATES_URGENT else CHANNEL_APP_UPDATES
+        val manager = appContext.getSystemService(NotificationManager::class.java) ?: return false
+        if (manager.getNotificationChannel(channel)?.importance == NotificationManager.IMPORTANCE_NONE) return false
+
+        val id = if (isMandatory) NOTIFICATION_ID_APP_UPDATE_URGENT else NOTIFICATION_ID_APP_UPDATE
+        val launch = Intent(appContext, MainActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            putExtra(EXTRA_URGENT_CATEGORY, CATEGORY_APP_UPDATE)
+            putExtra(EXTRA_APP_UPDATE_VERSION_CODE, versionCode)
+        }
+        val pending = PendingIntent.getActivity(
+            appContext, id, launch, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val version = "v" + versionName.trimStart('v', 'V')
+        val title = if (isMandatory) "请更新至 $version" else "发现新版本 $version"
+        val text = summary.trim().take(350).ifBlank { "点击查看更新详情" }
+        val notification = NotificationCompat.Builder(appContext, channel)
+            .setSmallIcon(android.R.drawable.stat_sys_download_done)
+            .setContentTitle(title)
+            .setContentText(text.lineSequence().first())
+            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+            .setCategory(NotificationCompat.CATEGORY_STATUS)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setContentIntent(pending)
+            .setAutoCancel(true)
+            .build()
+        return try {
+            manager.notify(id, notification)
+            manager.cancel(if (isMandatory) NOTIFICATION_ID_APP_UPDATE else NOTIFICATION_ID_APP_UPDATE_URGENT)
+            true
+        } catch (_: SecurityException) {
+            false
+        }
+    }
+
+    fun cancelAppUpdateNotifications() {
+        val manager = appContext.getSystemService(NotificationManager::class.java) ?: return
+        manager.cancel(NOTIFICATION_ID_APP_UPDATE)
+        manager.cancel(NOTIFICATION_ID_APP_UPDATE_URGENT)
     }
 
     @SuppressLint("MissingPermission")
@@ -266,6 +324,12 @@ class LocalNotifier(context: Context) {
         const val CHANNEL_DAILY_SUMMARY = "daily_summary"
         const val CHANNEL_ALERTS_URGENT = "alerts_urgent"
         const val CHANNEL_FEEDBACK_REPLIES = "feedback_replies"
+        const val CHANNEL_APP_UPDATES = "app_updates"
+        const val CHANNEL_APP_UPDATES_URGENT = "app_updates_urgent"
+        const val CATEGORY_APP_UPDATE = "app_update"
+        private const val EXTRA_APP_UPDATE_VERSION_CODE = "app_update_version_code"
+        private const val NOTIFICATION_ID_APP_UPDATE = 3100
+        private const val NOTIFICATION_ID_APP_UPDATE_URGENT = 3101
         const val EXTRA_URGENT_CATEGORY = "extra_urgent_category"
         const val EXTRA_ACCOUNT_ID = "extra_account_id"
         const val EXTRA_FEEDBACK_ISSUE_NUMBER = "extra_feedback_issue_number"

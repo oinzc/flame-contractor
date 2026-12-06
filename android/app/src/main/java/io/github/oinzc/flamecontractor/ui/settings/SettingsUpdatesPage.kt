@@ -60,6 +60,7 @@ import io.github.oinzc.flamecontractor.BuildConfig
 import io.github.oinzc.flamecontractor.core.support.ProjectLinks
 import io.github.oinzc.flamecontractor.core.update.AppUpdateCheckResult
 import io.github.oinzc.flamecontractor.core.update.AppUpdateManager
+import io.github.oinzc.flamecontractor.core.update.AppUpdateScheduler
 import io.github.oinzc.flamecontractor.core.update.AppUpdateReleaseHistoryItem
 import io.github.oinzc.flamecontractor.core.update.AppUpdateStatus
 import io.github.oinzc.flamecontractor.core.update.AppUpdateUiState
@@ -164,7 +165,10 @@ internal fun SettingsUpdatesPage(
                 canManageUpdates = appUpdateManager != null,
                 onAutoCheckChanged = { enabled ->
                     haptics.performFlameLightTick()
-                    appUpdateManager?.setAutoCheckEnabled(enabled)
+                    appUpdateManager?.let { manager ->
+                        manager.setAutoCheckEnabled(enabled)
+                        AppUpdateScheduler.syncPeriodicWork(context, enabled, manager.state.value.isConfigured)
+                    }
                 },
                 onCheckNow = {
                     val manager = appUpdateManager ?: return@AppUpdateSectionCard
@@ -619,12 +623,12 @@ private fun AppUpdateSectionCard(
                     verticalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
                     Text(
-                        text = "启动时自动检查更新",
+                        text = "自动检查更新",
                         style = MaterialTheme.typography.titleSmall,
                         color = palette.ink,
                     )
                     Text(
-                        text = "冷启动静默检查新版本（6 小时内不重复打扰，支持手动一键检查）",
+                        text = "回到应用或后台联网时自动检查，成功后每 6 小时最多检查一次",
                         style = MaterialTheme.typography.bodySmall,
                         color = palette.inkSecondary,
                     )

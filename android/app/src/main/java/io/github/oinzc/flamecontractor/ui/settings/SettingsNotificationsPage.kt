@@ -175,8 +175,20 @@ internal fun SettingsNotificationsPage(
                             )
                         }
                     },
-                    showDivider = false,
+                    showDivider = true,
                     onClick = { onOpenChannelSettings(LocalNotifier.CHANNEL_DAILY_SUMMARY) },
+                )
+                FlameListRow(
+                    title = "应用版本更新",
+                    subtitle = "静默提醒可用的新版本",
+                    showDivider = true,
+                    onClick = { onOpenChannelSettings(LocalNotifier.CHANNEL_APP_UPDATES) },
+                )
+                FlameListRow(
+                    title = "重要安全与适配更新",
+                    subtitle = "当前版本低于最低兼容要求时提醒更新",
+                    showDivider = false,
+                    onClick = { onOpenChannelSettings(LocalNotifier.CHANNEL_APP_UPDATES_URGENT) },
                 )
             }
 

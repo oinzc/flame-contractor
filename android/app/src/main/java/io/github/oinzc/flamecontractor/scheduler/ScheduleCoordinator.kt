@@ -28,6 +28,7 @@ import io.github.oinzc.flamecontractor.data.db.TargetDao
 import io.github.oinzc.flamecontractor.data.db.TemplateDao
 import io.github.oinzc.flamecontractor.domain.SendGuard
 import io.github.oinzc.flamecontractor.widget.FlameStatusWidgetUpdater
+import io.github.oinzc.flamecontractor.execution.ExecutionMutex
 import java.time.Duration
 import java.time.Instant
 import java.time.ZonedDateTime
@@ -443,31 +444,52 @@ class ScheduleCoordinator private constructor(
         now: Instant = Instant.now(),
         staleCrashRecoveryMillis: Long? = null,
     ): ScheduleReadSnapshot? {
-        val db = databaseProvider()
-        val aggregation = MultiAccountSchedulePlanner.evaluateAllAccounts(
-            accountDao = db.accountDao(),
-            targetDao = db.targetDao(),
-            sendJobDao = db.sendJobDao(),
-            scanRunDao = db.scanRunDao(),
-            now = now,
-            staleCrashRecoveryMillis = staleCrashRecoveryMillis,
-            officialSparkLitStore = resolveOfficialSparkLitStore(),
-            schedulePreferencesStore = resolveSchedulePreferencesStore(),
-            templateDao = db.templateDao(),
-        )
-        for (plan in aggregation.dispatchPlans) {
-            MultiAccountSchedulePlanner.dispatchWithAutoScanCooldown(plan, db.accountDao(), now) {
+        if (!ExecutionMutex.tryEnterExecutionDispatch()) {
+            rescheduleAll(now, source = "install_handoff")
+            return null
+        }
+        try {
+            val db = databaseProvider()
+            val aggregation = MultiAccountSchedulePlanner.evaluateAllAccounts(
+                accountDao = db.accountDao(),
+                targetDao = db.targetDao(),
+                sendJobDao = db.sendJobDao(),
+                scanRunDao = db.scanRunDao(),
+                now = now,
+                staleCrashRecoveryMillis = staleCrashRecoveryMillis,
+                officialSparkLitStore = resolveOfficialSparkLitStore(),
+                schedulePreferencesStore = resolveSchedulePreferencesStore(),
+                templateDao = db.templateDao(),
+            )
+            val autoScans = aggregation.dispatchPlans.filter { it.action == ExecutionDispatchContract.ACTION_RUN_AUTO_SCAN }
+            for (plan in aggregation.dispatchPlans) {
+                if (plan.action == ExecutionDispatchContract.ACTION_RUN_AUTO_SCAN) continue
                 ExecutionDispatchContract.dispatchEvaluationIfNeeded(
                     context = appContext,
                     accountId = plan.snapshot.accountId,
                     evaluation = plan.snapshot.evaluation,
                     triggerSource = triggerSource,
-                    autoScanEvaluation = plan.snapshot.autoScanEvaluation,
                 )
             }
+            if (autoScans.isNotEmpty()) {
+                // The service claims scan attempts after it is admitted by the install gate.
+                val result = ExecutionDispatchContract.startExecutionForegroundServiceResult(
+                    context = appContext,
+                    action = ExecutionDispatchContract.ACTION_EVALUATE_SCHEDULE,
+                    triggerReason = "${triggerSource}_auto_scan",
+                    alarmKind = KIND_AUTO_SCAN,
+                )
+                if (result == DispatchStartResult.DENIED) {
+                    for (plan in autoScans) {
+                        MultiAccountSchedulePlanner.claimAndDispatchAutoScan(plan, db.accountDao(), now) {}
+                    }
+                }
+            }
+            rescheduleAll(now, source = triggerSource)
+            return aggregation.primarySnapshot
+        } finally {
+            ExecutionMutex.leaveExecutionDispatch()
         }
-        rescheduleAll(now, source = triggerSource)
-        return aggregation.primarySnapshot
     }
 
     suspend fun inspectNextScheduledWakeAt(
@@ -508,17 +530,23 @@ class ScheduleCoordinator private constructor(
         now: Instant = Instant.now(),
         source: String = "handoff_retry",
     ): Instant? {
-        val db = databaseProvider()
-        MultiAccountSchedulePlanner.recordAutoScanHandoffFailureCooldown(
-            accountDao = db.accountDao(),
-            targetDao = db.targetDao(),
-            sendJobDao = db.sendJobDao(),
-            scanRunDao = db.scanRunDao(),
-            now = now,
-            officialSparkLitStore = resolveOfficialSparkLitStore(),
-            schedulePreferencesStore = resolveSchedulePreferencesStore(),
-            templateDao = db.templateDao(),
-        )
+        if (ExecutionMutex.tryEnterExecutionDispatch()) {
+            try {
+                val db = databaseProvider()
+                MultiAccountSchedulePlanner.recordAutoScanHandoffFailureCooldown(
+                    accountDao = db.accountDao(),
+                    targetDao = db.targetDao(),
+                    sendJobDao = db.sendJobDao(),
+                    scanRunDao = db.scanRunDao(),
+                    now = now,
+                    officialSparkLitStore = resolveOfficialSparkLitStore(),
+                    schedulePreferencesStore = resolveSchedulePreferencesStore(),
+                    templateDao = db.templateDao(),
+                )
+            } finally {
+                ExecutionMutex.leaveExecutionDispatch()
+            }
+        }
         return rescheduleAll(now = now, source = source)
     }
 
@@ -526,7 +554,34 @@ class ScheduleCoordinator private constructor(
         return alarmRescheduleMutex.withLock { rescheduleAllAlarmsLocked(now, source) }
     }
 
+    fun nextScheduledWakeAtEpochMs(): Long? {
+        val now = System.currentTimeMillis()
+        val ownAlarmClock = alarmManager?.nextAlarmClock?.takeIf {
+            it.showIntent == createAlarmShowPendingIntent() && it.triggerTime >= now
+        }?.triggerTime
+        return listOfNotNull(alarmRegistrationGuard.nextExactTriggerAt(now), ownAlarmClock).minOrNull()
+    }
+
+    suspend fun deferForInstallHandoff(): Boolean = alarmRescheduleMutex.withLock {
+        scheduleInstallHandoffRetry() != null
+    }
+
+    private fun scheduleInstallHandoffRetry(): Instant? {
+        val now = System.currentTimeMillis()
+        val remaining = ExecutionMutex.installHandoffRemainingMs(now)
+        if (remaining <= 0L) return null
+        val retryAt = installHandoffRetryAtMillis(now, remaining)
+        val existing = alarmRegistrationGuard.nextTriggerAt(KIND_SCHEDULED_WAKE)
+        if (existing != null && existing in (now + 1)..retryAt) return Instant.ofEpochMilli(existing)
+
+        createAlarmPendingIntent(REQUEST_CODE_MAIN_WAKE, KIND_SCHEDULED_WAKE)?.let { intent ->
+            scheduleAlarmAt(retryAt, intent, KIND_SCHEDULED_WAKE, useAlarmClock = true, source = "install_handoff")
+        }
+        return Instant.ofEpochMilli(retryAt)
+    }
+
     private suspend fun rescheduleAllAlarmsLocked(now: Instant, source: String): Instant? {
+        scheduleInstallHandoffRetry()?.let { return it }
         val db = databaseProvider()
         val aggregation = MultiAccountSchedulePlanner.evaluateAllAccounts(
             accountDao = db.accountDao(),

@@ -15,7 +15,7 @@ object WindowRecoveryPolicy {
         if (nextWakeAt == null || cutoffAt == null) return null
         return nextWakeAt.plusSeconds(600).takeIf { it.isBefore(cutoffAt.minusSeconds(60)) }
     }
-    fun safeSource(source: String): String = source.takeIf { Regex("[a-z0-9_]{1,24}").matches(it) } ?: "other"
+    fun safeSource(source: String): String = source.takeIf { it == "install_handoff_cancelled" || Regex("[a-z0-9_]{1,24}").matches(it) } ?: "other"
 
     internal fun candidates(snapshot: ScheduleReadSnapshot, now: Instant, store: WindowRecoveryBudgetStore): List<Pair<String, Instant>> {
         val e = snapshot.evaluation

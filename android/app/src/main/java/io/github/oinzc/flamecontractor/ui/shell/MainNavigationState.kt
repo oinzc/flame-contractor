@@ -140,6 +140,9 @@ data class MainNavState(
         displayMode: UiDisplayMode = UiDisplayMode.STANDARD,
     ): MainNavState {
         val cleanCategory = category?.trim()?.takeIf { it.isNotEmpty() }
+        if (cleanCategory == LocalNotifier.CATEGORY_APP_UPDATE) {
+            return openSettings(SettingsSection.UPDATES, returnToTabOnBack = true)
+        }
         if (cleanCategory == LocalNotifier.CATEGORY_WAKE_SELF_TEST) {
             return copy(
                 isSettingsOpen = true,

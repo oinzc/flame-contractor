@@ -7,6 +7,7 @@ import io.github.oinzc.flamecontractor.core.account.PendingProfileCleanupStore
 import io.github.oinzc.flamecontractor.core.diagnostics.SystemBackgroundDiagnosticsCollector
 import io.github.oinzc.flamecontractor.core.notify.LocalNotifier
 import io.github.oinzc.flamecontractor.core.notify.UrgentCategory
+import io.github.oinzc.flamecontractor.core.update.AppUpdateScheduler
 import io.github.oinzc.flamecontractor.data.db.AccountDao
 import io.github.oinzc.flamecontractor.data.db.AccountStatus
 import io.github.oinzc.flamecontractor.data.db.AttemptStatus
@@ -52,12 +53,17 @@ class FlameApplication : Application() {
         val appContainer = container
         ExecutionForegroundService.attachDatabase(appContainer.database)
         appContainer.localNotifier.ensureChannels()
+        appContainer.appUpdateManager.handleUpgradeCompletedIfNeeded()
+        val updateState = appContainer.appUpdateManager.state.value
+        AppUpdateScheduler.syncPeriodicWork(this, updateState.autoCheckEnabled, updateState.isConfigured)
 
         appScope.launch {
             var recoverySucceeded = false
             try {
                 SystemBackgroundDiagnosticsCollector.captureProcessStartSnapshot(applicationContext)
-                val token = ExecutionMutex.acquireSession(COLD_START_OWNER, timeoutMs = 60_000L)
+                val token = ExecutionMutex.acquireSession(
+                    COLD_START_OWNER, timeoutMs = 60_000L, allowDuringInstallHandoff = true,
+                )
                 val recoveryReport = if (token != null) {
                     try {
                         performColdStartRecovery(database = appContainer.database).also { recoverySucceeded = true }

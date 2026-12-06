@@ -3,6 +3,7 @@ package io.github.oinzc.flamecontractor.scheduler
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import io.github.oinzc.flamecontractor.execution.ExecutionMutex
 import io.github.oinzc.flamecontractor.core.diagnostics.DiagnosticLogStore
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -32,6 +33,10 @@ class AlarmWakeReceiver : BroadcastReceiver() {
             val job = CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
                 try {
                     val completed = withTimeoutOrNull(RECEIVER_TOTAL_TIMEOUT_MS) {
+                        if (kind != ScheduleCoordinator.KIND_WAKE_SELF_TEST &&
+                            ExecutionMutex.isInstallHandoffActive() &&
+                            ScheduleCoordinator(app).deferForInstallHandoff()
+                        ) return@withTimeoutOrNull true
                         handleAlarmWakeHandoff(
                             kind = kind,
                             receivedAt = receivedAt,

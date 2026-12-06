@@ -7,6 +7,9 @@ internal object AutoScanAlarmPolicy {
         maxOf(nextAutoScanAt, nowMs + MIN_AUTO_SCAN_ALARM_LEAD_MS)
 }
 
+internal fun installHandoffRetryAtMillis(now: Long, remainingMs: Long): Long =
+    now + minOf(30_000L, remainingMs + 5_000L)
+
 /** Only successful identical registrations within the short window suppress an AlarmManager call. */
 internal class AlarmRegistrationGuard {
     private data class Fingerprint(val triggerAt: Long, val mode: String, val registeredAtElapsedMs: Long)
@@ -22,6 +25,14 @@ internal class AlarmRegistrationGuard {
         recent[kind] = Fingerprint(triggerAt, mode, elapsedMs)
         return true
     }
+
+    @Synchronized
+    fun nextTriggerAt(kind: String): Long? = recent[kind]?.triggerAt
+
+    @Synchronized
+    fun nextExactTriggerAt(now: Long): Long? = recent.values
+        .filter { it.triggerAt >= now && (it.mode == "alarm_clock" || it.mode == "exact") }
+        .minOfOrNull { it.triggerAt }
 
     @Synchronized
     fun clear(kind: String) {

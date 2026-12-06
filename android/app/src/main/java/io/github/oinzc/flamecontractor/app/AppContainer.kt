@@ -23,6 +23,7 @@ import io.github.oinzc.flamecontractor.core.support.FeedbackThreadManager
 import io.github.oinzc.flamecontractor.core.support.FeedbackThreadStore
 import io.github.oinzc.flamecontractor.core.theme.ThemePreferencesStore
 import io.github.oinzc.flamecontractor.core.update.AppUpdateManager
+import io.github.oinzc.flamecontractor.core.update.AppUpdateNotificationDispatcher
 import io.github.oinzc.flamecontractor.core.update.AppUpdatePreferencesStore
 import io.github.oinzc.flamecontractor.data.db.FlameDatabase
 import io.github.oinzc.flamecontractor.domain.AccountHealthReducer
@@ -31,6 +32,7 @@ import io.github.oinzc.flamecontractor.domain.SendGuard
 import io.github.oinzc.flamecontractor.domain.TemplatePoolPicker
 import io.github.oinzc.flamecontractor.execution.DouyinWebExecutor
 import io.github.oinzc.flamecontractor.execution.ExecutionForegroundService
+import io.github.oinzc.flamecontractor.execution.ExecutionMutex
 import io.github.oinzc.flamecontractor.execution.ExecutionRuntimeBus
 import io.github.oinzc.flamecontractor.scheduler.ScheduleCoordinator
 import io.github.oinzc.flamecontractor.scheduler.SchedulerDatabaseHolder
@@ -51,6 +53,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 class AppContainer(context: Context) {
 
     val appContext: Context = context.applicationContext ?: context
+    private val maintenanceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     val database: FlameDatabase = SchedulerDatabaseHolder.getInstance(appContext)
     init {
@@ -74,7 +77,10 @@ class AppContainer(context: Context) {
     val themePreferencesStore: ThemePreferencesStore = ThemePreferencesStore.fromContext(appContext)
     val setupOnboardingStore: SetupOnboardingStore = SetupOnboardingStore.fromContext(appContext)
     val appUpdatePreferencesStore: AppUpdatePreferencesStore =
-        AppUpdatePreferencesStore.fromContext(appContext)
+        AppUpdatePreferencesStore.fromContext(appContext).also(ExecutionMutex::attachInstallHandoffStore)
+    private val appUpdateNotifications = AppUpdateNotificationDispatcher(
+        appUpdatePreferencesStore, localNotifier::notifyAppUpdate,
+    )
     val appUpdateManager: AppUpdateManager = AppUpdateManager(
         preferencesStore = appUpdatePreferencesStore,
         manifestUrlProvider = { BuildConfig.UPDATE_MANIFEST_URL },
@@ -82,6 +88,18 @@ class AppContainer(context: Context) {
         currentVersionCode = BuildConfig.VERSION_CODE.toLong(),
         isDebugVariant = BuildConfig.DEBUG,
         cacheDir = appContext.cacheDir,
+        onReleaseDiscovered = appUpdateNotifications::onReleaseDiscovered,
+        cancelAppUpdateNotifications = localNotifier::cancelAppUpdateNotifications,
+        nextScheduledWakeAtEpochMs = scheduleCoordinator::nextScheduledWakeAtEpochMs,
+        onInstallHandoffCancelled = {
+            maintenanceScope.launch { scheduleCoordinator.rescheduleAll(source = "install_handoff_cancelled") }
+        },
+        hasPreviousInstall = {
+            runCatching {
+                val info = appContext.packageManager.getPackageInfo(appContext.packageName, 0)
+                info.firstInstallTime > 0L && info.lastUpdateTime > info.firstInstallTime
+            }.getOrDefault(false)
+        },
     )
     val feedbackSubmitter: FeedbackSubmitter = FeedbackSubmitter(
         endpointProvider = { BuildConfig.FEEDBACK_ENDPOINT },
@@ -132,7 +150,6 @@ class AppContainer(context: Context) {
     val accountHealthReducer: AccountHealthReducer = AccountHealthReducer
     val templatePoolPicker: TemplatePoolPicker = TemplatePoolPicker
 
-    private val maintenanceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     init {
         DiagnosticLogStore.attachGlobal(diagnosticLogStore)

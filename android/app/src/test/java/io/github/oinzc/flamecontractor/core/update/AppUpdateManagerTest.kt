@@ -2,6 +2,7 @@ package io.github.oinzc.flamecontractor.core.update
 
 import android.content.Context
 import android.content.ContextWrapper
+import io.github.oinzc.flamecontractor.execution.ExecutionMutex
 import java.io.File
 import java.nio.file.Files
 import java.security.MessageDigest
@@ -9,6 +10,8 @@ import java.util.Locale
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -95,6 +98,9 @@ class AppUpdateManagerTest {
         canRequestPackageInstalls: (Context) -> Boolean = { true },
         installerLauncher: (Context, File) -> Unit = { _, _ -> },
         logCollector: MutableList<String>? = null,
+        cancelNotifications: () -> Unit = {},
+        nextWakeAt: () -> Long? = { null },
+        onHandoffCancelled: () -> Unit = {},
     ): AppUpdateManager = AppUpdateManager(
         preferencesStore = prefsStore,
         manifestUrlProvider = manifestUrl,
@@ -107,6 +113,10 @@ class AppUpdateManagerTest {
         maxApkBytes = maxApkBytes,
         canRequestPackageInstalls = canRequestPackageInstalls,
         installerLauncher = installerLauncher,
+        cancelAppUpdateNotifications = cancelNotifications,
+        nextScheduledWakeAtEpochMs = nextWakeAt,
+        onInstallHandoffCancelled = onHandoffCancelled,
+        retryJitterRatio = { 0.0 },
         diagnosticLog = { category, event, level, detail ->
             logCollector?.add("[$level][$category] $event $detail")
         },
@@ -209,11 +219,13 @@ class AppUpdateManagerTest {
         runBlocking {
             val now = AtomicLong(1_700_000_000_000L)
             val prefsStore = AppUpdatePreferencesStore()
+            var notificationsCancelled = 0
             val manager = createManager(
                 prefsStore = prefsStore,
                 currentVersionName = "0.6.0",
                 currentVersionCode = 3L,
                 clockMs = { now.get() },
+                cancelNotifications = { notificationsCancelled++ },
             )
 
             // 1. 非强更 0.6.1 (601)
@@ -229,6 +241,7 @@ class AppUpdateManagerTest {
 
             // 忽略该版本 -> 记录 ignoredVersionCode 且关闭弹窗
             manager.ignoreCurrentUpdate()
+            assertEquals(1, notificationsCancelled)
             assertEquals(601L, prefsStore.preferences.value.ignoredVersionCode)
             assertEquals(601L, manager.state.value.ignoredVersionCode)
             assertFalse(manager.state.value.showDialog)
@@ -484,7 +497,7 @@ class AppUpdateManagerTest {
         }
 
     @Test
-    fun `installReadyApk handles unknown sources permission and onHostResumed auto-continues`() =
+    fun `install rechecks sending and imminent alarms after permission and clears handoff on return or failure`() =
         runBlocking {
             val apkBytes = "valid-apk-content".toByteArray(Charsets.UTF_8)
             server.enqueue(
@@ -501,37 +514,72 @@ class AppUpdateManagerTest {
 
             val permissionGranted = AtomicBoolean(false)
             val launchedFiles = mutableListOf<File>()
+            val prefsStore = AppUpdatePreferencesStore()
+            val alarmAt = AtomicLong(0L)
+            var cancelled = 0
+            var failLaunch = false
             val manager = createManager(
+                prefsStore = prefsStore,
                 canRequestPackageInstalls = { permissionGranted.get() },
-                installerLauncher = { _, file -> launchedFiles.add(file) },
+                installerLauncher = { _, file ->
+                    check(ExecutionMutex.isInstallHandoffActive())
+                    check(!failLaunch)
+                    launchedFiles.add(file)
+                },
+                nextWakeAt = alarmAt::get,
+                onHandoffCancelled = { cancelled++ },
             )
             val fakeContext = ContextWrapper(null)
+            ExecutionMutex.attachInstallHandoffStore(prefsStore)
+            try {
+                assertTrue(manager.checkForUpdates(manual = true) is AppUpdateCheckResult.UpdateAvailable)
+                manager.startDownload()
+                withTimeout(10_000L) {
+                    manager.state.first { it.status is AppUpdateStatus.ReadyToInstall }
+                }
 
-            assertTrue(manager.checkForUpdates(manual = true) is AppUpdateCheckResult.UpdateAvailable)
-            manager.startDownload()
-            withTimeout(10_000L) {
-                manager.state.first { it.status is AppUpdateStatus.ReadyToInstall }
+                assertEquals(AppUpdateInstallOutcome.NeedsUnknownSourcesPermission, manager.installReadyApk(fakeContext))
+                assertTrue(manager.state.value.pendingInstallAfterPermissionGrant)
+                assertEquals(0L, prefsStore.preferences.value.installHandoffUntilEpochMs)
+                assertNull(manager.onHostResumed(fakeContext))
+
+                val sending = ExecutionMutex.tryAcquireSession("send", "account-a")
+                assertNotNull(sending)
+                try {
+                    permissionGranted.set(true)
+                    assertTrue(manager.onHostResumed(fakeContext) is AppUpdateInstallOutcome.BusySending)
+                    assertFalse(manager.state.value.pendingInstallAfterPermissionGrant)
+                    assertEquals(0L, prefsStore.preferences.value.installHandoffUntilEpochMs)
+                    assertTrue(launchedFiles.isEmpty())
+                } finally {
+                    ExecutionMutex.releaseSession(sending)
+                }
+
+                alarmAt.set(System.currentTimeMillis() + 30_000)
+                val warning = manager.requestSafeInstall(fakeContext) as AppUpdateInstallOutcome.ImminentAlarmWarning
+                assertTrue(warning.nextWakeInSeconds in 1..30)
+                assertFalse(ExecutionMutex.isInstallHandoffActive())
+                assertEquals(
+                    AppUpdateInstallOutcome.Launched,
+                    manager.requestSafeInstall(fakeContext, ignoreImminentAlarmWarning = true),
+                )
+                assertEquals("FlameContractor-0.6.1.apk", launchedFiles.single().name)
+                assertTrue(prefsStore.preferences.value.installHandoffUntilEpochMs > System.currentTimeMillis())
+                assertNull(ExecutionMutex.tryAcquireSession("login", "account-b"))
+
+                assertNull(manager.onHostResumed(fakeContext))
+                assertEquals(1, cancelled)
+                assertFalse(ExecutionMutex.isInstallHandoffActive())
+                assertEquals(0L, prefsStore.preferences.value.installHandoffUntilEpochMs)
+
+                failLaunch = true
+                assertTrue(manager.requestSafeInstall(fakeContext, ignoreImminentAlarmWarning = true) is AppUpdateInstallOutcome.Failed)
+                assertEquals(2, cancelled)
+                assertFalse(ExecutionMutex.isInstallHandoffActive())
+            } finally {
+                ExecutionMutex.clearInstallHandoff()
+                ExecutionMutex.attachInstallHandoffStore(AppUpdatePreferencesStore())
             }
-
-            // 权限未开启：置 pendingInstallAfterPermissionGrant = true 并返回 NeedsUnknownSourcesPermission
-            assertEquals(
-                AppUpdateInstallOutcome.NeedsUnknownSourcesPermission,
-                manager.installReadyApk(fakeContext),
-            )
-            assertTrue(manager.state.value.pendingInstallAfterPermissionGrant)
-            assertTrue(launchedFiles.isEmpty())
-
-            // 返回宿主但用户未授权：保持等待，不拉起安装
-            assertNull(manager.onHostResumed(fakeContext))
-            assertTrue(manager.state.value.pendingInstallAfterPermissionGrant)
-            assertTrue(launchedFiles.isEmpty())
-
-            // 用户授权后返回宿主：自动清除标记并续接拉起系统安装器
-            permissionGranted.set(true)
-            assertEquals(AppUpdateInstallOutcome.Launched, manager.onHostResumed(fakeContext))
-            assertFalse(manager.state.value.pendingInstallAfterPermissionGrant)
-            assertEquals(1, launchedFiles.size)
-            assertEquals("FlameContractor-0.6.1.apk", launchedFiles.single().name)
         }
 
     @Test
@@ -649,4 +697,132 @@ class AppUpdateManagerTest {
                 unconfiguredErr.exceptionOrNull()?.message.orEmpty().contains("未配置自动更新源"),
             )
         }
+
+    @Test
+    fun `background foreground and manual checks share one request and honor manual intent`() = runBlocking {
+        server.enqueue(MockResponse().setBody(manifestJson()).setBodyDelay(500, TimeUnit.MILLISECONDS))
+        val manager = createManager()
+        val results = kotlinx.coroutines.coroutineScope {
+            val background = async(start = CoroutineStart.UNDISPATCHED) { manager.checkForUpdates(AppUpdateTrigger.BACKGROUND_WORKER) }
+            val foreground = async(start = CoroutineStart.UNDISPATCHED) { manager.checkForUpdates(AppUpdateTrigger.FOREGROUND_RESUME) }
+            val manual = async(start = CoroutineStart.UNDISPATCHED) { manager.checkForUpdates(AppUpdateTrigger.MANUAL) }
+            listOf(background.await(), foreground.await(), manual.await())
+        }
+        assertTrue(results.all { it is AppUpdateCheckResult.UpdateAvailable })
+        assertEquals(1, server.requestCount)
+        assertTrue(manager.state.value.showDialog)
+    }
+
+    @Test
+    fun `conditional background check requires cached manifest and never opens dialog`() = runBlocking {
+        val now = AtomicLong(1_700_000_000_000L)
+        val store = AppUpdatePreferencesStore()
+        server.enqueue(MockResponse().setHeader("ETag", "\"release\"").setBody(manifestJson()))
+        val manager = createManager(prefsStore = store, clockMs = now::get)
+        assertTrue(manager.checkForUpdates(AppUpdateTrigger.BACKGROUND_WORKER) is AppUpdateCheckResult.UpdateAvailable)
+        assertFalse(manager.state.value.showDialog)
+        now.addAndGet(AppUpdatePreferencesStore.DEFAULT_AUTO_CHECK_INTERVAL_MS)
+        server.enqueue(MockResponse().setResponseCode(304))
+        assertTrue(manager.checkForUpdates(AppUpdateTrigger.BACKGROUND_WORKER) is AppUpdateCheckResult.UpdateAvailable)
+        assertEquals(null, server.takeRequest().getHeader("If-None-Match"))
+        assertEquals("\"release\"", server.takeRequest().getHeader("If-None-Match"))
+        assertEquals(now.get(), store.preferences.value.lastSuccessfulCheckAtEpochMs)
+        server.enqueue(MockResponse().setResponseCode(304))
+        assertTrue(createManager().checkForUpdates(AppUpdateTrigger.MANUAL) is AppUpdateCheckResult.Error)
+    }
+
+    @Test
+    fun `ready apk refreshes mandatory metadata and invalidates replaced hash`() = runBlocking {
+        val apk = "verified apk".toByteArray()
+        val sha = sha256Hex(apk)
+        val manager = createManager()
+        server.enqueue(MockResponse().setBody(manifestJson(fileSize = apk.size.toLong(), sha256 = sha)))
+        server.enqueue(MockResponse().setBody(Buffer().write(apk)))
+        manager.checkForUpdates(AppUpdateTrigger.MANUAL)
+        manager.startDownload()
+        val old = withTimeout(5_000) { manager.state.first { it.status is AppUpdateStatus.ReadyToInstall } }.status
+            as AppUpdateStatus.ReadyToInstall
+        server.enqueue(MockResponse().setBody(manifestJson(sha256 = sha, minVersionCode = 600)))
+        manager.checkForUpdates(AppUpdateTrigger.MANUAL)
+        assertEquals(600L, (manager.state.value.status as AppUpdateStatus.ReadyToInstall).release.minVersionCode)
+        assertTrue(manager.state.value.isMandatoryUpdate)
+        server.enqueue(MockResponse().setBody(manifestJson()))
+        manager.checkForUpdates(AppUpdateTrigger.MANUAL)
+        assertTrue(manager.state.value.status is AppUpdateStatus.UpdateAvailable)
+        assertFalse(File(old.apkFilePath).exists())
+    }
+
+    @Test
+    fun `rollback or a changed hash invalidates an apk verified after the check`() = runBlocking {
+        val rollback = manifestJson(versionName = "0.6.0", versionCode = 3)
+        val changedHash = manifestJson()
+        for (latest in listOf(rollback, changedHash)) {
+            val apk = "verified apk".toByteArray()
+            val manager = createManager()
+            server.enqueue(MockResponse().setBody(manifestJson(fileSize = apk.size.toLong(), sha256 = sha256Hex(apk))))
+            server.enqueue(MockResponse().setBody(Buffer().write(apk)).setBodyDelay(800, TimeUnit.MILLISECONDS))
+            server.enqueue(MockResponse().setBody(latest))
+            manager.checkForUpdates(AppUpdateTrigger.MANUAL)
+            server.takeRequest()
+            manager.startDownload()
+            assertNotNull(server.takeRequest(5, TimeUnit.SECONDS))
+            val result = manager.checkForUpdates(AppUpdateTrigger.MANUAL)
+            assertTrue(manager.state.value.status is AppUpdateStatus.Downloading)
+            val finished = withTimeout(5_000) {
+                manager.state.first { it.status !is AppUpdateStatus.Downloading && it.status !is AppUpdateStatus.Verifying }
+            }
+            if (latest == rollback) {
+                assertEquals(AppUpdateCheckResult.UpToDate, result)
+                assertEquals(AppUpdateStatus.UpToDate, finished.status)
+            } else {
+                assertTrue(result is AppUpdateCheckResult.UpdateAvailable)
+                assertTrue(finished.status is AppUpdateStatus.UpdateAvailable)
+            }
+            assertTrue(File(tempCacheDir, AppUpdateManager.APK_UPDATES_DIR_NAME).listFiles().orEmpty().isEmpty())
+            server.takeRequest()
+        }
+    }
+
+    @Test
+    fun `download completion adopts hot minimum version and stages a newer optional release`() = runBlocking {
+        val apk = "verified apk".toByteArray()
+        val sha = sha256Hex(apk)
+        val manager = createManager()
+        server.enqueue(MockResponse().setBody(manifestJson(sha256 = sha, fileSize = apk.size.toLong())))
+        server.enqueue(MockResponse().setBody(Buffer().write(apk)).setBodyDelay(800, TimeUnit.MILLISECONDS))
+        server.enqueue(MockResponse().setBody(manifestJson(sha256 = sha, minVersionCode = 600)))
+        manager.checkForUpdates(AppUpdateTrigger.MANUAL)
+        server.takeRequest()
+        manager.startDownload()
+        assertNotNull(server.takeRequest(5, TimeUnit.SECONDS))
+        manager.checkForUpdates(AppUpdateTrigger.MANUAL)
+        val ready = withTimeout(5_000) { manager.state.first { it.status is AppUpdateStatus.ReadyToInstall } }.status
+            as AppUpdateStatus.ReadyToInstall
+        assertEquals(600L, ready.release.minVersionCode)
+
+        server.enqueue(MockResponse().setBody(manifestJson(versionName = "0.6.2", versionCode = 602)))
+        manager.checkForUpdates(AppUpdateTrigger.MANUAL)
+        assertEquals(ready, manager.state.value.status)
+        assertEquals(602L, manager.state.value.newerReleaseHint?.versionCode)
+        assertTrue(File(ready.apkFilePath).exists())
+
+        server.enqueue(MockResponse().setBody(manifestJson(versionName = "0.6.2", versionCode = 602, minVersionCode = 602)))
+        manager.checkForUpdates(AppUpdateTrigger.MANUAL)
+        assertEquals(602L, (manager.state.value.status as AppUpdateStatus.UpdateAvailable).release.versionCode)
+        assertNull(manager.state.value.newerReleaseHint)
+        assertFalse(File(ready.apkFilePath).exists())
+    }
+
+    @Test
+    fun `damaged manifest cache is replaced without a conditional request`() = runBlocking {
+        val url = server.url("/android/latest.json").toString()
+        val prefsStore = AppUpdatePreferencesStore(
+            AppUpdatePreferences(cachedManifestUrl = url, cachedManifestEtag = "\"old\"", cachedManifestJson = "{bad json"),
+        )
+        server.enqueue(MockResponse().setHeader("ETag", "\"new\"").setBody(manifestJson()))
+        val manager = createManager(prefsStore = prefsStore)
+        assertTrue(manager.checkForUpdates(AppUpdateTrigger.BACKGROUND_WORKER) is AppUpdateCheckResult.UpdateAvailable)
+        assertNull(server.takeRequest().getHeader("If-None-Match"))
+        assertEquals("\"new\"", prefsStore.preferences.value.cachedManifestEtag)
+    }
 }

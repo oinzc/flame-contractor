@@ -65,4 +65,30 @@ class AppUpdatePreferencesStoreTest {
         store.clearIgnoredVersion()
         assertEquals(0L, store.preferences.value.ignoredVersionCode)
     }
+
+    @Test
+    fun `failure backoff does not replace a successful check and resets on success`() {
+        val now = 1_700_000_000_000L
+        val store = AppUpdatePreferencesStore(
+            AppUpdatePreferences(lastAutoCheckAtEpochMs = now - 6 * 60 * 60_000L),
+        )
+        val lastSuccess = store.preferences.value.lastSuccessfulCheckAtEpochMs
+        assertEquals(now - 6 * 60 * 60_000L, lastSuccess)
+        for (minutes in listOf(15, 30, 60, 120, 360, 360)) {
+            store.recordCheckFailure(now, retryable = true)
+            val deadline = now + minutes * 60_000L
+            assertEquals(deadline, store.preferences.value.nextRetryAfterEpochMs)
+            assertEquals(lastSuccess, store.preferences.value.lastSuccessfulCheckAtEpochMs)
+            assertFalse(store.shouldRunAutoCheck(deadline - 1))
+            assertTrue(store.shouldRunAutoCheck(deadline))
+        }
+        assertTrue(store.shouldRunAutoCheck(now - 1, minSuccessIntervalMs = 0))
+        store.recordCheckSuccess(now)
+        assertEquals(0, store.preferences.value.consecutiveFailureCount)
+        assertEquals(0L, store.preferences.value.nextRetryAfterEpochMs)
+        store.recordCheckFailure(now, retryable = false)
+        assertEquals(now + 360 * 60_000L, store.preferences.value.nextRetryAfterEpochMs)
+        assertEquals(now, store.preferences.value.lastSuccessfulCheckAtEpochMs)
+    }
+
 }

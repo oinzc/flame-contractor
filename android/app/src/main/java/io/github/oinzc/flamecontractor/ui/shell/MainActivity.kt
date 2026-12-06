@@ -23,20 +23,30 @@ import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -49,7 +59,8 @@ import io.github.oinzc.flamecontractor.core.setup.SetupOnboardingStore
 import io.github.oinzc.flamecontractor.core.support.FeedbackPreFillDraft
 import io.github.oinzc.flamecontractor.core.theme.ThemePreferencesStore
 import io.github.oinzc.flamecontractor.core.theme.UiDisplayMode
-import io.github.oinzc.flamecontractor.core.update.AppUpdateInstallOutcome
+import io.github.oinzc.flamecontractor.core.update.AppUpdateCheckResult
+import io.github.oinzc.flamecontractor.core.update.AppUpdateTrigger
 import io.github.oinzc.flamecontractor.data.db.AccountStatus
 import io.github.oinzc.flamecontractor.data.db.JobStatus
 import io.github.oinzc.flamecontractor.execution.LoginMode
@@ -75,7 +86,6 @@ import io.github.oinzc.flamecontractor.ui.theme.FlameThemeTokens
 import io.github.oinzc.flamecontractor.ui.today.TodayRoute
 import io.github.oinzc.flamecontractor.ui.update.AppUpdateSheet
 import io.github.oinzc.flamecontractor.widget.FlameStatusWidgetUpdater
-import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.combine
@@ -195,9 +205,11 @@ class MainActivity : AppCompatActivity() {
                         runCatching { container.feedbackThreadManager.syncIfDue(force = false) }
                     }
                     val lifecycleOwner = LocalLifecycleOwner.current
+                    var resumeCount by remember { mutableIntStateOf(0) }
                     DisposableEffect(lifecycleOwner) {
                         val observer = LifecycleEventObserver { _, event ->
                             if (event == Lifecycle.Event.ON_RESUME) {
+                                resumeCount++
                                 refreshSurvivalSnapshot()
                                 appCoroutineScope.launch {
                                     runCatching { container.feedbackThreadManager.syncIfDue(force = false) }
@@ -205,14 +217,7 @@ class MainActivity : AppCompatActivity() {
                                 appCoroutineScope.launch(Dispatchers.IO) {
                                     runCatching { container.wakeSelfTestManager.onForegroundObserved() }
                                 }
-                                val resumeOutcome = container.appUpdateManager.onHostResumed(this@MainActivity)
-                                if (resumeOutcome is AppUpdateInstallOutcome.Failed) {
-                                    Toast.makeText(
-                                        this@MainActivity,
-                                        resumeOutcome.message,
-                                        Toast.LENGTH_LONG,
-                                    ).show()
-                                }
+
                             }
                         }
                         lifecycleOwner.lifecycle.addObserver(observer)
@@ -295,6 +300,17 @@ class MainActivity : AppCompatActivity() {
                             isFullscreenEditorOpen = false
                             showAccountManagerSheet = false
                             lastHandledLaunchNonce = launchSignal.nonce
+                            if (launchSignal.category == LocalNotifier.CATEGORY_APP_UPDATE) {
+                                appCoroutineScope.launch {
+                                    val notice = when (val result = container.appUpdateManager.openUpdateFromNotification()) {
+                                        AppUpdateCheckResult.UpToDate -> "已是最新版本"
+                                        is AppUpdateCheckResult.NotConfigured -> result.message
+                                        is AppUpdateCheckResult.Error -> result.message
+                                        else -> null
+                                    }
+                                    if (notice != null) Toast.makeText(this@MainActivity, notice, Toast.LENGTH_LONG).show()
+                                }
+                            }
                         }
                     }
 
@@ -369,10 +385,11 @@ class MainActivity : AppCompatActivity() {
                         }
                     }
 
-                    LaunchedEffect(hasEvaluatedAutoOnboarding, showOnboardingWizard) {
-                        if (!hasEvaluatedAutoOnboarding || showOnboardingWizard) return@LaunchedEffect
-                        if (processAutoUpdateCheckTriggered.compareAndSet(false, true)) {
-                            container.appUpdateManager.checkForUpdates(manual = false)
+                    LaunchedEffect(resumeCount, hasEvaluatedAutoOnboarding, showOnboardingWizard) {
+                        if (hasEvaluatedAutoOnboarding && !showOnboardingWizard &&
+                            lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+                        ) {
+                            container.appUpdateManager.checkForUpdates(AppUpdateTrigger.FOREGROUND_RESUME)
                         }
                     }
 
@@ -598,34 +615,41 @@ class MainActivity : AppCompatActivity() {
                             },
                             settingsContent = if (useEmbeddedSettings) renderSettingsContent else null,
                             todayContent = {
-                                TodayRoute(
-                                    container = container,
-                                    onOpenTab = { targetTab ->
-                                        isFullscreenEditorOpen = false
-                                        navState = navState.selectTab(targetTab, themePreference.displayMode)
-                                    },
-                                    onOpenSettings = openSettings,
-                                    onOpenFeedback = openFeedbackDirect,
-                                    onOpenFeedbackWithDraft = openFeedbackWithDraft,
-                                    onBuildDiagnosticsReportText = buildQuickDiagnosticsReportText,
-                                    onOpenAccountSwitcher = { showAccountManagerSheet = true },
-                                    otherAccountAlertBadge = hasOtherAccountAlert,
-                                    setupReadiness = if (activeEnabledTargetCount >= 0) setupReadiness else null,
-                                    onStartOnboardingWizard = startOnboardingWizard,
-                                    initialUrgentCategory = urgentCategoryForActive,
-                                    urgentSignalNonce = urgentNonceForActive,
-                                    accountId = activeAccountId,
-                                    displayMode = themePreference.displayMode,
-                                    unreadFeedbackCount = unreadFeedbackCount,
-                                    onSwitchToStandardMode = {
-                                        isFullscreenEditorOpen = false
-                                        container.themePreferencesStore.setDisplayMode(UiDisplayMode.STANDARD)
-                                    },
-                                    onSwitchToSimpleMode = {
-                                        isFullscreenEditorOpen = false
-                                        container.themePreferencesStore.setDisplayMode(UiDisplayMode.SIMPLE)
-                                    },
-                                )
+                                Column(Modifier.fillMaxSize()) {
+                                    updateUiState.postUpgradeBannerVersion?.let { version ->
+                                        PostUpgradeBanner(version, container.appUpdateManager::dismissPostUpgradeBanner)
+                                    }
+                                    Box(Modifier.weight(1f)) {
+                                        TodayRoute(
+                                            container = container,
+                                            onOpenTab = { targetTab ->
+                                                isFullscreenEditorOpen = false
+                                                navState = navState.selectTab(targetTab, themePreference.displayMode)
+                                            },
+                                            onOpenSettings = openSettings,
+                                            onOpenFeedback = openFeedbackDirect,
+                                            onOpenFeedbackWithDraft = openFeedbackWithDraft,
+                                            onBuildDiagnosticsReportText = buildQuickDiagnosticsReportText,
+                                            onOpenAccountSwitcher = { showAccountManagerSheet = true },
+                                            otherAccountAlertBadge = hasOtherAccountAlert,
+                                            setupReadiness = if (activeEnabledTargetCount >= 0) setupReadiness else null,
+                                            onStartOnboardingWizard = startOnboardingWizard,
+                                            initialUrgentCategory = urgentCategoryForActive,
+                                            urgentSignalNonce = urgentNonceForActive,
+                                            accountId = activeAccountId,
+                                            displayMode = themePreference.displayMode,
+                                            unreadFeedbackCount = unreadFeedbackCount,
+                                            onSwitchToStandardMode = {
+                                                isFullscreenEditorOpen = false
+                                                container.themePreferencesStore.setDisplayMode(UiDisplayMode.STANDARD)
+                                            },
+                                            onSwitchToSimpleMode = {
+                                                isFullscreenEditorOpen = false
+                                                container.themePreferencesStore.setDisplayMode(UiDisplayMode.SIMPLE)
+                                            },
+                                        )
+                                    }
+                                }
                             },
                             targetsContent = {
                                 TargetsRoute(
@@ -829,6 +853,7 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         LoginReturnHelper.cancelReturnNotification(applicationContext)
+        (application as FlameApplication).container.appUpdateManager.onHostResumed(this)
     }
 
     override fun onStop() {
@@ -860,8 +885,27 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
-    companion object {
-        private val processAutoUpdateCheckTriggered = AtomicBoolean(false)
+}
+
+@Composable
+private fun PostUpgradeBanner(version: String, onDismiss: () -> Unit) {
+    Surface(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+        color = MaterialTheme.colorScheme.secondaryContainer,
+        shape = MaterialTheme.shapes.medium,
+    ) {
+        Row(
+            modifier = Modifier.padding(start = 12.dp, end = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            val label = formatSidebarVersionShortLabel(version)
+            Text(
+                text = "已升级至 $label，全部定时续火闹钟已自动恢复",
+                modifier = Modifier.weight(1f),
+                style = MaterialTheme.typography.bodySmall,
+            )
+            TextButton(onClick = onDismiss) { Text("关闭") }
+        }
     }
 }
 

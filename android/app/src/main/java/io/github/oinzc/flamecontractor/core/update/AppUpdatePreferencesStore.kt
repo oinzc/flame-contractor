@@ -5,7 +5,7 @@ import android.content.SharedPreferences
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.updateAndGet
+import kotlin.math.roundToLong
 
 /**
  * 应用内更新偏好与节流持久化状态。
@@ -16,6 +16,18 @@ data class AppUpdatePreferences(
     val ignoredVersionCode: Long = 0L,
     val lastKnownLatestVersionName: String? = null,
     val lastKnownLatestVersionCode: Long = 0L,
+    val lastSuccessfulCheckAtEpochMs: Long = lastAutoCheckAtEpochMs,
+    val nextRetryAfterEpochMs: Long = 0L,
+    val lastFailedCheckAtEpochMs: Long = 0L,
+    val consecutiveFailureCount: Int = 0,
+    val lastNotifiedVersionCode: Long = 0L,
+    val lastNotifiedMandatoryVersionCode: Long = 0L,
+    val lastSeenInstalledVersionCode: Long = 0L,
+    val pendingUpgradeToastVersionName: String? = null,
+    val installHandoffUntilEpochMs: Long = 0L,
+    val cachedManifestEtag: String? = null,
+    val cachedManifestJson: String? = null,
+    val cachedManifestUrl: String? = null,
 )
 
 /**
@@ -34,9 +46,82 @@ class AppUpdatePreferencesStore(
         update { it.copy(autoCheckEnabled = enabled) }
     }
 
-    fun recordCheckAttempt(epochMs: Long) {
-        val safeEpoch = epochMs.coerceAtLeast(0L)
-        update { it.copy(lastAutoCheckAtEpochMs = safeEpoch) }
+    fun recordCheckAttempt(epochMs: Long) = recordCheckSuccess(epochMs)
+
+    fun recordCheckSuccess(epochMs: Long) {
+        update { it.withSuccessfulCheck(epochMs) }
+    }
+
+    internal fun recordManifestCheckSuccess(
+        epochMs: Long,
+        manifestUrl: String,
+        etag: String?,
+        rawJson: String,
+        release: AppUpdateRelease,
+    ) {
+        update {
+            it.withSuccessfulCheck(epochMs).copy(
+                cachedManifestUrl = manifestUrl,
+                cachedManifestEtag = etag,
+                cachedManifestJson = rawJson,
+                lastKnownLatestVersionName = release.versionName,
+                lastKnownLatestVersionCode = release.versionCode,
+            )
+        }
+    }
+
+    fun recordCheckFailure(epochMs: Long, retryable: Boolean, jitterRatio: Double = 0.0) {
+        val now = epochMs.coerceAtLeast(0L)
+        update {
+            val count = it.consecutiveFailureCount.coerceIn(0, Int.MAX_VALUE - 1) + 1
+            val baseDelay = RETRY_DELAYS_MS[(count - 1).coerceAtMost(RETRY_DELAYS_MS.lastIndex)]
+            val jitter = jitterRatio.takeIf(Double::isFinite)?.coerceIn(-0.2, 0.2) ?: 0.0
+            val delay = if (retryable) {
+                (baseDelay * (1 + jitter)).roundToLong().coerceAtMost(DEFAULT_AUTO_CHECK_INTERVAL_MS)
+            } else {
+                DEFAULT_AUTO_CHECK_INTERVAL_MS
+            }
+            it.copy(
+                consecutiveFailureCount = count,
+                lastFailedCheckAtEpochMs = now,
+                nextRetryAfterEpochMs = now.coerceAtMost(Long.MAX_VALUE - delay) + delay,
+            )
+        }
+    }
+
+    private fun AppUpdatePreferences.withSuccessfulCheck(epochMs: Long): AppUpdatePreferences {
+        val now = epochMs.coerceAtLeast(0L)
+        return copy(
+            lastAutoCheckAtEpochMs = now,
+            lastSuccessfulCheckAtEpochMs = now,
+            lastFailedCheckAtEpochMs = 0L,
+            consecutiveFailureCount = 0,
+            nextRetryAfterEpochMs = 0L,
+        )
+    }
+
+    internal fun recordNotifiedVersion(versionCode: Long, isMandatory: Boolean) {
+        update {
+            if (isMandatory) it.copy(lastNotifiedMandatoryVersionCode = maxOf(it.lastNotifiedMandatoryVersionCode, versionCode))
+            else it.copy(lastNotifiedVersionCode = maxOf(it.lastNotifiedVersionCode, versionCode))
+        }
+    }
+
+    internal fun recordInstalledVersion(versionCode: Long, upgradeVersionName: String?) {
+        update {
+            it.copy(
+                lastSeenInstalledVersionCode = versionCode,
+                pendingUpgradeToastVersionName = upgradeVersionName,
+            )
+        }
+    }
+
+    internal fun clearPendingUpgradeToast() {
+        update { it.copy(pendingUpgradeToastVersionName = null) }
+    }
+
+    internal fun setInstallHandoffUntil(epochMs: Long) {
+        update { it.copy(installHandoffUntilEpochMs = epochMs) }
     }
 
     fun setIgnoredVersionCode(versionCode: Long) {
@@ -62,27 +147,27 @@ class AppUpdatePreferencesStore(
         }
     }
 
-    /**
-     * 仅在 `autoCheckEnabled == true` 且距上次检查超过 [minIntervalMs]（默认 6 小时）时返回 `true`。
-     */
     fun shouldRunAutoCheck(
         nowEpochMs: Long,
-        minIntervalMs: Long = DEFAULT_AUTO_CHECK_INTERVAL_MS,
+        minSuccessIntervalMs: Long = DEFAULT_AUTO_CHECK_INTERVAL_MS,
     ): Boolean {
         val current = _preferences.value
         if (!current.autoCheckEnabled) return false
-        val last = current.lastAutoCheckAtEpochMs
-        if (last <= 0L) return true
-        val safeInterval = minIntervalMs.coerceAtLeast(0L)
-        val elapsed = nowEpochMs - last
-        // 系统时间发生回拨时放行检查，避免长期卡死节流窗口
-        if (elapsed < 0L) return true
-        return elapsed >= safeInterval
+        if (nowEpochMs >= current.lastFailedCheckAtEpochMs &&
+            current.nextRetryAfterEpochMs > nowEpochMs &&
+            current.nextRetryAfterEpochMs - nowEpochMs <= DEFAULT_AUTO_CHECK_INTERVAL_MS
+        ) return false
+        val last = current.lastSuccessfulCheckAtEpochMs
+        return last <= 0L || nowEpochMs < last || nowEpochMs - last >= minSuccessIntervalMs.coerceAtLeast(0L)
     }
 
+    @Synchronized
     private fun update(transform: (AppUpdatePreferences) -> AppUpdatePreferences) {
-        val next = _preferences.updateAndGet(transform)
+        val current = _preferences.value
+        val next = transform(current)
+        if (next == current) return
         onPersist(next)
+        _preferences.value = next
     }
 
     companion object {
@@ -94,6 +179,19 @@ class AppUpdatePreferencesStore(
         private const val KEY_IGNORED_VERSION_CODE = "ignored_version_code"
         private const val KEY_LAST_KNOWN_VERSION_NAME = "last_known_latest_version_name"
         private const val KEY_LAST_KNOWN_VERSION_CODE = "last_known_latest_version_code"
+        private const val KEY_LAST_SUCCESSFUL_CHECK_AT = "last_successful_check_at_epoch_ms"
+        private const val KEY_NEXT_RETRY_AFTER = "next_retry_after_epoch_ms"
+        private const val KEY_LAST_FAILED_CHECK_AT = "last_failed_check_at_epoch_ms"
+        private const val KEY_FAILURE_COUNT = "consecutive_failure_count"
+        private const val KEY_LAST_NOTIFIED_CODE = "last_notified_version_code"
+        private const val KEY_LAST_NOTIFIED_MANDATORY_CODE = "last_notified_mandatory_version_code"
+        private const val KEY_LAST_SEEN_INSTALLED_CODE = "last_seen_installed_version_code"
+        private const val KEY_PENDING_UPGRADE_NAME = "pending_upgrade_toast_version_name"
+        private const val KEY_INSTALL_HANDOFF_UNTIL = "install_handoff_until_epoch_ms"
+        private const val KEY_CACHED_MANIFEST_ETAG = "cached_manifest_etag"
+        private const val KEY_CACHED_MANIFEST_JSON = "cached_manifest_json"
+        private const val KEY_CACHED_MANIFEST_URL = "cached_manifest_url"
+        private val RETRY_DELAYS_MS = longArrayOf(15L, 30L, 60L, 120L, 360L).map { it * 60_000L }
 
         fun fromContext(context: Context): AppUpdatePreferencesStore {
             val prefs = (context.applicationContext ?: context)
@@ -110,6 +208,18 @@ class AppUpdatePreferencesStore(
                     ?.trim()
                     ?.takeIf { it.isNotEmpty() },
                 lastKnownLatestVersionCode = prefs.getLong(KEY_LAST_KNOWN_VERSION_CODE, 0L).coerceAtLeast(0L),
+                lastSuccessfulCheckAtEpochMs = prefs.getLong(KEY_LAST_SUCCESSFUL_CHECK_AT, prefs.getLong(KEY_LAST_AUTO_CHECK_AT, 0L)).coerceAtLeast(0),
+                nextRetryAfterEpochMs = prefs.getLong(KEY_NEXT_RETRY_AFTER, 0L).coerceAtLeast(0),
+                lastFailedCheckAtEpochMs = prefs.getLong(KEY_LAST_FAILED_CHECK_AT, 0L).coerceAtLeast(0),
+                consecutiveFailureCount = prefs.getInt(KEY_FAILURE_COUNT, 0).coerceAtLeast(0),
+                lastNotifiedVersionCode = prefs.getLong(KEY_LAST_NOTIFIED_CODE, 0L).coerceAtLeast(0),
+                lastNotifiedMandatoryVersionCode = prefs.getLong(KEY_LAST_NOTIFIED_MANDATORY_CODE, 0L).coerceAtLeast(0),
+                lastSeenInstalledVersionCode = prefs.getLong(KEY_LAST_SEEN_INSTALLED_CODE, 0L).coerceAtLeast(0),
+                pendingUpgradeToastVersionName = prefs.getString(KEY_PENDING_UPGRADE_NAME, null),
+                installHandoffUntilEpochMs = prefs.getLong(KEY_INSTALL_HANDOFF_UNTIL, 0L).coerceAtLeast(0),
+                cachedManifestEtag = prefs.getString(KEY_CACHED_MANIFEST_ETAG, null),
+                cachedManifestJson = prefs.getString(KEY_CACHED_MANIFEST_JSON, null),
+                cachedManifestUrl = prefs.getString(KEY_CACHED_MANIFEST_URL, null),
             )
             return AppUpdatePreferencesStore(
                 initialPreferences = initial,
@@ -119,12 +229,24 @@ class AppUpdatePreferencesStore(
                         .putLong(KEY_LAST_AUTO_CHECK_AT, state.lastAutoCheckAtEpochMs)
                         .putLong(KEY_IGNORED_VERSION_CODE, state.ignoredVersionCode)
                         .putLong(KEY_LAST_KNOWN_VERSION_CODE, state.lastKnownLatestVersionCode)
-                    if (state.lastKnownLatestVersionName != null) {
-                        editor.putString(KEY_LAST_KNOWN_VERSION_NAME, state.lastKnownLatestVersionName)
+                        .putString(KEY_LAST_KNOWN_VERSION_NAME, state.lastKnownLatestVersionName)
+                        .putLong(KEY_LAST_SUCCESSFUL_CHECK_AT, state.lastSuccessfulCheckAtEpochMs)
+                        .putLong(KEY_NEXT_RETRY_AFTER, state.nextRetryAfterEpochMs)
+                        .putLong(KEY_LAST_FAILED_CHECK_AT, state.lastFailedCheckAtEpochMs)
+                        .putInt(KEY_FAILURE_COUNT, state.consecutiveFailureCount)
+                        .putLong(KEY_LAST_NOTIFIED_CODE, state.lastNotifiedVersionCode)
+                        .putLong(KEY_LAST_NOTIFIED_MANDATORY_CODE, state.lastNotifiedMandatoryVersionCode)
+                        .putLong(KEY_LAST_SEEN_INSTALLED_CODE, state.lastSeenInstalledVersionCode)
+                        .putString(KEY_PENDING_UPGRADE_NAME, state.pendingUpgradeToastVersionName)
+                        .putLong(KEY_INSTALL_HANDOFF_UNTIL, state.installHandoffUntilEpochMs)
+                        .putString(KEY_CACHED_MANIFEST_ETAG, state.cachedManifestEtag)
+                        .putString(KEY_CACHED_MANIFEST_JSON, state.cachedManifestJson)
+                        .putString(KEY_CACHED_MANIFEST_URL, state.cachedManifestUrl)
+                    if (prefs.getLong(KEY_INSTALL_HANDOFF_UNTIL, 0L) != state.installHandoffUntilEpochMs) {
+                        check(editor.commit()) { "Unable to persist install handoff" }
                     } else {
-                        editor.remove(KEY_LAST_KNOWN_VERSION_NAME)
+                        editor.apply()
                     }
-                    editor.apply()
                 },
             )
         }

@@ -290,7 +290,7 @@ object AppUpdateManifestParser {
             0L
         } else {
             val parsed = parseExactLong(rawMinVersionCode)
-            if (parsed == null || parsed < 0L) {
+            if (parsed == null || parsed !in 0L..versionCode) {
                 throw AppUpdateManifestException(
                     userMessage = "更新清单 minVersionCode 格式无效，已拦截",
                     reasonCode = "invalid_min_version_code",
@@ -463,6 +463,8 @@ object AppUpdateManifestParser {
 /**
  * 更新引擎当前阶段状态（供 Compose UI 精确渲染按钮、进度条与状态提示）。
  */
+enum class AppUpdateTrigger { FOREGROUND_RESUME, BACKGROUND_WORKER, MANUAL }
+
 sealed interface AppUpdateStatus {
     data object Idle : AppUpdateStatus
 
@@ -513,6 +515,10 @@ data class AppUpdateUiState(
     val showDialog: Boolean = false,
     val pendingInstallAfterPermissionGrant: Boolean = false,
     val recentReleases: List<AppUpdateReleaseHistoryItem> = emptyList(),
+    val discoveredRelease: AppUpdateRelease? = null,
+    val newerReleaseHint: AppUpdateRelease? = null,
+    val postUpgradeBannerVersion: String? = null,
+    val installFeedback: AppUpdateInstallOutcome? = null,
 ) {
     /** 当前状态关联的目标更新版本（若已发现新版 / 正在下载 / 校验 / 待安装 / 下载出错）。 */
     val activeRelease: AppUpdateRelease?
@@ -529,7 +535,7 @@ data class AppUpdateUiState(
 
     /** 当前关联更新是否属于强制更新（不可忽略）。 */
     val isMandatoryUpdate: Boolean
-        get() = when (val s = status) {
+        get() = newerReleaseHint?.let(::isReleaseMandatory) == true || when (val s = status) {
             is AppUpdateStatus.UpdateAvailable -> s.isMandatory
             is AppUpdateStatus.Downloading -> isReleaseMandatory(s.release)
             is AppUpdateStatus.Verifying -> isReleaseMandatory(s.release)
@@ -577,6 +583,10 @@ sealed interface AppUpdateInstallOutcome {
     data object Launched : AppUpdateInstallOutcome
 
     data object NeedsUnknownSourcesPermission : AppUpdateInstallOutcome
+
+    data class BusySending(val message: String) : AppUpdateInstallOutcome
+
+    data class ImminentAlarmWarning(val nextWakeInSeconds: Long) : AppUpdateInstallOutcome
 
     data class Failed(val message: String) : AppUpdateInstallOutcome
 }

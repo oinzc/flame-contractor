@@ -289,4 +289,17 @@ class AppUpdateModelsTest {
         val tolerated = AppUpdateManifestParser.parse(badArrayRaw)
         assertTrue(tolerated.recentReleases.isEmpty())
     }
+
+    @Test
+    fun `manifest minimum version cannot exceed its own version`() {
+        val exception = org.junit.Assert.assertThrows(AppUpdateManifestException::class.java) {
+            AppUpdateManifestParser.parse("""
+                {"schemaVersion":1,"platform":"android","versionName":"0.6.1","versionCode":601,
+                 "minVersionCode":602,"sha256":"$validSha256","downloadUrl":"https://example.com/app.apk"}
+            """.trimIndent())
+        }
+        assertEquals("invalid_min_version_code", exception.reasonCode)
+        assertFalse(exception.retryable)
+    }
+
 }

@@ -313,17 +313,17 @@ class LoginWebViewActivity : AppCompatActivity() {
                         snackbarHostState = snackbarHostState,
                         onBack = { finish() },
                         onToggleDisplayMode = ::toggleDisplayMode,
-                        onRefreshQr = ::handleRefreshQrClick,
-                        onLaunchDouyinConfirm = ::handleLaunchDouyinConfirm,
-                        onSaveQrAndScan = ::handleSaveQrAndScanClick,
-                        onOpenSmsWebLogin = ::handleOpenSmsWebLogin,
-                        onProbeLoginNow = { triggerSingleLoginProbe(userInitiated = true) },
-                        onClearCacheAndReload = ::handleClearCacheAndReload,
+                        onRefreshQr = { runWithLoginSession(::handleRefreshQrClick) },
+                        onLaunchDouyinConfirm = { runWithLoginSession(::handleLaunchDouyinConfirm) },
+                        onSaveQrAndScan = { runWithLoginSession(::handleSaveQrAndScanClick) },
+                        onOpenSmsWebLogin = { runWithLoginSession(::handleOpenSmsWebLogin) },
+                        onProbeLoginNow = { runWithLoginSession { triggerSingleLoginProbe(userInitiated = true) } },
+                        onClearCacheAndReload = { runWithLoginSession(::handleClearCacheAndReload) },
                         onConfirmAccountSwitch = ::applyAccountSwitchDecision,
                         onVerificationCodeChange = ::handleVerificationCodeChanged,
-                        onSubmitVerificationCode = ::handleSubmitVerificationCode,
-                        onResendVerificationCode = ::handleResendVerificationCode,
-                        onSwitchToWebVerification = ::handleSwitchToWebVerification,
+                        onSubmitVerificationCode = { runWithLoginSession(::handleSubmitVerificationCode) },
+                        onResendVerificationCode = { runWithLoginSession(::handleResendVerificationCode) },
+                        onSwitchToWebVerification = { runWithLoginSession(::handleSwitchToWebVerification) },
                     )
                 }
             }
@@ -494,7 +494,9 @@ class LoginWebViewActivity : AppCompatActivity() {
                 scopeKey = scopeKey,
             )
             while (token == null && isActive) {
-                screenState = screenState.copy(statusHint = "当前账号正在后台续火或扫描，等待完成后自动加载…")
+                val hint = if (ExecutionMutex.isInstallHandoffActive()) ExecutionMutex.INSTALL_HANDOFF_MESSAGE
+                else "当前账号正在后台续火或扫描，等待完成后自动加载…"
+                screenState = screenState.copy(statusHint = hint)
                 token = ExecutionMutex.acquireSession(
                     owner = MUTEX_OWNER,
                     timeoutMs = 2_000L,
@@ -524,7 +526,16 @@ class LoginWebViewActivity : AppCompatActivity() {
         }
     }
 
+    private fun runWithLoginSession(action: () -> Unit) {
+        if (mutexSession != null) {
+            action()
+        } else if (ExecutionMutex.isInstallHandoffActive()) {
+            showSnackbar(ExecutionMutex.INSTALL_HANDOFF_MESSAGE)
+        }
+    }
+
     private fun beginChatLoad(chatUrl: String) {
+        if (mutexSession == null) return
         val nowMs = System.currentTimeMillis()
         loadStartedAtEpochMs = nowMs
         qrExpireAtEpochMs = 0L
