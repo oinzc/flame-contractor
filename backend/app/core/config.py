@@ -4,7 +4,7 @@ from pathlib import Path
 import secrets
 import sys
 
-from pydantic import Field, model_validator
+from pydantic import AliasChoices, Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -66,6 +66,14 @@ class Settings(BaseSettings):
     # 桌面单机免登模式：仅当 Tauri 壳同时启用 desktop_mode 与当次随机 desktop_token 时生效。
     desktop_mode: bool = False
     desktop_token: str | None = None
+    # 部署形态与独立只读版本更新源（Docker/自托管用；桌面端由 Rust 原生壳负责检查）。
+    deploy_flavor: str = "self-hosted"
+    configured_image: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("FLAME_IMAGE", "FLAME_CONFIGURED_IMAGE", "configured_image"),
+    )
+    update_manifest_url: str = ""
+    update_check_enabled: bool = True
     # Bark 通知推送地址（可选）：形如 https://api.day.app/<device_key>，空则不推送
     bark_url: str | None = None
     # artifacts 诊断产物保留天数（失败截图/工件 JSON），0 表示永不过期

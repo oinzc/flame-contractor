@@ -4,8 +4,18 @@ from __future__ import annotations
 
 import hmac
 from fastapi import APIRouter, HTTPException, Request, status
+from pydantic import BaseModel, ConfigDict, Field
+
+from .deps import CurrentSuperUser, CurrentUser
 
 router = APIRouter(prefix="/system", tags=["system"])
+
+
+class UpdateSettingsPatch(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    auto_check_enabled: bool | None = Field(default=None, alias="autoCheckEnabled")
+    ignored_version: str | None = Field(default=None, alias="ignoredVersion")
 
 
 def _require_desktop_handshake(request: Request) -> None:
@@ -67,3 +77,38 @@ async def shutdown_maintenance(request: Request) -> dict[str, object]:
         "shuttingDown": True,
         "activeTasksCount": 0,
     }
+
+
+@router.get("/update")
+def read_system_update(request: Request, _user: CurrentUser) -> dict[str, object]:
+    checker = request.app.state.update_checker
+    active = request.app.state.maintenance_controller.active_tasks_count()
+    return checker.snapshot(active_tasks_count=active)
+
+
+@router.post("/update/check")
+async def trigger_system_update_check(
+    request: Request,
+    _user: CurrentSuperUser,
+) -> dict[str, object]:
+    checker = request.app.state.update_checker
+    active = request.app.state.maintenance_controller.active_tasks_count()
+    return await checker.check_now(manual=True, active_tasks_count=active)
+
+
+@router.patch("/update/settings")
+def patch_system_update_settings(
+    payload: UpdateSettingsPatch,
+    request: Request,
+    _user: CurrentSuperUser,
+) -> dict[str, object]:
+    checker = request.app.state.update_checker
+    fields = payload.model_fields_set
+    clear_ignored = "ignored_version" in fields and payload.ignored_version is None
+    checker.update_settings(
+        auto_check_enabled=payload.auto_check_enabled if "auto_check_enabled" in fields else None,
+        ignored_version=payload.ignored_version if "ignored_version" in fields else None,
+        clear_ignored_version=clear_ignored,
+    )
+    active = request.app.state.maintenance_controller.active_tasks_count()
+    return checker.snapshot(active_tasks_count=active)

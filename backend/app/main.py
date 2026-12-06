@@ -19,6 +19,7 @@ from .execution.browser_manager import BrowserManager
 from .models import Account, MessageTemplate, User
 from .notifications import BarkNotifier
 from .scheduler import Scheduler
+from .update_checker import UpdateChecker
 
 
 def claim_legacy_data(settings: Settings, engine) -> None:
@@ -175,7 +176,12 @@ def create_app(
             attach_sched_maint(maintenance_controller)
         maintenance_controller.attach(scheduler=sched)
         app.state.scheduler = sched
+
+        update_checker = UpdateChecker(engine=engine, settings=settings)
+        update_checker.start()
+        app.state.update_checker = update_checker
         yield
+        await update_checker.stop()
         if sched is not None:
             if maintenance_controller.is_shutting_down:
                 await sched.stop_after_drain()
