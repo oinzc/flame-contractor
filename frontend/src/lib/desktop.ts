@@ -20,6 +20,7 @@ export interface DesktopUpdateAssetInfo {
   sha256: string
   downloadUrl: string
   fallbackUrl: string | null
+  signature?: string | null
 }
 
 export interface DesktopUpdateReleaseInfo {
@@ -58,6 +59,9 @@ export interface DesktopUpdateState {
   totalBytes: number
   downloadedFilePath: string | null
   downloadedAssetKind: 'installer' | 'portable' | null
+  signatureVerified?: boolean
+  canAutoInstall?: boolean
+  postUpgradeNoticeVersion?: string | null
   errorMessage: string | null
 }
 
@@ -173,6 +177,20 @@ export async function safeQuitDesktop(force = false): Promise<DesktopSafeQuitRes
   const invoke = getTauriInvoke()
   if (!invoke) return null
   return invoke<DesktopSafeQuitResult>('safe_quit_desktop', { force })
+}
+
+export async function installDesktopUpdateNow(
+  force = false,
+): Promise<DesktopSafeQuitResult | null> {
+  const invoke = getTauriInvoke()
+  if (!invoke) return null
+  return invoke<DesktopSafeQuitResult>('install_desktop_update_now', { force })
+}
+
+export async function dismissDesktopPostUpgradeNotice(): Promise<DesktopUpdateState | null> {
+  const invoke = getTauriInvoke()
+  if (!invoke) return null
+  return invoke<DesktopUpdateState>('dismiss_desktop_post_upgrade_notice')
 }
 
 export function subscribeDesktopEvents(handler: (event: DesktopHostEvent) => void): () => void {

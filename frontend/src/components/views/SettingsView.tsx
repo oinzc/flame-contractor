@@ -271,6 +271,7 @@ export function SettingsView({
       setBarkUrlInput('')
       setNotice('Bark 推送地址已保存并立即生效')
       await onChanged()
+      await appUpdate?.refresh()
     } catch (err) {
       setError(err instanceof ApiError ? err.message : '保存 Bark 推送地址失败')
     } finally {
@@ -292,6 +293,7 @@ export function SettingsView({
           : '已清空 Bark 推送配置',
       )
       await onChanged()
+      await appUpdate?.refresh()
     } catch (err) {
       setError(err instanceof ApiError ? err.message : '清空 Bark 推送地址失败')
     } finally {
@@ -844,7 +846,10 @@ export function SettingsView({
                     </div>
                   </div>
                   {(isDesktop || user.isSuperuser) && appUpdate.configured && (
-                    <div className="fc-settings-row" style={{ borderBottom: 'none', paddingBottom: 0 }}>
+                    <div
+                      className="fc-settings-row"
+                      style={isDesktop ? { borderBottom: 'none', paddingBottom: 0 } : undefined}
+                    >
                       <div>
                         <div style={{ fontSize: 13.5, fontWeight: 500, color: 'var(--ink)' }}>
                           自动低频检查新版本
@@ -861,6 +866,40 @@ export function SettingsView({
                         label="自动低频检查新版本"
                         onChange={(next) => void appUpdate.setAutoCheckEnabled(next)}
                       />
+                    </div>
+                  )}
+                  {!isDesktop && user.isSuperuser && appUpdate.configured && (() => {
+                    const effectiveBarkConfigured = schedulerStatus
+                      ? Boolean(schedulerStatus.barkConfigured)
+                      : appUpdate.barkConfigured
+                    return (
+                      <div className="fc-settings-row" style={{ borderBottom: 'none', paddingBottom: 0 }}>
+                        <div>
+                          <div style={{ fontSize: 13.5, fontWeight: 500, color: 'var(--ink)' }}>
+                            新版本发布时发送 Bark 提醒
+                          </div>
+                          <p className="fc-hint">
+                            {effectiveBarkConfigured
+                              ? '使用静默低打扰（passive）推送，同一版本去重仅提醒一次；多台实例共用同一 Bark 时建议仅在主实例开启。'
+                              : '请先在下方配置 Bark 推送地址，保存后即可开启新版本发布提醒。'}
+                          </p>
+                        </div>
+                        <Switch
+                          checked={appUpdate.barkNotifyOnUpdateEnabled}
+                          disabled={appUpdate.busyAction || !effectiveBarkConfigured}
+                          label="新版本发布时发送 Bark 提醒"
+                          onChange={(next) => void appUpdate.setBarkNotifyOnUpdateEnabled(next)}
+                        />
+                      </div>
+                    )
+                  })()}
+                  {(appUpdate.errorMessage || appUpdate.noticeMessage) && (
+                    <div
+                      className={`fc-feedback-status ${appUpdate.errorMessage ? 'is-err' : 'is-ok'}`}
+                      role={appUpdate.errorMessage ? 'alert' : 'status'}
+                      style={{ marginTop: 10 }}
+                    >
+                      {appUpdate.errorMessage ?? appUpdate.noticeMessage}
                     </div>
                   )}
                 </section>

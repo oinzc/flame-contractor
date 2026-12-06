@@ -697,6 +697,8 @@ export interface SystemUpdateSnapshot {
   configured: boolean
   autoCheckEnabled: boolean
   ignoredVersion: string | null
+  barkConfigured?: boolean
+  barkNotifyOnUpdateEnabled?: boolean
   status: 'idle' | 'checking' | 'up_to_date' | 'update_available' | 'error'
   lastCheckedAt: string | null
   updateAvailable: boolean

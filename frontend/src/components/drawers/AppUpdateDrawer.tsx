@@ -40,6 +40,7 @@ export function AppUpdateDrawer({
   const [copiedKey, setCopiedKey] = useState<'primary' | 'pinned' | null>(null)
   const [showEarlier, setShowEarlier] = useState(false)
   const [confirmForceQuit, setConfirmForceQuit] = useState(false)
+  const [confirmForceInstall, setConfirmForceInstall] = useState(false)
 
   const currentLabel = formatProjectVersion(update.currentVersion)
   const targetLabel = update.targetVersion ? formatProjectVersion(update.targetVersion) : null
@@ -107,6 +108,17 @@ export function AppUpdateDrawer({
     const res = await update.safeQuitForUpdate(force)
     if (!res.exiting && res.activeTasksCount > 0) {
       setConfirmForceQuit(true)
+    } else if (res.exiting) {
+      setConfirmForceQuit(false)
+    }
+  }
+
+  async function handleInPlaceInstall(force = false) {
+    const res = await update.installDesktopUpdateNow(force)
+    if (!res.exiting && res.activeTasksCount > 0) {
+      setConfirmForceInstall(true)
+    } else if (res.exiting) {
+      setConfirmForceInstall(false)
     }
   }
 
@@ -172,10 +184,12 @@ export function AppUpdateDrawer({
               dot
             >
               {isReady
-                ? '已校验就绪'
+                ? update.canAutoInstall
+                  ? '验签通过 · 可原地安装'
+                  : '已校验就绪'
                 : isDownloading
                   ? dState?.status === 'verifying'
-                    ? 'SHA-256 校验中'
+                    ? '完整性与签名校验中'
                     : downloadPercent !== null
                       ? `下载中 ${downloadPercent}%`
                       : '下载中'
@@ -269,11 +283,20 @@ export function AppUpdateDrawer({
               <div className="fc-update-ready-box">
                 <div className="fc-update-ready-title">
                   <CheckIcon width={15} height={15} />
-                  <span>已通过 SHA-256 完整性校验，可安全升级</span>
+                  <span>
+                    {update.canAutoInstall
+                      ? '已通过 SHA-256 与 Ed25519 数字签名双重校验，可安全原地升级'
+                      : '已通过 SHA-256 完整性校验，可安全升级'}
+                  </span>
                 </div>
                 <code className="fc-update-path fc-mono">{dState.downloadedFilePath}</code>
                 <ol className="fc-update-steps">
-                  {(dState.downloadedAssetKind ?? preferredDesktopAsset) === 'installer' ? (
+                  {update.canAutoInstall ? (
+                    <>
+                      <li>点击下方「安全重启并原地安装更新」，系统会先封锁新发送并等待在途任务安全落库（最多 90 秒）。</li>
+                      <li>内置引擎干净退出后将自动拉起新版安装程序原地覆盖并重启，所有账号与数据完整保留。</li>
+                    </>
+                  ) : (dState.downloadedAssetKind ?? preferredDesktopAsset) === 'installer' ? (
                     <>
                       <li>点击下方「安全退出托盘」，系统会先封锁新发送并等待在途任务落库后退出。</li>
                       <li>在打开的文件夹中双击新版 <code>.exe</code> 覆盖安装，所有账号与数据完整保留。</li>
@@ -286,38 +309,74 @@ export function AppUpdateDrawer({
                   )}
                 </ol>
                 <div className="fc-update-btn-row">
-                  <button
-                    type="button"
-                    className="fc-btn fc-btn-primary fc-btn-sm"
-                    onClick={() => void update.revealDownloadedFile()}
-                  >
-                    打开安装包所在文件夹
-                  </button>
-                  {update.distributionKind !== 'installed' && (
-                    <button
-                      type="button"
-                      className="fc-btn fc-btn-secondary fc-btn-sm"
-                      onClick={() => void update.openDataDir()}
-                    >
-                      打开当前数据目录
-                    </button>
+                  {update.canAutoInstall ? (
+                    <>
+                      <button
+                        type="button"
+                        className="fc-btn fc-btn-primary fc-btn-sm"
+                        disabled={update.installing || update.quitting}
+                        onClick={() => void handleInPlaceInstall(false)}
+                      >
+                        {update.installing ? '正在等待任务空闲并准备安装…' : '安全重启并原地安装更新'}
+                      </button>
+                      <button
+                        type="button"
+                        className="fc-btn fc-btn-secondary fc-btn-sm"
+                        disabled={update.installing || update.quitting}
+                        onClick={() => void update.revealDownloadedFile()}
+                      >
+                        打开安装包所在文件夹
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        className="fc-btn fc-btn-primary fc-btn-sm"
+                        onClick={() => void update.revealDownloadedFile()}
+                      >
+                        打开安装包所在文件夹
+                      </button>
+                      {update.distributionKind !== 'installed' && (
+                        <button
+                          type="button"
+                          className="fc-btn fc-btn-secondary fc-btn-sm"
+                          onClick={() => void update.openDataDir()}
+                        >
+                          打开当前数据目录
+                        </button>
+                      )}
+                    </>
                   )}
                   <button
                     type="button"
                     className="fc-btn fc-btn-secondary fc-btn-sm"
-                    disabled={update.quitting}
+                    disabled={update.quitting || update.installing}
                     onClick={() => void handleSafeQuit(false)}
                   >
                     {update.quitting ? '正在等待任务空闲并退出…' : '安全退出托盘'}
                   </button>
                 </div>
+                {confirmForceInstall && update.canAutoInstall && (
+                  <div className="fc-update-force-row">
+                    <span className="fc-hint">当前仍有进行中任务；如确认需中止等待并立即升级，也可强制安装：</span>
+                    <button
+                      type="button"
+                      className="fc-btn fc-btn-ghost fc-btn-sm"
+                      disabled={update.installing || update.quitting}
+                      onClick={() => void handleInPlaceInstall(true)}
+                    >
+                      强制安装
+                    </button>
+                  </div>
+                )}
                 {confirmForceQuit && (
                   <div className="fc-update-force-row">
                     <span className="fc-hint">若确认需强制中止当前等待，也可强制退出：</span>
                     <button
                       type="button"
                       className="fc-btn fc-btn-ghost fc-btn-sm"
-                      disabled={update.quitting}
+                      disabled={update.quitting || update.installing}
                       onClick={() => void handleSafeQuit(true)}
                     >
                       强制退出

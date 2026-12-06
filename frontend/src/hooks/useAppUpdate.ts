@@ -4,8 +4,10 @@ import { api, ApiError, setApiRuntime } from '../api.ts'
 import {
   cancelDesktopUpdateDownload,
   checkDesktopUpdates,
+  dismissDesktopPostUpgradeNotice,
   downloadDesktopUpdate,
   getDesktopUpdateState,
+  installDesktopUpdateNow as invokeInstallDesktopUpdateNow,
   openDesktopDataDir,
   revealDownloadedUpdate,
   safeQuitDesktop,
@@ -31,6 +33,8 @@ export interface AppUpdateController {
   configured: boolean
   autoCheckEnabled: boolean
   ignoredVersion: string | null
+  barkConfigured: boolean
+  barkNotifyOnUpdateEnabled: boolean
   status:
     | 'idle'
     | 'checking'
@@ -53,15 +57,20 @@ export interface AppUpdateController {
   dockerDigest: string | null
   dockerArchitectures: string[]
   desktopState: DesktopUpdateState | null
+  signatureVerified: boolean
+  canAutoInstall: boolean
+  postUpgradeNoticeVersion: string | null
   activeTasksCount: number
   busyAction: boolean
   quitting: boolean
+  installing: boolean
   errorMessage: string | null
   noticeMessage: string | null
   clearNotice: () => void
   refresh: () => Promise<void>
   checkNow: () => Promise<void>
   setAutoCheckEnabled: (enabled: boolean) => Promise<void>
+  setBarkNotifyOnUpdateEnabled: (enabled: boolean) => Promise<void>
   ignoreTargetVersion: () => Promise<void>
   clearIgnoredVersion: () => Promise<void>
   startDesktopDownload: (assetKind?: 'installer' | 'portable') => Promise<void>
@@ -69,6 +78,8 @@ export interface AppUpdateController {
   revealDownloadedFile: () => Promise<void>
   openDataDir: () => Promise<void>
   safeQuitForUpdate: (force?: boolean) => Promise<{ exiting: boolean; activeTasksCount: number; message: string | null }>
+  installDesktopUpdateNow: (force?: boolean) => Promise<{ exiting: boolean; activeTasksCount: number; message: string | null }>
+  dismissPostUpgradeNotice: () => Promise<void>
 }
 
 export function useAppUpdate(options: {
@@ -76,7 +87,7 @@ export function useAppUpdate(options: {
   canManageWebSettings: boolean
   desktopBootstrap: DesktopBootstrap | null
   onOpenDrawer: () => void
-  onBackendReconnected?: () => void
+  onBackendReconnected?: (payload: { apiBaseUrl: string; desktopToken: string }) => void
 }): AppUpdateController {
   const { authenticated, canManageWebSettings, desktopBootstrap, onOpenDrawer, onBackendReconnected } = options
   const isDesktop = Boolean(desktopBootstrap?.desktopMode)
@@ -85,6 +96,7 @@ export function useAppUpdate(options: {
   const [desktopState, setDesktopState] = useState<DesktopUpdateState | null>(null)
   const [busyAction, setBusyAction] = useState(false)
   const [quitting, setQuitting] = useState(false)
+  const [installing, setInstalling] = useState(false)
   const [actionError, setActionError] = useState<string | null>(null)
   const [noticeMessage, setNoticeMessage] = useState<string | null>(null)
 
@@ -131,7 +143,7 @@ export function useAppUpdate(options: {
           apiBaseUrl: evt.payload.apiBaseUrl,
           desktopToken: evt.payload.desktopToken,
         })
-        onBackendReconnected?.()
+        onBackendReconnected?.(evt.payload)
       }
     })
   }, [isDesktop, onOpenDrawer, onBackendReconnected])
@@ -189,6 +201,31 @@ export function useAppUpdate(options: {
         }
       } catch (err) {
         setActionError(err instanceof ApiError ? err.message : '保存自动检查设置失败')
+      } finally {
+        setBusyAction(false)
+      }
+    },
+    [isDesktop],
+  )
+
+  const setBarkNotifyOnUpdateEnabled = useCallback(
+    async (enabled: boolean) => {
+      if (isDesktop) return
+      setBusyAction(true)
+      setActionError(null)
+      setNoticeMessage(null)
+      try {
+        const next = await api.systemUpdatePatchSettings({
+          barkNotifyOnUpdateEnabled: enabled,
+        })
+        setWebSnapshot(next)
+        setNoticeMessage(
+          enabled
+            ? '已开启新版本发布 Bark 静默提醒（同一版本仅推送一次）'
+            : '已关闭新版本发布 Bark 提醒',
+        )
+      } catch (err) {
+        setActionError(err instanceof ApiError ? err.message : '保存发版 Bark 提醒设置失败')
       } finally {
         setBusyAction(false)
       }
@@ -298,6 +335,38 @@ export function useAppUpdate(options: {
     }
   }, [])
 
+  const installDesktopUpdateNow = useCallback(async (force = false) => {
+    setInstalling(true)
+    setActionError(null)
+    setNoticeMessage(null)
+    try {
+      const res = await invokeInstallDesktopUpdateNow(force)
+      if (!res) {
+        return { exiting: false, activeTasksCount: 0, message: '当前非桌面端环境' }
+      }
+      if (!res.exiting && res.message) {
+        setActionError(res.message)
+      }
+      return res
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '原地安装启动失败'
+      setActionError(msg)
+      return { exiting: false, activeTasksCount: 0, message: msg }
+    } finally {
+      setInstalling(false)
+    }
+  }, [])
+
+  const dismissPostUpgradeNotice = useCallback(async () => {
+    if (!isDesktop) return
+    try {
+      const next = await dismissDesktopPostUpgradeNotice()
+      if (next) setDesktopState(next)
+    } catch {
+      setDesktopState((prev) => (prev ? { ...prev, postUpgradeNoticeVersion: null } : prev))
+    }
+  }, [isDesktop])
+
   return useMemo<AppUpdateController>(() => {
     const currentVersion = isDesktop
       ? desktopState?.currentVersion ?? desktopBootstrap?.version ?? packageMeta.version
@@ -343,6 +412,8 @@ export function useAppUpdate(options: {
       configured,
       autoCheckEnabled,
       ignoredVersion,
+      barkConfigured: Boolean(webSnapshot?.barkConfigured),
+      barkNotifyOnUpdateEnabled: Boolean(webSnapshot?.barkNotifyOnUpdateEnabled),
       status,
       lastCheckedAt,
       updateAvailable,
@@ -357,15 +428,20 @@ export function useAppUpdate(options: {
       dockerDigest: webSnapshot?.latestRelease?.digest ?? null,
       dockerArchitectures: webSnapshot?.latestRelease?.architectures ?? [],
       desktopState,
+      signatureVerified: Boolean(desktopState?.signatureVerified),
+      canAutoInstall: Boolean(desktopState?.canAutoInstall),
+      postUpgradeNoticeVersion: isDesktop ? desktopState?.postUpgradeNoticeVersion ?? null : null,
       activeTasksCount: webSnapshot?.activeTasksCount ?? 0,
       busyAction,
       quitting,
+      installing,
       errorMessage: actionError ?? (isDesktop ? desktopState?.errorMessage ?? null : webSnapshot?.errorMessage ?? null),
       noticeMessage,
       clearNotice: () => setNoticeMessage(null),
       refresh,
       checkNow,
       setAutoCheckEnabled,
+      setBarkNotifyOnUpdateEnabled,
       ignoreTargetVersion,
       clearIgnoredVersion,
       startDesktopDownload,
@@ -373,6 +449,8 @@ export function useAppUpdate(options: {
       revealDownloadedFile,
       openDataDir,
       safeQuitForUpdate,
+      installDesktopUpdateNow,
+      dismissPostUpgradeNotice,
     }
   }, [
     actionError,
@@ -382,7 +460,10 @@ export function useAppUpdate(options: {
     clearIgnoredVersion,
     desktopBootstrap,
     desktopState,
+    dismissPostUpgradeNotice,
     ignoreTargetVersion,
+    installDesktopUpdateNow,
+    installing,
     isDesktop,
     noticeMessage,
     openDataDir,
@@ -391,6 +472,7 @@ export function useAppUpdate(options: {
     revealDownloadedFile,
     safeQuitForUpdate,
     setAutoCheckEnabled,
+    setBarkNotifyOnUpdateEnabled,
     startDesktopDownload,
     targetVersion,
     webSnapshot,

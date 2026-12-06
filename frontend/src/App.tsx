@@ -26,7 +26,7 @@ import { TargetDetailDrawer } from './components/drawers/TargetDetailDrawer.tsx'
 import { TemplateEditorDrawer } from './components/drawers/TemplateEditorDrawer.tsx'
 import { FeedbackModal } from './components/shell/FeedbackModal.tsx'
 import { Sidebar } from './components/shell/Sidebar.tsx'
-import { FeedbackIcon, MenuIcon } from './components/ui/Icons.tsx'
+import { CheckIcon, CloseIcon, FeedbackIcon, MenuIcon } from './components/ui/Icons.tsx'
 import { JobsStatsView } from './components/views/JobsStatsView.tsx'
 import { LoginView } from './components/views/LoginView.tsx'
 import { SettingsView } from './components/views/SettingsView.tsx'
@@ -266,14 +266,33 @@ export default function App() {
     setDrawer({ kind: 'app-update' })
   }, [setDrawer])
 
+  const handleBackendReconnected = useCallback(
+    (payload: { apiBaseUrl: string; desktopToken: string }) => {
+      setDesktopBootstrap((prev) =>
+        prev
+          ? {
+              ...prev,
+              apiBaseUrl: payload.apiBaseUrl,
+              desktopToken: payload.desktopToken,
+            }
+          : prev,
+      )
+      setGlobalError(null)
+      if (currentUser) {
+        void refresh()
+      } else {
+        void checkAuth()
+      }
+    },
+    [checkAuth, currentUser, refresh],
+  )
+
   const appUpdate = useAppUpdate({
     authenticated: Boolean(currentUser),
     canManageWebSettings: Boolean(currentUser?.isSuperuser),
     desktopBootstrap,
     onOpenDrawer: handleOpenUpdateDrawer,
-    onBackendReconnected: () => {
-      void checkAuth()
-    },
+    onBackendReconnected: handleBackendReconnected,
   })
 
   const tasks = useBackgroundTasks({
@@ -463,6 +482,36 @@ export default function App() {
         />
 
         <main className="fc-main">
+          {appUpdate.postUpgradeNoticeVersion && (
+            <div className="fc-upgrade-notice-banner" role="status">
+              <div className="fc-upgrade-notice-main">
+                <CheckIcon width={15} height={15} />
+                <span>
+                  已安全升级至{' '}
+                  <strong>{formatProjectVersion(appUpdate.postUpgradeNoticeVersion)}</strong>
+                  ，内置后台服务已就绪。
+                </span>
+              </div>
+              <div className="fc-upgrade-notice-actions">
+                <button
+                  type="button"
+                  className="fc-btn fc-btn-ghost fc-btn-sm"
+                  onClick={handleOpenUpdateDrawer}
+                >
+                  查看更新日志
+                </button>
+                <button
+                  type="button"
+                  className="fc-btn fc-btn-ghost fc-btn-icon"
+                  aria-label="关闭升级完成提示"
+                  onClick={() => void appUpdate.dismissPostUpgradeNotice()}
+                >
+                  <CloseIcon width={14} height={14} />
+                </button>
+              </div>
+            </div>
+          )}
+
           {globalError && (
             <div className="fc-alert is-error" style={{ margin: '12px 24px 0' }}>
               {globalError}

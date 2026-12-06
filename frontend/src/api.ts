@@ -491,6 +491,7 @@ export const api = {
   systemUpdatePatchSettings: (payload: {
     autoCheckEnabled?: boolean
     ignoredVersion?: string | null
+    barkNotifyOnUpdateEnabled?: boolean
   }) =>
     request<import('./types').SystemUpdateSnapshot>('/api/system/update/settings', {
       method: 'PATCH',
