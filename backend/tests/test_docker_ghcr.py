@@ -27,7 +27,7 @@ def test_compute_ghcr_metadata_handles_main_semver_prerelease_branch_and_upperca
 ):
     mod = _load_ghcr_tags_module()
 
-    # 1) 大写用户名 Fork + main 分支推送 -> 全小写镜像名 + latest + sha-<7>
+    # 1) 大写用户名 Fork + main 分支推送 -> 全小写镜像名 + edge + sha-<7>（不覆盖 latest）
     main_meta = mod.compute_ghcr_metadata(
         repository="MyUser/Flame-Contractor",
         ref="refs/heads/main",
@@ -37,10 +37,12 @@ def test_compute_ghcr_metadata_handles_main_semver_prerelease_branch_and_upperca
     assert main_meta["short_sha"] == "96e3d2e"
     assert main_meta["tags"] == [
         "ghcr.io/myuser/flame-contractor:sha-96e3d2e",
-        "ghcr.io/myuser/flame-contractor:latest",
+        "ghcr.io/myuser/flame-contractor:edge",
     ]
+    assert main_meta["promote_latest"] is False
+    assert main_meta["stable_version"] is None
 
-    # 2) 正式语义版本标签 v0.2.0 -> v0.2.0 + 0.2.0 + latest + sha-<7>
+    # 2) 正式语义版本标签 v0.2.0 -> 不可变标签集，latest 由双架构校验后的串行推广阶段打标
     release_meta = mod.compute_ghcr_metadata(
         repository="oinzc/flame-contractor",
         ref="refs/tags/v0.2.0",
@@ -50,8 +52,9 @@ def test_compute_ghcr_metadata_handles_main_semver_prerelease_branch_and_upperca
         "ghcr.io/oinzc/flame-contractor:sha-96e3d2e",
         "ghcr.io/oinzc/flame-contractor:v0.2.0",
         "ghcr.io/oinzc/flame-contractor:0.2.0",
-        "ghcr.io/oinzc/flame-contractor:latest",
     ]
+    assert release_meta["promote_latest"] is True
+    assert release_meta["stable_version"] == "0.2.0"
 
     # 3) 预发布版本标签 v0.2.0-rc.1 -> 严禁覆盖 latest
     prerelease_meta = mod.compute_ghcr_metadata(
@@ -101,6 +104,8 @@ def test_compute_ghcr_metadata_handles_main_semver_prerelease_branch_and_upperca
     )
     assert lines["image"] == "ghcr.io/oinzc/flame-contractor"
     assert lines["short_sha"] == "96e3d2e"
+    assert lines["promote_latest"] == "true"
+    assert lines["stable_version"] == "0.2.0"
     assert "ghcr.io/oinzc/flame-contractor:v0.2.0" in lines["tags"].split()
 
 
@@ -126,13 +131,18 @@ def test_workflows_compose_and_dockerignore_enforce_ghcr_and_loopback_contracts(
         "build-amd64",
         "build-arm64",
         "publish-manifest",
+        "promote-docker-stable",
     }
     assert jobs["build-amd64"]["runs-on"] == "ubuntu-latest"
     assert jobs["build-arm64"]["runs-on"] == "ubuntu-24.04-arm"
     assert jobs["build-amd64"]["permissions"]["packages"] == "write"
     assert jobs["build-arm64"]["permissions"]["packages"] == "write"
     assert jobs["publish-manifest"]["permissions"]["packages"] == "write"
+    assert jobs["promote-docker-stable"]["permissions"]["packages"] == "write"
     assert set(jobs["publish-manifest"]["needs"]) == {"build-amd64", "build-arm64"}
+    promote_needs = jobs["promote-docker-stable"]["needs"]
+    promote_needs_set = {promote_needs} if isinstance(promote_needs, str) else set(promote_needs)
+    assert "publish-manifest" in promote_needs_set
 
     # 仅使用已升级的 @v7 官方基础 Action，包含 /health 冒烟、OCI source 标签与多架构合并
     for line in publish_raw.splitlines():

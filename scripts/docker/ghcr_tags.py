@@ -5,9 +5,15 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 import re
+import sys
 
-_STABLE_SEMVER_TAG_RE = re.compile(r"^v(\d+\.\d+\.\d+)$")
-_PRERELEASE_SEMVER_TAG_RE = re.compile(r"^v(\d+\.\d+\.\d+-[0-9A-Za-z.-]+)$")
+if __package__:
+    from ..release_manifest import is_stable_semver_tag
+else:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from release_manifest import is_stable_semver_tag
+
+_PRERELEASE_SEMVER_TAG_RE = re.compile(r"^v([0-9]+\.[0-9]+\.[0-9]+-[0-9A-Za-z.-]+)$")
 _SAFE_DOCKER_TAG_RE = re.compile(r"^v[0-9A-Za-z._-]{1,120}$")
 
 
@@ -23,23 +29,17 @@ def compute_ghcr_metadata(repository: str, ref: str, sha: str) -> dict[str, obje
     image = f"ghcr.io/{repo_clean}"
     short_sha = sha_clean[:7]
     tags: list[str] = [f"{image}:sha-{short_sha}"]
+    stable_version = None
 
     ref_clean = ref.strip()
     if ref_clean == "refs/heads/main":
-        tags.append(f"{image}:latest")
+        tags.append(f"{image}:edge")
     elif ref_clean.startswith("refs/tags/"):
         tag_name = ref_clean.removeprefix("refs/tags/")
-        stable_match = _STABLE_SEMVER_TAG_RE.fullmatch(tag_name)
         prerelease_match = _PRERELEASE_SEMVER_TAG_RE.fullmatch(tag_name)
-        if stable_match:
-            version_no_v = stable_match.group(1)
-            tags.extend(
-                [
-                    f"{image}:{tag_name}",
-                    f"{image}:{version_no_v}",
-                    f"{image}:latest",
-                ]
-            )
+        if is_stable_semver_tag(tag_name):
+            stable_version = tag_name[1:]
+            tags.extend([f"{image}:{tag_name}", f"{image}:{stable_version}"])
         elif prerelease_match:
             version_no_v = prerelease_match.group(1)
             tags.extend(
@@ -55,6 +55,8 @@ def compute_ghcr_metadata(repository: str, ref: str, sha: str) -> dict[str, obje
         "image": image,
         "short_sha": short_sha,
         "tags": tags,
+        "promote_latest": stable_version is not None,
+        "stable_version": stable_version,
     }
 
 
@@ -71,17 +73,19 @@ def main() -> None:
     args = parser.parse_args()
 
     meta = compute_ghcr_metadata(args.repository, args.ref, args.sha)
-    tags_joined = " ".join(meta["tags"])
+    output = (
+        f"image={meta['image']}\n"
+        f"short_sha={meta['short_sha']}\n"
+        f"tags={' '.join(meta['tags'])}\n"
+        f"promote_latest={str(meta['promote_latest']).lower()}\n"
+        f"stable_version={meta['stable_version'] or ''}\n"
+    )
     if args.github_output:
         out_path = Path(args.github_output)
         with out_path.open("a", encoding="utf-8") as fh:
-            fh.write(f"image={meta['image']}\n")
-            fh.write(f"short_sha={meta['short_sha']}\n")
-            fh.write(f"tags={tags_joined}\n")
+            fh.write(output)
     else:
-        print(f"image={meta['image']}")
-        print(f"short_sha={meta['short_sha']}")
-        print(f"tags={tags_joined}")
+        print(output, end="")
 
 
 if __name__ == "__main__":

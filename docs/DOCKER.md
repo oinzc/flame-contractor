@@ -20,7 +20,9 @@ Docker Desktop 必须保持运行。宿主机休眠、关机或退出 Docker 后
 
 ### 方式一：直接拉取 GHCR 预构建镜像（免克隆源码）
 
-每次推送 `main` 或发布 `v*` 标签时，`.github/workflows/publish-ghcr.yml` 会自动在原生双架构节点构建并发布 `ghcr.io/oinzc/flame-contractor:latest`（以及 `vX.Y.Z` / `sha-<short>` 标签）。只需准备 `.env`（含至少 32 位 `FLAME_SECRET_KEY`）与 [README.md](../README.md) 中的 `compose.yaml`，执行 `docker compose up -d` 即可启动；升级执行 `docker compose pull && docker compose up -d`。
+推送 `main` 或发版 Tag 时，`.github/workflows/publish-ghcr.yml` 会在原生 `linux/amd64` 与 `linux/arm64` 节点构建并发布 `ghcr.io/oinzc/flame-contractor`。日常部署使用 `:latest`，它只指向通过双架构验证和防回拨检查的正式版本。试用开发版本可选 `:edge`，它跟随 `main`。需要固定版本时可选 `:vX.Y.Z` 或 `:X.Y.Z`，也可通过 `:sha-<short>` 定位特定提交的构建。
+
+准备 `.env`（含至少 32 位 `FLAME_SECRET_KEY`）和 [README.md](../README.md) 中的 `compose.yaml` 后，执行 `docker compose up -d` 启动。使用 `:latest` 或 `:edge` 时执行 `docker compose pull && docker compose up -d` 获取所选通道的新版本。
 
 ### 方式二：在源码仓库根目录本地构建
 
