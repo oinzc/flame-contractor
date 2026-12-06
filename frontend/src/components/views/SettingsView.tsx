@@ -38,6 +38,7 @@ import {
   validateBarkUrlInput,
   type BackupImportSummaryView,
 } from '../../lib/workspace.ts'
+import type { AppUpdateController } from '../../hooks/useAppUpdate.ts'
 import type { Account, AuthSessionRead, SchedulerStatus, User } from '../../types.ts'
 import { FeedbackComposer } from '../shell/FeedbackComposer.tsx'
 import { FeedbackThreadsPanel } from '../shell/FeedbackThreadsPanel.tsx'
@@ -67,6 +68,8 @@ export interface SettingsViewProps {
   themePreference: ThemePreference
   resolvedTheme: ResolvedTheme
   unreadFeedbackCount?: number
+  appUpdate?: AppUpdateController | null
+  onOpenUpdateDrawer?: () => void
   onChangeTheme: (next: ThemePreference) => void
   onChanged: () => Promise<void> | void
   onLogout: () => void
@@ -80,6 +83,8 @@ export function SettingsView({
   themePreference,
   resolvedTheme,
   unreadFeedbackCount = 0,
+  appUpdate = null,
+  onOpenUpdateDrawer,
   onChangeTheme,
   onChanged,
   onLogout,
@@ -794,6 +799,72 @@ export function SettingsView({
                   <ThemeSwitcher value={themePreference} onChange={onChangeTheme} />
                 </div>
               </section>
+
+              {appUpdate && (
+                <section className="fc-card">
+                  <div className="fc-settings-row" style={{ flexWrap: 'wrap', gap: 10 }}>
+                    <div style={{ minWidth: 0, flex: '1 1 200px' }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                        <h2 style={{ fontSize: 15.5, fontWeight: 600 }}>应用版本与更新</h2>
+                        <StatusPill
+                          tone={appUpdate.updateAvailable ? 'warn' : appUpdate.status === 'error' ? 'err' : 'neutral'}
+                          dot
+                        >
+                          {appUpdate.updateAvailable && appUpdate.targetVersion
+                            ? `可更新至 ${formatProjectVersion(appUpdate.targetVersion)}`
+                            : appVersionLabel}
+                        </StatusPill>
+                      </div>
+                      <p className="fc-hint" style={{ marginTop: 3 }}>
+                        {!appUpdate.configured
+                          ? '当前构建未配置自动更新源，可手动前往官网或 GitHub 查看新版本。'
+                          : appUpdate.lastCheckedAt
+                            ? `最近检查：${formatDateTime(appUpdate.lastCheckedAt)}`
+                            : '仅只读拉取官方版本清单，绝不上传任何业务或账号信息。'}
+                      </p>
+                    </div>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                      {(isDesktop || user.isSuperuser) && appUpdate.configured && (
+                        <button
+                          type="button"
+                          className="fc-btn fc-btn-secondary fc-btn-sm"
+                          disabled={appUpdate.busyAction || appUpdate.status === 'checking'}
+                          onClick={() => void appUpdate.checkNow()}
+                        >
+                          {appUpdate.status === 'checking' || appUpdate.busyAction ? '检查中…' : '立即检查'}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="fc-btn fc-btn-primary fc-btn-sm"
+                        onClick={() => onOpenUpdateDrawer?.()}
+                      >
+                        {appUpdate.updateAvailable ? '查看更新详情' : '历史版本日志'}
+                      </button>
+                    </div>
+                  </div>
+                  {(isDesktop || user.isSuperuser) && appUpdate.configured && (
+                    <div className="fc-settings-row" style={{ borderBottom: 'none', paddingBottom: 0 }}>
+                      <div>
+                        <div style={{ fontSize: 13.5, fontWeight: 500, color: 'var(--ink)' }}>
+                          自动低频检查新版本
+                        </div>
+                        <p className="fc-hint">
+                          {isDesktop
+                            ? '桌面常驻托盘按 6 小时节流静默检查官方 R2 清单，不打扰续火执行。'
+                            : '服务端每 3–6 小时静默检查一次正式版镜像清单，发现新版时在侧边栏轻提示。'}
+                        </p>
+                      </div>
+                      <Switch
+                        checked={appUpdate.autoCheckEnabled}
+                        disabled={appUpdate.busyAction}
+                        label="自动低频检查新版本"
+                        onChange={(next) => void appUpdate.setAutoCheckEnabled(next)}
+                      />
+                    </div>
+                  )}
+                </section>
+              )}
 
               <section className="fc-card">
                 <div className="fc-settings-row" style={{ flexWrap: 'wrap', borderBottom: 'none', paddingBottom: 0 }}>

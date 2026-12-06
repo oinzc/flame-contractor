@@ -404,12 +404,17 @@ test('pickDefaultScreenshotAttempt prefers latest available shot then latest exp
   )
 })
 
-test('resolveDrawerOnViewChange closes job-detail across view switches while preserving same-view clicks', () => {
+test('resolveDrawerOnViewChange closes job-detail and app-update across view switches while preserving same-view clicks', () => {
   const jobDrawer = { kind: 'job-detail' as const, jobId: 'j1' }
   assert.deepEqual(resolveDrawerOnViewChange('jobs', 'jobs', jobDrawer), jobDrawer)
   assert.deepEqual(resolveDrawerOnViewChange('targets', 'targets', jobDrawer), jobDrawer)
   assert.deepEqual(resolveDrawerOnViewChange('jobs', 'targets', jobDrawer), { kind: 'closed' })
   assert.deepEqual(resolveDrawerOnViewChange('targets', 'jobs', jobDrawer), { kind: 'closed' })
+
+  const updateDrawer = { kind: 'app-update' as const }
+  assert.deepEqual(resolveDrawerOnViewChange('settings', 'settings', updateDrawer), updateDrawer)
+  assert.deepEqual(resolveDrawerOnViewChange('settings', 'targets', updateDrawer), { kind: 'closed' })
+  assert.deepEqual(resolveDrawerOnViewChange('targets', 'settings', updateDrawer), { kind: 'closed' })
 })
 
 test('shouldReloadOpenJobDetail detects external status or timestamp updates for the active job', () => {

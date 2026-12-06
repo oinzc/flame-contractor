@@ -4,6 +4,8 @@ export const PROJECT_LINKS = {
   releasesUrl: 'https://github.com/oinzc/flame-contractor/releases',
   issuesUrl: 'https://github.com/oinzc/flame-contractor/issues',
   discussionsUrl: 'https://github.com/oinzc/flame-contractor/discussions',
+  websiteUrl: 'https://flame.20190415.cloud',
+  r2WindowsPrefix: 'https://dl.20190415.cloud/windows/',
 } as const
 
 export interface BugReportLinkOptions {
@@ -11,16 +13,39 @@ export interface BugReportLinkOptions {
   isDesktop?: boolean
 }
 
+function matchesPrefixWithBoundary(url: string, prefix: string): boolean {
+  if (!url.startsWith(prefix)) return false
+  if (url.length === prefix.length) return true
+  const nextChar = url[prefix.length]
+  return nextChar === '/' || nextChar === '?' || nextChar === '#'
+}
+
 export function isAllowedProjectExternalUrl(url: string): boolean {
   const clean = url.trim()
-  if (!clean.startsWith(PROJECT_LINKS.repoUrl)) return false
-  if (clean.length > PROJECT_LINKS.repoUrl.length) {
-    const nextChar = clean[PROJECT_LINKS.repoUrl.length]
-    if (nextChar !== '/' && nextChar !== '?' && nextChar !== '#') {
+  if (!clean || /[\s"'`|\r\n\0]/.test(clean) || clean.includes('..')) {
+    return false
+  }
+  if (matchesPrefixWithBoundary(clean, PROJECT_LINKS.repoUrl)) {
+    return true
+  }
+  if (matchesPrefixWithBoundary(clean, PROJECT_LINKS.websiteUrl)) {
+    return true
+  }
+  if (clean.startsWith(PROJECT_LINKS.r2WindowsPrefix)) {
+    try {
+      const parsed = new URL(clean)
+      return (
+        parsed.protocol === 'https:' &&
+        parsed.hostname === 'dl.20190415.cloud' &&
+        parsed.pathname.startsWith('/windows/') &&
+        !parsed.search &&
+        !parsed.hash
+      )
+    } catch {
       return false
     }
   }
-  return !/[\s"'`|\r\n\0]/.test(clean)
+  return false
 }
 
 export function formatProjectVersion(raw?: string | null): string {

@@ -483,4 +483,17 @@ export const api = {
     }
     return (await response.json()) as import('./types').BackupImportResult
   },
+  systemUpdate: () => request<import('./types').SystemUpdateSnapshot>('/api/system/update'),
+  systemUpdateCheck: () =>
+    request<import('./types').SystemUpdateSnapshot>('/api/system/update/check', {
+      method: 'POST',
+    }),
+  systemUpdatePatchSettings: (payload: {
+    autoCheckEnabled?: boolean
+    ignoredVersion?: string | null
+  }) =>
+    request<import('./types').SystemUpdateSnapshot>('/api/system/update/settings', {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
 }

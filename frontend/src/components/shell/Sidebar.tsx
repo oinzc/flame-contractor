@@ -34,6 +34,9 @@ export interface SidebarProps {
   onCreateAccount: () => void
   onInspectScan: (accountId: string) => void
   onOpenFeedback: () => void
+  onOpenUpdate: () => void
+  appVersionLabel: string
+  updateAvailableVersion?: string | null
   unreadFeedbackCount?: number
 }
 
@@ -54,6 +57,9 @@ export function Sidebar({
   onCreateAccount,
   onInspectScan,
   onOpenFeedback,
+  onOpenUpdate,
+  appVersionLabel,
+  updateAvailableVersion = null,
   unreadFeedbackCount = 0,
 }: SidebarProps) {
   function navTo(next: WorkspaceView) {
@@ -192,7 +198,25 @@ export function Sidebar({
           <ThemeSwitcher value={themePreference} onChange={onChangeTheme} compact />
         </div>
 
-        <div className="fc-sidebar-links" aria-label="项目源码">
+        <div className="fc-sidebar-links" aria-label="版本与源码">
+          <button
+            type="button"
+            className={`fc-sidebar-version-pill${updateAvailableVersion ? ' has-update' : ''}`}
+            onClick={() => {
+              onCloseMobile()
+              onOpenUpdate()
+            }}
+            title={
+              updateAvailableVersion
+                ? `发现新版本 ${updateAvailableVersion}，点击查看更新内容`
+                : `当前版本 ${appVersionLabel}，点击检查更新`
+            }
+          >
+            {updateAvailableVersion && <span className="fc-sidebar-version-dot" aria-hidden="true" />}
+            <span>
+              {updateAvailableVersion ? `新版本 ${updateAvailableVersion}` : appVersionLabel}
+            </span>
+          </button>
           <a
             href={PROJECT_LINKS.repoUrl}
             target="_blank"

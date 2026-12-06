@@ -672,3 +672,35 @@ export type DrawerState =
   | { kind: 'create-account' }
   | { kind: 'create-target' }
   | { kind: 'template-editor'; templateId: string | null }
+  | { kind: 'app-update' }
+
+export interface SystemUpdateRelease {
+  versionName: string
+  publishedAt: string | null
+  releasePageUrl: string | null
+  image: string
+  stableTag: string
+  digest: string | null
+  architectures: string[]
+  changelog: string
+  recentReleases: Array<{
+    versionName: string
+    publishedAt: string | null
+    changelog: string
+  }>
+}
+
+export interface SystemUpdateSnapshot {
+  currentVersion: string
+  deployFlavor: 'desktop' | 'docker-official' | 'docker-custom' | 'self-hosted'
+  configuredImage: string | null
+  configured: boolean
+  autoCheckEnabled: boolean
+  ignoredVersion: string | null
+  status: 'idle' | 'checking' | 'up_to_date' | 'update_available' | 'error'
+  lastCheckedAt: string | null
+  updateAvailable: boolean
+  latestRelease: SystemUpdateRelease | null
+  activeTasksCount: number
+  errorMessage: string | null
+}

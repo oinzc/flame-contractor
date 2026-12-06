@@ -2,13 +2,75 @@
  * Tauri v2 桌面运行时桥接层（零外部依赖，浏览器/Docker 环境自动静默降级）。
  */
 
+export type DesktopDistributionKind = 'installed' | 'portable' | 'unknown'
+
 export interface DesktopBootstrap {
   desktopMode: boolean
   apiBaseUrl: string
   desktopToken: string
   dataDir: string
   version: string
+  distributionKind?: DesktopDistributionKind
+  updateConfigured?: boolean
 }
+
+export interface DesktopUpdateAssetInfo {
+  filename: string
+  fileSize: number
+  sha256: string
+  downloadUrl: string
+  fallbackUrl: string | null
+}
+
+export interface DesktopUpdateReleaseInfo {
+  versionName: string
+  publishedAt: string | null
+  releasePageUrl: string | null
+  changelog: string
+  recentReleases: Array<{
+    versionName: string
+    publishedAt: string | null
+    changelog: string
+  }>
+  installer: DesktopUpdateAssetInfo
+  portable: DesktopUpdateAssetInfo
+}
+
+export interface DesktopUpdateState {
+  currentVersion: string
+  distributionKind: DesktopDistributionKind
+  configured: boolean
+  autoCheckEnabled: boolean
+  ignoredVersion: string | null
+  status:
+    | 'idle'
+    | 'checking'
+    | 'up_to_date'
+    | 'update_available'
+    | 'downloading'
+    | 'verifying'
+    | 'ready'
+    | 'error'
+  lastCheckedAt: string | null
+  updateAvailable: boolean
+  latestRelease: DesktopUpdateReleaseInfo | null
+  downloadedBytes: number
+  totalBytes: number
+  downloadedFilePath: string | null
+  downloadedAssetKind: 'installer' | 'portable' | null
+  errorMessage: string | null
+}
+
+export interface DesktopSafeQuitResult {
+  exiting: boolean
+  activeTasksCount: number
+  message: string | null
+}
+
+export type DesktopHostEvent =
+  | { type: 'update-state'; payload: DesktopUpdateState }
+  | { type: 'open-update-drawer'; payload?: Record<string, unknown> }
+  | { type: 'backend-reconnected'; payload: { apiBaseUrl: string; desktopToken: string } }
 
 interface TauriInternals {
   invoke?: <T = unknown>(cmd: string, args?: Record<string, unknown>) => Promise<T>
@@ -57,4 +119,71 @@ export async function openDesktopExternalUrl(url: string): Promise<boolean> {
   if (!invoke) return false
   await invoke('open_external_url', { url })
   return true
+}
+
+export async function getDesktopUpdateState(): Promise<DesktopUpdateState | null> {
+  const invoke = getTauriInvoke()
+  if (!invoke) return null
+  return invoke<DesktopUpdateState>('get_desktop_update_state')
+}
+
+export async function checkDesktopUpdates(manual: boolean): Promise<DesktopUpdateState | null> {
+  const invoke = getTauriInvoke()
+  if (!invoke) return null
+  return invoke<DesktopUpdateState>('check_desktop_updates', { manual })
+}
+
+export async function setDesktopUpdateSettings(params: {
+  autoCheck?: boolean
+  ignoredVersion?: string | null
+  clearIgnoredVersion?: boolean
+}): Promise<DesktopUpdateState | null> {
+  const invoke = getTauriInvoke()
+  if (!invoke) return null
+  return invoke<DesktopUpdateState>('set_desktop_update_settings', {
+    autoCheck: params.autoCheck ?? null,
+    ignoredVersion: params.ignoredVersion ?? null,
+    clearIgnoredVersion: Boolean(params.clearIgnoredVersion),
+  })
+}
+
+export async function downloadDesktopUpdate(
+  assetKind?: 'installer' | 'portable',
+): Promise<DesktopUpdateState | null> {
+  const invoke = getTauriInvoke()
+  if (!invoke) return null
+  return invoke<DesktopUpdateState>('download_desktop_update', {
+    assetKind: assetKind ?? null,
+  })
+}
+
+export async function cancelDesktopUpdateDownload(): Promise<DesktopUpdateState | null> {
+  const invoke = getTauriInvoke()
+  if (!invoke) return null
+  return invoke<DesktopUpdateState>('cancel_desktop_update_download')
+}
+
+export async function revealDownloadedUpdate(): Promise<void> {
+  const invoke = getTauriInvoke()
+  if (!invoke) return
+  await invoke('reveal_downloaded_update')
+}
+
+export async function safeQuitDesktop(force = false): Promise<DesktopSafeQuitResult | null> {
+  const invoke = getTauriInvoke()
+  if (!invoke) return null
+  return invoke<DesktopSafeQuitResult>('safe_quit_desktop', { force })
+}
+
+export function subscribeDesktopEvents(handler: (event: DesktopHostEvent) => void): () => void {
+  if (typeof window === 'undefined') return () => {}
+  const listener = (raw: Event) => {
+    const detail = (raw as CustomEvent<DesktopHostEvent | undefined>).detail
+    if (!detail || typeof detail !== 'object' || typeof detail.type !== 'string') return
+    handler(detail)
+  }
+  window.addEventListener('flame:desktop-event', listener)
+  return () => {
+    window.removeEventListener('flame:desktop-event', listener)
+  }
 }

@@ -15,6 +15,7 @@ import {
 } from './lib/feedback.ts'
 import { formatProjectVersion } from './lib/links.ts'
 import { AccountManageDrawer } from './components/drawers/AccountManageDrawer.tsx'
+import { AppUpdateDrawer } from './components/drawers/AppUpdateDrawer.tsx'
 import { CreateEntityDrawer } from './components/drawers/CreateEntityDrawer.tsx'
 import { DryRunDrawer } from './components/drawers/DryRunDrawer.tsx'
 import { JobDetailDrawer } from './components/drawers/JobDetailDrawer.tsx'
@@ -31,6 +32,7 @@ import { LoginView } from './components/views/LoginView.tsx'
 import { SettingsView } from './components/views/SettingsView.tsx'
 import { TargetsWorkspaceView } from './components/views/TargetsWorkspaceView.tsx'
 import { TemplatesView } from './components/views/TemplatesView.tsx'
+import { useAppUpdate } from './hooks/useAppUpdate.ts'
 import { useBackgroundTasks } from './hooks/useBackgroundTasks.ts'
 import { useThemePreference } from './hooks/useThemePreference.ts'
 import { useWorkspaceUrlState } from './hooks/useWorkspaceUrlState.ts'
@@ -260,6 +262,20 @@ export default function App() {
     }
   }, [currentUser, schedulerStatus?.enabled])
 
+  const handleOpenUpdateDrawer = useCallback(() => {
+    setDrawer({ kind: 'app-update' })
+  }, [setDrawer])
+
+  const appUpdate = useAppUpdate({
+    authenticated: Boolean(currentUser),
+    canManageWebSettings: Boolean(currentUser?.isSuperuser),
+    desktopBootstrap,
+    onOpenDrawer: handleOpenUpdateDrawer,
+    onBackendReconnected: () => {
+      void checkAuth()
+    },
+  })
+
   const tasks = useBackgroundTasks({
     accounts,
     targets,
@@ -436,6 +452,13 @@ export default function App() {
             setDrawer({ kind: 'scan-reconcile' })
           }}
           onOpenFeedback={handleOpenFeedbackModal}
+          onOpenUpdate={handleOpenUpdateDrawer}
+          appVersionLabel={appVersionLabel}
+          updateAvailableVersion={
+            appUpdate.hasUnignoredUpdate && appUpdate.targetVersion
+              ? formatProjectVersion(appUpdate.targetVersion)
+              : null
+          }
           unreadFeedbackCount={unreadFeedbackCount}
         />
 
@@ -499,6 +522,8 @@ export default function App() {
               themePreference={themePreference}
               resolvedTheme={resolvedTheme}
               unreadFeedbackCount={unreadFeedbackCount}
+              appUpdate={appUpdate}
+              onOpenUpdateDrawer={handleOpenUpdateDrawer}
               onChangeTheme={setThemePreference}
               onChanged={refresh}
               onLogout={() => void handleLogout()}
@@ -622,6 +647,13 @@ export default function App() {
             await refresh()
             setDrawer({ kind: 'template-editor', templateId: saved.id })
           }}
+        />
+
+        <AppUpdateDrawer
+          open={drawer.kind === 'app-update'}
+          canManageWebSettings={Boolean(currentUser.isSuperuser)}
+          update={appUpdate}
+          onClose={closeDrawer}
         />
       </div>
 

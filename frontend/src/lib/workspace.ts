@@ -339,7 +339,8 @@ export function resolveDrawerOnViewChange(
     nextView === 'targets' &&
     current.kind !== 'template-editor' &&
     current.kind !== 'job-detail' &&
-    current.kind !== 'jobs-cleanup'
+    current.kind !== 'jobs-cleanup' &&
+    current.kind !== 'app-update'
   ) {
     return current
   }
