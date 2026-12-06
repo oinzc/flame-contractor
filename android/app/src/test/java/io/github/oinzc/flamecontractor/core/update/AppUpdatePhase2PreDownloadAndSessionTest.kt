@@ -2,6 +2,7 @@ package io.github.oinzc.flamecontractor.core.update
 
 import android.app.Activity
 import android.content.ContextWrapper
+import android.content.Intent
 import android.content.SharedPreferences
 import android.content.pm.PackageInstaller
 import io.github.oinzc.flamecontractor.execution.ExecutionMutex
@@ -10,7 +11,9 @@ import java.lang.reflect.Proxy
 import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import okhttp3.mockwebserver.MockResponse
@@ -279,6 +282,119 @@ class AppUpdatePhase2PreDownloadAndSessionTest {
             ),
             results.drop(1),
         )
+    }
+
+    @Test
+    fun `execution mutex stays locked past 2m TTL while committed install session remains alive`() = runBlocking {
+        var sessionAlive = true
+        var abandonedIds = mutableListOf<Int>()
+        ExecutionMutex.attachInstallHandoffStore(
+            store = store,
+            isSessionAlive = { sessionAlive },
+            abandonSession = { id -> abandonedIds.add(id) },
+        )
+        val manager = preDownload { _, _, commit ->
+            commit(77) {}
+            ApkPackageInstallerOutcome.SessionCommitted(77)
+        }
+        assertEquals(AppUpdateInstallOutcome.Launched, manager.requestSafeInstall(context))
+        val afterTtl = System.currentTimeMillis() + 180_000L
+        // Session is still alive past 2m TTL -> abandon is attempted, lock MUST remain active!
+        assertTrue(ExecutionMutex.isInstallHandoffActive(afterTtl))
+        assertEquals(listOf(77), abandonedIds)
+
+        // Once system confirms session is gone, lock releases cleanly!
+        sessionAlive = false
+        assertFalse(ExecutionMutex.isInstallHandoffActive(afterTtl))
+        assertNull(store.preferences.value.installSessionId)
+    }
+
+    @Test
+    fun `background pending user action defers launch and resumes once host returns to foreground`() = runBlocking {
+        var bgNotifyCalls = 0
+        var foregroundLaunches = 0
+        val recordingContext = object : ContextWrapper(null) {
+            override fun startActivity(intent: Intent?) {
+                foregroundLaunches++
+            }
+        }
+        val manager = AppUpdateManager(
+            preferencesStore = store,
+            manifestUrlProvider = { server.url("/latest.json").toString() },
+            currentVersionName = "1.0.10",
+            currentVersionCode = 10,
+            isDebugVariant = false,
+            cacheDir = cacheDir,
+            clockMillis = { now },
+            allowCleartextForTests = true,
+            canRequestPackageInstalls = { true },
+            installerLauncher = { _, _ -> launcherCalls++ },
+            diagnosticLog = { _, _, _, _ -> },
+            onInstallHandoffCancelled = { reschedules++ },
+            onInstallConfirmationPendingInBackground = { bgNotifyCalls++ },
+            isInstallSessionAlive = { true },
+            packageInstallerSessionLauncher = { _, _, commit ->
+                commit(88) {}
+                ApkPackageInstallerOutcome.SessionCommitted(88)
+            },
+        )
+        manager.setWifiPreDownloadEnabled(true)
+        server.enqueue(MockResponse().setBody(manifest()))
+        server.enqueue(apkResponse())
+        manager.checkForUpdates(AppUpdateTrigger.MANUAL)
+        manager.dismissDialog()
+        assertTrue(manager.preDownloadLatestIfEligible())
+
+        // Host goes to background right after tapping Install
+        manager.setHostForeground(false)
+        assertEquals(AppUpdateInstallOutcome.Launched, manager.requestSafeInstall(recordingContext))
+
+        var bgStartActivityCalled = 0
+        val accepted = manager.onPackageInstallerPendingUserAction(
+            sessionId = 88,
+            confirmationIntent = Intent("android.content.pm.action.CONFIRM_INSTALL"),
+        ) {
+            bgStartActivityCalled++
+        }
+        assertTrue(accepted)
+        assertEquals(0, bgStartActivityCalled)
+        assertEquals(1, bgNotifyCalls)
+        assertTrue(manager.state.value.pendingInstallConfirmation)
+
+        // Returning to foreground automatically resumes confirmation ONCE
+        assertEquals(AppUpdateInstallOutcome.Launched, manager.onHostResumed(recordingContext))
+        assertEquals(1, foregroundLaunches)
+        // Second onResume does NOT auto-relaunch loop
+        assertNull(manager.onHostResumed(recordingContext))
+        assertEquals(1, foregroundLaunches)
+    }
+
+    @Test
+    fun `cancelling preDownload coroutine atomically reverts status so manual download is never stuck`() = runBlocking {
+        val manager = manager()
+        manager.setWifiPreDownloadEnabled(true)
+        server.enqueue(MockResponse().setBody(manifest()))
+        server.enqueue(apkResponse().setBodyDelay(2, TimeUnit.SECONDS))
+        val preDownloadJob = launch { manager.preDownloadLatestIfEligible() }
+        withTimeout(3_000L) {
+            manager.state.first { it.status is AppUpdateStatus.Downloading }
+            while (server.requestCount < 2) {
+                delay(15L)
+            }
+        }
+        preDownloadJob.cancel()
+        withTimeout(2_000L) {
+            preDownloadJob.join()
+        }
+        assertTrue(manager.state.value.status is AppUpdateStatus.UpdateAvailable)
+
+        // Manual download immediately works afterwards (not stuck busy)
+        server.enqueue(apkResponse())
+        manager.startDownload()
+        withTimeout(5_000L) {
+            manager.state.first { it.status is AppUpdateStatus.ReadyToInstall }
+        }
+        Unit
     }
 
     private fun manager(

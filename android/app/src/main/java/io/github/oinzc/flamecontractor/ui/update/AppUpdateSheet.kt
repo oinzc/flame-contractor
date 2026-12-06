@@ -573,7 +573,22 @@ fun AppUpdateSheet(
                             }
                         }
 
-                        when (val feedback = uiState.installFeedback) {
+                        if (uiState.pendingInstallConfirmation) {
+                            UpdateInfoBanner(
+                                message = "系统安装确认等待操作中，点击下方按钮可立即拉起确认弹窗。",
+                                tone = FlameTone.WARNING,
+                                icon = Icons.Outlined.SystemUpdate,
+                            )
+                            UpdatePrimaryActionButton(
+                                text = "继续确认安装",
+                                leadingIcon = Icons.Outlined.SystemUpdate,
+                                enabled = !installLaunching,
+                                onClick = {
+                                    haptics.performFlameLightTick()
+                                    appUpdateManager.resumePendingInstallConfirmation(context)
+                                },
+                            )
+                        } else when (val feedback = uiState.installFeedback) {
                             is AppUpdateInstallOutcome.ImminentAlarmWarning -> {
                                 UpdateInfoBanner(
                                     message = "距下次定时续火约 ${feedback.nextWakeInSeconds} 秒，建议等待本轮完成",

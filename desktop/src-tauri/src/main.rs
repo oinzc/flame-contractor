@@ -16,9 +16,9 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::{AppHandle, Manager, RunEvent, State, WindowEvent};
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
 use updater::{
-    detect_runtime_distribution_kind, drain_and_shutdown_backend, is_allowed_project_url,
-    resume_maintenance_backend, wait_backend_health, DesktopSafeQuitResult,
-    DesktopUpdateCoordinator, DesktopUpdateState,
+    detect_runtime_distribution_kind, drain_and_shutdown_backend_detailed, is_allowed_project_url,
+    resume_maintenance_backend_checked, wait_backend_health, DesktopSafeQuitResult,
+    DesktopUpdateCoordinator, DesktopUpdateState, ResumeMaintenanceState,
 };
 
 #[cfg(windows)]
@@ -484,6 +484,49 @@ fn recover_sidecar_after_install_failure(
     Ok(updated_bootstrap)
 }
 
+/// 拉起独立于待覆盖 EXE 的 Windows 轻监控进程：
+/// 不持有任何主程序或 Sidecar 文件句柄（不阻塞 NSIS 覆写）；若 NSIS 非零退出或异常中止未拉起 `/R`，
+/// 自动重启现有主程序恢复托盘与定时续火。
+#[cfg(windows)]
+fn spawn_install_failure_watchdog(installer_pid: u32) {
+    let Ok(app_exe) = env::current_exe() else {
+        return;
+    };
+    let Some(app_exe_str) = app_exe.to_str() else {
+        return;
+    };
+    let script = concat!(
+        "$instPid = [int]$env:FLAME_INSTALLER_PID; ",
+        "$exePath = $env:FLAME_RECOVERY_APP_EXE; ",
+        "$exitCode = 0; ",
+        "try { ",
+        "  $p = [System.Diagnostics.Process]::GetProcessById($instPid); ",
+        "  $p.WaitForExit(); ",
+        "  $exitCode = $p.ExitCode; ",
+        "} catch { $exitCode = 1 } ",
+        "Start-Sleep -Milliseconds 1500; ",
+        "if ($exitCode -ne 0 -and (Test-Path -LiteralPath $exePath)) { ",
+        "  $exeNorm = [System.IO.Path]::GetFullPath($exePath).ToLowerInvariant(); ",
+        "  $running = Get-Process -ErrorAction SilentlyContinue | Where-Object { ",
+        "    try { $_.Path -and ([System.IO.Path]::GetFullPath($_.Path).ToLowerInvariant() -eq $exeNorm) } catch { $false } ",
+        "  }; ",
+        "  if (-not $running) { Start-Process -FilePath $exePath } ",
+        "}"
+    );
+    let mut ps = Command::new("powershell.exe");
+    ps.args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script])
+        .env("FLAME_INSTALLER_PID", installer_pid.to_string())
+        .env("FLAME_RECOVERY_APP_EXE", app_exe_str)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW);
+    let _ = ps.spawn();
+}
+
+#[cfg(not(windows))]
+fn spawn_install_failure_watchdog(_installer_pid: u32) {}
+
 fn execute_in_place_install(app: &AppHandle, force: bool) -> DesktopSafeQuitResult {
     let Some(state) = app.try_state::<DesktopState>() else {
         return DesktopSafeQuitResult {
@@ -493,9 +536,13 @@ fn execute_in_place_install(app: &AppHandle, force: bool) -> DesktopSafeQuitResu
         };
     };
 
-    let installer_path = match state.updater.verified_auto_install_path() {
-        Ok(p) => p,
+    // 排空前即通过受控路径校验并持锁验签（FILE_SHARE_READ），在排空与 spawn 完成前禁止任何进程篡改/替换文件。
+    let verified_lock = match state.updater.acquire_verified_installer_lock() {
+        Ok(lock) => lock,
         Err(msg) => {
+            let snap = state.updater.snapshot();
+            sync_tray_update_indicator(app, &snap);
+            emit_frontend_event(app, "update-state", &snap);
             return DesktopSafeQuitResult {
                 exiting: false,
                 active_tasks_count: 0,
@@ -519,15 +566,33 @@ fn execute_in_place_install(app: &AppHandle, force: bool) -> DesktopSafeQuitResu
     let prev_port = parse_port_from_url(&api_base_url);
 
     // Phase 2 放宽等待上限至 90 秒，保证在途发送完整落库释放 Playwright。
-    let outcome = drain_and_shutdown_backend(
+    let detailed = drain_and_shutdown_backend_detailed(
         &api_base_url,
         &token,
         force,
         Duration::from_secs(90),
         sidecar_running,
     );
-    if !outcome.exiting {
-        return outcome;
+    if !detailed.result.exiting {
+        if detailed.shutdown_indeterminate && sidecar_running {
+            let exited = state
+                .backend
+                .lock()
+                .map(|mut g| g.wait_exit_briefly(Duration::from_secs(12)))
+                .unwrap_or(false);
+            if exited {
+                let recovery_note = match recover_sidecar_after_install_failure(app, prev_port) {
+                    Ok(_) => "内置服务在关闭超时后已退出，系统已自动重启服务并恢复页面连接，请重新点击安装。".to_string(),
+                    Err(rec_err) => format!("内置服务关闭超时后自动恢复失败（{rec_err}），请重新启动应用。"),
+                };
+                return DesktopSafeQuitResult {
+                    exiting: false,
+                    active_tasks_count: 0,
+                    message: Some(recovery_note),
+                };
+            }
+        }
+        return detailed.result;
     }
 
     if sidecar_running {
@@ -538,7 +603,25 @@ fn execute_in_place_install(app: &AppHandle, force: bool) -> DesktopSafeQuitResu
                 }
             } else if !guard.wait_exit_briefly(Duration::from_secs(10)) {
                 drop(guard);
-                resume_maintenance_backend(&api_base_url, &token);
+                let resume_state = resume_maintenance_backend_checked(&api_base_url, &token);
+                if resume_state != ResumeMaintenanceState::Resumed {
+                    let exited_late = state
+                        .backend
+                        .lock()
+                        .map(|mut g| g.wait_exit_briefly(Duration::from_secs(8)))
+                        .unwrap_or(false);
+                    if exited_late {
+                        let recovery_note = match recover_sidecar_after_install_failure(app, prev_port) {
+                            Ok(_) => "后台进程延迟退出后已自动重建内置服务并恢复连接，请稍后重试安装。".to_string(),
+                            Err(rec_err) => format!("后台进程延迟退出且自动恢复失败（{rec_err}），请重启应用。"),
+                        };
+                        return DesktopSafeQuitResult {
+                            exiting: false,
+                            active_tasks_count: 0,
+                            message: Some(recovery_note),
+                        };
+                    }
+                }
                 return DesktopSafeQuitResult {
                     exiting: false,
                     active_tasks_count: 1,
@@ -551,11 +634,14 @@ fn execute_in_place_install(app: &AppHandle, force: bool) -> DesktopSafeQuitResu
         }
     }
 
-    // 仅在 Sidecar 完全退出之后才以 Tauri NSIS passive 模式拉起已验签安装程序（进度条自动覆盖并重启）
-    let mut cmd = Command::new(&installer_path);
+    // 仅在 Sidecar 完全退出之后、且仍持有 FILE_SHARE_READ 锁的状态下以 Tauri NSIS passive 模式拉起已验签安装程序。
+    let mut cmd = Command::new(&verified_lock.path);
     cmd.args(["/P", "/R", "/UPDATE"]);
     match cmd.spawn() {
-        Ok(_) => {
+        Ok(child) => {
+            let installer_pid = child.id();
+            drop(verified_lock);
+            spawn_install_failure_watchdog(installer_pid);
             let exit_handle = app.clone();
             std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_millis(120));
@@ -568,6 +654,7 @@ fn execute_in_place_install(app: &AppHandle, force: bool) -> DesktopSafeQuitResu
             }
         }
         Err(spawn_err) => {
+            drop(verified_lock);
             let recovery_note = match recover_sidecar_after_install_failure(app, prev_port) {
                 Ok(_) => "已自动重启内置服务并恢复页面连接，可重试或打开文件夹手动安装。".to_string(),
                 Err(rec_err) => format!("内置服务自动恢复失败（{rec_err}），请重新启动应用。"),
@@ -602,16 +689,38 @@ fn execute_safe_quit(app: &AppHandle, force: bool) -> DesktopSafeQuitResult {
             .unwrap_or(true);
         (url, tok, running)
     };
+    let prev_port = parse_port_from_url(&api_base_url);
 
-    let outcome = drain_and_shutdown_backend(
+    let detailed = drain_and_shutdown_backend_detailed(
         &api_base_url,
         &token,
         force,
         Duration::from_secs(30),
         sidecar_running,
     );
-    if !outcome.exiting {
-        return outcome;
+    if !detailed.result.exiting {
+        if detailed.shutdown_indeterminate && sidecar_running {
+            if let Some(state) = app.try_state::<DesktopState>() {
+                let exited = state
+                    .backend
+                    .lock()
+                    .map(|mut g| g.wait_exit_briefly(Duration::from_secs(12)))
+                    .unwrap_or(false);
+                if exited {
+                    let exit_handle = app.clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_millis(80));
+                        exit_handle.exit(0);
+                    });
+                    return DesktopSafeQuitResult {
+                        exiting: true,
+                        active_tasks_count: 0,
+                        message: None,
+                    };
+                }
+            }
+        }
+        return detailed.result;
     }
 
     if sidecar_running {
@@ -623,7 +732,17 @@ fn execute_safe_quit(app: &AppHandle, force: bool) -> DesktopSafeQuitResult {
                     }
                 } else if !guard.wait_exit_briefly(Duration::from_secs(8)) {
                     drop(guard);
-                    resume_maintenance_backend(&api_base_url, &token);
+                    let resume_state = resume_maintenance_backend_checked(&api_base_url, &token);
+                    if resume_state != ResumeMaintenanceState::Resumed {
+                        let exited_late = state
+                            .backend
+                            .lock()
+                            .map(|mut g| g.wait_exit_briefly(Duration::from_secs(8)))
+                            .unwrap_or(false);
+                        if exited_late {
+                            let _ = recover_sidecar_after_install_failure(app, prev_port);
+                        }
+                    }
                     return DesktopSafeQuitResult {
                         exiting: false,
                         active_tasks_count: 1,
@@ -641,7 +760,7 @@ fn execute_safe_quit(app: &AppHandle, force: bool) -> DesktopSafeQuitResult {
         std::thread::sleep(Duration::from_millis(80));
         exit_handle.exit(0);
     });
-    outcome
+    detailed.result
 }
 
 #[tauri::command]

@@ -202,7 +202,7 @@ class BarkNotifier:
         """
         return _extract_bark_device_key(base_url)
 
-    def _resolve_url(self, level: str) -> str | None:
+    def _resolve_url(self, level: str | None, *, base_url: str | None = None) -> str | None:
         level = level or self.level
         if level not in VALID_LEVELS:
             # 静默回退会让 `level="errors"` 这类笔误变成「最低优先级推送」而不被发现：
@@ -214,7 +214,7 @@ class BarkNotifier:
                 "、".join(sorted(VALID_LEVELS)),
             )
             level = self.level
-        base = (self.base_url or "").strip()
+        base = ((self.base_url if base_url is None else base_url) or "").strip()
         if not base:
             return None
         parts = urlsplit(base)
@@ -228,7 +228,8 @@ class BarkNotifier:
 
     async def send(self, title: str, content: str, level: str | None = None) -> bool:
         """推送一条通知；未配置或失败时静默 no-op。返回是否成功。"""
-        url = self._resolve_url(level)
+        base_snapshot = (self.base_url or "").strip()
+        url = self._resolve_url(level, base_url=base_snapshot)
         if not url:
             return False
         effective_level = (level or self.level) if (level or self.level) in VALID_LEVELS else self.level
@@ -238,7 +239,7 @@ class BarkNotifier:
             await self.sender(title, content)
             return True
 
-        device_key = self._device_key(self.base_url or "")
+        device_key = self._device_key(base_snapshot)
         if not device_key:
             logger.warning("Bark 通知发送跳过：FLAME_BARK_URL 缺少 device_key 路径段")
             return False
@@ -263,7 +264,8 @@ class BarkNotifier:
         self, title: str, content: str, level: str | None = None
     ) -> tuple[bool, str]:
         """主动探测发送并返回脱敏结果文案（严禁包含 URL 或 device_key）。"""
-        url = self._resolve_url(level)
+        base_snapshot = (self.base_url or "").strip()
+        url = self._resolve_url(level, base_url=base_snapshot)
         if not url:
             return False, "尚未配置 Bark 推送地址（可在「系统与调度」页面填写，或在 .env 设置 FLAME_BARK_URL）"
         effective_level = (
@@ -278,7 +280,7 @@ class BarkNotifier:
                 await self.sender(title, content)
                 return True, "测试推送已送达 Bark 服务，请检查手机通知"
 
-            device_key = self._device_key(self.base_url or "")
+            device_key = self._device_key(base_snapshot)
             if not device_key:
                 return (
                     False,

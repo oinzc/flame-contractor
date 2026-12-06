@@ -124,6 +124,43 @@ class LocalNotifier(context: Context) {
         val manager = appContext.getSystemService(NotificationManager::class.java) ?: return
         manager.cancel(NOTIFICATION_ID_APP_UPDATE)
         manager.cancel(NOTIFICATION_ID_APP_UPDATE_URGENT)
+        manager.cancel(NOTIFICATION_ID_APP_UPDATE_CONFIRM)
+    }
+
+    @SuppressLint("MissingPermission")
+    fun notifyAppUpdateInstallConfirmationPending(versionName: String? = null): Boolean {
+        ensureChannels()
+        if (!canPostNotifications()) return false
+        val manager = appContext.getSystemService(NotificationManager::class.java) ?: return false
+        if (manager.getNotificationChannel(CHANNEL_APP_UPDATES_URGENT)?.importance == NotificationManager.IMPORTANCE_NONE) {
+            return false
+        }
+        val launch = Intent(appContext, MainActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            putExtra(EXTRA_URGENT_CATEGORY, CATEGORY_APP_UPDATE)
+        }
+        val pending = PendingIntent.getActivity(
+            appContext,
+            NOTIFICATION_ID_APP_UPDATE_CONFIRM,
+            launch,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val label = versionName?.trim()?.takeIf { it.isNotEmpty() }?.let { " v${it.trimStart('v', 'V')}" }.orEmpty()
+        val notification = NotificationCompat.Builder(appContext, CHANNEL_APP_UPDATES_URGENT)
+            .setSmallIcon(android.R.drawable.stat_sys_download_done)
+            .setContentTitle("应用更新$label 等待确认安装")
+            .setContentText("点击返回 Flame Contractor 继续系统安装确认")
+            .setCategory(NotificationCompat.CATEGORY_STATUS)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setContentIntent(pending)
+            .setAutoCancel(true)
+            .build()
+        return try {
+            manager.notify(NOTIFICATION_ID_APP_UPDATE_CONFIRM, notification)
+            true
+        } catch (_: SecurityException) {
+            false
+        }
     }
 
     @SuppressLint("MissingPermission")
@@ -330,6 +367,7 @@ class LocalNotifier(context: Context) {
         private const val EXTRA_APP_UPDATE_VERSION_CODE = "app_update_version_code"
         private const val NOTIFICATION_ID_APP_UPDATE = 3100
         private const val NOTIFICATION_ID_APP_UPDATE_URGENT = 3101
+        private const val NOTIFICATION_ID_APP_UPDATE_CONFIRM = 3102
         const val EXTRA_URGENT_CATEGORY = "extra_urgent_category"
         const val EXTRA_ACCOUNT_ID = "extra_account_id"
         const val EXTRA_FEEDBACK_ISSUE_NUMBER = "extra_feedback_issue_number"

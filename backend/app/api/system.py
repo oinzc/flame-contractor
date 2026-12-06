@@ -61,6 +61,7 @@ def resume_maintenance(request: Request) -> dict[str, object]:
     active = controller.resume()
     return {
         "draining": controller.is_draining,
+        "shuttingDown": controller.is_shutting_down,
         "activeTasksCount": active,
     }
 

@@ -19,12 +19,12 @@ class AppUpdateInstallResultReceiver : BroadcastReceiver() {
             status = status,
             statusMessage = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE),
             launchConfirmation = {
-                manager.launchPackageInstallerConfirmation(sessionId) {
-                    val confirmation = IntentCompat.getParcelableExtra(intent, Intent.EXTRA_INTENT, Intent::class.java)
-                    if (confirmation == null) false else {
-                        context.startActivity(confirmation.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-                        true
-                    }
+                val confirmation = IntentCompat.getParcelableExtra(intent, Intent.EXTRA_INTENT, Intent::class.java)
+                manager.onPackageInstallerPendingUserAction(
+                    sessionId = sessionId,
+                    confirmationIntent = confirmation,
+                ) { targetIntent ->
+                    context.startActivity(targetIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
                 }
             },
             onResult = { result, message ->

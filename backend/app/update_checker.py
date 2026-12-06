@@ -16,6 +16,7 @@ import json
 import logging
 import random
 import re
+import threading
 from typing import Any, Callable
 from urllib.parse import urljoin, urlsplit
 
@@ -280,6 +281,7 @@ class UpdateChecker:
         self._error_message: str | None = None
 
         self._lock = asyncio.Lock()
+        self._settings_lock = threading.RLock()
         self._task: asyncio.Task | None = None
         self._stopping = False
 
@@ -298,7 +300,7 @@ class UpdateChecker:
         if self._engine is None:
             return
         try:
-            with Session(self._engine) as session:
+            with self._settings_lock, Session(self._engine) as session:
                 auto_row = session.get(AppSetting, UPDATE_AUTO_CHECK_SETTING_KEY)
                 if auto_row is not None:
                     self._auto_check_enabled = auto_row.value.strip().lower() in ("1", "true", "yes", "on")
@@ -325,46 +327,47 @@ class UpdateChecker:
         clear_ignored_version: bool = False,
         bark_notify_on_update_enabled: bool | None = None,
     ) -> dict[str, Any]:
-        if auto_check_enabled is not None:
-            self._auto_check_enabled = bool(auto_check_enabled)
-        if clear_ignored_version:
-            self._ignored_version = None
-        elif ignored_version is not None:
-            cleaned = ignored_version.strip().lstrip("vV")
-            self._ignored_version = cleaned or None
-        if bark_notify_on_update_enabled is not None:
-            self._bark_notify_enabled = bool(bark_notify_on_update_enabled)
+        with self._settings_lock:
+            if auto_check_enabled is not None:
+                self._auto_check_enabled = bool(auto_check_enabled)
+            if clear_ignored_version:
+                self._ignored_version = None
+            elif ignored_version is not None:
+                cleaned = ignored_version.strip().lstrip("vV")
+                self._ignored_version = cleaned or None
+            if bark_notify_on_update_enabled is not None:
+                self._bark_notify_enabled = bool(bark_notify_on_update_enabled)
 
-        if self._engine is not None:
-            now = self._clock().replace(tzinfo=None)
-            with Session(self._engine) as session:
-                if auto_check_enabled is not None:
-                    row = session.get(AppSetting, UPDATE_AUTO_CHECK_SETTING_KEY)
-                    val = "true" if self._auto_check_enabled else "false"
-                    if row is None:
-                        session.add(AppSetting(key=UPDATE_AUTO_CHECK_SETTING_KEY, value=val, updated_at=now))
-                    else:
-                        row.value = val
-                        row.updated_at = now
-                if clear_ignored_version or ignored_version is not None:
-                    row = session.get(AppSetting, UPDATE_IGNORED_VERSION_SETTING_KEY)
-                    val = self._ignored_version or ""
-                    if row is None:
-                        session.add(AppSetting(key=UPDATE_IGNORED_VERSION_SETTING_KEY, value=val, updated_at=now))
-                    else:
-                        row.value = val
-                        row.updated_at = now
-                if bark_notify_on_update_enabled is not None:
-                    row = session.get(AppSetting, UPDATE_BARK_NOTIFY_SETTING_KEY)
-                    val = "true" if self._bark_notify_enabled else "false"
-                    if row is None:
-                        session.add(
-                            AppSetting(key=UPDATE_BARK_NOTIFY_SETTING_KEY, value=val, updated_at=now)
-                        )
-                    else:
-                        row.value = val
-                        row.updated_at = now
-                session.commit()
+            if self._engine is not None:
+                now = self._clock().replace(tzinfo=None)
+                with Session(self._engine) as session:
+                    if auto_check_enabled is not None:
+                        row = session.get(AppSetting, UPDATE_AUTO_CHECK_SETTING_KEY)
+                        val = "true" if self._auto_check_enabled else "false"
+                        if row is None:
+                            session.add(AppSetting(key=UPDATE_AUTO_CHECK_SETTING_KEY, value=val, updated_at=now))
+                        else:
+                            row.value = val
+                            row.updated_at = now
+                    if clear_ignored_version or ignored_version is not None:
+                        row = session.get(AppSetting, UPDATE_IGNORED_VERSION_SETTING_KEY)
+                        val = self._ignored_version or ""
+                        if row is None:
+                            session.add(AppSetting(key=UPDATE_IGNORED_VERSION_SETTING_KEY, value=val, updated_at=now))
+                        else:
+                            row.value = val
+                            row.updated_at = now
+                    if bark_notify_on_update_enabled is not None:
+                        row = session.get(AppSetting, UPDATE_BARK_NOTIFY_SETTING_KEY)
+                        val = "true" if self._bark_notify_enabled else "false"
+                        if row is None:
+                            session.add(
+                                AppSetting(key=UPDATE_BARK_NOTIFY_SETTING_KEY, value=val, updated_at=now)
+                            )
+                        else:
+                            row.value = val
+                            row.updated_at = now
+                    session.commit()
 
         return self.snapshot()
 
@@ -375,6 +378,8 @@ class UpdateChecker:
         return cmp_result is not None and cmp_result > 0
 
     def snapshot(self, *, active_tasks_count: int = 0) -> dict[str, Any]:
+        if self._engine is not None:
+            self.load_persisted_settings()
         update_available = self._is_update_available()
         bark_configured = bool(self._notifier is not None and self._notifier.enabled)
         return {
@@ -394,31 +399,71 @@ class UpdateChecker:
             "errorMessage": self._error_message,
         }
 
+    def _is_bark_eligible_live_locked(self, version: str, session: Session | None = None) -> bool:
+        if session is not None:
+            bark_row = session.get(AppSetting, UPDATE_BARK_NOTIFY_SETTING_KEY)
+            if bark_row is not None:
+                self._bark_notify_enabled = bark_row.value.strip().lower() in (
+                    "1",
+                    "true",
+                    "yes",
+                    "on",
+                )
+            ignored_row = session.get(AppSetting, UPDATE_IGNORED_VERSION_SETTING_KEY)
+            if ignored_row is not None:
+                cleaned = ignored_row.value.strip().lstrip("vV")
+                self._ignored_version = cleaned or None
+        if not self._bark_notify_enabled:
+            return False
+        if self._ignored_version and version == self._ignored_version:
+            return False
+        return bool(self._notifier is not None and self._notifier.enabled)
+
+    def _release_claim_if_aborted_before_send(self, channel: str, version: str) -> None:
+        with self._settings_lock:
+            if self._engine is None:
+                self._in_memory_claims.discard((channel, version))
+                return
+            try:
+                with Session(self._engine) as session:
+                    row = session.get(UpdateNotificationClaim, (channel, version))
+                    if row is not None:
+                        session.delete(row)
+                        session.commit()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("回滚未发出的发版认领记录失败：%s", exc)
+
     def _try_claim_notification(self, channel: str, version: str) -> bool:
         key = (channel, version)
-        if self._engine is None:
-            if key in self._in_memory_claims:
-                return False
-            self._in_memory_claims.add(key)
-            return True
+        with self._settings_lock:
+            if self._engine is None:
+                if not self._is_bark_eligible_live_locked(version):
+                    return False
+                if key in self._in_memory_claims:
+                    return False
+                self._in_memory_claims.add(key)
+                return True
 
-        now = self._clock().replace(tzinfo=None)
-        try:
-            with Session(self._engine) as session:
-                session.add(
-                    UpdateNotificationClaim(
-                        channel=channel,
-                        version=version,
-                        claimed_at=now,
+            now = self._clock().replace(tzinfo=None)
+            try:
+                with Session(self._engine) as session:
+                    # 在同一数据库事务内复核持久化开关与忽略版本后再认领，消除多进程/热切换竞态。
+                    if not self._is_bark_eligible_live_locked(version, session=session):
+                        return False
+                    session.add(
+                        UpdateNotificationClaim(
+                            channel=channel,
+                            version=version,
+                            claimed_at=now,
+                        )
                     )
-                )
-                session.commit()
-            return True
-        except IntegrityError:
-            return False
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("写入发版通知认领记录失败，已保守跳过推送：%s", exc)
-            return False
+                    session.commit()
+                return True
+            except IntegrityError:
+                return False
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("写入发版通知认领记录失败，已保守跳过推送：%s", exc)
+                return False
 
     @staticmethod
     def _format_bark_release_body(flavor: str, release: dict[str, Any]) -> str:
@@ -439,8 +484,6 @@ class UpdateChecker:
     async def _maybe_notify_bark_release(self, *, manual: bool) -> None:
         if manual or self._settings.desktop_mode:
             return
-        if not self._bark_notify_enabled:
-            return
         if self._notifier is None or not self._notifier.enabled:
             return
         if not self._is_update_available() or not self._latest_release:
@@ -449,11 +492,25 @@ class UpdateChecker:
         version = str(self._latest_release.get("versionName") or "").strip().lstrip("vV")
         if not version:
             return
-        if self._ignored_version and version == self._ignored_version:
+
+        # 原子复核持久化开关 + 认领；若推送已发出但网络结果未知仍保留认领，宁可少推 1 条绝不重复轰炸。
+        if not self._try_claim_notification("bark", version):
             return
 
-        # 原子先认领再推送；即使网络结果未知也保留认领记录，宁可少推 1 条绝不重复轰炸。
-        if not self._try_claim_notification("bark", version):
+        # 派发前最后一次同步复核：若管理员在认领后、发出前关闭了提醒或忽略了该版本，则取消发出并释放认领。
+        with self._settings_lock:
+            still_allowed = False
+            if self._engine is not None:
+                try:
+                    with Session(self._engine) as session:
+                        still_allowed = self._is_bark_eligible_live_locked(version, session=session)
+                except Exception:  # noqa: BLE001
+                    still_allowed = False
+            else:
+                still_allowed = self._is_bark_eligible_live_locked(version)
+
+        if not still_allowed:
+            self._release_claim_if_aborted_before_send("bark", version)
             return
 
         title = f"焰之契约者发现新版本 v{version}"
@@ -482,6 +539,8 @@ class UpdateChecker:
                 return self.snapshot(active_tasks_count=active_tasks_count)
 
         async with self._lock:
+            if self._engine is not None:
+                self.load_persisted_settings()
             now = self._clock()
             if manual:
                 self._last_manual_at = now

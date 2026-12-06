@@ -1,6 +1,9 @@
 package io.github.oinzc.flamecontractor.core.update
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
 import io.github.oinzc.flamecontractor.app.FlameApplication
@@ -12,8 +15,9 @@ class AppUpdatePreDownloadWorker(context: Context, parameters: WorkerParameters)
         val manager = app.container.appUpdateManager
         val state = manager.state.value
         if (state.isConfigured && state.wifiPreDownloadEnabled) {
+            val verifiedWifiNetwork = resolveVerifiedUnmeteredWifiNetwork() ?: return Result.success()
             try {
-                manager.preDownloadLatestIfEligible()
+                manager.preDownloadLatestIfEligible(network = verifiedWifiNetwork)
             } catch (ce: CancellationException) {
                 throw ce
             } catch (exc: Exception) {
@@ -21,6 +25,16 @@ class AppUpdatePreDownloadWorker(context: Context, parameters: WorkerParameters)
             }
         }
         return Result.success()
+    }
+
+    private fun resolveVerifiedUnmeteredWifiNetwork(): Network? {
+        val cm = applicationContext.getSystemService(ConnectivityManager::class.java) ?: return null
+        val candidate = this.network ?: cm.activeNetwork ?: return null
+        val caps = cm.getNetworkCapabilities(candidate) ?: return null
+        val isUnmeteredWifi = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) &&
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        return candidate.takeIf { isUnmeteredWifi }
     }
 
     private companion object {

@@ -866,9 +866,16 @@ class MainActivity : AppCompatActivity(), ApkInstallLauncherHost {
     override fun onResume() {
         super.onResume()
         LoginReturnHelper.cancelReturnNotification(applicationContext)
+        val manager = (application as FlameApplication).container.appUpdateManager
+        manager.setHostForeground(true)
         lifecycleScope.launch {
-            (application as FlameApplication).container.appUpdateManager.onHostResumed(this@MainActivity)
+            manager.onHostResumed(this@MainActivity)
         }
+    }
+
+    override fun onPause() {
+        (application as FlameApplication).container.appUpdateManager.setHostForeground(false)
+        super.onPause()
     }
 
     override fun onStop() {

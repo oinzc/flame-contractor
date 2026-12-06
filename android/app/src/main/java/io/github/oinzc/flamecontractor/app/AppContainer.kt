@@ -78,8 +78,21 @@ class AppContainer(context: Context) {
     val activeAccountStore: ActiveAccountStore = ActiveAccountStore.fromContext(appContext)
     val themePreferencesStore: ThemePreferencesStore = ThemePreferencesStore.fromContext(appContext)
     val setupOnboardingStore: SetupOnboardingStore = SetupOnboardingStore.fromContext(appContext)
+    private val isInstallSessionAlive: (Int) -> Boolean = { sessionId ->
+        runCatching { appContext.packageManager.packageInstaller.getSessionInfo(sessionId) != null }
+            .getOrDefault(false)
+    }
+    private val abandonInstallSession: (Int) -> Unit = { sessionId ->
+        runCatching { appContext.packageManager.packageInstaller.abandonSession(sessionId) }
+    }
     val appUpdatePreferencesStore: AppUpdatePreferencesStore =
-        AppUpdatePreferencesStore.fromContext(appContext).also(ExecutionMutex::attachInstallHandoffStore)
+        AppUpdatePreferencesStore.fromContext(appContext).also { store ->
+            ExecutionMutex.attachInstallHandoffStore(
+                store = store,
+                isSessionAlive = isInstallSessionAlive,
+                abandonSession = abandonInstallSession,
+            )
+        }
     private val appUpdateNotifications = AppUpdateNotificationDispatcher(
         appUpdatePreferencesStore, localNotifier::notifyAppUpdate,
     )
@@ -97,6 +110,11 @@ class AppContainer(context: Context) {
         onInstallHandoffCancelled = {
             maintenanceScope.launch { scheduleCoordinator.rescheduleAll(source = "install_handoff_cancelled") }
         },
+        onInstallConfirmationPendingInBackground = { versionName ->
+            localNotifier.notifyAppUpdateInstallConfirmationPending(versionName)
+        },
+        isInstallSessionAlive = isInstallSessionAlive,
+        abandonInstallSession = abandonInstallSession,
         hasPreviousInstall = {
             runCatching {
                 val info = appContext.packageManager.getPackageInfo(appContext.packageName, 0)

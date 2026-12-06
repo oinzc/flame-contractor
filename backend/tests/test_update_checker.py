@@ -365,3 +365,136 @@ def test_system_update_settings_persists_bark_notify_toggle(tmp_path):
         )
         assert patched.status_code == 200
         assert patched.json()["barkNotifyOnUpdateEnabled"] is True
+
+
+def test_bark_hot_reload_uses_single_consistent_snapshot_and_concurrent_claims_dedupe(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from app.core.database import build_engine
+    from app.core.migrations import run_migrations
+    from app.notifications import BarkNotifier
+    from app.update_checker import UpdateChecker
+
+    # 1. BarkNotifier hot-reload snapshot consistency: URL host and JSON device_key must come from one snapshot
+    notifier = BarkNotifier(base_url="https://old.bark.example/OLDKEY111")
+    captured_requests: list[tuple[str, dict]] = []
+
+    orig_resolve = notifier._resolve_url
+
+    def racing_resolve(level, *, base_url=None):
+        resolved = orig_resolve(level, base_url=base_url)
+        # Simulate concurrent admin hot-swap right after URL is resolved
+        notifier.set_base_url("https://new.bark.example/NEWKEY999")
+        return resolved
+
+    notifier._resolve_url = racing_resolve  # type: ignore[method-assign]
+
+    class StubAsyncClient:
+        def __init__(self, **_kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_exc):
+            return False
+
+        async def post(self, url, json=None):
+            captured_requests.append((url, dict(json or {})))
+            return httpx.Response(200, json={"code": 200}, request=httpx.Request("POST", url))
+
+    import app.notifications as notif_mod
+
+    orig_client_cls = notif_mod.httpx.AsyncClient
+    notif_mod.httpx.AsyncClient = StubAsyncClient  # type: ignore[misc]
+    try:
+        ok = asyncio.run(notifier.send("新版本", "内容", level="passive"))
+        assert ok is True
+        assert len(captured_requests) == 1
+        sent_url, sent_json = captured_requests[0]
+        assert "old.bark.example" in sent_url
+        assert sent_json["device_key"] == "OLDKEY111"
+        assert "NEWKEY999" not in str(sent_json)
+    finally:
+        notif_mod.httpx.AsyncClient = orig_client_cls  # type: ignore[misc]
+
+    # 2. Real multi-thread concurrent claim against the same SQLite DB: exactly 1 winner
+    settings = _docker_settings(
+        tmp_path,
+        version="0.9.10",
+        bark_url="https://api.day.app/testkey123456",
+    )
+    run_migrations(settings.database_url)
+    engine = build_engine(settings.database_url)
+    sent_count = {"n": 0}
+
+    class CountingNotifier(BarkNotifier):
+        async def send(self, title: str, content: str, level: str | None = None) -> bool:
+            sent_count["n"] += 1
+            return True
+
+    shared_notifier = CountingNotifier(base_url=settings.bark_url)
+    transport = httpx.MockTransport(
+        lambda _req: httpx.Response(200, json=_valid_docker_manifest("0.9.15"))
+    )
+    checker_a = UpdateChecker(
+        engine=engine,
+        settings=settings,
+        notifier=shared_notifier,
+        http_client_factory=lambda: httpx.AsyncClient(transport=transport, follow_redirects=False),
+        manual_cooldown_seconds=0.0,
+    )
+    checker_b = UpdateChecker(
+        engine=engine,
+        settings=settings,
+        notifier=shared_notifier,
+        http_client_factory=lambda: httpx.AsyncClient(transport=transport, follow_redirects=False),
+        manual_cooldown_seconds=0.0,
+    )
+    checker_a.update_settings(bark_notify_on_update_enabled=True)
+
+    # Multi-process/instance concurrent check: checker_b never called load_persisted_settings yet,
+    # reads live DB flag, and only ONE of checker_a / checker_b can win the composite PK claim.
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(asyncio.run, checker_a.check_now(manual=False))
+        f2 = pool.submit(asyncio.run, checker_b.check_now(manual=False))
+        f1.result()
+        f2.result()
+    assert sent_count["n"] == 1
+
+    # 3. Cross-instance toggle-off respected live (without restarting checker_b)
+    checker_a.update_settings(bark_notify_on_update_enabled=False)
+    transport_16 = httpx.MockTransport(
+        lambda _req: httpx.Response(200, json=_valid_docker_manifest("0.9.16"))
+    )
+    checker_b._http_client_factory = lambda: httpx.AsyncClient(
+        transport=transport_16, follow_redirects=False
+    )
+    asyncio.run(checker_b.check_now(manual=False))
+    assert sent_count["n"] == 1
+
+    # 4. Mid-claim toggle-off releases claim so re-enabling later can still notify cleanly
+    checker_a.update_settings(bark_notify_on_update_enabled=True)
+    orig_claim = checker_a._try_claim_notification
+
+    def racing_claim(channel: str, version: str) -> bool:
+        claimed = orig_claim(channel, version)
+        if claimed:
+            # Admin disables toggle right after claim commits, before POST leaves process
+            checker_b.update_settings(bark_notify_on_update_enabled=False)
+        return claimed
+
+    checker_a._try_claim_notification = racing_claim  # type: ignore[method-assign]
+    checker_a._http_client_factory = lambda: httpx.AsyncClient(
+        transport=transport_16, follow_redirects=False
+    )
+    asyncio.run(checker_a.check_now(manual=False))
+    assert sent_count["n"] == 1
+
+    # Re-enable and restore normal claim -> v0.9.16 CAN still send because aborted pre-send claim was released
+    checker_a._try_claim_notification = orig_claim  # type: ignore[method-assign]
+    checker_a.update_settings(bark_notify_on_update_enabled=True)
+    asyncio.run(checker_a.check_now(manual=False))
+    assert sent_count["n"] == 2
+
+    engine.dispose()

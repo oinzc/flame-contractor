@@ -34,10 +34,18 @@ object ExecutionMutex {
     private var handoffStore: AppUpdatePreferencesStore? = null
     private var installHandoffUntilEpochMs = 0L
     private var activeDispatches = 0
+    private var installSessionAliveCheck: ((Int) -> Boolean)? = null
+    private var installSessionAbandon: ((Int) -> Unit)? = null
 
-    internal fun attachInstallHandoffStore(store: AppUpdatePreferencesStore) = synchronized(stateLock) {
+    internal fun attachInstallHandoffStore(
+        store: AppUpdatePreferencesStore,
+        isSessionAlive: ((Int) -> Boolean)? = null,
+        abandonSession: ((Int) -> Unit)? = null,
+    ) = synchronized(stateLock) {
         handoffStore = store
         installHandoffUntilEpochMs = store.preferences.value.installHandoffUntilEpochMs
+        installSessionAliveCheck = isSessionAlive
+        installSessionAbandon = abandonSession
     }
 
     fun armInstallHandoffIfIdle(
@@ -65,7 +73,19 @@ object ExecutionMutex {
         installHandoffRemainingMs(nowMs) > 0L
 
     fun installHandoffRemainingMs(nowMs: Long = System.currentTimeMillis()): Long = synchronized(stateLock) {
-        (installHandoffUntilEpochMs - nowMs).takeIf { it in 1L..INSTALL_HANDOFF_TTL_MS } ?: 0L
+        val ttlRemaining = (installHandoffUntilEpochMs - nowMs).takeIf { it in 1L..INSTALL_HANDOFF_TTL_MS } ?: 0L
+        val sessionId = handoffStore?.preferences?.value?.installSessionId ?: return@synchronized ttlRemaining
+        if (ttlRemaining > 0L) return@synchronized ttlRemaining
+        // TTL 到期后若已提交的 PackageInstaller Session 仍存活（用户停留在确认页超过 2 分钟），
+        // 必须先尝试撤销并确认该 Session 确实不再存活后才允许放行发送，防止换包中断在途续火。
+        runCatching { installSessionAbandon?.invoke(sessionId) }
+        val stillAlive = runCatching { installSessionAliveCheck?.invoke(sessionId) ?: false }.getOrDefault(false)
+        if (stillAlive) {
+            return@synchronized 30_000L
+        }
+        handoffStore?.setInstallHandoffUntil(0L)
+        installHandoffUntilEpochMs = 0L
+        0L
     }
 
     fun clearInstallHandoff(): Boolean {

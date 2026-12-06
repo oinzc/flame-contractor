@@ -4,6 +4,7 @@ import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageInstaller
+import android.net.Network
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
@@ -14,6 +15,7 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
+import java.net.InetAddress
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.concurrent.TimeUnit
@@ -36,6 +38,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.Call
+import okhttp3.Dns
 import okhttp3.OkHttpClient
 import okhttp3.Request
 
@@ -80,6 +83,9 @@ class AppUpdateManager(
     private val cancelAppUpdateNotifications: () -> Unit = {},
     private val nextScheduledWakeAtEpochMs: () -> Long? = { null },
     private val onInstallHandoffCancelled: () -> Unit = {},
+    private val onInstallConfirmationPendingInBackground: (String?) -> Unit = {},
+    private val isInstallSessionAlive: (Int) -> Boolean = { true },
+    private val abandonInstallSession: (Int) -> Unit = {},
     private val hasPreviousInstall: () -> Boolean = { false },
     private val onPreDownloadStateChanged: (AppUpdateUiState) -> Unit = {},
     private val usePackageInstallerSession: Boolean = true,
@@ -118,6 +124,21 @@ class AppUpdateManager(
     private var lastInstallLaunchAtEpochMs: Long = 0L
     private var installRequestInProgress = false
     private var preferActionView = false
+    private var hostInForeground = false
+    private var pendingConfirmationSessionId: Int? = null
+    private var pendingConfirmationIntent: Intent? = null
+    private var autoResumeConfirmationOnForeground = false
+
+    private fun bindClientToNetwork(base: OkHttpClient, network: Network?): OkHttpClient {
+        if (network == null) return base
+        return base.newBuilder()
+            .socketFactory(network.socketFactory)
+            .dns(object : Dns {
+                override fun lookup(hostname: String): List<InetAddress> =
+                    network.getAllByName(hostname).toList()
+            })
+            .build()
+    }
 
     private val updatesDir: File
         get() = File(cacheDir, APK_UPDATES_DIR_NAME)
@@ -164,7 +185,7 @@ class AppUpdateManager(
         runCatching { onPreDownloadStateChanged(_state.value) }
     }
 
-    suspend fun preDownloadLatestIfEligible(): Boolean = coroutineScope {
+    suspend fun preDownloadLatestIfEligible(network: Network? = null): Boolean = coroutineScope {
         val initial = _state.value
         if (!initial.isConfigured || !initial.wifiPreDownloadEnabled) return@coroutineScope false
         val manifestUrl = normalizeManifestUrl(manifestUrlProvider(), allowCleartextForTests)
@@ -173,11 +194,11 @@ class AppUpdateManager(
         if (initial.discoveredRelease == null || prefs.cachedManifestUrl != manifestUrl ||
             prefs.lastSuccessfulCheckAtEpochMs <= 0L || age !in 0 until minAutoCheckIntervalMs
         ) {
-            if (checkForUpdates(AppUpdateTrigger.WIFI_PRE_DOWNLOAD) !is AppUpdateCheckResult.UpdateAvailable) {
+            if (checkForUpdates(AppUpdateTrigger.WIFI_PRE_DOWNLOAD, network = network) !is AppUpdateCheckResult.UpdateAvailable) {
                 return@coroutineScope false
             }
         }
-        val (job, release) = synchronized(downloadLock) {
+        val (job, runId, release) = synchronized(downloadLock) {
             val current = _state.value
             val ready = current.status as? AppUpdateStatus.ReadyToInstall
             if (ready != null && verifiedReadyFile(ready) == null) {
@@ -189,14 +210,15 @@ class AppUpdateManager(
             if (!state.isConfigured || !state.wifiPreDownloadEnabled || !state.hasEligiblePreDownload ||
                 latest == null || activeDownloadRunId != 0L || ExecutionMutex.isInstallHandoffActive()
             ) return@coroutineScope false
-            val download = startDownloadLocked(latest, preDownloadScope = this) ?: return@coroutineScope false
-            download to latest
+            val started = startDownloadLocked(latest, preDownloadScope = this, network = network)
+                ?: return@coroutineScope false
+            Triple(started.first, started.second, latest)
         }
         try {
             job.join()
         } finally {
-            if (!currentCoroutineContext().isActive) synchronized(downloadLock) {
-                if (downloadJob === job) cancelDownload()
+            if (!currentCoroutineContext().isActive) {
+                revertCancelledDownloadForRun(runId, release)
             }
         }
         (_state.value.status as? AppUpdateStatus.ReadyToInstall)?.release?.sha256 == release.sha256
@@ -206,7 +228,10 @@ class AppUpdateManager(
         if (manual) AppUpdateTrigger.MANUAL else AppUpdateTrigger.FOREGROUND_RESUME,
     )
 
-    suspend fun checkForUpdates(trigger: AppUpdateTrigger): AppUpdateCheckResult {
+    suspend fun checkForUpdates(
+        trigger: AppUpdateTrigger,
+        network: Network? = null,
+    ): AppUpdateCheckResult {
         val result = synchronized(downloadLock) {
             val active = inFlightCheck
             if (active != null) {
@@ -245,7 +270,7 @@ class AppUpdateManager(
                 _state.update { it.copy(status = AppUpdateStatus.Checking, isConfigured = true) }
             }
             scope.async {
-                val outcome = fetchCheckOutcome(manifestUrl)
+                val outcome = fetchCheckOutcome(manifestUrl, network)
                 synchronized(downloadLock) {
                     val result = when (outcome) {
                         is ManifestCheck.Success -> applyManifest(outcome, manifestUrl, flight.trigger)
@@ -275,8 +300,8 @@ class AppUpdateManager(
         data class Failure(val message: String, val retryable: Boolean) : ManifestCheck
     }
 
-    private suspend fun fetchCheckOutcome(manifestUrl: String): ManifestCheck = try {
-        fetchAndParseManifest(manifestUrl, useConditionalRequest = true)
+    private suspend fun fetchCheckOutcome(manifestUrl: String, network: Network? = null): ManifestCheck = try {
+        fetchAndParseManifest(manifestUrl, useConditionalRequest = true, network = network)
     } catch (ce: CancellationException) {
         throw ce
     } catch (exc: AppUpdateManifestException) {
@@ -506,7 +531,11 @@ class AppUpdateManager(
         Unit
     }
 
-    private fun startDownloadLocked(release: AppUpdateRelease, preDownloadScope: CoroutineScope? = null): Job? {
+    private fun startDownloadLocked(
+        release: AppUpdateRelease,
+        preDownloadScope: CoroutineScope? = null,
+        network: Network? = null,
+    ): Pair<Job, Long>? {
         val isPreDownload = preDownloadScope != null
         val validatedUrl = AppUpdateManifestParser.validateDownloadUrl(
             raw = release.downloadUrl,
@@ -573,10 +602,35 @@ class AppUpdateManager(
                 downloadUrl = validatedUrl,
                 safeVersion = safeVersion,
                 releaseJson = releaseJson,
+                network = network,
             )
         }
         downloadJob = job
-        return job
+        return job to runId
+    }
+
+    private fun revertCancelledDownloadForRun(runId: Long, release: AppUpdateRelease) {
+        synchronized(downloadLock) {
+            if (activeDownloadRunId != runId) return
+            activeDownloadRunId = 0L
+            activeDownloadIsPreDownload = false
+            activeDownloadCall?.cancel()
+            activeDownloadCall = null
+            activePartFileName?.let { resolveInUpdatesDir(it)?.let(::deletePartFile) }
+            activePartFileName = null
+            downloadJob = null
+            val current = _state.value
+            val targetRelease = current.discoveredRelease ?: release
+            val restored = restoreReadyApk(targetRelease) ?: statusForRelease(targetRelease)
+            _state.update {
+                it.copy(
+                    status = restored,
+                    newerReleaseHint = newerHint(restored, targetRelease),
+                    pendingInstallAfterPermissionGrant = false,
+                )
+            }
+            diagnosticLog(LOG_CATEGORY, "download_cancelled", "INFO", "version=${release.versionName}")
+        }
     }
 
     /**
@@ -869,13 +923,61 @@ class AppUpdateManager(
     fun createUnknownSourcesSettingsIntent(context: Context): Intent =
         Companion.createUnknownSourcesSettingsIntent(context)
 
+    fun setHostForeground(inForeground: Boolean) = synchronized(downloadLock) {
+        hostInForeground = inForeground
+    }
+
     /**
-     * 宿主界面回到前台时仅续接「授权未知来源后的待安装状态」；
-     * 严禁仅因用户切回主界面而提前解除 2 分钟安装互斥锁，避免后台系统安装器仍打开时触发续火并被换包中断。
+     * 宿主界面回到前台时：
+     * 1) 若存在因后台 BAL 限制暂存的 PackageInstaller 确认 Intent，优先在前台上下文续接确认（失效则撤销并提示兜底重试）；
+     * 2) 否则仅续接「授权未知来源后的待安装状态」；
+     * 严禁仅因用户切回主界面而提前解除安装互斥锁，避免后台系统安装器仍打开时触发续火并被换包中断。
      */
     suspend fun onHostResumed(context: Context): AppUpdateInstallOutcome? {
+        val shouldAutoResume = synchronized(downloadLock) {
+            hostInForeground = true
+            val auto = autoResumeConfirmationOnForeground
+            autoResumeConfirmationOnForeground = false
+            auto
+        }
+        if (shouldAutoResume) {
+            resumePendingInstallConfirmation(context)?.let { return it }
+        }
         if (!_state.value.pendingInstallAfterPermissionGrant) return null
         return requestSafeInstall(context).takeUnless { it == AppUpdateInstallOutcome.NeedsUnknownSourcesPermission }
+    }
+
+    fun resumePendingInstallConfirmation(context: Context): AppUpdateInstallOutcome? {
+        val (sessionId, pendingIntent) = synchronized(downloadLock) {
+            val activeSession = preferencesStore.preferences.value.installSessionId ?: return null
+            val pendingId = pendingConfirmationSessionId
+            val intent = pendingConfirmationIntent
+            if (pendingId == null || pendingId != activeSession || intent == null) return null
+            if (!isInstallSessionAlive(activeSession)) {
+                pendingConfirmationSessionId = null
+                pendingConfirmationIntent = null
+                preferActionView = true
+                releaseInstallHandoff()
+                preferencesStore.setInstallSessionId(null)
+                _state.update { it.copy(pendingInstallConfirmation = false) }
+                return showInstallOutcome(
+                    AppUpdateInstallOutcome.Failed("系统安装确认已失效，请点击重试使用系统安装界面"),
+                )
+            }
+            activeSession to Intent(intent)
+        }
+        return try {
+            context.startActivity(pendingIntent)
+            AppUpdateInstallOutcome.Launched
+        } catch (exc: Exception) {
+            runCatching { abandonInstallSession(sessionId) }
+            onPackageInstallerSessionResult(
+                PackageInstaller.STATUS_FAILURE,
+                "Foreground confirmation failed (${exc.javaClass.simpleName})",
+                sessionId,
+            )
+            _state.value.installFeedback
+        }
     }
 
     /**
@@ -901,6 +1003,38 @@ class AppUpdateManager(
         true
     }
 
+    internal fun onPackageInstallerPendingUserAction(
+        sessionId: Int,
+        confirmationIntent: Intent?,
+        startActivity: (Intent) -> Unit,
+    ): Boolean {
+        val launchTarget = synchronized(downloadLock) {
+            if (sessionId != preferencesStore.preferences.value.installSessionId ||
+                !ExecutionMutex.isInstallHandoffActive()
+            ) {
+                return false
+            }
+            if (confirmationIntent == null) {
+                return false
+            }
+            pendingConfirmationSessionId = sessionId
+            pendingConfirmationIntent = Intent(confirmationIntent)
+            autoResumeConfirmationOnForeground = !hostInForeground
+            _state.update { it.copy(pendingInstallConfirmation = true) }
+            if (hostInForeground) Intent(confirmationIntent) else null
+        }
+        if (launchTarget != null) {
+            startActivity(launchTarget)
+        } else {
+            // 宿主当前处于后台：严禁盲目后台 startActivity 被 Android 10-15 BAL 静默吞掉；
+            // 保留待确认 Intent 并发通知引导用户回到前台，onHostResumed 将立即续接确认页。
+            val ver = _state.value.activeRelease?.versionName
+            runCatching { onInstallConfirmationPendingInBackground(ver) }
+            diagnosticLog(LOG_CATEGORY, "install_confirm_deferred_background", "INFO", "session=$sessionId")
+        }
+        return true
+    }
+
     internal fun launchPackageInstallerConfirmation(sessionId: Int, launch: () -> Boolean): Boolean =
         synchronized(downloadLock) {
             if (sessionId != preferencesStore.preferences.value.installSessionId ||
@@ -913,8 +1047,12 @@ class AppUpdateManager(
         synchronized(downloadLock) {
             if (sessionId != null && sessionId != preferencesStore.preferences.value.installSessionId) return
             if (status == PackageInstaller.STATUS_PENDING_USER_ACTION) return
+            pendingConfirmationSessionId = null
+            pendingConfirmationIntent = null
+            autoResumeConfirmationOnForeground = false
             releaseInstallHandoff()
             preferencesStore.setInstallSessionId(null)
+            _state.update { it.copy(pendingInstallConfirmation = false) }
             when (status) {
                 PackageInstaller.STATUS_SUCCESS -> {
                     cancelAppUpdateNotifications()
@@ -1031,6 +1169,7 @@ class AppUpdateManager(
     private suspend fun fetchAndParseManifest(
         manifestUrl: String,
         useConditionalRequest: Boolean = false,
+        network: Network? = null,
     ): ManifestCheck.Success = withContext(Dispatchers.IO) {
         val prefs = preferencesStore.preferences.value
         val cachedJson = prefs.cachedManifestJson?.takeIf {
@@ -1048,7 +1187,7 @@ class AppUpdateManager(
             .get()
             .build()
 
-        manifestClient.newCall(request).execute().use { response ->
+        bindClientToNetwork(manifestClient, network).newCall(request).execute().use { response ->
             if (!allowCleartextForTests && !response.request.url.isHttps) {
                 throw AppUpdateManifestException(
                     userMessage = "更新源链接被重定向到非 HTTPS 地址，已拦截",
@@ -1106,6 +1245,7 @@ class AppUpdateManager(
         downloadUrl: String,
         safeVersion: String,
         releaseJson: String?,
+        network: Network? = null,
     ) {
         val dir = updatesDir
         if (!dir.exists() && !dir.mkdirs() && !dir.isDirectory) {
@@ -1126,7 +1266,7 @@ class AppUpdateManager(
             return
         }
 
-        val call = downloadClient.newCall(
+        val call = bindClientToNetwork(downloadClient, network).newCall(
             Request.Builder()
                 .url(downloadUrl)
                 .header("Accept", "*/*")
@@ -1300,7 +1440,9 @@ class AppUpdateManager(
             }
         } catch (ce: CancellationException) {
             deletePartFile(partFile)
-            if (isCurrentDownloadRun(runId)) {
+            val wasCurrent = isCurrentDownloadRun(runId)
+            if (wasCurrent) {
+                revertCancelledDownloadForRun(runId, release)
                 throw ce
             }
         } catch (exc: DownloadSecurityException) {

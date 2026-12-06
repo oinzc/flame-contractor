@@ -622,13 +622,29 @@ pub fn verify_windows_installer_signature(
         .map_err(|_| "Ed25519 数字签名与安装包摘要不匹配".to_string())
 }
 
-fn sha256_and_size_of_file(path: &Path) -> Result<(String, u64), String> {
-    let mut file = File::open(path).map_err(|e| format!("无法读取安装包文件：{e}"))?;
+#[cfg(windows)]
+fn open_read_locked_file(path: &Path) -> Result<File, String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    // 仅允许 FILE_SHARE_READ：Windows 内核禁止任何进程在校验与 CreateProcess 之间写入、截断、重命名或删除该安装包。
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(path)
+        .map_err(|e| format!("无法以只读共享锁打开安装包文件：{e}"))
+}
+
+#[cfg(not(windows))]
+fn open_read_locked_file(path: &Path) -> Result<File, String> {
+    File::open(path).map_err(|e| format!("无法读取安装包文件：{e}"))
+}
+
+fn sha256_and_size_of_reader<R: Read>(reader: &mut R) -> Result<(String, u64), String> {
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     let mut total: u64 = 0;
     loop {
-        let n = file
+        let n = reader
             .read(&mut buf)
             .map_err(|e| format!("读取安装包文件失败：{e}"))?;
         if n == 0 {
@@ -638,6 +654,12 @@ fn sha256_and_size_of_file(path: &Path) -> Result<(String, u64), String> {
         hasher.update(&buf[..n]);
     }
     Ok((hex::encode(hasher.finalize()), total))
+}
+
+/// 持有已通过 SHA-256 + Ed25519 校验的安装包规范路径与只读共享文件锁，直到 `Command::spawn()` 完成。
+pub struct VerifiedInstallerLock {
+    pub path: PathBuf,
+    _guard_file: File,
 }
 
 pub fn parse_windows_manifest(
@@ -853,6 +875,16 @@ struct DownloadControl {
     cancel_flag: Option<Arc<AtomicBool>>,
 }
 
+#[derive(Clone, Debug)]
+struct ReadyAssetRecord {
+    version_name: String,
+    asset_kind: String,
+    filename: String,
+    sha256: String,
+    signature: Option<String>,
+    path: PathBuf,
+}
+
 pub struct DesktopUpdateCoordinator {
     manifest_url: Option<String>,
     public_key_b64: Option<String>,
@@ -861,6 +893,7 @@ pub struct DesktopUpdateCoordinator {
     data_dir: PathBuf,
     prefs_path: PathBuf,
     state: Mutex<DesktopUpdateState>,
+    ready_asset: Mutex<Option<ReadyAssetRecord>>,
     prefs: Mutex<PersistedUpdatePrefs>,
     check_lock: Mutex<()>,
     download_control: Mutex<DownloadControl>,
@@ -938,10 +971,84 @@ impl DesktopUpdateCoordinator {
             data_dir,
             prefs_path,
             state: Mutex::new(state),
+            ready_asset: Mutex::new(None),
             prefs: Mutex::new(prefs),
             check_lock: Mutex::new(()),
             download_control: Mutex::new(DownloadControl::default()),
         }
+    }
+
+    fn apply_discovered_release(&self, release: DesktopUpdateReleaseInfo, checked_iso: Option<String>) -> DesktopUpdateState {
+        let available = compare_semver(&release.version_name, &self.current_version)
+            .map(|ord| ord == Ordering::Greater)
+            .unwrap_or(false);
+
+        let mut ready_guard = self.ready_asset.lock().unwrap();
+        let ready_still_matches = ready_guard.as_ref().map(|rec| {
+            if !available {
+                return false;
+            }
+            let new_asset = if rec.asset_kind == "installer" {
+                &release.installer
+            } else {
+                &release.portable
+            };
+            rec.version_name == release.version_name
+                && rec.filename == new_asset.filename
+                && rec.sha256.eq_ignore_ascii_case(&new_asset.sha256)
+                && rec.signature == new_asset.signature
+        });
+        if ready_still_matches == Some(false) {
+            *ready_guard = None;
+        }
+        let keep_ready = ready_still_matches == Some(true);
+
+        let mut st = self.state.lock().unwrap();
+        if checked_iso.is_some() {
+            st.last_checked_at = checked_iso;
+        }
+        st.update_available = available;
+        st.latest_release = Some(release);
+        st.error_message = None;
+        if st.status == "ready" && !keep_ready {
+            st.downloaded_bytes = 0;
+            st.total_bytes = 0;
+            st.downloaded_file_path = None;
+            st.downloaded_asset_kind = None;
+            st.signature_verified = false;
+            st.can_auto_install = false;
+            st.status = if available {
+                "update_available".to_string()
+            } else {
+                "up_to_date".to_string()
+            };
+        } else if st.status != "ready" {
+            st.status = if available {
+                "update_available".to_string()
+            } else {
+                "up_to_date".to_string()
+            };
+        }
+        st.clone()
+    }
+
+    pub fn invalidate_ready_state(&self) -> DesktopUpdateState {
+        *self.ready_asset.lock().unwrap() = None;
+        let mut st = self.state.lock().unwrap();
+        st.downloaded_bytes = 0;
+        st.total_bytes = 0;
+        st.downloaded_file_path = None;
+        st.downloaded_asset_kind = None;
+        st.signature_verified = false;
+        st.can_auto_install = false;
+        if st.status == "ready" {
+            st.status = if st.update_available {
+                "update_available".to_string()
+            } else {
+                "up_to_date".to_string()
+            };
+        }
+        st.clone()
     }
 
     /// 重启验活：当内置后端 `/health` 返回的版本与外壳版本一致且存在待展示升级提示时，点亮一次性升级成功提示。
@@ -1057,23 +1164,7 @@ impl DesktopUpdateCoordinator {
                 let checked_iso = format_epoch_ms_iso(prefs.last_successful_check_at_ms);
                 drop(prefs);
 
-                let available = compare_semver(&release.version_name, &self.current_version)
-                    .map(|ord| ord == Ordering::Greater)
-                    .unwrap_or(false);
-
-                let mut st = self.state.lock().unwrap();
-                st.last_checked_at = checked_iso;
-                st.update_available = available;
-                st.latest_release = Some(release);
-                st.error_message = None;
-                if st.status != "ready" {
-                    st.status = if available {
-                        "update_available".to_string()
-                    } else {
-                        "up_to_date".to_string()
-                    };
-                }
-                st.clone()
+                self.apply_discovered_release(release, checked_iso)
             }
             Err((msg, retryable)) => {
                 let mut prefs = self.prefs.lock().unwrap();
@@ -1273,6 +1364,14 @@ impl DesktopUpdateCoordinator {
                             } else {
                                 ctrl.active_run_id = 0;
                                 ctrl.cancel_flag = None;
+                                *this.ready_asset.lock().unwrap() = Some(ReadyAssetRecord {
+                                    version_name: release.version_name.clone(),
+                                    asset_kind: asset_kind.clone(),
+                                    filename: asset.filename.clone(),
+                                    sha256: asset.sha256.clone(),
+                                    signature: asset.signature.clone(),
+                                    path: target_path.clone(),
+                                });
                                 let mut st = this.state.lock().unwrap();
                                 st.status = "ready".to_string();
                                 st.downloaded_bytes = written;
@@ -1354,8 +1453,12 @@ impl DesktopUpdateCoordinator {
             .map(PathBuf::from)
     }
 
-    /// 原地静默安装前二次核验：必须为标准安装版、已通过 Ed25519 签名、文件存在且实时重算 SHA-256 与签名一致（防 TOCTOU）。
-    pub fn verified_auto_install_path(&self) -> Result<PathBuf, String> {
+    /// 原地静默安装前严格验签并锁定文件身份（防 TOCTOU）：
+    /// - 必须为标准安装版、存在绑定的 `ReadyAssetRecord` 且已通过 Ed25519 签名；
+    /// - 路径规范化校验失败立即中止（fail-closed）；
+    /// - 以只读共享锁（`FILE_SHARE_READ`）打开规范路径并直接从该锁定句柄重算 SHA-256 与 Ed25519 签名，
+    ///   调用方保持返回的 `VerifiedInstallerLock` 直到 `Command::spawn()` 完成，彻底封堵排空期间的文件替换窗口。
+    pub fn acquire_verified_installer_lock(&self) -> Result<VerifiedInstallerLock, String> {
         if self.distribution_kind != DistributionKind::Installed {
             return Err("当前非 Windows 标准安装版，不支持原地静默覆写，请使用手动解压升级".to_string());
         }
@@ -1363,7 +1466,8 @@ impl DesktopUpdateCoordinator {
             .public_key_b64
             .as_deref()
             .ok_or_else(|| "当前构建未内置更新验签公钥，请通过文件夹手动运行安装程序".to_string())?;
-        let (path_str, release) = {
+        let record = {
+            let ready_guard = self.ready_asset.lock().unwrap();
             let st = self.state.lock().unwrap();
             if st.status != "ready"
                 || !st.can_auto_install
@@ -1372,46 +1476,70 @@ impl DesktopUpdateCoordinator {
             {
                 return Err("尚未找到通过签名校验的就绪安装包".to_string());
             }
-            let p = st
-                .downloaded_file_path
+            ready_guard
                 .clone()
-                .ok_or_else(|| "安装包文件路径缺失".to_string())?;
-            let r = st
-                .latest_release
-                .clone()
-                .ok_or_else(|| "缺少更新清单元数据".to_string())?;
-            (p, r)
+                .ok_or_else(|| "安装包验签元数据已失效，请重新下载".to_string())?
         };
-
-        let path = PathBuf::from(&path_str);
-        if !path.is_file() {
-            return Err("缓存的安装包已不存在，请重新下载".to_string());
+        if record.asset_kind != "installer" {
+            self.invalidate_ready_state();
+            return Err("已下载文件不是标准安装程序，已拦截原地安装".to_string());
         }
         let expected_dir = self.data_dir.join("updates");
-        if let (Ok(canon_file), Ok(canon_dir)) = (fs::canonicalize(&path), fs::canonicalize(&expected_dir)) {
-            if !canon_file.starts_with(&canon_dir) {
-                return Err("安装包路径越出受控目录，已拦截".to_string());
+        let canon_dir = fs::canonicalize(&expected_dir).map_err(|e| {
+            self.invalidate_ready_state();
+            format!("受控更新目录校验失败，已拦截安装：{e}")
+        })?;
+        let canon_file = fs::canonicalize(&record.path).map_err(|_| {
+            self.invalidate_ready_state();
+            "缓存的安装包已不存在，请重新下载".to_string()
+        })?;
+        if !canon_file.starts_with(&canon_dir) || !canon_file.is_file() {
+            self.invalidate_ready_state();
+            return Err("安装包路径越出受控目录，已拦截".to_string());
+        }
+        let sig = match record.signature.as_deref() {
+            Some(s) if !s.trim().is_empty() => s,
+            _ => {
+                self.invalidate_ready_state();
+                return Err("安装包缺少数字签名元数据，请重新下载".to_string());
             }
+        };
+
+        let mut locked_file = open_read_locked_file(&canon_file).map_err(|e| {
+            self.invalidate_ready_state();
+            e
+        })?;
+        let (actual_sha, actual_size) = sha256_and_size_of_reader(&mut locked_file).map_err(|e| {
+            self.invalidate_ready_state();
+            e
+        })?;
+        if !actual_sha.eq_ignore_ascii_case(&record.sha256) {
+            drop(locked_file);
+            let _ = fs::remove_file(&canon_file);
+            self.invalidate_ready_state();
+            return Err("安装前二次校验发现文件 SHA-256 异常，已删除损坏文件，请重新下载".to_string());
         }
-        let sig = release
-            .installer
-            .signature
-            .as_deref()
-            .ok_or_else(|| "更新清单缺少安装程序数字签名".to_string())?;
-        let (actual_sha, actual_size) = sha256_and_size_of_file(&path)?;
-        if !actual_sha.eq_ignore_ascii_case(&release.installer.sha256) {
-            let _ = fs::remove_file(&path);
-            return Err("安装前二次校验发现文件 SHA-256 异常，已删除损坏文件".to_string());
-        }
-        verify_windows_installer_signature(
+        if let Err(err) = verify_windows_installer_signature(
             pk,
-            &release.version_name,
-            &release.installer.filename,
+            &record.version_name,
+            &record.filename,
             actual_size,
             &actual_sha,
             sig,
-        )?;
-        Ok(path)
+        ) {
+            drop(locked_file);
+            self.invalidate_ready_state();
+            return Err(err);
+        }
+        Ok(VerifiedInstallerLock {
+            path: canon_file,
+            _guard_file: locked_file,
+        })
+    }
+
+    #[cfg(test)]
+    pub fn verified_auto_install_path(&self) -> Result<PathBuf, String> {
+        self.acquire_verified_installer_lock().map(|l| l.path)
     }
 
     fn is_active_download_run(&self, run_id: u64) -> bool {
@@ -1427,6 +1555,7 @@ impl DesktopUpdateCoordinator {
         ctrl.active_run_id = 0;
         ctrl.cancel_flag = None;
         let mut st = self.state.lock().unwrap();
+        *self.ready_asset.lock().unwrap() = None;
         st.status = "error".to_string();
         st.error_message = Some(message);
         st.downloaded_file_path = None;
@@ -1535,6 +1664,23 @@ impl DesktopUpdateCoordinator {
 #[serde(rename_all = "camelCase")]
 struct MaintenanceResponse {
     active_tasks_count: u64,
+    #[serde(default)]
+    draining: bool,
+    #[serde(default)]
+    shutting_down: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResumeMaintenanceState {
+    Resumed,
+    ShuttingDown,
+    Unreachable,
+}
+
+#[derive(Clone, Debug)]
+pub struct DrainShutdownDetailed {
+    pub result: DesktopSafeQuitResult,
+    pub shutdown_indeterminate: bool,
 }
 
 #[derive(Deserialize)]
@@ -1570,36 +1716,56 @@ pub fn wait_backend_health(api_base_url: &str, max_wait: Duration) -> Option<Str
     None
 }
 
-pub fn resume_maintenance_backend(api_base_url: &str, desktop_token: &str) {
+pub fn resume_maintenance_backend_checked(
+    api_base_url: &str,
+    desktop_token: &str,
+) -> ResumeMaintenanceState {
     let Ok(client) = Client::builder()
         .connect_timeout(Duration::from_secs(2))
         .timeout(Duration::from_secs(3))
         .build()
     else {
-        return;
+        return ResumeMaintenanceState::Unreachable;
     };
     let base = api_base_url.trim_end_matches('/');
     let auth_header = format!("Bearer {desktop_token}");
-    let _ = client
+    let Ok(resp) = client
         .post(format!("{base}/api/system/maintenance/resume"))
         .header("Authorization", &auth_header)
-        .send();
+        .send()
+    else {
+        return ResumeMaintenanceState::Unreachable;
+    };
+    if !resp.status().is_success() {
+        return ResumeMaintenanceState::Unreachable;
+    }
+    match resp.json::<MaintenanceResponse>() {
+        Ok(body) if body.shutting_down || body.draining => ResumeMaintenanceState::ShuttingDown,
+        Ok(_) => ResumeMaintenanceState::Resumed,
+        Err(_) => ResumeMaintenanceState::Unreachable,
+    }
 }
 
-/// 通过本机受限维护接口执行原子排空与优雅关闭：
-/// enter -> 等待活跃任务归零（最长 30 秒）-> shutdown（校验 2xx，409/异常时严禁强杀，自动 resume）。
-pub fn drain_and_shutdown_backend(
+pub fn resume_maintenance_backend(api_base_url: &str, desktop_token: &str) {
+    let _ = resume_maintenance_backend_checked(api_base_url, desktop_token);
+}
+
+/// 通过本机受限维护接口执行原子排空与优雅关闭，并区分「明确拒绝/冲突」与「关闭请求结果不明（可能已进入关停）」。
+pub fn drain_and_shutdown_backend_detailed(
     api_base_url: &str,
     desktop_token: &str,
     force: bool,
     max_wait: Duration,
     sidecar_running: bool,
-) -> DesktopSafeQuitResult {
+) -> DrainShutdownDetailed {
     if !sidecar_running {
-        return DesktopSafeQuitResult {
-            exiting: true,
-            active_tasks_count: 0,
-            message: None,
+        return DrainShutdownDetailed {
+            result: DesktopSafeQuitResult {
+                exiting: true,
+                active_tasks_count: 0,
+                message: None,
+            },
+            shutdown_indeterminate: false,
         };
     }
 
@@ -1609,20 +1775,34 @@ pub fn drain_and_shutdown_backend(
         .build()
     else {
         if force {
-            return DesktopSafeQuitResult {
-                exiting: true,
-                active_tasks_count: 0,
-                message: None,
+            return DrainShutdownDetailed {
+                result: DesktopSafeQuitResult {
+                    exiting: true,
+                    active_tasks_count: 0,
+                    message: None,
+                },
+                shutdown_indeterminate: false,
             };
         }
-        return DesktopSafeQuitResult {
-            exiting: false,
-            active_tasks_count: 1,
-            message: Some(
-                "无法建立本机维护连接，为避免中断发送未退出；请稍后重试或点击强制退出。".to_string(),
-            ),
+        return DrainShutdownDetailed {
+            result: DesktopSafeQuitResult {
+                exiting: false,
+                active_tasks_count: 1,
+                message: Some(
+                    "无法建立本机维护连接，为避免中断发送未退出；请稍后重试或点击强制退出。"
+                        .to_string(),
+                ),
+            },
+            shutdown_indeterminate: false,
         };
     };
+
+    // shutdown 端点需等待调度与 Playwright 完整收尾，给予 25 秒超时避免正常关停误判失败。
+    let shutdown_client = Client::builder()
+        .connect_timeout(Duration::from_secs(2))
+        .timeout(Duration::from_secs(25))
+        .build()
+        .unwrap_or_else(|_| client.clone());
 
     let base = api_base_url.trim_end_matches('/');
     let auth_header = format!("Bearer {desktop_token}");
@@ -1632,14 +1812,17 @@ pub fn drain_and_shutdown_backend(
             .post(format!("{base}/api/system/maintenance/enter"))
             .header("Authorization", &auth_header)
             .send();
-        let _ = client
+        let _ = shutdown_client
             .post(format!("{base}/api/system/maintenance/shutdown"))
             .header("Authorization", &auth_header)
             .send();
-        return DesktopSafeQuitResult {
-            exiting: true,
-            active_tasks_count: 0,
-            message: None,
+        return DrainShutdownDetailed {
+            result: DesktopSafeQuitResult {
+                exiting: true,
+                active_tasks_count: 0,
+                message: None,
+            },
+            shutdown_indeterminate: false,
         };
     }
 
@@ -1652,24 +1835,30 @@ pub fn drain_and_shutdown_backend(
         Ok(r) if r.status().is_success() => match r.json::<MaintenanceResponse>() {
             Ok(m) => m.active_tasks_count,
             Err(_) => {
-                return DesktopSafeQuitResult {
-                    exiting: false,
-                    active_tasks_count: 1,
-                    message: Some(
-                        "后台排空状态响应格式异常，已保留运行以避免中断发送；请稍后重试或点击强制退出。"
-                            .to_string(),
-                    ),
+                return DrainShutdownDetailed {
+                    result: DesktopSafeQuitResult {
+                        exiting: false,
+                        active_tasks_count: 1,
+                        message: Some(
+                            "后台排空状态响应格式异常，已保留运行以避免中断发送；请稍后重试或点击强制退出。"
+                                .to_string(),
+                        ),
+                    },
+                    shutdown_indeterminate: false,
                 };
             }
         },
         _ => {
-            return DesktopSafeQuitResult {
-                exiting: false,
-                active_tasks_count: 1,
-                message: Some(
-                    "无法确认后台续火/扫描任务是否空闲（请求超时或连接异常），已保留运行；请稍后重试或点击强制退出。"
-                        .to_string(),
-                ),
+            return DrainShutdownDetailed {
+                result: DesktopSafeQuitResult {
+                    exiting: false,
+                    active_tasks_count: 1,
+                    message: Some(
+                        "无法确认后台续火/扫描任务是否空闲（请求超时或连接异常），已保留运行；请稍后重试或点击强制退出。"
+                            .to_string(),
+                    ),
+                },
+                shutdown_indeterminate: false,
             };
         }
     };
@@ -1692,25 +1881,31 @@ pub fn drain_and_shutdown_backend(
 
     if active > 0 {
         resume_maintenance_backend(api_base_url, desktop_token);
-        return DesktopSafeQuitResult {
-            exiting: false,
-            active_tasks_count: active,
-            message: Some(format!(
-                "当前仍有 {active} 个续火/扫描任务未结束，已恢复正常运行；可稍后再试或点击强制退出。"
-            )),
+        return DrainShutdownDetailed {
+            result: DesktopSafeQuitResult {
+                exiting: false,
+                active_tasks_count: active,
+                message: Some(format!(
+                    "当前仍有 {active} 个续火/扫描任务未结束，已恢复正常运行；可稍后再试或点击强制退出。"
+                )),
+            },
+            shutdown_indeterminate: false,
         };
     }
 
-    let shutdown_resp = client
+    let shutdown_resp = shutdown_client
         .post(format!("{base}/api/system/maintenance/shutdown"))
         .header("Authorization", &auth_header)
         .send();
 
     match shutdown_resp {
-        Ok(r) if r.status().is_success() => DesktopSafeQuitResult {
-            exiting: true,
-            active_tasks_count: 0,
-            message: None,
+        Ok(r) if r.status().is_success() => DrainShutdownDetailed {
+            result: DesktopSafeQuitResult {
+                exiting: true,
+                active_tasks_count: 0,
+                message: None,
+            },
+            shutdown_indeterminate: false,
         },
         Ok(r) if r.status() == reqwest::StatusCode::CONFLICT => {
             let busy = r
@@ -1718,26 +1913,54 @@ pub fn drain_and_shutdown_backend(
                 .map(|m| m.active_tasks_count.max(1))
                 .unwrap_or(1);
             resume_maintenance_backend(api_base_url, desktop_token);
-            DesktopSafeQuitResult {
-                exiting: false,
-                active_tasks_count: busy,
-                message: Some(format!(
-                    "关闭前检测到仍有 {busy} 个在途任务，已恢复正常运行；请等待任务完成后重试或点击强制退出。"
-                )),
+            DrainShutdownDetailed {
+                result: DesktopSafeQuitResult {
+                    exiting: false,
+                    active_tasks_count: busy,
+                    message: Some(format!(
+                        "关闭前检测到仍有 {busy} 个在途任务，已恢复正常运行；请等待任务完成后重试或点击强制退出。"
+                    )),
+                },
+                shutdown_indeterminate: false,
             }
         }
         _ => {
-            resume_maintenance_backend(api_base_url, desktop_token);
-            DesktopSafeQuitResult {
-                exiting: false,
-                active_tasks_count: 1,
-                message: Some(
-                    "后台未能确认安全关闭，已恢复正常运行以保护在途任务；请稍后重试或点击强制退出。"
-                        .to_string(),
-                ),
+            let resume_state = resume_maintenance_backend_checked(api_base_url, desktop_token);
+            let indeterminate = resume_state != ResumeMaintenanceState::Resumed;
+            DrainShutdownDetailed {
+                result: DesktopSafeQuitResult {
+                    exiting: false,
+                    active_tasks_count: if indeterminate { 0 } else { 1 },
+                    message: Some(if indeterminate {
+                        "关闭请求超时且后台已进入关停阶段，正在核对并恢复内置服务。".to_string()
+                    } else {
+                        "后台未能确认安全关闭，已恢复正常运行以保护在途任务；请稍后重试或点击强制退出。"
+                            .to_string()
+                    }),
+                },
+                shutdown_indeterminate: indeterminate,
             }
         }
     }
+}
+
+/// 兼容旧调用与单测的便捷包装。
+#[cfg(test)]
+pub fn drain_and_shutdown_backend(
+    api_base_url: &str,
+    desktop_token: &str,
+    force: bool,
+    max_wait: Duration,
+    sidecar_running: bool,
+) -> DesktopSafeQuitResult {
+    drain_and_shutdown_backend_detailed(
+        api_base_url,
+        desktop_token,
+        force,
+        max_wait,
+        sidecar_running,
+    )
+    .result
 }
 
 #[cfg(test)]
@@ -2085,48 +2308,131 @@ mod tests {
         assert!(dismissed.post_upgrade_notice_version.is_none());
         assert!(upgraded.confirm_backend_health_version("0.9.11").is_none());
 
-        // Auto-install guard rejects portable even if signed, and verifies Installed + signed file
+        // Cross-language contract: verify exact signature emitted by Python scripts/release_manifest.py
+        assert!(verify_windows_installer_signature(
+            "11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=",
+            "0.9.11",
+            "Flame.Contractor_0.9.11_x64-setup.exe",
+            28,
+            &"a".repeat(64),
+            "yR4RrOye0xMsk99s0foy0+u9YALe8rmrihtmuFzx2YvVZN1upFbzr7zsv0JZ7uCEXt2tKO67qcGPxbDrq8SpCQ==",
+        )
+        .is_ok());
+
+        // Auto-install guard binds ReadyAssetRecord, holds FILE_SHARE_READ lock, and invalidates cleanly
         let updates_dir = root.join("updates");
         fs::create_dir_all(&updates_dir).unwrap();
         let file_path = updates_dir.join("Flame.Contractor_0.9.11_x64-setup.exe");
         fs::write(&file_path, payload).unwrap();
+        let rel_11 = DesktopUpdateReleaseInfo {
+            version_name: "0.9.11".to_string(),
+            published_at: None,
+            release_page_url: None,
+            changelog: String::new(),
+            recent_releases: vec![],
+            installer: DesktopUpdateAssetInfo {
+                filename: "Flame.Contractor_0.9.11_x64-setup.exe".to_string(),
+                file_size: payload.len() as u64,
+                sha256: sha.clone(),
+                download_url: "https://dl.20190415.cloud/windows/releases/a.exe".to_string(),
+                fallback_url: None,
+                signature: Some(sig_b64.clone()),
+            },
+            portable: DesktopUpdateAssetInfo {
+                filename: "FlameContractor-0.9.11-windows-x64-portable.zip".to_string(),
+                file_size: 10,
+                sha256: "b".repeat(64),
+                download_url: "https://dl.20190415.cloud/windows/releases/a.zip".to_string(),
+                fallback_url: None,
+                signature: None,
+            },
+        };
         {
+            *upgraded.ready_asset.lock().unwrap() = Some(ReadyAssetRecord {
+                version_name: "0.9.11".to_string(),
+                asset_kind: "installer".to_string(),
+                filename: "Flame.Contractor_0.9.11_x64-setup.exe".to_string(),
+                sha256: sha.clone(),
+                signature: Some(sig_b64.clone()),
+                path: file_path.clone(),
+            });
+            let mut st = upgraded.state.lock().unwrap();
+            st.status = "ready".to_string();
+            st.update_available = true;
+            st.signature_verified = true;
+            st.can_auto_install = true;
+            st.downloaded_asset_kind = Some("installer".to_string());
+            st.downloaded_file_path = Some(file_path.to_string_lossy().to_string());
+            st.latest_release = Some(rel_11.clone());
+        }
+        {
+            let lock = upgraded.acquire_verified_installer_lock().unwrap();
+            // On Windows, holding FILE_SHARE_READ blocks concurrent write or delete while allowing execution.
+            #[cfg(windows)]
+            {
+                assert!(fs::write(&lock.path, b"evil-toctou-overwrite").is_err());
+                assert!(fs::remove_file(&lock.path).is_err());
+            }
+        }
+
+        // Discovering a newer manifest (0.9.12) invalidates ready state cleanly without deleting 0.9.11 by mismatched hash
+        let mut rel_12 = rel_11.clone();
+        rel_12.version_name = "0.9.12".to_string();
+        rel_12.installer.filename = "Flame.Contractor_0.9.12_x64-setup.exe".to_string();
+        rel_12.installer.sha256 = "c".repeat(64);
+        let after_new_manifest = upgraded.apply_discovered_release(rel_12, None);
+        assert_eq!(after_new_manifest.status, "update_available");
+        assert!(!after_new_manifest.can_auto_install);
+        assert!(!after_new_manifest.signature_verified);
+        assert!(after_new_manifest.downloaded_file_path.is_none());
+        assert!(file_path.is_file()); // old file was NOT falsely flagged as corrupted
+
+        // Restore ready_asset for tamper test -> tampering triggers rejection, deletes file, and clears ready UI state
+        {
+            *upgraded.ready_asset.lock().unwrap() = Some(ReadyAssetRecord {
+                version_name: "0.9.11".to_string(),
+                asset_kind: "installer".to_string(),
+                filename: "Flame.Contractor_0.9.11_x64-setup.exe".to_string(),
+                sha256: sha.clone(),
+                signature: Some(sig_b64.clone()),
+                path: file_path.clone(),
+            });
             let mut st = upgraded.state.lock().unwrap();
             st.status = "ready".to_string();
             st.signature_verified = true;
             st.can_auto_install = true;
             st.downloaded_asset_kind = Some("installer".to_string());
             st.downloaded_file_path = Some(file_path.to_string_lossy().to_string());
-            st.latest_release = Some(DesktopUpdateReleaseInfo {
-                version_name: "0.9.11".to_string(),
-                published_at: None,
-                release_page_url: None,
-                changelog: String::new(),
-                recent_releases: vec![],
-                installer: DesktopUpdateAssetInfo {
-                    filename: "Flame.Contractor_0.9.11_x64-setup.exe".to_string(),
-                    file_size: payload.len() as u64,
-                    sha256: sha.clone(),
-                    download_url: "https://dl.20190415.cloud/windows/releases/a.exe".to_string(),
-                    fallback_url: None,
-                    signature: Some(sig_b64.clone()),
-                },
-                portable: DesktopUpdateAssetInfo {
-                    filename: "FlameContractor-0.9.11-windows-x64-portable.zip".to_string(),
-                    file_size: 10,
-                    sha256: "b".repeat(64),
-                    download_url: "https://dl.20190415.cloud/windows/releases/a.zip".to_string(),
-                    fallback_url: None,
-                    signature: None,
-                },
-            });
         }
-        assert!(upgraded.verified_auto_install_path().is_ok());
-
-        // Tampering with cached file on disk triggers TOCTOU SHA rejection and removes file
         fs::write(&file_path, b"tampered-bytes").unwrap();
         assert!(upgraded.verified_auto_install_path().is_err());
         assert!(!file_path.exists());
+        assert!(!upgraded.snapshot().can_auto_install);
+        assert_eq!(upgraded.snapshot().status, "update_available");
+
+        // Verify on Windows that a FILE_SHARE_READ-locked executable can still be spawned by CreateProcess
+        #[cfg(windows)]
+        {
+            let sys_where = Path::new(r"C:\Windows\System32\where.exe");
+            if sys_where.is_file() {
+                let locked_exe = updates_dir.join("probe-where.exe");
+                fs::copy(sys_where, &locked_exe).unwrap();
+                let mut locked = open_read_locked_file(&locked_exe).unwrap();
+                let (h, sz) = sha256_and_size_of_reader(&mut locked).unwrap();
+                assert_eq!(h.len(), 64);
+                assert!(sz > 0);
+                // Cannot overwrite while locked
+                assert!(fs::write(&locked_exe, b"nope").is_err());
+                // CreateProcess succeeds while lock is held!
+                let out = std::process::Command::new(&locked_exe)
+                    .arg("cmd.exe")
+                    .output()
+                    .unwrap();
+                assert!(out.status.success());
+                drop(locked);
+                let _ = fs::remove_file(&locked_exe);
+            }
+        }
 
         let _ = fs::remove_dir_all(&root);
     }
