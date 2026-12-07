@@ -10,8 +10,12 @@ import androidx.sqlite.db.SupportSQLiteOpenHelper
 import io.github.oinzc.flamecontractor.core.storage.StoredTemplateImage
 import io.github.oinzc.flamecontractor.core.storage.TemplateImageStorage
 import io.github.oinzc.flamecontractor.data.db.AccountDao
+import io.github.oinzc.flamecontractor.data.db.AccountCountRow
+import io.github.oinzc.flamecontractor.data.db.AccountDailyHeatmapRow
+import io.github.oinzc.flamecontractor.data.db.AccountEnabledTargetRow
 import io.github.oinzc.flamecontractor.data.db.AccountEntity
 import io.github.oinzc.flamecontractor.data.db.AccountStatus
+import io.github.oinzc.flamecontractor.data.db.AccountTargetDateRow
 import io.github.oinzc.flamecontractor.data.db.ContractTargetEntity
 import io.github.oinzc.flamecontractor.data.db.DEFAULT_ACCOUNT_ID
 import io.github.oinzc.flamecontractor.data.db.DEFAULT_STICKER_SPARK_TEMPLATE_ID
@@ -37,6 +41,7 @@ import java.util.concurrent.Executor
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -631,6 +636,8 @@ class AccountManagerTest {
     }
 
     private class InMemoryTargetDao(initial: List<ContractTargetEntity>) : TargetDao {
+        override fun observeEnabledTargetsByAccount(): Flow<List<AccountEnabledTargetRow>> = flowOf(emptyList())
+
         val items = MutableStateFlow(initial)
         override fun observeActiveTargets(accountId: String): Flow<List<ContractTargetEntity>> =
             items.map { list -> list.filter { it.accountId == accountId && it.deletedAt == null }.sortedBy(ContractTargetEntity::createdAt) }
@@ -732,6 +739,14 @@ class AccountManagerTest {
     }
 
     private class InMemorySendJobDao(initialJobs: List<SendJobEntity>) : SendJobDao {
+        override fun observeUnknownCountsByAccount(): Flow<List<AccountCountRow>> = flowOf(emptyList())
+
+        override fun observeDailyHeatmapAggregatesSince(sinceDate: String): Flow<List<AccountDailyHeatmapRow>> =
+            flowOf(emptyList())
+
+        override fun observeSucceededTargetsSince(sinceDate: String): Flow<List<AccountTargetDateRow>> =
+            flowOf(emptyList())
+
         val jobs = MutableStateFlow(initialJobs)
         val attempts = MutableStateFlow<List<SendAttemptEntity>>(emptyList())
         override fun observeJobsForDate(accountId: String, businessDate: String): Flow<List<SendJobEntity>> =

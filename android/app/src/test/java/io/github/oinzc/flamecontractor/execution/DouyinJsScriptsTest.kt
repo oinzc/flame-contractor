@@ -12,8 +12,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import io.github.oinzc.flamecontractor.data.db.AccountDao
+import io.github.oinzc.flamecontractor.data.db.AccountCountRow
+import io.github.oinzc.flamecontractor.data.db.AccountDailyHeatmapRow
 import io.github.oinzc.flamecontractor.data.db.AccountEntity
 import io.github.oinzc.flamecontractor.data.db.AccountStatus
+import io.github.oinzc.flamecontractor.data.db.AccountTargetDateRow
 import io.github.oinzc.flamecontractor.data.db.AttemptStatus
 import io.github.oinzc.flamecontractor.data.db.ContractTargetEntity
 import io.github.oinzc.flamecontractor.data.db.DEFAULT_ACCOUNT_ID
@@ -27,6 +30,7 @@ import io.github.oinzc.flamecontractor.domain.AuthProbeOutcome
 import io.github.oinzc.flamecontractor.domain.SendGuard
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -1589,6 +1593,14 @@ class DouyinJsScriptsTest {
     }
 
     private class InMemoryStrictSendJobDao : SendJobDao {
+        override fun observeUnknownCountsByAccount(): Flow<List<AccountCountRow>> = flowOf(emptyList())
+
+        override fun observeDailyHeatmapAggregatesSince(sinceDate: String): Flow<List<AccountDailyHeatmapRow>> =
+            flowOf(emptyList())
+
+        override fun observeSucceededTargetsSince(sinceDate: String): Flow<List<AccountTargetDateRow>> =
+            flowOf(emptyList())
+
         private val jobs = LinkedHashMap<String, SendJobEntity>()
         private val attempts = mutableListOf<SendAttemptEntity>()
 

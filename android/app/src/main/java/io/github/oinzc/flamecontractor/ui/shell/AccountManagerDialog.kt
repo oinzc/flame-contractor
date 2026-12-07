@@ -3,8 +3,10 @@ package io.github.oinzc.flamecontractor.ui.shell
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -53,6 +55,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -60,8 +63,10 @@ import io.github.oinzc.flamecontractor.core.account.AccountManager
 import io.github.oinzc.flamecontractor.data.db.AccountEntity
 import io.github.oinzc.flamecontractor.data.db.AccountStatus
 import io.github.oinzc.flamecontractor.data.db.DEFAULT_ACCOUNT_ID
+import io.github.oinzc.flamecontractor.domain.AccountHeatmapSnapshot
 import io.github.oinzc.flamecontractor.execution.AccountExecutionSnapshot
 import io.github.oinzc.flamecontractor.execution.ExecutionSnapshot
+import io.github.oinzc.flamecontractor.ui.components.CompactAccount14DayStrip
 import io.github.oinzc.flamecontractor.ui.components.FlameCard
 import io.github.oinzc.flamecontractor.ui.components.FlameMiniTag
 import io.github.oinzc.flamecontractor.ui.components.FlameModalSheet
@@ -182,6 +187,7 @@ fun AccountManagerDialog(
     onOpenLoginForAccount: (String) -> Unit,
     onDismiss: () -> Unit,
     executionSnapshot: ExecutionSnapshot = ExecutionSnapshot(),
+    heatmapSnapshotsByAccount: Map<String, AccountHeatmapSnapshot> = emptyMap(),
     onCancelQueuedRequest: (accountId: String, requestId: String) -> Unit = { _, _ -> },
     onLoadAllAccountsResumePreview: (suspend () -> List<AllAccountsResumePreviewItem>)? = null,
     onDispatchAllAccountsResume: ((List<AllAccountsResumePreviewItem>) -> AllAccountsResumeDispatchResult)? = null,
@@ -196,6 +202,7 @@ fun AccountManagerDialog(
         onOpenLoginForAccount = onOpenLoginForAccount,
         onDismiss = onDismiss,
         executionSnapshot = executionSnapshot,
+        heatmapSnapshotsByAccount = heatmapSnapshotsByAccount,
         onCancelQueuedRequest = onCancelQueuedRequest,
         onLoadAllAccountsResumePreview = onLoadAllAccountsResumePreview,
         onDispatchAllAccountsResume = onDispatchAllAccountsResume,
@@ -213,6 +220,7 @@ fun AccountManagerSheet(
     onOpenLoginForAccount: (String) -> Unit,
     onDismiss: () -> Unit,
     executionSnapshot: ExecutionSnapshot = ExecutionSnapshot(),
+    heatmapSnapshotsByAccount: Map<String, AccountHeatmapSnapshot> = emptyMap(),
     onCancelQueuedRequest: (accountId: String, requestId: String) -> Unit = { _, _ -> },
     onLoadAllAccountsResumePreview: (suspend () -> List<AllAccountsResumePreviewItem>)? = null,
     onDispatchAllAccountsResume: ((List<AllAccountsResumePreviewItem>) -> AllAccountsResumeDispatchResult)? = null,
@@ -433,6 +441,7 @@ fun AccountManagerSheet(
                     isActive = acc.id == activeAccountId,
                     unknownCount = unknownCount,
                     accountExecution = accountExecution,
+                    heatmapSnapshot = heatmapSnapshotsByAccount[acc.id],
                     canDelete = deleteNotice.canDelete && !accountExecution.isBusy,
                     busy = isBusy,
                     onCancelQueued = { reqId ->
@@ -736,30 +745,32 @@ fun AccountManagerSheet(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clip(RoundedCornerShape(10.dp))
-                                    .clickable(enabled = item.eligible) {
-                                        selectedResumeIds = if (isChecked) {
-                                            selectedResumeIds - item.accountId
-                                        } else {
-                                            selectedResumeIds + item.accountId
-                                        }
-                                    }
+                                    .toggleable(
+                                        value = isChecked,
+                                        enabled = item.eligible,
+                                        role = Role.Checkbox,
+                                        onValueChange = { checked ->
+                                            selectedResumeIds = if (checked) {
+                                                selectedResumeIds + item.accountId
+                                            } else {
+                                                selectedResumeIds - item.accountId
+                                            }
+                                        },
+                                    )
                                     .padding(horizontal = 4.dp, vertical = 4.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
-                                Checkbox(
-                                    checked = isChecked,
-                                    enabled = item.eligible,
-                                    onCheckedChange = if (item.eligible) { checked ->
-                                        selectedResumeIds = if (checked) {
-                                            selectedResumeIds + item.accountId
-                                        } else {
-                                            selectedResumeIds - item.accountId
-                                        }
-                                    } else {
-                                        null
-                                    },
-                                )
+                                Box(
+                                    modifier = Modifier.size(36.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Checkbox(
+                                        checked = isChecked,
+                                        enabled = item.eligible,
+                                        onCheckedChange = null,
+                                    )
+                                }
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
                                         text = item.displayName,
@@ -819,6 +830,7 @@ private fun AccountSheetItemCard(
     isActive: Boolean,
     unknownCount: Int,
     accountExecution: AccountExecutionSnapshot,
+    heatmapSnapshot: AccountHeatmapSnapshot?,
     canDelete: Boolean,
     busy: Boolean,
     onCancelQueued: (String) -> Unit,
@@ -927,7 +939,23 @@ private fun AccountSheetItemCard(
                     queued.aheadCount > 0 -> "排队中 · 前方${queued.aheadCount}"
                     else -> "排队中"
                 }
-                FlameMiniTag(text = qText, tone = FlameTone.NEUTRAL)
+                if (isActive) {
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = palette.surface,
+                        border = BorderStroke(1.dp, palette.hairlineStrong),
+                    ) {
+                        Text(
+                            text = qText,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Medium,
+                            color = palette.inkSecondary,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                        )
+                    }
+                } else {
+                    FlameMiniTag(text = qText, tone = FlameTone.NEUTRAL)
+                }
             }
             if (!accountExecution.duplicateSelfUidWarning.isNullOrBlank()) {
                 FlameMiniTag(text = "疑似重复绑定", tone = FlameTone.WARNING)
@@ -939,15 +967,114 @@ private fun AccountSheetItemCard(
                 FlameMiniTag(text = "$unknownCount 条待核对", tone = FlameTone.DANGER)
             }
         }
-        accountExecution.primaryQueued?.queueReason?.userMessage?.let { reason ->
-            Spacer(modifier = Modifier.height(6.dp))
-            Text(
-                text = reason,
-                style = MaterialTheme.typography.labelSmall,
-                color = palette.inkSecondary,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
+        if (heatmapSnapshot != null && heatmapSnapshot.recent14Days.isNotEmpty()) {
+            Spacer(modifier = Modifier.height(8.dp))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(if (isActive) palette.surface else palette.surfaceSubtle)
+                    .padding(horizontal = 10.dp, vertical = 7.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = "近 14 天",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = palette.inkTertiary,
+                    maxLines = 1,
+                    modifier = Modifier.padding(end = 10.dp),
+                )
+                BoxWithConstraints(
+                    modifier = Modifier.weight(1f),
+                    contentAlignment = Alignment.CenterEnd,
+                ) {
+                    val count = heatmapSnapshot.recent14Days.size.coerceAtLeast(1)
+                    val gap = 2.6.dp
+                    val cellSize = ((maxWidth - gap * (count - 1)) / count)
+                        .coerceIn(7.dp, 12.dp)
+                    CompactAccount14DayStrip(
+                        days = heatmapSnapshot.recent14Days,
+                        execution = accountExecution,
+                        hasAttention = heatmapSnapshot.hasAttention,
+                        cellSize = cellSize,
+                        gap = gap,
+                    )
+                }
+            }
+        }
+
+        if (accountExecution.queued.isNotEmpty()) {
+            Spacer(modifier = Modifier.height(8.dp))
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp),
+                color = if (isActive) palette.surface else palette.surfaceSubtle,
+                border = BorderStroke(1.dp, palette.hairline),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 10.dp, vertical = 7.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    accountExecution.queued.forEachIndexed { qIndex, queued ->
+                        if (qIndex > 0) {
+                            HorizontalDivider(thickness = 0.8.dp, color = palette.hairline)
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(1.dp),
+                            ) {
+                                Text(
+                                    text = "#${qIndex + 1} · ${queued.label}",
+                                    style = MaterialTheme.typography.labelMedium.copy(
+                                        fontFeatureSettings = "tnum",
+                                    ),
+                                    fontWeight = FontWeight.Medium,
+                                    color = palette.ink,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                val detail = buildString {
+                                    append(queued.queueReason?.userMessage ?: "等待空位自动执行")
+                                    if (queued.aheadCount > 0) {
+                                        append(" · 前方 ${queued.aheadCount} 项")
+                                    }
+                                }
+                                Text(
+                                    text = detail,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = palette.inkTertiary,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            Surface(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .clickable(enabled = !busy) { onCancelQueued(queued.requestId) },
+                                shape = RoundedCornerShape(999.dp),
+                                color = palette.surfaceSubtle,
+                                contentColor = palette.inkSecondary,
+                                border = BorderStroke(1.dp, palette.hairlineStrong),
+                            ) {
+                                Text(
+                                    text = "取消",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Medium,
+                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         Spacer(modifier = Modifier.height(10.dp))
@@ -986,24 +1113,6 @@ private fun AccountSheetItemCard(
                             text = "账号登录",
                             style = MaterialTheme.typography.labelMedium,
                             fontWeight = FontWeight.Medium,
-                        )
-                    }
-                }
-                accountExecution.primaryQueued?.let { queued ->
-                    Surface(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(999.dp))
-                            .clickable(enabled = !busy) { onCancelQueued(queued.requestId) },
-                        shape = RoundedCornerShape(999.dp),
-                        color = palette.surfaceSubtle,
-                        contentColor = palette.inkSecondary,
-                        border = BorderStroke(1.dp, palette.hairlineStrong),
-                    ) {
-                        Text(
-                            text = "取消排队",
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.Medium,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
                         )
                     }
                 }

@@ -127,6 +127,7 @@ import io.github.oinzc.flamecontractor.app.AppContainer
 import io.github.oinzc.flamecontractor.core.notify.UrgentCategory
 import io.github.oinzc.flamecontractor.core.support.FeedbackKind
 import io.github.oinzc.flamecontractor.core.support.FeedbackPreFillDraft
+import io.github.oinzc.flamecontractor.core.theme.HomeHeatmapStyle
 import io.github.oinzc.flamecontractor.core.theme.UiDisplayMode
 import io.github.oinzc.flamecontractor.data.db.AccountEntity
 import io.github.oinzc.flamecontractor.data.db.AccountStatus
@@ -135,8 +136,10 @@ import io.github.oinzc.flamecontractor.data.db.DEFAULT_ACCOUNT_ID
 import io.github.oinzc.flamecontractor.data.db.FailureClass
 import io.github.oinzc.flamecontractor.data.db.JobStatus
 import io.github.oinzc.flamecontractor.data.db.SendAttemptEntity
+import io.github.oinzc.flamecontractor.domain.AccountHeatmapSnapshot
 import io.github.oinzc.flamecontractor.domain.SendGuard
 import io.github.oinzc.flamecontractor.execution.ExecutionLiveState
+import io.github.oinzc.flamecontractor.execution.ExecutionSnapshot
 import io.github.oinzc.flamecontractor.execution.LoginWebViewActivity
 import io.github.oinzc.flamecontractor.scheduler.DailySchedulePlanner
 import io.github.oinzc.flamecontractor.ui.components.DiagnosticScreenshotCard
@@ -162,6 +165,7 @@ import io.github.oinzc.flamecontractor.ui.components.FlameTone
 import io.github.oinzc.flamecontractor.ui.components.FlameTopBar
 import io.github.oinzc.flamecontractor.ui.components.LocalFlameChromeHandlesGlobalNav
 import io.github.oinzc.flamecontractor.ui.components.LocalFlameWindowLayout
+import io.github.oinzc.flamecontractor.ui.components.TopMultiAccountMatrixPill
 import io.github.oinzc.flamecontractor.ui.components.flameContentBottomPadding
 import io.github.oinzc.flamecontractor.ui.components.flameDockBottomPadding
 import io.github.oinzc.flamecontractor.ui.components.flamePressScale
@@ -200,11 +204,20 @@ fun TodayRoute(
     modifier: Modifier = Modifier,
     urgentSignalNonce: Long = 0L,
     accountId: String = DEFAULT_ACCOUNT_ID,
-    displayMode: UiDisplayMode = UiDisplayMode.STANDARD,
+    @Suppress("UNUSED_PARAMETER") displayMode: UiDisplayMode = UiDisplayMode.SIMPLE,
     unreadFeedbackCount: Int = 0,
     onSwitchToStandardMode: () -> Unit = {},
-    onSwitchToSimpleMode: () -> Unit = {},
+    @Suppress("UNUSED_PARAMETER") onSwitchToSimpleMode: () -> Unit = {},
+    homeHeatmapStyle: HomeHeatmapStyle = HomeHeatmapStyle.CURRENT_ACCOUNT_GRID,
+    heatmapSnapshots: List<AccountHeatmapSnapshot> = emptyList(),
+    executionSnapshot: ExecutionSnapshot = ExecutionSnapshot(),
+    onSelectAccount: (String) -> Unit = {},
+    onOpenHistoryForDate: (java.time.LocalDate) -> Unit = { onOpenTab(MainTab.HISTORY) },
+    initialReviewJobId: String? = null,
+    reviewSignalNonce: Long = 0L,
+    onConsumeReviewSignal: () -> Unit = {},
 ) {
+    androidx.compose.runtime.key(accountId) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val coroutineScope = rememberCoroutineScope()
@@ -213,6 +226,7 @@ fun TodayRoute(
         factory = TodayViewModel.factory(container = container, accountId = accountId),
     )
     val uiState by viewModel.uiState.collectAsState()
+    val isRenderedAccountMatched = uiState.account?.id == accountId
     val snackbarHostState = remember { SnackbarHostState() }
 
     val loginLauncher = rememberLauncherForActivityResult(
@@ -234,6 +248,13 @@ fun TodayRoute(
     LaunchedEffect(initialUrgentCategory, urgentSignalNonce) {
         if (!initialUrgentCategory.isNullOrBlank()) {
             viewModel.handleUrgentCategory(initialUrgentCategory, urgentSignalNonce)
+        }
+    }
+
+    LaunchedEffect(reviewSignalNonce, initialReviewJobId) {
+        if (reviewSignalNonce > 0L) {
+            viewModel.openUnknownReview(initialReviewJobId)
+            onConsumeReviewSignal()
         }
     }
 
@@ -291,9 +312,6 @@ fun TodayRoute(
     }
 
     val palette = FlameThemeTokens.palette
-    val reducedMotion = rememberReducedMotion()
-    val layout = LocalFlameWindowLayout.current
-    val dockBottomClearance = flameDockBottomPadding()
 
     Scaffold(
         modifier = modifier
@@ -305,18 +323,16 @@ fun TodayRoute(
         topBar = {
             TodayPersistentTopBar(
                 account = uiState.account,
+                activeAccountId = accountId,
                 businessDate = uiState.businessDate,
-                displayMode = displayMode,
+                homeHeatmapStyle = homeHeatmapStyle,
+                heatmapSnapshots = heatmapSnapshots,
+                executionSnapshot = executionSnapshot,
                 otherAccountAlertBadge = otherAccountAlertBadge,
+                setupReadiness = setupReadiness,
                 summaryPillText = uiState.multiAccountSummaryPillText,
                 hasRunningSummary = uiState.executionSummary.runningAccountCount > 0,
                 onOpenAccountSwitcher = onOpenAccountSwitcher,
-                onSelectDisplayMode = { next ->
-                    when (next) {
-                        UiDisplayMode.SIMPLE -> if (displayMode != UiDisplayMode.SIMPLE) onSwitchToSimpleMode()
-                        UiDisplayMode.STANDARD -> if (displayMode != UiDisplayMode.STANDARD) onSwitchToStandardMode()
-                    }
-                },
                 onOpenFeedback = onOpenFeedback,
                 unreadFeedbackCount = unreadFeedbackCount,
                 onOpenSettings = { onOpenSettings(null) },
@@ -327,355 +343,438 @@ fun TodayRoute(
                 hostState = snackbarHostState,
                 modifier = Modifier
                     .navigationBarsPadding()
-                    .padding(
-                        bottom = if (displayMode == UiDisplayMode.STANDARD && layout.hasBottomFloatingDock) {
-                            dockBottomClearance - 12.dp
-                        } else {
-                            12.dp
-                        },
-                    ),
+                    .padding(bottom = 12.dp),
             )
         },
     ) { innerPadding ->
-        AnimatedContent(
-            targetState = displayMode,
+        Box(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding),
-            transitionSpec = {
-                if (reducedMotion) {
-                    EnterTransition.None togetherWith ExitTransition.None
-                } else {
-                    (fadeIn(
-                        animationSpec = tween(
-                            durationMillis = 220,
-                            delayMillis = 20,
-                            easing = FlameMotionSpec.easeOut,
-                        ),
-                    ) + scaleIn(
-                        initialScale = 0.985f,
-                        animationSpec = tween(
-                            durationMillis = 220,
-                            easing = FlameMotionSpec.easeOut,
-                        ),
-                    )) togetherWith fadeOut(
-                        animationSpec = tween(
-                            durationMillis = 130,
-                            easing = FlameMotionSpec.easeOut,
-                        ),
-                    ) using SizeTransform(clip = false)
-                }
-            },
-            label = "today_display_mode_switch",
-        ) { activeMode ->
-            if (activeMode == UiDisplayMode.SIMPLE) {
-                SimpleTodayScreen(
-                    state = uiState,
-                    snackbarHostState = snackbarHostState,
-                    onReloginClick = viewModel::onReloginClick,
-                    onDismissReloginChoice = viewModel::dismissReloginChoiceDialog,
-                    onChoosePreserveSessionLogin = viewModel::chooseReloginPreserveSession,
-                    onChooseClearAndRelogin = viewModel::chooseReloginClearAndRelogin,
-                    onOpenUnknownReview = { jobId -> viewModel.openUnknownReview(jobId) },
-                    onDismissUnknownReview = viewModel::dismissUnknownReview,
-                    onResolveUnknownAsSucceeded = viewModel::resolveUnknownAsSucceeded,
-                    onResolveUnknownAsCancelled = viewModel::resolveUnknownAsCancelled,
-                    onOpenCooldownDetail = viewModel::openCooldownDetail,
-                    onDismissCooldownDetail = viewModel::dismissCooldownDetail,
-                    onClearCooldown = viewModel::clearCooldown,
-                    onDismissDomBrokenDialog = viewModel::dismissDomBrokenDialog,
-                    onDismissUrgentAuthPrompt = viewModel::dismissUrgentAuthPrompt,
-                    onConfirmUrgentAuthPrompt = viewModel::confirmUrgentAuthPrompt,
-                    onTriggerForceAllBatch = viewModel::onTriggerForceAllBatchClick,
-                    onConfirmForceAllBatch = viewModel::confirmForceAllBatch,
-                    onDismissForceAllConfirm = viewModel::dismissForceAllConfirmDialog,
-                    onTriggerManualBatch = viewModel::onTriggerManualBatchClick,
-                    onCancelQueuedRequest = viewModel::onCancelQueuedRequest,
-                    onDismissManualBatchFeedback = viewModel::dismissManualBatchFeedback,
-                    onOpenTab = onOpenTab,
-                    onOpenSettings = onOpenSettings,
-                    onOpenFeedback = onOpenFeedback,
-                    unreadFeedbackCount = unreadFeedbackCount,
-                    onBindDefaultTemplateToUnbound = viewModel::bindDefaultTemplateToUnboundTargets,
-                    onCopyDiagnosticsLog = handleCopyDiagnosticsLog,
-                    onFeedbackIssue = handleFeedbackIssue,
-                    onOpenAccountSwitcher = onOpenAccountSwitcher,
-                    onSwitchToStandardMode = onSwitchToStandardMode,
-                    otherAccountAlertBadge = otherAccountAlertBadge,
-                    setupReadiness = setupReadiness,
-                    resolveJobScreenshotFile = { jobId ->
-                        container.diagnosticScreenshotStore.resolveJobLatestFile(jobId)
-                    },
-                    showTopBar = false,
-                    showSnackbarHost = false,
-                )
-            } else {
-                TodayScreen(
-                    state = uiState,
-                    snackbarHostState = snackbarHostState,
-                    onReloginClick = viewModel::onReloginClick,
-                    onDismissReloginChoice = viewModel::dismissReloginChoiceDialog,
-                    onChoosePreserveSessionLogin = viewModel::chooseReloginPreserveSession,
-                    onChooseClearAndRelogin = viewModel::chooseReloginClearAndRelogin,
-                    onOpenUnknownReview = { jobId -> viewModel.openUnknownReview(jobId) },
-                    onDismissUnknownReview = viewModel::dismissUnknownReview,
-                    onResolveUnknownAsSucceeded = viewModel::resolveUnknownAsSucceeded,
-                    onResolveUnknownAsCancelled = viewModel::resolveUnknownAsCancelled,
-                    onOpenCooldownDetail = viewModel::openCooldownDetail,
-                    onDismissCooldownDetail = viewModel::dismissCooldownDetail,
-                    onClearCooldown = viewModel::clearCooldown,
-                    onDismissDomBrokenDialog = viewModel::dismissDomBrokenDialog,
-                    onDismissUrgentAuthPrompt = viewModel::dismissUrgentAuthPrompt,
-                    onConfirmUrgentAuthPrompt = viewModel::confirmUrgentAuthPrompt,
-                    onTriggerForceAllBatch = viewModel::onTriggerForceAllBatchClick,
-                    onConfirmForceAllBatch = viewModel::confirmForceAllBatch,
-                    onDismissForceAllConfirm = viewModel::dismissForceAllConfirmDialog,
-                    onTriggerManualBatch = viewModel::onTriggerManualBatchClick,
-                    onCancelQueuedRequest = viewModel::onCancelQueuedRequest,
-                    onDismissManualBatchFeedback = viewModel::dismissManualBatchFeedback,
-                    onToggleJobExpanded = viewModel::toggleJobExpanded,
-                    onOpenTab = onOpenTab,
-                    onOpenSettings = onOpenSettings,
-                    onOpenFeedback = onOpenFeedback,
-                    unreadFeedbackCount = unreadFeedbackCount,
-                    onBindDefaultTemplateToUnbound = viewModel::bindDefaultTemplateToUnboundTargets,
-                    onCopyDiagnosticsLog = handleCopyDiagnosticsLog,
-                    onFeedbackIssue = handleFeedbackIssue,
-                    onOpenAccountSwitcher = onOpenAccountSwitcher,
-                    onSwitchToSimpleMode = onSwitchToSimpleMode,
-                    otherAccountAlertBadge = otherAccountAlertBadge,
-                    setupReadiness = setupReadiness,
-                    onStartOnboardingWizard = onStartOnboardingWizard,
-                    resolveJobScreenshotFile = { jobId ->
-                        container.diagnosticScreenshotStore.resolveJobLatestFile(jobId)
-                    },
-                    resolveAttemptScreenshotFile = { attemptId ->
-                        container.diagnosticScreenshotStore.resolveAttemptFile(attemptId)
-                    },
-                    showTopBar = false,
-                    showSnackbarHost = false,
-                )
-            }
+        ) {
+            SimpleTodayScreen(
+                state = uiState,
+                snackbarHostState = snackbarHostState,
+                onReloginClick = viewModel::onReloginClick,
+                onDismissReloginChoice = viewModel::dismissReloginChoiceDialog,
+                onChoosePreserveSessionLogin = viewModel::chooseReloginPreserveSession,
+                onChooseClearAndRelogin = viewModel::chooseReloginClearAndRelogin,
+                onOpenUnknownReview = { jobId -> viewModel.openUnknownReview(jobId) },
+                onDismissUnknownReview = viewModel::dismissUnknownReview,
+                onResolveUnknownAsSucceeded = viewModel::resolveUnknownAsSucceeded,
+                onResolveUnknownAsCancelled = viewModel::resolveUnknownAsCancelled,
+                onOpenCooldownDetail = viewModel::openCooldownDetail,
+                onDismissCooldownDetail = viewModel::dismissCooldownDetail,
+                onClearCooldown = viewModel::clearCooldown,
+                onDismissDomBrokenDialog = viewModel::dismissDomBrokenDialog,
+                onDismissUrgentAuthPrompt = viewModel::dismissUrgentAuthPrompt,
+                onConfirmUrgentAuthPrompt = viewModel::confirmUrgentAuthPrompt,
+                onTriggerForceAllBatch = {
+                    if (isRenderedAccountMatched) viewModel.onTriggerForceAllBatchClick()
+                },
+                onConfirmForceAllBatch = {
+                    if (isRenderedAccountMatched) viewModel.confirmForceAllBatch()
+                },
+                onDismissForceAllConfirm = viewModel::dismissForceAllConfirmDialog,
+                onTriggerManualBatch = {
+                    if (isRenderedAccountMatched) viewModel.onTriggerManualBatchClick()
+                },
+                onCancelQueuedRequest = { reqId ->
+                    if (isRenderedAccountMatched) viewModel.onCancelQueuedRequest(reqId)
+                },
+                onDismissManualBatchFeedback = viewModel::dismissManualBatchFeedback,
+                onOpenTab = onOpenTab,
+                onOpenSettings = onOpenSettings,
+                onOpenFeedback = onOpenFeedback,
+                unreadFeedbackCount = unreadFeedbackCount,
+                onBindDefaultTemplateToUnbound = viewModel::bindDefaultTemplateToUnboundTargets,
+                onCopyDiagnosticsLog = handleCopyDiagnosticsLog,
+                onFeedbackIssue = handleFeedbackIssue,
+                onOpenAccountSwitcher = onOpenAccountSwitcher,
+                onSwitchToStandardMode = onSwitchToStandardMode,
+                otherAccountAlertBadge = otherAccountAlertBadge,
+                setupReadiness = setupReadiness,
+                resolveJobScreenshotFile = { jobId ->
+                    container.diagnosticScreenshotStore.resolveJobLatestFile(jobId)
+                },
+                showTopBar = false,
+                showSnackbarHost = false,
+                homeHeatmapStyle = homeHeatmapStyle,
+                heatmapSnapshots = heatmapSnapshots,
+                executionSnapshot = executionSnapshot,
+                onSelectAccount = onSelectAccount,
+                onOpenHistoryForDate = onOpenHistoryForDate,
+            )
         }
+    }
     }
 }
 
 @Composable
 private fun TodayPersistentTopBar(
     account: AccountEntity?,
+    activeAccountId: String,
     businessDate: String,
-    displayMode: UiDisplayMode,
+    homeHeatmapStyle: HomeHeatmapStyle,
+    heatmapSnapshots: List<AccountHeatmapSnapshot>,
+    executionSnapshot: ExecutionSnapshot,
     otherAccountAlertBadge: Boolean,
+    setupReadiness: SetupReadinessSnapshot? = null,
     summaryPillText: String? = null,
     hasRunningSummary: Boolean = false,
     onOpenAccountSwitcher: () -> Unit,
-    onSelectDisplayMode: (UiDisplayMode) -> Unit,
     onOpenFeedback: () -> Unit,
     onOpenSettings: () -> Unit,
     unreadFeedbackCount: Int = 0,
 ) {
     val palette = FlameThemeTokens.palette
+    val semantics = FlameThemeTokens.semanticColors
+    val heatmap = FlameThemeTokens.heatmapColors
+    val haptics = LocalHapticFeedback.current
     val layout = LocalFlameWindowLayout.current
     val formFactor = layout.formFactor
-    val reducedMotion = rememberReducedMotion()
-    val isBottomDockForm = layout.navChromeKind == FlameNavChromeKind.BOTTOM_DOCK
     val isShortLandscape = formFactor == FlameFormFactor.COMPACT_HEIGHT_LANDSCAPE
+    val useDeduplicatedMultiRowHeader =
+        homeHeatmapStyle == HomeHeatmapStyle.MULTI_ACCOUNT_ROWS && heatmapSnapshots.size >= 2
     val horizontalPadding = when (formFactor) {
-        FlameFormFactor.COMPACT_PORTRAIT -> 16.dp
-        FlameFormFactor.COMPACT_HEIGHT_LANDSCAPE -> 16.dp
+        FlameFormFactor.COMPACT_PORTRAIT -> 20.dp
+        FlameFormFactor.COMPACT_HEIGHT_LANDSCAPE -> 28.dp
         FlameFormFactor.TABLET_PORTRAIT,
         FlameFormFactor.TABLET_LANDSCAPE,
-        -> layout.horizontalGutter
+        -> 28.dp
     }
     val verticalPadding = when (formFactor) {
-        FlameFormFactor.COMPACT_PORTRAIT -> 12.dp
-        FlameFormFactor.COMPACT_HEIGHT_LANDSCAPE -> 8.dp
+        FlameFormFactor.COMPACT_PORTRAIT -> 8.dp
+        FlameFormFactor.COMPACT_HEIGHT_LANDSCAPE -> 4.dp
         FlameFormFactor.TABLET_PORTRAIT,
         FlameFormFactor.TABLET_LANDSCAPE,
-        -> 14.dp
+        -> 12.dp
     }
 
-    Column(
+    val runCount = executionSnapshot.summary.runningAccountCount
+    val queuedCount = executionSnapshot.summary.queuedTaskCount
+    val activeRunning = executionSnapshot.account(activeAccountId).isRunning
+    val anyAccountAlert = otherAccountAlertBadge || heatmapSnapshots.any { it.hasAttention }
+    val shortDateText = businessDate.takeIf { it.length >= 10 }?.substring(5, 10) ?: businessDate
+    val setupPendingCount = setupReadiness
+        ?.takeIf { !it.allCompleted }
+        ?.let { (it.totalCount - it.completedCount).coerceAtLeast(1) }
+        ?: 0
+    val setupRequiredPending = setupReadiness?.let { !it.allCompleted && !it.allRequiredCompleted } == true
+    val iconTint = palette.inkSecondary.copy(alpha = 0.78f)
+    val iconButtonSize = if (isShortLandscape) 34.dp else 36.dp
+
+    Row(
         modifier = Modifier
             .fillMaxWidth()
-            .background(palette.canvas),
+            .background(palette.canvas)
+            .statusBarsPadding()
+            .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))
+            .padding(horizontal = horizontalPadding, vertical = verticalPadding)
+            .heightIn(min = if (isShortLandscape) 38.dp else 42.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(2.dp),
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .statusBarsPadding()
-                .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))
-                .padding(horizontal = horizontalPadding, vertical = verticalPadding)
-                .heightIn(min = if (isShortLandscape) 40.dp else 44.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(if (isBottomDockForm || isShortLandscape) 6.dp else 10.dp),
-        ) {
-            Box(
+        if (useDeduplicatedMultiRowHeader) {
+            Row(
                 modifier = Modifier.weight(1f),
-                contentAlignment = Alignment.CenterStart,
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(9.dp),
             ) {
-                if (isBottomDockForm) {
-                    TodayAccountSwitcherPill(
-                        account = account,
-                        otherAccountAlertBadge = otherAccountAlertBadge,
-                        onClick = onOpenAccountSwitcher,
-                    )
-                } else {
-                    AnimatedContent(
-                        targetState = displayMode,
-                        transitionSpec = {
-                            if (reducedMotion) {
-                                EnterTransition.None togetherWith ExitTransition.None
-                            } else {
-                                fadeIn(tween(160, easing = FlameMotionSpec.easeOut)) togetherWith
-                                    fadeOut(tween(120, easing = FlameMotionSpec.easeOut))
-                            }
-                        },
-                        label = "persistent_topbar_leading",
-                    ) { mode ->
-                        if (mode == UiDisplayMode.SIMPLE) {
-                            TodayAccountSwitcherPill(
-                                account = account,
-                                otherAccountAlertBadge = otherAccountAlertBadge,
-                                onClick = onOpenAccountSwitcher,
-                            )
-                        } else {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            ) {
-                                Text(
-                                    text = "今日",
-                                    style = if (isShortLandscape) {
-                                        MaterialTheme.typography.titleLarge
-                                    } else {
-                                        MaterialTheme.typography.headlineSmall
-                                    },
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = palette.ink,
-                                    maxLines = 1,
-                                    softWrap = false,
-                                )
-                                if (businessDate.isNotBlank()) {
-                                    Text(
-                                        text = businessDate,
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = palette.inkTertiary,
-                                        maxLines = 1,
-                                        softWrap = false,
-                                    )
-                                }
-                            }
-                        }
+                Text(
+                    text = "今日",
+                    style = if (isShortLandscape) {
+                        MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold)
+                    } else {
+                        MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.SemiBold)
+                    },
+                    color = palette.ink,
+                    maxLines = 1,
+                    softWrap = false,
+                )
+                if (runCount > 0 || queuedCount > 0) {
+                    val busyLabel = buildString {
+                        if (runCount > 0) append("$runCount 执行")
+                        if (runCount > 0 && queuedCount > 0) append(" · ")
+                        if (queuedCount > 0) append("$queuedCount 排队")
                     }
-                }
-            }
-
-            if (!summaryPillText.isNullOrBlank()) {
-                val pillInteraction = remember { MutableInteractionSource() }
-                Surface(
-                    onClick = onOpenAccountSwitcher,
-                    interactionSource = pillInteraction,
-                    shape = RoundedCornerShape(999.dp),
-                    color = palette.surfaceSubtle,
-                    contentColor = palette.ink,
-                    border = BorderStroke(1.dp, palette.hairline),
-                    modifier = Modifier
-                        .flamePressScale(interactionSource = pillInteraction)
-                        .heightIn(min = if (isShortLandscape) 28.dp else 32.dp)
-                        .semantics {
-                            role = Role.Button
-                            contentDescription = "多账号执行状态：$summaryPillText，点击查看详情"
-                        },
-                ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(5.dp),
                     ) {
                         Box(
                             modifier = Modifier
-                                .size(6.dp)
+                                .size(5.5.dp)
                                 .clip(CircleShape)
-                                .background(if (hasRunningSummary) palette.ember else palette.inkTertiary),
+                                .background(if (runCount > 0) heatmap.accent else palette.inkTertiary),
                         )
                         Text(
-                            text = summaryPillText,
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.Medium,
-                            color = palette.inkSecondary,
+                            text = busyLabel,
+                            style = MaterialTheme.typography.labelMedium.copy(
+                                fontWeight = FontWeight.Medium,
+                                fontFeatureSettings = "tnum",
+                            ),
+                            color = if (runCount > 0) heatmap.accent else palette.inkSecondary,
                             maxLines = 1,
                             softWrap = false,
                         )
                     }
+                } else if (shortDateText.isNotBlank()) {
+                    Text(
+                        text = shortDateText,
+                        style = MaterialTheme.typography.labelMedium.copy(
+                            fontFeatureSettings = "tnum",
+                        ),
+                        color = palette.inkTertiary,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
                 }
             }
 
-            if (!isBottomDockForm) {
-                AnimatedVisibility(
-                    visible = displayMode == UiDisplayMode.SIMPLE,
-                    enter = if (reducedMotion) {
-                        EnterTransition.None
-                    } else {
-                        expandHorizontally(
-                            tween(180, easing = FlameMotionSpec.easeOut),
-                            expandFrom = Alignment.End,
-                        ) + fadeIn(tween(150, easing = FlameMotionSpec.easeOut))
-                    },
-                    exit = if (reducedMotion) {
-                        ExitTransition.None
-                    } else {
-                        shrinkHorizontally(
-                            tween(150, easing = FlameMotionSpec.easeOut),
-                            shrinkTowards = Alignment.End,
-                        ) + fadeOut(tween(110, easing = FlameMotionSpec.easeOut))
-                    },
-                    label = "topbar_simple_tools",
+            val manageInteraction = remember { MutableInteractionSource() }
+            Box {
+                Box(
+                    modifier = Modifier
+                        .flamePressScale(interactionSource = manageInteraction)
+                        .clip(RoundedCornerShape(999.dp))
+                        .clickable(
+                            interactionSource = manageInteraction,
+                            indication = null,
+                            role = Role.Button,
+                            onClick = {
+                                haptics.performFlameLightTick()
+                                onOpenAccountSwitcher()
+                            },
+                        )
+                        .heightIn(min = iconButtonSize)
+                        .padding(horizontal = 10.dp, vertical = 6.dp)
+                        .semantics {
+                            role = Role.Button
+                            contentDescription = if (anyAccountAlert) "管理多账号，有账号待处理" else "管理多账号"
+                        },
+                    contentAlignment = Alignment.Center,
                 ) {
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(if (isShortLandscape) 8.dp else 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        FlameFeedbackTopButton(
-                            onClick = onOpenFeedback,
-                            compact = true,
-                            unreadCount = unreadFeedbackCount,
+                    Text(
+                        text = "管理",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Medium,
+                        color = palette.inkSecondary,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                }
+                if (anyAccountAlert) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .offset(x = (-4).dp, y = 6.dp)
+                            .size(5.dp)
+                            .clip(CircleShape)
+                            .background(semantics.danger),
+                    )
+                }
+            }
+        } else {
+            val switcherInteraction = remember { MutableInteractionSource() }
+            val statusStyle = accountStatusStyle(account?.status ?: AccountStatus.PENDING_LOGIN)
+            val displayName = account?.displayName?.takeIf { it.isNotBlank() } ?: "默认抖音号"
+            val dotColor = if (activeRunning) heatmap.accent else statusStyle.dotColor
+
+            Box(
+                modifier = Modifier.weight(1f),
+                contentAlignment = Alignment.CenterStart,
+            ) {
+                Row(
+                    modifier = Modifier
+                        .flamePressScale(interactionSource = switcherInteraction)
+                        .clip(RoundedCornerShape(999.dp))
+                        .clickable(
+                            interactionSource = switcherInteraction,
+                            indication = null,
+                            role = Role.Button,
+                            onClick = {
+                                haptics.performFlameLightTick()
+                                onOpenAccountSwitcher()
+                            },
                         )
-                        FlameIconButton(
-                            icon = Icons.Outlined.Settings,
-                            contentDescription = "设置与维护",
-                            onClick = onOpenSettings,
-                        )
-                    }
+                        .heightIn(min = iconButtonSize)
+                        .padding(start = 2.dp, end = 8.dp, top = 6.dp, bottom = 6.dp)
+                        .semantics {
+                            role = Role.Button
+                            contentDescription = "当前账号 $displayName，点击切换或管理"
+                        },
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(7.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(6.5.dp)
+                            .clip(CircleShape)
+                            .background(dotColor),
+                    )
+                    Text(
+                        text = displayName,
+                        style = MaterialTheme.typography.titleSmall.copy(
+                            fontWeight = FontWeight.SemiBold,
+                        ),
+                        color = palette.ink,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.widthIn(max = 180.dp),
+                    )
+                    Icon(
+                        imageVector = Icons.Outlined.KeyboardArrowDown,
+                        contentDescription = null,
+                        tint = palette.inkTertiary,
+                        modifier = Modifier.size(16.dp),
+                    )
                 }
             }
 
-            FlameDisplayModeToggle(
-                mode = displayMode,
-                compact = isBottomDockForm || isShortLandscape,
-                onSelectMode = onSelectDisplayMode,
-            )
-
-            if (isBottomDockForm) {
-                FlameFeedbackTopButton(
-                    onClick = onOpenFeedback,
-                    compact = true,
-                    unreadCount = unreadFeedbackCount,
+            if (heatmapSnapshots.size >= 2) {
+                TopMultiAccountMatrixPill(
+                    snapshots = heatmapSnapshots,
+                    activeAccountId = activeAccountId,
+                    executionSnapshot = executionSnapshot,
+                    onClick = onOpenAccountSwitcher,
+                    compact = isShortLandscape,
                 )
-                FlameIconButton(
-                    icon = Icons.Outlined.Settings,
-                    contentDescription = "设置与维护",
-                    onClick = onOpenSettings,
+            } else if (!summaryPillText.isNullOrBlank()) {
+                val pillInteraction = remember { MutableInteractionSource() }
+                Row(
+                    modifier = Modifier
+                        .flamePressScale(interactionSource = pillInteraction)
+                        .clip(RoundedCornerShape(999.dp))
+                        .clickable(
+                            interactionSource = pillInteraction,
+                            indication = null,
+                            role = Role.Button,
+                            onClick = {
+                                haptics.performFlameLightTick()
+                                onOpenAccountSwitcher()
+                            },
+                        )
+                        .heightIn(min = iconButtonSize)
+                        .padding(horizontal = 8.dp, vertical = 6.dp)
+                        .semantics {
+                            role = Role.Button
+                            contentDescription = "多账号执行状态：$summaryPillText，点击查看详情"
+                        },
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(5.5.dp)
+                            .clip(CircleShape)
+                            .background(if (hasRunningSummary) heatmap.accent else palette.inkTertiary),
+                    )
+                    Text(
+                        text = summaryPillText,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Medium,
+                        color = if (hasRunningSummary) heatmap.accent else palette.inkSecondary,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                }
+            }
+        }
+
+        // 无框 Ghost 反馈图标
+        val feedbackInteraction = remember { MutableInteractionSource() }
+        val normalizedUnread = unreadFeedbackCount.coerceAtLeast(0)
+        Box {
+            Box(
+                modifier = Modifier
+                    .flamePressScale(interactionSource = feedbackInteraction)
+                    .size(iconButtonSize)
+                    .clip(CircleShape)
+                    .clickable(
+                        interactionSource = feedbackInteraction,
+                        indication = null,
+                        role = Role.Button,
+                        onClick = {
+                            haptics.performFlameLightTick()
+                            onOpenFeedback()
+                        },
+                    )
+                    .semantics {
+                        role = Role.Button
+                        contentDescription = if (normalizedUnread > 0) {
+                            "问题反馈，有 $normalizedUnread 条新回复"
+                        } else {
+                            "问题反馈"
+                        }
+                    },
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.Feedback,
+                    contentDescription = null,
+                    tint = iconTint,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+            if (normalizedUnread > 0) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .offset(x = (-6).dp, y = 6.dp)
+                        .size(6.dp)
+                        .clip(CircleShape)
+                        .background(heatmap.accent)
+                        .border(1.dp, palette.canvas, CircleShape),
                 )
             }
         }
-        AnimatedVisibility(
-            visible = !isBottomDockForm && displayMode == UiDisplayMode.STANDARD,
-            enter = if (reducedMotion) EnterTransition.None else fadeIn(tween(180, easing = FlameMotionSpec.easeOut)),
-            exit = if (reducedMotion) ExitTransition.None else fadeOut(tween(130, easing = FlameMotionSpec.easeOut)),
-            label = "topbar_standard_divider",
-        ) {
-            HorizontalDivider(thickness = 1.dp, color = palette.hairline)
+
+        // 无框 Ghost 设置图标（有未完成初始化/权限项时附克制小圆点，不再挤占主画布）
+        val settingsInteraction = remember { MutableInteractionSource() }
+        Box {
+            Box(
+                modifier = Modifier
+                    .flamePressScale(interactionSource = settingsInteraction)
+                    .size(iconButtonSize)
+                    .clip(CircleShape)
+                    .clickable(
+                        interactionSource = settingsInteraction,
+                        indication = null,
+                        role = Role.Button,
+                        onClick = {
+                            haptics.performFlameLightTick()
+                            onOpenSettings()
+                        },
+                    )
+                    .semantics {
+                        role = Role.Button
+                        contentDescription = if (setupPendingCount > 0) {
+                            "设置与主题，还有 $setupPendingCount 项初始化待补齐"
+                        } else {
+                            "设置与主题"
+                        }
+                    },
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.Settings,
+                    contentDescription = null,
+                    tint = iconTint,
+                    modifier = Modifier.size(19.dp),
+                )
+            }
+            if (setupPendingCount > 0) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .offset(x = (-6).dp, y = 6.dp)
+                        .size(5.5.dp)
+                        .clip(CircleShape)
+                        .background(if (setupRequiredPending) semantics.warning else palette.inkTertiary)
+                        .border(1.dp, palette.canvas, CircleShape),
+                )
+            }
         }
     }
 }

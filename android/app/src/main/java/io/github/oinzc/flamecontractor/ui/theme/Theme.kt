@@ -18,6 +18,7 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import io.github.oinzc.flamecontractor.core.theme.HeatmapPalette
 import io.github.oinzc.flamecontractor.core.theme.ThemePreference
 import io.github.oinzc.flamecontractor.core.theme.ThemePreferencesStore
 
@@ -218,8 +219,185 @@ private fun buildMaterialColorScheme(
     }
 }
 
+@Immutable
+data class FlameHeatmapColors(
+    val scale: List<Color>,
+    val accent: Color,
+    val ring: Color,
+    val softBg: Color,
+    val softBorder: Color,
+    val officialDot: Color,
+    val l0Border: Color,
+    val selectedRing: Color,
+    val futureDash: Color,
+    val glow: Color = Color.Transparent,
+    val l0OnSurface: Color = scale.firstOrNull() ?: Color.Transparent,
+) {
+    fun colorForLevel(level: Int, onElevatedSurface: Boolean = false): Color {
+        val idx = level.coerceIn(0, scale.lastIndex)
+        return if (idx == 0 && onElevatedSurface) l0OnSurface else scale[idx]
+    }
+}
+
+fun resolveFlameHeatmapColors(
+    palette: HeatmapPalette,
+    isDark: Boolean,
+): FlameHeatmapColors = if (isDark) {
+    // 无框 HabitKit 技法：L0 仅混入 3–4% 主题色温，零描边；卡片内提供微提亮的 l0OnSurface 保障辨识度
+    val selectedRing = Color(0xE0F4F5F7)
+    val futureDash = Color(0xFF343B47)
+    when (palette) {
+        HeatmapPalette.EMBER -> FlameHeatmapColors(
+            scale = listOf(Color(0xFF1B1918), Color(0xFF4F2D19), Color(0xFFB8430E), Color(0xFFFB923C)),
+            accent = Color(0xFFFB923C),
+            ring = Color(0x47FB923C),
+            softBg = Color(0xFF2B1C12),
+            softBorder = Color(0xFF5A351E),
+            officialDot = Color(0xFF34D399),
+            l0Border = Color.Transparent,
+            selectedRing = selectedRing,
+            futureDash = futureDash,
+            glow = Color(0x57FB923C),
+            l0OnSurface = Color(0xFF272422),
+        )
+
+        HeatmapPalette.GREEN -> FlameHeatmapColors(
+            scale = listOf(Color(0xFF151B19), Color(0xFF144232), Color(0xFF0D8A60), Color(0xFF34D399)),
+            accent = Color(0xFF34D399),
+            ring = Color(0x4234D399),
+            softBg = Color(0xFF122922),
+            softBorder = Color(0xFF1E4A3B),
+            officialDot = Color(0xFF2DD4BF),
+            l0Border = Color.Transparent,
+            selectedRing = selectedRing,
+            futureDash = futureDash,
+            glow = Color(0x4D34D399),
+            l0OnSurface = Color(0xFF202825),
+        )
+
+        HeatmapPalette.MONO -> FlameHeatmapColors(
+            scale = listOf(Color(0xFF181B20), Color(0xFF2E3440), Color(0xFF5D6676), Color(0xFFD0D6E0)),
+            accent = Color(0xFFFB923C),
+            ring = Color(0x47FB923C),
+            softBg = Color(0xFF2B1C12),
+            softBorder = Color(0xFF5A351E),
+            officialDot = Color(0xFF8F98A8),
+            l0Border = Color.Transparent,
+            selectedRing = selectedRing,
+            futureDash = futureDash,
+            glow = Color(0x33D0D6E0),
+            l0OnSurface = Color(0xFF242830),
+        )
+
+        HeatmapPalette.COBALT -> FlameHeatmapColors(
+            scale = listOf(Color(0xFF161A21), Color(0xFF1B365D), Color(0xFF2563EB), Color(0xFF60A5FA)),
+            accent = Color(0xFF60A5FA),
+            ring = Color(0x4760A5FA),
+            softBg = Color(0xFF132136),
+            softBorder = Color(0xFF1E3A5F),
+            officialDot = Color(0xFF34D399),
+            l0Border = Color.Transparent,
+            selectedRing = selectedRing,
+            futureDash = futureDash,
+            glow = Color(0x5260A5FA),
+            l0OnSurface = Color(0xFF212630),
+        )
+
+        HeatmapPalette.VIOLET -> FlameHeatmapColors(
+            scale = listOf(Color(0xFF1A1721), Color(0xFF382461), Color(0xFF7C3AED), Color(0xFFA78BFA)),
+            accent = Color(0xFFA78BFA),
+            ring = Color(0x47A78BFA),
+            softBg = Color(0xFF1F1633),
+            softBorder = Color(0xFF3B2667),
+            officialDot = Color(0xFF34D399),
+            l0Border = Color.Transparent,
+            selectedRing = selectedRing,
+            futureDash = futureDash,
+            glow = Color(0x52A78BFA),
+            l0OnSurface = Color(0xFF262230),
+        )
+    }
+} else {
+    val selectedRing = Color(0xD9111318)
+    val futureDash = Color(0xFFC9D0DC)
+    when (palette) {
+        HeatmapPalette.EMBER -> FlameHeatmapColors(
+            scale = listOf(Color(0xFFEAE6E3), Color(0xFFFED7AA), Color(0xFFFB923C), Color(0xFFEA580C)),
+            accent = Color(0xFFEA580C),
+            ring = Color(0x3DEA580C),
+            softBg = Color(0xFFFFF4EC),
+            softBorder = Color(0xFFFED7AA),
+            officialDot = Color(0xFF059669),
+            l0Border = Color.Transparent,
+            selectedRing = selectedRing,
+            futureDash = futureDash,
+            glow = Color(0x2EEA580C),
+            l0OnSurface = Color(0xFFE6E1DD),
+        )
+
+        HeatmapPalette.GREEN -> FlameHeatmapColors(
+            scale = listOf(Color(0xFFE4ECE8), Color(0xFFBBF7D0), Color(0xFF34D399), Color(0xFF059669)),
+            accent = Color(0xFF059669),
+            ring = Color(0x38059669),
+            softBg = Color(0xFFECFDF5),
+            softBorder = Color(0xFFA7F3D0),
+            officialDot = Color(0xFF0D9488),
+            l0Border = Color.Transparent,
+            selectedRing = selectedRing,
+            futureDash = futureDash,
+            glow = Color(0x2E059669),
+            l0OnSurface = Color(0xFFDFE8E3),
+        )
+
+        HeatmapPalette.MONO -> FlameHeatmapColors(
+            scale = listOf(Color(0xFFE7EAF0), Color(0xFFC9CFD9), Color(0xFF7B8494), Color(0xFF262B35)),
+            accent = Color(0xFFEA580C),
+            ring = Color(0x3DEA580C),
+            softBg = Color(0xFFFFF4EC),
+            softBorder = Color(0xFFFED7AA),
+            officialDot = Color(0xFF4E5565),
+            l0Border = Color.Transparent,
+            selectedRing = selectedRing,
+            futureDash = futureDash,
+            glow = Color(0x1F262B35),
+            l0OnSurface = Color(0xFFE1E5EC),
+        )
+
+        HeatmapPalette.COBALT -> FlameHeatmapColors(
+            scale = listOf(Color(0xFFE5EAF2), Color(0xFFBFDBFE), Color(0xFF60A5FA), Color(0xFF2563EB)),
+            accent = Color(0xFF2563EB),
+            ring = Color(0x382563EB),
+            softBg = Color(0xFFEFF6FF),
+            softBorder = Color(0xFFBFDBFE),
+            officialDot = Color(0xFF059669),
+            l0Border = Color.Transparent,
+            selectedRing = selectedRing,
+            futureDash = futureDash,
+            glow = Color(0x2E2563EB),
+            l0OnSurface = Color(0xFFDFE5EF),
+        )
+
+        HeatmapPalette.VIOLET -> FlameHeatmapColors(
+            scale = listOf(Color(0xFFEAE7F2), Color(0xFFDDD6FE), Color(0xFFA78BFA), Color(0xFF7C3AED)),
+            accent = Color(0xFF7C3AED),
+            ring = Color(0x387C3AED),
+            softBg = Color(0xFFF5F3FF),
+            softBorder = Color(0xFFDDD6FE),
+            officialDot = Color(0xFF059669),
+            l0Border = Color.Transparent,
+            selectedRing = selectedRing,
+            futureDash = futureDash,
+            glow = Color(0x2E7C3AED),
+            l0OnSurface = Color(0xFFE4E0EE),
+        )
+    }
+}
+
 private val LocalFlamePalette = staticCompositionLocalOf { LightFlamePalette }
 private val LocalFlameColors = staticCompositionLocalOf { LightSemanticColors }
+private val LocalFlameHeatmapColors = staticCompositionLocalOf {
+    resolveFlameHeatmapColors(HeatmapPalette.EMBER, isDark = false)
+}
 private val LocalFlameIsDark = staticCompositionLocalOf { false }
 
 private val FlameTypography = Typography(
@@ -314,6 +492,10 @@ fun FlameTheme(
     val isDark = ThemePreferencesStore.resolveIsDark(preference.mode, systemDark)
     val palette = if (isDark) DarkFlamePalette else LightFlamePalette
     val semanticColors = if (isDark) DarkSemanticColors else LightSemanticColors
+    val heatmapColors = resolveFlameHeatmapColors(
+        palette = preference.heatmapPalette,
+        isDark = isDark,
+    )
     val colorScheme = buildMaterialColorScheme(
         palette = palette,
         semanticColors = semanticColors,
@@ -323,6 +505,7 @@ fun FlameTheme(
     CompositionLocalProvider(
         LocalFlamePalette provides palette,
         LocalFlameColors provides semanticColors,
+        LocalFlameHeatmapColors provides heatmapColors,
         LocalFlameIsDark provides isDark,
     ) {
         MaterialTheme(
@@ -344,6 +527,11 @@ object FlameThemeTokens {
         @Composable
         @ReadOnlyComposable
         get() = LocalFlameColors.current
+
+    val heatmapColors: FlameHeatmapColors
+        @Composable
+        @ReadOnlyComposable
+        get() = LocalFlameHeatmapColors.current
 
     val isDark: Boolean
         @Composable

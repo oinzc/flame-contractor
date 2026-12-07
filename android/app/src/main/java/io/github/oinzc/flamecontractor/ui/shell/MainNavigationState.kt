@@ -63,29 +63,16 @@ data class MainNavState(
     val activeSettingsSection: SettingsSection? = null,
     val returnToTabOnBack: Boolean = false,
 ) {
+    @Suppress("UNUSED_PARAMETER")
     fun selectTab(
         tab: MainTab,
         displayMode: UiDisplayMode = UiDisplayMode.STANDARD,
-    ): MainNavState {
-        val resolvedTab = if (displayMode == UiDisplayMode.SIMPLE) {
-            when (tab) {
-                MainTab.TODAY,
-                MainTab.TARGETS,
-                MainTab.TEMPLATES,
-                -> tab
-
-                MainTab.HISTORY -> MainTab.TODAY
-            }
-        } else {
-            tab
-        }
-        return copy(
-            selectedTab = resolvedTab,
-            isSettingsOpen = false,
-            activeSettingsSection = null,
-            returnToTabOnBack = false,
-        )
-    }
+    ): MainNavState = copy(
+        selectedTab = tab,
+        isSettingsOpen = false,
+        activeSettingsSection = null,
+        returnToTabOnBack = false,
+    )
 
     fun convergeForSimpleMode(): MainNavState = copy(
         selectedTab = MainTab.TODAY,
@@ -134,6 +121,7 @@ data class MainNavState(
         else -> this to false
     }
 
+    @Suppress("UNUSED_PARAMETER")
     fun applyLaunchIntent(
         category: String?,
         hasAccountTarget: Boolean,
@@ -166,11 +154,7 @@ data class MainNavState(
 
                     SHORTCUT_TEMPLATES -> MainTab.TEMPLATES
 
-                    SHORTCUT_HISTORY -> if (displayMode == UiDisplayMode.SIMPLE) {
-                        MainTab.TODAY
-                    } else {
-                        MainTab.HISTORY
-                    }
+                    SHORTCUT_HISTORY -> MainTab.HISTORY
 
                     SHORTCUT_TODAY -> MainTab.TODAY
                     else -> MainTab.TODAY

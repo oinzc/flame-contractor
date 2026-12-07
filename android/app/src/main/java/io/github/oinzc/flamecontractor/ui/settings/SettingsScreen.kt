@@ -503,7 +503,8 @@ fun SettingsRoute(
             SettingsSection.APPEARANCE -> SettingsAppearancePage(
                 themePreference = themePreference,
                 onSelectThemeMode = resolvedThemeStore::setThemeMode,
-                onSelectDisplayMode = resolvedThemeStore::setDisplayMode,
+                onSelectHeatmapPalette = resolvedThemeStore::setHeatmapPalette,
+                onSelectHomeHeatmapStyle = resolvedThemeStore::setHomeHeatmapStyle,
                 onOpenWidgets = { onSelectSection(SettingsSection.WIDGETS) },
                 onBack = onBack,
                 embeddedInSplitPane = embeddedInSplitPane,
@@ -773,16 +774,6 @@ fun SettingsRoute(
                         updateUiState = updateUiState,
                         onOpenUpdateDialog = { appUpdateManager?.reopenUpdateDialog() },
                         unreadFeedbackCount = unreadFeedbackCount,
-                        onSwitchToStandardMode = {
-                            val switchAction = {
-                                resolvedThemeStore.setDisplayMode(UiDisplayMode.STANDARD)
-                            }
-                            if (resolvedSection == SettingsSection.SCHEDULE) {
-                                guardScheduleLeave(switchAction)
-                            } else {
-                                switchAction()
-                            }
-                        },
                         modifier = Modifier
                             .width(directoryWidth)
                             .fillMaxHeight(),
@@ -906,9 +897,6 @@ fun SettingsRoute(
                         updateUiState = updateUiState,
                         onOpenUpdateDialog = { appUpdateManager?.reopenUpdateDialog() },
                         unreadFeedbackCount = unreadFeedbackCount,
-                        onSwitchToStandardMode = {
-                            resolvedThemeStore.setDisplayMode(UiDisplayMode.STANDARD)
-                        },
                     )
                 } else {
                     renderSectionPage(section = section, embeddedInSplitPane = false)

@@ -346,6 +346,9 @@ data class TodayUiState(
     val localSucceededTodayCount: Int = 0,
     val officialLitOnlyTodayCount: Int = 0,
     val succeededTodayCount: Int = 0,
+    val progressLocalSucceededTodayCount: Int = (succeededTodayCount - officialLitOnlyTodayCount).coerceAtLeast(0),
+    val progressOfficialLitOnlyTodayCount: Int = officialLitOnlyTodayCount,
+    val progressUnknownTodayCount: Int = 0,
     val issueTodayCount: Int = 0,
     val nextAutoTriggerAtEpochMs: Long? = null,
     val authRecheckAtEpochMs: Long? = null,
@@ -374,7 +377,21 @@ data class TodayUiState(
     val executionSummary: ExecutionSummary = ExecutionSummary(),
     val otherRunningAccountNames: List<String> = emptyList(),
     val multiAccountSummaryPillText: String? = null,
-)
+) {
+    val todayUnknownReviewJobs: List<UnknownJobReviewItem>
+        get() = if (businessDate.isBlank()) {
+            unknownReviewJobs
+        } else {
+            unknownReviewJobs.filter { it.job.businessDate == businessDate }
+        }
+
+    val historicalUnknownReviewJobs: List<UnknownJobReviewItem>
+        get() = if (businessDate.isBlank()) {
+            emptyList()
+        } else {
+            unknownReviewJobs.filter { it.job.businessDate != businessDate }
+        }
+}
 
 fun formatExecutionSummaryPill(summary: ExecutionSummary): String? = when {
     summary.runningAccountCount > 0 && summary.queuedTaskCount > 0 ->
@@ -795,7 +812,12 @@ class TodayViewModel(
         if (snapshot.succeededTodayCount > 0 ||
             snapshot.accountExecution.queued.any { it.kind.isSend }
         ) {
-            controlFlow.update { it.copy(showForceAllConfirmDialog = true) }
+            controlFlow.update {
+                it.copy(
+                    showForceAllConfirmDialog = true,
+                    forceAllConfirmScope = account.id to liveBusinessDate,
+                )
+            }
             return
         }
 
@@ -808,18 +830,29 @@ class TodayViewModel(
     }
 
     fun dismissForceAllConfirmDialog() {
-        controlFlow.update { it.copy(showForceAllConfirmDialog = false) }
+        controlFlow.update {
+            it.copy(
+                showForceAllConfirmDialog = false,
+                forceAllConfirmScope = null,
+            )
+        }
     }
 
     fun confirmForceAllBatch() {
-        controlFlow.update { it.copy(showForceAllConfirmDialog = false) }
+        val openedScope = controlFlow.value.forceAllConfirmScope
+        controlFlow.update {
+            it.copy(
+                showForceAllConfirmDialog = false,
+                forceAllConfirmScope = null,
+            )
+        }
         if (executionSnapshotFlow.value.account(accountId).isSubmitting) return
         val snapshot = uiState.value
         val account = validateManualBatchPreconditions(snapshot) ?: return
         val liveBusinessDate = currentBusinessDate(account.timezone)
-        if (snapshot.businessDate != liveBusinessDate) {
+        if (openedScope != (account.id to liveBusinessDate) || snapshot.businessDate != liveBusinessDate) {
             refreshBusinessDate()
-            _effects.tryEmit(TodayUiEffect.ShowSnackbar("已跨入新的一天，正在刷新今日进度，请再点一次"))
+            _effects.tryEmit(TodayUiEffect.ShowSnackbar("业务日或账号已切换，请重新确认今日状态后再操作"))
             return
         }
         dispatchManualBatch(
@@ -847,13 +880,13 @@ class TodayViewModel(
         if (snapshot.pendingTargetCount == 0) {
             val detailMessage = when {
                 snapshot.officialLitOnlyTodayCount > 0 && snapshot.localSucceededTodayCount > 0 ->
-                    "今日已有 ${snapshot.localSucceededTodayCount} 位本机确认发火、${snapshot.officialLitOnlyTodayCount} 位抖音今日已点亮，无需补发。若仍需按绑定模板对全部启用好友再发一次，请点击右上角「续火」。"
+                    "今日已有 ${snapshot.localSucceededTodayCount} 位本机确认发火、${snapshot.officialLitOnlyTodayCount} 位抖音今日已点亮，无需补发。若仍需按绑定模板对全部启用好友再发一次，请点击下方续火按钮。"
 
                 snapshot.officialLitOnlyTodayCount > 0 ->
-                    "扫描确认抖音今日已点亮 ${snapshot.officialLitOnlyTodayCount} 位启用好友，无需补发。若仍需按绑定模板对全部启用好友再发一次，请点击右上角「续火」。"
+                    "扫描确认抖音今日已点亮 ${snapshot.officialLitOnlyTodayCount} 位启用好友，无需补发。若仍需按绑定模板对全部启用好友再发一次，请点击下方续火按钮。"
 
                 else ->
-                    "今日所有启用好友已完成发送或已处理完毕，无需补发。若仍需按绑定模板对全部启用好友再发一次，请点击右上角「续火」。"
+                    "今日所有启用好友已完成发送或已处理完毕，无需补发。若仍需按绑定模板对全部启用好友再发一次，请点击下方续火按钮。"
             }
             controlFlow.update {
                 it.copy(
@@ -965,16 +998,16 @@ class TodayViewModel(
 
     private fun validateManualBatchPreconditions(snapshot: TodayUiState): AccountEntity? {
         val account = snapshot.account
-        val unknownJobs = snapshot.unknownReviewJobs
+        val todayUnknownJobs = snapshot.todayUnknownReviewJobs
 
-        if (unknownJobs.isNotEmpty() || snapshot.hasBlockingTodayJob) {
+        if (todayUnknownJobs.isNotEmpty() || snapshot.hasBlockingTodayJob) {
             controlFlow.update {
                 it.copy(
                     manualBatchFeedback = ManualBatchFeedback(
                         reason = ManualBatchBlockReason.UNKNOWN_OR_INFLIGHT,
                         title = "已硬禁止执行续火",
-                        message = "当前存在发送结果未明待核对或正在确认中的任务。为防重复发送，必须先核对确认结果后才能继续。",
-                        canJumpToUnknownReview = unknownJobs.isNotEmpty(),
+                        message = "今日存在发送结果未明待核对或正在确认中的任务。为防重复发送，必须先核对确认结果后才能继续。",
+                        canJumpToUnknownReview = todayUnknownJobs.isNotEmpty(),
                     ),
                 )
             }
@@ -1194,6 +1227,12 @@ class TodayViewModel(
         val localSucceededCount = localSucceededTargets.size
         val officialLitOnlyCount = officialLitOnlyTargets.size
         val succeededTodayCount = localSucceededCount + officialLitOnlyCount
+        val todayUnknownEnabledTargets = db.todayJobs
+            .filter { it.status == JobStatus.UNKNOWN_REQUIRES_REVIEW && it.targetId in enabledTargetIds }
+            .mapTo(HashSet()) { it.targetId }
+        val progressLocalSucceededCount = (localSucceededTargets - todayUnknownEnabledTargets).size
+        val progressOfficialLitOnlyCount = (officialLitOnlyTargets - todayUnknownEnabledTargets).size
+        val progressUnknownCount = todayUnknownEnabledTargets.size
         val pendingCount = enabledTargets.count { target ->
             target.id !in localSucceededTargets &&
                 target.id !in officialLitOnlyTargets &&
@@ -1317,6 +1356,9 @@ class TodayViewModel(
             localSucceededTodayCount = localSucceededCount,
             officialLitOnlyTodayCount = officialLitOnlyCount,
             succeededTodayCount = succeededTodayCount,
+            progressLocalSucceededTodayCount = progressLocalSucceededCount,
+            progressOfficialLitOnlyTodayCount = progressOfficialLitOnlyCount,
+            progressUnknownTodayCount = progressUnknownCount,
             issueTodayCount = issueCount,
             nextAutoTriggerAtEpochMs = scheduleEvaluation?.nextWakeAt?.toEpochMilli(),
             authRecheckAtEpochMs = scheduleEvaluation?.authRecheckAt?.toEpochMilli(),
@@ -1330,7 +1372,8 @@ class TodayViewModel(
             missingImageTemplateCount = missingIds.size,
             missingImageEnabledTargetCount = missingEnabledTargetCount,
             showReloginChoiceDialog = meta.controls.showReloginChoiceDialog,
-            showForceAllConfirmDialog = meta.controls.showForceAllConfirmDialog,
+            showForceAllConfirmDialog = meta.controls.showForceAllConfirmDialog &&
+                meta.controls.forceAllConfirmScope == (accountId to db.businessDate),
             activeUnknownReviewJob = activeReview,
             showCooldownDetailDialog = meta.controls.showCooldownDetailDialog,
             showDomBrokenDialog = meta.controls.showDomBrokenDialog,
@@ -1415,6 +1458,7 @@ class TodayViewModel(
     private data class ControlState(
         val showReloginChoiceDialog: Boolean = false,
         val showForceAllConfirmDialog: Boolean = false,
+        val forceAllConfirmScope: Pair<String, String>? = null,
         val activeUnknownReviewJobId: String? = null,
         val showCooldownDetailDialog: Boolean = false,
         val showDomBrokenDialog: Boolean = false,

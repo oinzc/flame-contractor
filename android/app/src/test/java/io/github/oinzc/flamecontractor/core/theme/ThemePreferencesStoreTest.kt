@@ -32,18 +32,22 @@ class ThemePreferencesStoreTest {
     @Test
     fun `updates persist and emit new state`() {
         val persisted = mutableListOf<ThemePreference>()
-        val store = ThemePreferencesStore(onPersist = { persisted += it })
+        val store = ThemePreferencesStore(
+            initialPreference = ThemePreference(displayMode = UiDisplayMode.STANDARD),
+            onPersist = { persisted += it },
+        )
+        assertEquals(UiDisplayMode.SIMPLE, store.preference.value.displayMode)
 
         store.setThemeMode(ThemeMode.DARK)
         store.setDisplayMode(UiDisplayMode.STANDARD)
+        store.setHeatmapPalette(HeatmapPalette.GREEN)
+        store.setHomeHeatmapStyle(HomeHeatmapStyle.MULTI_ACCOUNT_ROWS)
 
-        assertEquals(
-            ThemePreference(mode = ThemeMode.DARK, displayMode = UiDisplayMode.STANDARD),
-            store.preference.value,
-        )
-        assertEquals(2, persisted.size)
-        assertEquals(ThemePreference(ThemeMode.DARK, UiDisplayMode.SIMPLE), persisted[0])
-        assertEquals(ThemePreference(ThemeMode.DARK, UiDisplayMode.STANDARD), persisted[1])
+        val simple = ThemePreference(ThemeMode.DARK)
+        val green = simple.copy(heatmapPalette = HeatmapPalette.GREEN)
+        val rows = green.copy(homeHeatmapStyle = HomeHeatmapStyle.MULTI_ACCOUNT_ROWS)
+        assertEquals(rows, store.preference.value)
+        assertEquals(listOf(simple, simple, green, rows), persisted)
     }
 
     @Test
@@ -55,44 +59,61 @@ class ThemePreferencesStoreTest {
     }
 
     @Test
-    fun `fromContext defaults to SIMPLE, migrates legacy users once, and preserves subsequent switch to STANDARD`() {
+    fun `fromContext normalizes legacy display modes and reloads heatmap preferences`() {
         val fakeContext = FakeSharedPrefsContext()
         fakeContext.prefs.edit()
             .putBoolean("dynamic_color_enabled", true)
             .putString("ui_display_mode", "STANDARD")
             .apply()
 
-        // First boot after v1 migration forces existing STANDARD users once to SIMPLE
         val initialStore = ThemePreferencesStore.fromContext(fakeContext)
-        assertEquals(ThemePreference(ThemeMode.SYSTEM, UiDisplayMode.SIMPLE), initialStore.preference.value)
+        assertEquals(ThemePreference(), initialStore.preference.value)
         assertFalse(fakeContext.prefs.contains("dynamic_color_enabled"))
         assertEquals("SIMPLE", fakeContext.prefs.getString("ui_display_mode", null))
+        assertTrue(fakeContext.prefs.getBoolean(ThemePreferencesStore.KEY_SIMPLE_DEFAULT_MIGRATION_V1, false))
 
-        // After migration, switching back to STANDARD must persist across reloads
         initialStore.setThemeMode(ThemeMode.LIGHT)
+        initialStore.setHeatmapPalette(HeatmapPalette.VIOLET)
+        initialStore.setHomeHeatmapStyle(HomeHeatmapStyle.MINIMAL_TOP_ONLY)
         initialStore.setDisplayMode(UiDisplayMode.STANDARD)
+        assertEquals("SIMPLE", fakeContext.prefs.getString("ui_display_mode", null))
+        assertEquals("VIOLET", fakeContext.prefs.getString("heatmap_palette", null))
+        assertEquals("MINIMAL_TOP_ONLY", fakeContext.prefs.getString("home_heatmap_style", null))
 
+        fakeContext.prefs.edit().putString("ui_display_mode", "STANDARD").apply()
         val reloadedStore = ThemePreferencesStore.fromContext(fakeContext)
-        assertEquals(ThemePreference(ThemeMode.LIGHT, UiDisplayMode.STANDARD), reloadedStore.preference.value)
-        assertEquals("STANDARD", fakeContext.prefs.getString("ui_display_mode", null))
+        assertEquals(
+            ThemePreference(ThemeMode.LIGHT, UiDisplayMode.SIMPLE, HeatmapPalette.VIOLET, HomeHeatmapStyle.MINIMAL_TOP_ONLY),
+            reloadedStore.preference.value,
+        )
+        assertEquals("SIMPLE", fakeContext.prefs.getString("ui_display_mode", null))
 
-        // Corrupted values recover to SIMPLE + SYSTEM
         fakeContext.prefs.edit()
             .putString("theme_mode", "UNKNOWN_CORRUPTED")
             .putString("ui_display_mode", "INVALID_MODE")
+            .putString("heatmap_palette", "invalid")
+            .putString("home_heatmap_style", "invalid")
             .apply()
         val recoveredStore = ThemePreferencesStore.fromContext(fakeContext)
-        assertEquals(ThemePreference(ThemeMode.SYSTEM, UiDisplayMode.SIMPLE), recoveredStore.preference.value)
+        assertEquals(ThemePreference(), recoveredStore.preference.value)
+        assertEquals("SIMPLE", fakeContext.prefs.getString("ui_display_mode", null))
+    }
 
-        // Direct unit check for resolveInitialDisplayMode
-        assertEquals(
-            UiDisplayMode.SIMPLE to true,
-            ThemePreferencesStore.resolveInitialDisplayMode(rawStoredMode = "STANDARD", migratedV1 = false),
-        )
-        assertEquals(
-            UiDisplayMode.STANDARD to false,
-            ThemePreferencesStore.resolveInitialDisplayMode(rawStoredMode = "STANDARD", migratedV1 = true),
-        )
+    @Test
+    fun `display mode migration rewrites missing or legacy values even after v1`() {
+        for (raw in listOf(null, "", "STANDARD", "invalid")) {
+            assertEquals(UiDisplayMode.SIMPLE to true, ThemePreferencesStore.resolveInitialDisplayMode(raw, true))
+        }
+        assertEquals(UiDisplayMode.SIMPLE to true, ThemePreferencesStore.resolveInitialDisplayMode("SIMPLE", false))
+        assertEquals(UiDisplayMode.SIMPLE to false, ThemePreferencesStore.resolveInitialDisplayMode("  simple  ", true))
+    }
+
+    @Test
+    fun `heatmap storage values are case insensitive and have safe defaults`() {
+        assertEquals(HeatmapPalette.COBALT, HeatmapPalette.fromStorageValue(" cobalt "))
+        assertEquals(HeatmapPalette.EMBER, HeatmapPalette.fromStorageValue(null))
+        assertEquals(HomeHeatmapStyle.MULTI_ACCOUNT_ROWS, HomeHeatmapStyle.fromStorageValue(" multi_account_rows "))
+        assertEquals(HomeHeatmapStyle.CURRENT_ACCOUNT_GRID, HomeHeatmapStyle.fromStorageValue(null))
     }
 
     private class FakeSharedPrefsContext : ContextWrapper(null) {

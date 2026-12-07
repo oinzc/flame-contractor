@@ -404,6 +404,99 @@ class SimpleTodayActionStateTest {
         assertEquals("取消排队", resolveSimplePrimaryCtaLabel(qAction, queuedState))
     }
 
+    @Test
+    fun `historical unknown review does not block today ReadyToSend while today unknown still blocks`() {
+        val yesterdayUnknown = UnknownJobReviewItem(
+            job = SendJobEntity(
+                id = "job_hist_unknown",
+                accountId = "default",
+                targetId = "t1",
+                businessDate = "2026-04-11",
+                messageSlotId = SendGuard.DAILY_SLOT_ID,
+                templateId = "tpl_1",
+                status = JobStatus.UNKNOWN_REQUIRES_REVIEW,
+                attemptCount = 1,
+                failureClass = null,
+                summaryDetail = "昨日结果未明",
+                confirmedAt = null,
+                createdAt = 1000L,
+                updatedAt = 2000L,
+            ),
+            targetName = "旧日好友",
+            templateLabel = "续火花",
+            isDailySlot = true,
+        )
+        val stateWithHistoricalOnly = baseHealthyState().copy(
+            unknownReviewJobs = listOf(yesterdayUnknown),
+            pendingTargetCount = 2,
+            succeededTodayCount = 1,
+            enabledTargetCount = 3,
+            boundEnabledTargetCount = 3,
+        )
+        val action = resolveSimpleActionState(stateWithHistoricalOnly)
+        assertTrue(action is SimpleActionState.ReadyToSend)
+        assertEquals(1, stateWithHistoricalOnly.historicalUnknownReviewJobs.size)
+        assertTrue(stateWithHistoricalOnly.todayUnknownReviewJobs.isEmpty())
+    }
+
+    @Test
+    fun `buildSimpleProgressDots splits local succeeded and official lit only dots`() {
+        val model = buildSimpleProgressDots(
+            totalCount = 6,
+            succeededCount = 4,
+            unknownCount = 1,
+            allCompleted = false,
+            officialLitOnlyCount = 1,
+        )
+        assertEquals(
+            listOf(
+                SimpleProgressDotKind.DONE_EMBER,
+                SimpleProgressDotKind.DONE_EMBER,
+                SimpleProgressDotKind.DONE_EMBER,
+                SimpleProgressDotKind.DONE_OFFICIAL,
+                SimpleProgressDotKind.PENDING,
+                SimpleProgressDotKind.UNKNOWN_DANGER,
+            ),
+            model.dots,
+        )
+        assertEquals(0, model.overflowCount)
+    }
+
+    @Test
+    fun `buildSimpleProgressDots preserves local succeeded dot when official lit overlaps with unknown`() {
+        // 2 enabled targets: A = local succeeded, B = official lit + unknown after force resend
+        val overlappedDirect = buildSimpleProgressDots(
+            totalCount = 2,
+            succeededCount = 2,
+            unknownCount = 1,
+            allCompleted = false,
+            officialLitOnlyCount = 1,
+        )
+        assertEquals(
+            listOf(
+                SimpleProgressDotKind.DONE_EMBER,
+                SimpleProgressDotKind.UNKNOWN_DANGER,
+            ),
+            overlappedDirect.dots,
+        )
+
+        // When ViewModel deduplicates target A = local+unknown, target B = official-lit-only
+        val disjointOfficial = buildSimpleProgressDots(
+            totalCount = 2,
+            succeededCount = 1,
+            unknownCount = 1,
+            allCompleted = false,
+            officialLitOnlyCount = 1,
+        )
+        assertEquals(
+            listOf(
+                SimpleProgressDotKind.DONE_OFFICIAL,
+                SimpleProgressDotKind.UNKNOWN_DANGER,
+            ),
+            disjointOfficial.dots,
+        )
+    }
+
     private fun baseAccount(
         status: AccountStatus = AccountStatus.HEALTHY,
         enabled: Boolean = true,

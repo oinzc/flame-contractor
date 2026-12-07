@@ -21,6 +21,32 @@ data class TargetSucceededJobCounts(
     val distinctBusinessDates: Int,
 )
 
+data class AccountCountRow(
+    val accountId: String,
+    val count: Int,
+)
+
+data class AccountEnabledTargetRow(
+    val accountId: String,
+    val targetId: String,
+)
+
+data class AccountTargetDateRow(
+    val accountId: String,
+    val targetId: String,
+    val businessDate: String,
+)
+
+data class AccountDailyHeatmapRow(
+    val accountId: String,
+    val businessDate: String,
+    val batchSucceededTargetCount: Int,
+    val allSucceededTargetCount: Int,
+    val manualSucceededTargetCount: Int,
+    val failedJobCount: Int,
+    val unknownJobCount: Int,
+)
+
 @Dao
 interface AccountDao {
 
@@ -216,6 +242,15 @@ interface TargetDao {
         """,
     )
     fun observeActiveTargets(accountId: String = DEFAULT_ACCOUNT_ID): Flow<List<ContractTargetEntity>>
+
+    @Query(
+        """
+        SELECT account_id AS accountId, id AS targetId
+        FROM contract_targets
+        WHERE enabled = 1 AND deleted_at IS NULL
+        """,
+    )
+    fun observeEnabledTargetsByAccount(): Flow<List<AccountEnabledTargetRow>>
 
     @Query(
         """
@@ -567,6 +602,54 @@ interface SendJobDao {
 
     @Query("SELECT * FROM send_jobs WHERE account_id = :accountId AND business_date >= :sinceDate ORDER BY business_date DESC, created_at DESC")
     fun observeJobsSince(accountId: String, sinceDate: String): Flow<List<SendJobEntity>>
+
+    @Query(
+        """
+        SELECT account_id AS accountId, COUNT(*) AS count
+        FROM send_jobs
+        WHERE LOWER(status) = 'unknown_requires_review'
+        GROUP BY account_id
+        """,
+    )
+    fun observeUnknownCountsByAccount(): Flow<List<AccountCountRow>>
+
+    @Query(
+        """
+        SELECT
+            account_id AS accountId,
+            business_date AS businessDate,
+            COUNT(DISTINCT CASE
+                WHEN LOWER(status) = 'succeeded'
+                 AND (message_slot_id = 'daily' OR message_slot_id LIKE 'manual_batch:%')
+                THEN target_id
+            END) AS batchSucceededTargetCount,
+            COUNT(DISTINCT CASE
+                WHEN LOWER(status) = 'succeeded'
+                THEN target_id
+            END) AS allSucceededTargetCount,
+            COUNT(DISTINCT CASE
+                WHEN LOWER(status) = 'succeeded'
+                 AND message_slot_id LIKE 'manual:%'
+                THEN target_id
+            END) AS manualSucceededTargetCount,
+            COALESCE(SUM(CASE WHEN LOWER(status) IN ('failed_retryable', 'failed_terminal') THEN 1 ELSE 0 END), 0) AS failedJobCount,
+            COALESCE(SUM(CASE WHEN LOWER(status) = 'unknown_requires_review' THEN 1 ELSE 0 END), 0) AS unknownJobCount
+        FROM send_jobs
+        WHERE business_date >= :sinceDate
+        GROUP BY account_id, business_date
+        """,
+    )
+    fun observeDailyHeatmapAggregatesSince(sinceDate: String): Flow<List<AccountDailyHeatmapRow>>
+
+    @Query(
+        """
+        SELECT DISTINCT account_id AS accountId, target_id AS targetId, business_date AS businessDate
+        FROM send_jobs
+        WHERE business_date >= :sinceDate
+          AND LOWER(status) = 'succeeded'
+        """,
+    )
+    fun observeSucceededTargetsSince(sinceDate: String): Flow<List<AccountTargetDateRow>>
 
     @Query("SELECT * FROM send_jobs WHERE account_id = :accountId ORDER BY business_date ASC, created_at ASC")
     suspend fun listAllJobs(accountId: String = DEFAULT_ACCOUNT_ID): List<SendJobEntity>

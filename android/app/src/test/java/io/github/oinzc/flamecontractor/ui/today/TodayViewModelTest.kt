@@ -793,6 +793,58 @@ class TodayViewModelTest {
     }
 
     @Test
+    fun historicalUnknownRemainsReviewableWithoutBlockingTodaysManualBatches() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        Dispatchers.setMain(dispatcher)
+        val historicalUnknown = sampleJob(
+            id = "historical-unknown",
+            targetId = "t-1",
+            slotId = SendGuard.DAILY_SLOT_ID,
+            status = JobStatus.UNKNOWN_REQUIRES_REVIEW,
+        ).copy(businessDate = "2026-11-21")
+        val repo = FakeTodayRepository(
+            initialAccount = sampleAccount(),
+            initialTargets = listOf(sampleTarget(id = "t-1", nickname = "好友甲")),
+            initialJobs = listOf(historicalUnknown),
+        )
+        val launcher = FakeTodayExecutionLauncher()
+        val vm = createViewModel(repo, FakeTodayScheduleGateway(), launcher, dispatcher)
+        advanceUntilIdle()
+
+        vm.onTriggerForceAllBatchClick()
+        advanceUntilIdle()
+        assertEquals(1, launcher.forceAllBatchCalls)
+        vm.onTriggerManualBatchClick()
+        advanceUntilIdle()
+        assertEquals(1, launcher.manualBatchCalls)
+
+        val todayUnknown = historicalUnknown.copy(id = "today-unknown", businessDate = todayDate)
+        repo.jobs.value = listOf(historicalUnknown, todayUnknown)
+        advanceUntilIdle()
+        vm.onTriggerManualBatchClick()
+        advanceUntilIdle()
+        assertEquals(1, launcher.manualBatchCalls)
+        val state = vm.uiState.value
+        assertEquals(setOf(historicalUnknown, todayUnknown), state.unknownReviewJobs.map { it.job }.toSet())
+        assertEquals(listOf(todayUnknown), state.todayUnknownReviewJobs.map { it.job })
+        assertEquals(listOf(historicalUnknown), state.historicalUnknownReviewJobs.map { it.job })
+        val undated = state.copy(businessDate = "")
+        assertEquals(state.unknownReviewJobs, undated.todayUnknownReviewJobs)
+        assertTrue(undated.historicalUnknownReviewJobs.isEmpty())
+        assertEquals(ManualBatchBlockReason.UNKNOWN_OR_INFLIGHT, state.manualBatchFeedback?.reason)
+        assertTrue(state.manualBatchFeedback?.canJumpToUnknownReview == true)
+
+        repo.jobs.value = listOf(historicalUnknown, todayUnknown.copy(status = JobStatus.CONFIRMING))
+        advanceUntilIdle()
+        vm.dismissManualBatchFeedback()
+        vm.onTriggerManualBatchClick()
+        advanceUntilIdle()
+        assertEquals(1, launcher.manualBatchCalls)
+        assertEquals(ManualBatchBlockReason.UNKNOWN_OR_INFLIGHT, vm.uiState.value.manualBatchFeedback?.reason)
+        assertEquals(false, vm.uiState.value.manualBatchFeedback?.canJumpToUnknownReview)
+    }
+
+    @Test
     fun backfillShowsClearNoticeWhenAllEnabledTargetsCompletedToday() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         Dispatchers.setMain(dispatcher)
@@ -1259,6 +1311,93 @@ class TodayViewModelTest {
             assertEquals(1, vm.uiState.value.pendingTargetCount)
             assertNull(vm.uiState.value.manualBatchFeedback)
             assertTrue(feedback.contains(TodayUiEffect.ShowSnackbar("已跨入新的一天，正在刷新今日进度，请再点一次")))
+        } finally {
+            ExecutionRuntimeBus.resetForTest()
+        }
+    }
+
+    @Test
+    fun forceAllConfirmDialogInvalidatesAcrossMidnightRollover() = runTest {
+        ExecutionRuntimeBus.resetForTest()
+        try {
+            val dispatcher = StandardTestDispatcher(testScheduler)
+            var nowInstant = Instant.parse("2026-11-22T15:50:00Z") // 2026-11-22 23:50 +08:00
+            val mutableClock = object : Clock() {
+                override fun getZone(): ZoneId = testZone
+                override fun withZone(zone: ZoneId): Clock = this
+                override fun instant(): Instant = nowInstant
+            }
+            val repo = FakeTodayRepository(
+                initialAccount = sampleAccount(),
+                initialTargets = listOf(sampleTarget("t1", "好友甲")),
+                initialJobs = listOf(
+                    sampleJob("j1", "t1", SendGuard.DAILY_SLOT_ID, JobStatus.SUCCEEDED),
+                ),
+            )
+            val launcher = FakeTodayExecutionLauncher()
+            val vm = createViewModel(
+                repo = repo,
+                scheduler = FakeTodayScheduleGateway(),
+                launcher = launcher,
+                dispatcher = dispatcher,
+                clock = mutableClock,
+            )
+            runCurrent()
+
+            vm.onTriggerForceAllBatchClick()
+            runCurrent()
+            assertTrue(vm.uiState.value.showForceAllConfirmDialog)
+
+            // 跨零点并刷新到次日后，昨日弹窗必须自动失效且不能授权次日 confirmedResend=true
+            nowInstant = nowInstant.plusSeconds(20 * 60) // 2026-11-23 00:10 +08:00
+            vm.refreshBusinessDate()
+            runCurrent()
+            assertFalse(vm.uiState.value.showForceAllConfirmDialog)
+
+            vm.confirmForceAllBatch()
+            runCurrent()
+            assertEquals(0, launcher.forceAllBatchCalls)
+        } finally {
+            ExecutionRuntimeBus.resetForTest()
+        }
+    }
+
+    @Test
+    fun progressDotCountsDeduplicateUnknownOverlapPerEnabledTarget() = runTest {
+        ExecutionRuntimeBus.resetForTest()
+        try {
+            val dispatcher = StandardTestDispatcher(testScheduler)
+            val todayStr = fixedClock.instant().atZone(testZone).toLocalDate().toString()
+            val litStore = OfficialSparkLitStore()
+            litStore.recordScanResults(
+                accountId = DEFAULT_ACCOUNT_ID,
+                businessDate = todayStr,
+                updates = mapOf("t-b" to true),
+            )
+            val repo = FakeTodayRepository(
+                initialAccount = sampleAccount(),
+                initialTargets = listOf(
+                    sampleTarget("t-a", "好友A"),
+                    sampleTarget("t-b", "好友B"),
+                ),
+                initialJobs = listOf(
+                    sampleJob("j-a", "t-a", SendGuard.DAILY_SLOT_ID, JobStatus.SUCCEEDED),
+                    sampleJob("j-b-unk", "t-b", SendGuard.manualBatchSlotId(100L), JobStatus.UNKNOWN_REQUIRES_REVIEW),
+                ),
+            )
+            val vm = createViewModel(
+                repo = repo,
+                scheduler = FakeTodayScheduleGateway(),
+                launcher = FakeTodayExecutionLauncher(),
+                dispatcher = dispatcher,
+                officialSparkLitStore = litStore,
+            )
+            runCurrent()
+
+            val state = vm.uiState.value
+            assertEquals(1, state.progressLocalSucceededTodayCount)
+            assertEquals(0, state.progressOfficialLitOnlyTodayCount)
+            assertEquals(1, state.progressUnknownTodayCount)
         } finally {
             ExecutionRuntimeBus.resetForTest()
         }

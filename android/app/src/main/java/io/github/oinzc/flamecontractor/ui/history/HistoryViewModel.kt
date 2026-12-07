@@ -13,8 +13,10 @@ import io.github.oinzc.flamecontractor.domain.HistoryCsvExporter
 import io.github.oinzc.flamecontractor.domain.HistoryStatsCalculator
 import io.github.oinzc.flamecontractor.domain.HistoryStatsSummary
 import io.github.oinzc.flamecontractor.domain.SendGuard
+import io.github.oinzc.flamecontractor.scheduler.DailySchedulePlanner
 import java.time.Clock
 import java.time.LocalDate
+import java.time.temporal.ChronoUnit
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -25,7 +27,9 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
@@ -37,6 +41,7 @@ import kotlinx.coroutines.withContext
  */
 interface HistoryRepository {
     fun observeJobsSince(accountId: String, sinceDate: String): Flow<List<SendJobEntity>>
+    fun observeAccountTimezone(accountId: String): Flow<String?> = flowOf(null)
     suspend fun listAllTargetsIncludingDeleted(accountId: String = DEFAULT_ACCOUNT_ID): List<ContractTargetEntity>
     suspend fun listAllJobs(accountId: String = DEFAULT_ACCOUNT_ID): List<SendJobEntity>
     suspend fun listAttemptsForJob(jobId: String): List<SendAttemptEntity>
@@ -48,6 +53,9 @@ class RoomHistoryRepository(
 
     override fun observeJobsSince(accountId: String, sinceDate: String): Flow<List<SendJobEntity>> =
         database.sendJobDao().observeJobsSince(accountId, sinceDate)
+
+    override fun observeAccountTimezone(accountId: String): Flow<String?> =
+        database.accountDao().observeAccount(accountId).map { it?.timezone }
 
     override suspend fun listAllTargetsIncludingDeleted(accountId: String): List<ContractTargetEntity> =
         database.targetDao().listAllTargetsIncludingDeleted(accountId)
@@ -105,16 +113,51 @@ class HistoryViewModel(
     private val clock: Clock = Clock.systemDefaultZone(),
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     customScope: CoroutineScope? = null,
+    initialAccountTimezone: String? = null,
 ) : ViewModel() {
 
     private val vmScope: CoroutineScope = customScope ?: viewModelScope
 
-    private val todayFlow = MutableStateFlow(LocalDate.now(clock))
+    private val accountTimezoneFlow = MutableStateFlow(initialAccountTimezone)
+    private val todayFlow = MutableStateFlow(resolveTodayForTimezone(initialAccountTimezone))
     private val windowDaysFlow = MutableStateFlow(DEFAULT_WINDOW_DAYS)
     private val selectedDateFlow = MutableStateFlow<LocalDate?>(null)
     private val statusFilterFlow = MutableStateFlow(HistoryStatusFilter.ALL)
     private val refreshTickFlow = MutableStateFlow(0L)
     private val detailStateFlow = MutableStateFlow<HistoryJobDetailUiState?>(null)
+
+    init {
+        vmScope.launch {
+            repository.observeAccountTimezone(accountId)
+                .distinctUntilChanged()
+                .collect { tz ->
+                    if (!tz.isNullOrBlank()) {
+                        setAccountTimezone(tz)
+                    }
+                }
+        }
+    }
+
+    private fun resolveTodayForTimezone(timezone: String?): LocalDate =
+        if (timezone.isNullOrBlank()) {
+            LocalDate.now(clock)
+        } else {
+            clock.instant().atZone(DailySchedulePlanner.resolveZoneId(timezone)).toLocalDate()
+        }
+
+    fun setAccountTimezone(timezone: String?) {
+        val clean = timezone?.trim()?.takeIf { it.isNotEmpty() } ?: return
+        val changed = accountTimezoneFlow.value != clean
+        accountTimezoneFlow.value = clean
+        val resolvedToday = resolveTodayForTimezone(clean)
+        if (todayFlow.value != resolvedToday || changed) {
+            todayFlow.value = resolvedToday
+            val minDate = resolvedToday.minusDays((windowDaysFlow.value - 1).toLong())
+            selectedDateFlow.update { current ->
+                if (current != null && (current.isBefore(minDate) || current.isAfter(resolvedToday))) null else current
+            }
+        }
+    }
 
     @Volatile
     private var latestItemsById: Map<String, HistoryJobItem> = emptyMap()
@@ -178,9 +221,31 @@ class HistoryViewModel(
     }
 
     fun toggleSelectedDate(date: LocalDate) {
+        val today = resolveTodayForTimezone(accountTimezoneFlow.value)
+        if (todayFlow.value != today) {
+            todayFlow.value = today
+        }
+        if (date.isAfter(today)) return
+        val daysBack = ChronoUnit.DAYS.between(date, today).toInt() + 1
+        if (daysBack > windowDaysFlow.value) {
+            windowDaysFlow.value = daysBack.coerceIn(DEFAULT_WINDOW_DAYS, 90)
+        }
         selectedDateFlow.update { current ->
             if (current == date) null else date
         }
+    }
+
+    fun focusDate(date: LocalDate) {
+        val today = resolveTodayForTimezone(accountTimezoneFlow.value)
+        if (todayFlow.value != today) {
+            todayFlow.value = today
+        }
+        if (date.isAfter(today)) return
+        val daysBack = ChronoUnit.DAYS.between(date, today).toInt() + 1
+        if (daysBack > windowDaysFlow.value) {
+            windowDaysFlow.value = daysBack.coerceIn(DEFAULT_WINDOW_DAYS, 90)
+        }
+        selectedDateFlow.value = date
     }
 
     fun clearDateFilter() {
@@ -193,7 +258,7 @@ class HistoryViewModel(
     }
 
     fun refresh() {
-        val currentToday = LocalDate.now(clock)
+        val currentToday = resolveTodayForTimezone(accountTimezoneFlow.value)
         todayFlow.value = currentToday
         val windowDays = windowDaysFlow.value
         val minDate = currentToday.minusDays((windowDays - 1).toLong())
@@ -255,7 +320,8 @@ class HistoryViewModel(
         HistoryCsvExporter.encode(allJobs)
     }
 
-    fun defaultExportFileName(): String = HistoryCsvExporter.defaultFileName(LocalDate.now(clock))
+    fun defaultExportFileName(): String =
+        HistoryCsvExporter.defaultFileName(resolveTodayForTimezone(accountTimezoneFlow.value))
 
     private fun buildUiState(
         data: JobsAndTargets,
@@ -357,6 +423,7 @@ class HistoryViewModel(
         fun factory(
             database: FlameDatabase,
             accountId: String = DEFAULT_ACCOUNT_ID,
+            initialAccountTimezone: String? = null,
         ): ViewModelProvider.Factory =
             object : ViewModelProvider.Factory {
                 @Suppress("UNCHECKED_CAST")
@@ -364,6 +431,7 @@ class HistoryViewModel(
                     return HistoryViewModel(
                         repository = RoomHistoryRepository(database),
                         accountId = accountId,
+                        initialAccountTimezone = initialAccountTimezone,
                     ) as T
                 }
             }

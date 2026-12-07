@@ -12,6 +12,7 @@ import java.util.concurrent.Executor
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -344,6 +345,8 @@ class FlameDatabaseMigrationTest {
         }
 
         private val targetDaoImpl = object : TargetDao {
+            override fun observeEnabledTargetsByAccount(): Flow<List<AccountEnabledTargetRow>> = flowOf(emptyList())
+
             override fun observeActiveTargets(accountId: String): Flow<List<ContractTargetEntity>> = emptyFlow()
             override suspend fun listActiveTargets(accountId: String): List<ContractTargetEntity> =
                 targets.value.filter { it.accountId == accountId && it.deletedAt == null }
@@ -399,6 +402,14 @@ class FlameDatabaseMigrationTest {
         }
 
         private val emptySendJobDao = object : SendJobDao {
+            override fun observeUnknownCountsByAccount(): Flow<List<AccountCountRow>> = flowOf(emptyList())
+
+            override fun observeDailyHeatmapAggregatesSince(sinceDate: String): Flow<List<AccountDailyHeatmapRow>> =
+                flowOf(emptyList())
+
+            override fun observeSucceededTargetsSince(sinceDate: String): Flow<List<AccountTargetDateRow>> =
+                flowOf(emptyList())
+
             override fun observeJobsForDate(accountId: String, businessDate: String): Flow<List<SendJobEntity>> = emptyFlow()
             override suspend fun listJobsForDate(accountId: String, businessDate: String): List<SendJobEntity> = emptyList()
             override suspend fun listJobsForTargetDate(accountId: String, targetId: String, businessDate: String): List<SendJobEntity> = emptyList()

@@ -4,8 +4,12 @@ import io.github.oinzc.flamecontractor.app.FlameApplication
 import io.github.oinzc.flamecontractor.core.notify.LocalNotifier
 import io.github.oinzc.flamecontractor.core.notify.UrgentCategory
 import io.github.oinzc.flamecontractor.data.db.AccountDao
+import io.github.oinzc.flamecontractor.data.db.AccountCountRow
+import io.github.oinzc.flamecontractor.data.db.AccountDailyHeatmapRow
+import io.github.oinzc.flamecontractor.data.db.AccountEnabledTargetRow
 import io.github.oinzc.flamecontractor.data.db.AccountEntity
 import io.github.oinzc.flamecontractor.data.db.AccountStatus
+import io.github.oinzc.flamecontractor.data.db.AccountTargetDateRow
 import io.github.oinzc.flamecontractor.data.db.AttemptStatus
 import io.github.oinzc.flamecontractor.data.db.ContractTargetEntity
 import io.github.oinzc.flamecontractor.data.db.DEFAULT_ACCOUNT_ID
@@ -30,6 +34,7 @@ import java.time.ZoneId
 import java.time.ZonedDateTime
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
@@ -858,6 +863,8 @@ class MultiAccountScheduleTest {
     }
 
     private class FakeTargetDao : TargetDao {
+        override fun observeEnabledTargetsByAccount(): Flow<List<AccountEnabledTargetRow>> = flowOf(emptyList())
+
         private val targets = LinkedHashMap<String, ContractTargetEntity>()
 
         override fun observeActiveTargets(accountId: String): Flow<List<ContractTargetEntity>> = emptyFlow()
@@ -916,6 +923,14 @@ class MultiAccountScheduleTest {
     }
 
     private class FakeSendJobDao : SendJobDao {
+        override fun observeUnknownCountsByAccount(): Flow<List<AccountCountRow>> = flowOf(emptyList())
+
+        override fun observeDailyHeatmapAggregatesSince(sinceDate: String): Flow<List<AccountDailyHeatmapRow>> =
+            flowOf(emptyList())
+
+        override fun observeSucceededTargetsSince(sinceDate: String): Flow<List<AccountTargetDateRow>> =
+            flowOf(emptyList())
+
         private val jobs = LinkedHashMap<String, SendJobEntity>()
         private val attempts = mutableListOf<SendAttemptEntity>()
 

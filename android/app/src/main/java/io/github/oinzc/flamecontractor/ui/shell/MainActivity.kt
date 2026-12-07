@@ -81,7 +81,7 @@ import io.github.oinzc.flamecontractor.core.update.ApkInstallLauncherHost
 import io.github.oinzc.flamecontractor.core.update.AppUpdateCheckResult
 import io.github.oinzc.flamecontractor.core.update.AppUpdateTrigger
 import io.github.oinzc.flamecontractor.data.db.AccountStatus
-import io.github.oinzc.flamecontractor.data.db.JobStatus
+import io.github.oinzc.flamecontractor.domain.FlameHeatmapCalculator
 import io.github.oinzc.flamecontractor.execution.LoginMode
 import io.github.oinzc.flamecontractor.execution.LoginWebViewActivity
 import io.github.oinzc.flamecontractor.execution.login.LoginReturnHelper
@@ -105,11 +105,11 @@ import io.github.oinzc.flamecontractor.ui.theme.FlameThemeTokens
 import io.github.oinzc.flamecontractor.ui.today.TodayRoute
 import io.github.oinzc.flamecontractor.ui.update.AppUpdateSheet
 import io.github.oinzc.flamecontractor.widget.FlameStatusWidgetUpdater
+import java.time.Instant
+import java.time.LocalDate
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.flatMapLatest
-import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
@@ -179,11 +179,13 @@ class MainActivity : AppCompatActivity(), ApkInstallLauncherHost {
                 CompositionLocalProvider(LocalFlameReducedMotion provides rootReducedMotion) {
                     ProvideFlameWindowLayout {
                     val windowLayout = LocalFlameWindowLayout.current
-                    val isSimpleMode = themePreference.displayMode == UiDisplayMode.SIMPLE
+                    val isSimpleMode = true
                     var navState by rememberSaveable(stateSaver = MainNavStateSaver) {
                         mutableStateOf(MainNavState())
                     }
-                    var lastDisplayMode by rememberSaveable { mutableStateOf(themePreference.displayMode) }
+                    var pendingHistorySelectedDateIso by rememberSaveable { mutableStateOf<String?>(null) }
+                    var pendingReviewJobId by rememberSaveable { mutableStateOf<String?>(null) }
+                    var pendingReviewSignalNonce by rememberSaveable { mutableStateOf(0L) }
                     var isFullscreenEditorOpen by rememberSaveable { mutableStateOf(false) }
                     var showAccountManagerSheet by rememberSaveable { mutableStateOf(false) }
                     var showOnboardingWizard by rememberSaveable { mutableStateOf(false) }
@@ -258,20 +260,64 @@ class MainActivity : AppCompatActivity(), ApkInstallLauncherHost {
                         .collectAsState()
 
                     val unknownCountsByAccount by remember(container) {
-                        container.database.accountDao().observeAll().flatMapLatest { list ->
-                            if (list.isEmpty()) {
-                                flowOf(emptyMap())
-                            } else {
-                                combine(
-                                    list.map { acc ->
-                                        container.database.sendJobDao()
-                                            .observeJobsByStatus(acc.id, JobStatus.UNKNOWN_REQUIRES_REVIEW)
-                                            .map { jobs -> acc.id to jobs.size }
-                                    },
-                                ) { pairs -> pairs.toMap() }
-                            }
-                        }
+                        container.database.sendJobDao()
+                            .observeUnknownCountsByAccount()
+                            .map { rows -> rows.associate { it.accountId to it.count } }
                     }.collectAsState(initial = emptyMap())
+
+                    var heatmapNow by remember { mutableStateOf(Instant.now()) }
+                    LaunchedEffect(resumeCount) {
+                        heatmapNow = Instant.now()
+                    }
+                    LaunchedEffect(accounts, heatmapNow) {
+                        val waitMs = FlameHeatmapCalculator.millisUntilNextMidnightRollover(
+                            accounts = accounts,
+                            now = heatmapNow,
+                        )
+                        kotlinx.coroutines.delay(waitMs)
+                        heatmapNow = Instant.now()
+                    }
+                    val heatmapSinceDate = remember(accounts, heatmapNow) {
+                        FlameHeatmapCalculator.earliestQueryDate(accounts, heatmapNow)
+                    }
+                    val todayDedupeSinceDate = remember(accounts, heatmapNow) {
+                        FlameHeatmapCalculator.earliestTodayDedupeDate(accounts, heatmapNow)
+                    }
+                    val dailyHeatmapRows by remember(container, heatmapSinceDate) {
+                        container.database.sendJobDao()
+                            .observeDailyHeatmapAggregatesSince(heatmapSinceDate)
+                    }.collectAsState(initial = emptyList())
+                    val enabledTargetsByAccount by remember(container) {
+                        container.database.targetDao().observeEnabledTargetsByAccount()
+                    }.collectAsState(initial = emptyList())
+                    val recentSucceededTargets by remember(container, todayDedupeSinceDate) {
+                        container.database.sendJobDao()
+                            .observeSucceededTargetsSince(todayDedupeSinceDate)
+                    }.collectAsState(initial = emptyList())
+                    val officialLitRecords by container.officialSparkLitStore.records.collectAsState()
+
+                    val heatmapSnapshots = remember(
+                        accounts,
+                        dailyHeatmapRows,
+                        enabledTargetsByAccount,
+                        recentSucceededTargets,
+                        officialLitRecords,
+                        unknownCountsByAccount,
+                        heatmapNow,
+                    ) {
+                        FlameHeatmapCalculator.buildSnapshots(
+                            accounts = accounts,
+                            dailyRows = dailyHeatmapRows,
+                            enabledTargets = enabledTargetsByAccount,
+                            recentSucceededTargets = recentSucceededTargets,
+                            officialLitRecords = officialLitRecords,
+                            unknownCountsByAccount = unknownCountsByAccount,
+                            now = heatmapNow,
+                        )
+                    }
+                    val heatmapSnapshotsByAccount = remember(heatmapSnapshots) {
+                        heatmapSnapshots.associateBy { it.accountId }
+                    }
 
                     val loginLauncher = rememberLauncherForActivityResult(
                         contract = ActivityResultContracts.StartActivityForResult(),
@@ -283,22 +329,6 @@ class MainActivity : AppCompatActivity(), ApkInstallLauncherHost {
                         if (accounts.isNotEmpty()) {
                             container.activeAccountStore.reconcileWithAvailableAccounts(accounts.map { it.id })
                         }
-                    }
-
-                    LaunchedEffect(themePreference.displayMode) {
-                        val currentMode = themePreference.displayMode
-                        if (currentMode == UiDisplayMode.SIMPLE) {
-                            if (lastDisplayMode != UiDisplayMode.SIMPLE ||
-                                (
-                                    navState.selectedTab != MainTab.TODAY &&
-                                        navState.selectedTab != MainTab.TARGETS &&
-                                        navState.selectedTab != MainTab.TEMPLATES
-                                    )
-                            ) {
-                                navState = navState.convergeForSimpleMode()
-                            }
-                        }
-                        lastDisplayMode = currentMode
                     }
 
                     LaunchedEffect(launchSignal, accounts) {
@@ -686,15 +716,28 @@ class MainActivity : AppCompatActivity(), ApkInstallLauncherHost {
                                             initialUrgentCategory = urgentCategoryForActive,
                                             urgentSignalNonce = urgentNonceForActive,
                                             accountId = activeAccountId,
-                                            displayMode = themePreference.displayMode,
+                                            displayMode = UiDisplayMode.SIMPLE,
                                             unreadFeedbackCount = unreadFeedbackCount,
-                                            onSwitchToStandardMode = {
-                                                isFullscreenEditorOpen = false
-                                                container.themePreferencesStore.setDisplayMode(UiDisplayMode.STANDARD)
+                                            homeHeatmapStyle = themePreference.homeHeatmapStyle,
+                                            heatmapSnapshots = heatmapSnapshots,
+                                            executionSnapshot = executionSnapshot,
+                                            onSelectAccount = { nextAccountId ->
+                                                if (nextAccountId != activeAccountId) {
+                                                    runOrGuardUnsavedSchedule {
+                                                        container.activeAccountStore.selectAccount(nextAccountId)
+                                                    }
+                                                }
                                             },
-                                            onSwitchToSimpleMode = {
+                                            onOpenHistoryForDate = { pickedDate ->
+                                                pendingHistorySelectedDateIso = pickedDate.toString()
                                                 isFullscreenEditorOpen = false
-                                                container.themePreferencesStore.setDisplayMode(UiDisplayMode.SIMPLE)
+                                                navState = navState.selectTab(MainTab.HISTORY, UiDisplayMode.SIMPLE)
+                                            },
+                                            initialReviewJobId = pendingReviewJobId,
+                                            reviewSignalNonce = pendingReviewSignalNonce,
+                                            onConsumeReviewSignal = {
+                                                pendingReviewJobId = null
+                                                pendingReviewSignalNonce = 0L
                                             },
                                         )
                                     }
@@ -743,9 +786,22 @@ class MainActivity : AppCompatActivity(), ApkInstallLauncherHost {
                                 )
                             },
                             historyContent = {
+                                val parsedPendingDate = remember(pendingHistorySelectedDateIso) {
+                                    pendingHistorySelectedDateIso?.let { raw ->
+                                        runCatching { LocalDate.parse(raw) }.getOrNull()
+                                    }
+                                }
                                 HistoryRoute(
                                     database = container.database,
                                     onNavigateToTodayReview = {
+                                        pendingReviewJobId = null
+                                        pendingReviewSignalNonce += 1L
+                                        isFullscreenEditorOpen = false
+                                        navState = navState.selectTab(MainTab.TODAY, themePreference.displayMode)
+                                    },
+                                    onNavigateToTodayReviewJob = { jobId ->
+                                        pendingReviewJobId = jobId
+                                        pendingReviewSignalNonce += 1L
                                         isFullscreenEditorOpen = false
                                         navState = navState.selectTab(MainTab.TODAY, themePreference.displayMode)
                                     },
@@ -755,6 +811,16 @@ class MainActivity : AppCompatActivity(), ApkInstallLauncherHost {
                                     onOpenFeedbackWithDraft = openFeedbackWithDraft,
                                     onBuildDiagnosticsReportText = buildQuickDiagnosticsReportText,
                                     accountId = activeAccountId,
+                                    accountTimezone = currentAccount?.timezone,
+                                    expectedBusinessDate = heatmapSnapshotsByAccount[activeAccountId]?.today,
+                                    onBack = {
+                                        isFullscreenEditorOpen = false
+                                        navState = navState.selectTab(MainTab.TODAY, themePreference.displayMode)
+                                    },
+                                    initialSelectedDate = parsedPendingDate,
+                                    onConsumeInitialSelectedDate = { pendingHistorySelectedDateIso = null },
+                                    heatmapSnapshot = heatmapSnapshotsByAccount[activeAccountId],
+                                    accountExecution = executionSnapshot.account(activeAccountId),
                                 )
                             },
                         )
@@ -876,6 +942,7 @@ class MainActivity : AppCompatActivity(), ApkInstallLauncherHost {
                             isMultiProfileSupported = multiProfileSupported,
                             accountManager = container.accountManager,
                             executionSnapshot = executionSnapshot,
+                            heatmapSnapshotsByAccount = heatmapSnapshotsByAccount,
                             onCancelQueuedRequest = { targetAccountId, requestId ->
                                 io.github.oinzc.flamecontractor.execution.ExecutionForegroundService
                                     .cancelQueuedRequest(applicationContext, targetAccountId, requestId)

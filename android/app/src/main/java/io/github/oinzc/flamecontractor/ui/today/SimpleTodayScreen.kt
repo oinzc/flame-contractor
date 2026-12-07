@@ -17,8 +17,6 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.IntrinsicSize
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
@@ -42,19 +40,15 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.outlined.HelpOutline
 import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
 import androidx.compose.material.icons.filled.LocalFireDepartment
 import androidx.compose.material.icons.outlined.Build
-import androidx.compose.material.icons.outlined.CheckCircle
+import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.ErrorOutline
-import androidx.compose.material.icons.outlined.Forum
 import androidx.compose.material.icons.outlined.GroupAdd
-import androidx.compose.material.icons.outlined.Groups
 import androidx.compose.material.icons.outlined.KeyboardArrowDown
 import androidx.compose.material.icons.outlined.QrCodeScanner
 import androidx.compose.material.icons.outlined.Schedule
-import androidx.compose.material.icons.outlined.Security
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.WarningAmber
 import androidx.compose.material3.CircularProgressIndicator
@@ -68,37 +62,41 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import io.github.oinzc.flamecontractor.core.theme.UiDisplayMode
+import io.github.oinzc.flamecontractor.core.theme.HomeHeatmapStyle
 import io.github.oinzc.flamecontractor.data.db.AccountEntity
 import io.github.oinzc.flamecontractor.data.db.AccountStatus
+import io.github.oinzc.flamecontractor.domain.AccountHeatmapSnapshot
+import io.github.oinzc.flamecontractor.execution.ExecutionSnapshot
 import io.github.oinzc.flamecontractor.scheduler.DailySchedulePlanner
-import io.github.oinzc.flamecontractor.ui.components.FlameCard
-import io.github.oinzc.flamecontractor.ui.components.FlameDisplayModeToggle
 import io.github.oinzc.flamecontractor.ui.components.FlameFeedbackTopButton
 import io.github.oinzc.flamecontractor.ui.components.FlameFormFactor
 import io.github.oinzc.flamecontractor.ui.components.FlameMotionSpec
 import io.github.oinzc.flamecontractor.ui.components.FlameTone
+import io.github.oinzc.flamecontractor.ui.components.GitHeatmap7x12Card
 import io.github.oinzc.flamecontractor.ui.components.LocalFlameWindowLayout
+import io.github.oinzc.flamecontractor.ui.components.MultiAccountHeatmapRowsBand
+import io.github.oinzc.flamecontractor.ui.components.SingleAccount14DayRibbon
 import io.github.oinzc.flamecontractor.ui.components.flamePressScale
 import io.github.oinzc.flamecontractor.ui.components.performFlameLightTick
 import io.github.oinzc.flamecontractor.ui.components.rememberReducedMotion
@@ -110,6 +108,7 @@ import io.github.oinzc.flamecontractor.ui.shell.accountStatusStyle
 import io.github.oinzc.flamecontractor.ui.theme.FlameThemeTokens
 import java.io.File
 import java.time.Instant
+import java.time.LocalDate
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 
@@ -167,6 +166,7 @@ internal sealed interface SimpleActionState {
 
 internal enum class SimpleProgressDotKind {
     DONE_EMBER,
+    DONE_OFFICIAL,
     DONE_HEALTHY,
     UNKNOWN_DANGER,
     PENDING,
@@ -205,13 +205,20 @@ internal fun buildSimpleProgressDots(
     unknownCount: Int,
     allCompleted: Boolean,
     maxVisibleDots: Int = SIMPLE_MAX_VISIBLE_DOTS,
+    officialLitOnlyCount: Int = 0,
 ): SimpleProgressDotStripModel {
     val safeTotal = totalCount.coerceAtLeast(0)
     if (safeTotal == 0 || maxVisibleDots <= 0) {
         return SimpleProgressDotStripModel(dots = emptyList(), overflowCount = 0)
     }
     val safeUnknown = unknownCount.coerceIn(0, safeTotal)
-    val safeSucceeded = succeededCount.coerceIn(0, (safeTotal - safeUnknown).coerceAtLeast(0))
+    val rawSucceeded = succeededCount.coerceAtLeast(0)
+    val rawOfficialOnly = officialLitOnlyCount.coerceIn(0, rawSucceeded)
+    val rawLocalSucceeded = (rawSucceeded - rawOfficialOnly).coerceAtLeast(0)
+    val safeSucceeded = rawSucceeded.coerceAtMost((safeTotal - safeUnknown).coerceAtLeast(0))
+    // 发生状态重叠截断时优先保留本机确认成功，避免另一位好友的「官方已亮」挤掉本机成功圆点
+    val effectiveLocal = rawLocalSucceeded.coerceAtMost(safeSucceeded)
+    val effectiveOfficial = (safeSucceeded - effectiveLocal).coerceAtMost(rawOfficialOnly)
     val overflow = (safeTotal - maxVisibleDots).coerceAtLeast(0)
     val visibleCount = safeTotal.coerceAtMost(maxVisibleDots)
 
@@ -224,6 +231,22 @@ internal fun buildSimpleProgressDots(
             .toInt()
             .coerceIn(if (safeSucceeded > 0 && remainingSlots > 0) 1 else 0, remainingSlots)
     }
+    val visibleLocal = if (effectiveLocal == 0 || visibleSucceeded == 0) {
+        0
+    } else if (overflow == 0) {
+        effectiveLocal.coerceAtMost(visibleSucceeded)
+    } else {
+        ((effectiveLocal.toFloat() / safeSucceeded.toFloat()) * visibleSucceeded)
+            .toInt()
+            .coerceIn(1, visibleSucceeded)
+    }
+    val visibleOfficial = if (effectiveOfficial == 0 || visibleSucceeded <= visibleLocal) {
+        0
+    } else if (overflow == 0) {
+        effectiveOfficial.coerceAtMost(visibleSucceeded - visibleLocal)
+    } else {
+        (visibleSucceeded - visibleLocal).coerceAtMost(effectiveOfficial)
+    }
     val visiblePending = (visibleCount - visibleUnknown - visibleSucceeded).coerceAtLeast(0)
 
     val doneKind = if (allCompleted && safeUnknown == 0) {
@@ -233,7 +256,8 @@ internal fun buildSimpleProgressDots(
     }
 
     val dots = buildList(visibleCount) {
-        repeat(visibleSucceeded) { add(doneKind) }
+        repeat(visibleLocal) { add(doneKind) }
+        repeat(visibleOfficial) { add(SimpleProgressDotKind.DONE_OFFICIAL) }
         repeat(visiblePending) { add(SimpleProgressDotKind.PENDING) }
         repeat(visibleUnknown) { add(SimpleProgressDotKind.UNKNOWN_DANGER) }
     }
@@ -285,10 +309,11 @@ internal fun resolveSimpleActionState(state: TodayUiState): SimpleActionState {
         )
     }
 
-    if (state.unknownReviewJobs.isNotEmpty()) {
+    val todayUnknownJobs = state.todayUnknownReviewJobs
+    if (todayUnknownJobs.isNotEmpty()) {
         return SimpleActionState.NeedsUnknownReview(
-            unknownCount = state.unknownReviewJobs.size,
-            firstJobId = state.unknownReviewJobs.firstOrNull()?.job?.id,
+            unknownCount = todayUnknownJobs.size,
+            firstJobId = todayUnknownJobs.firstOrNull()?.job?.id,
         )
     }
 
@@ -480,6 +505,25 @@ private fun formatSimpleWakeTime(
     }
 }
 
+private fun formatSimpleCompactNextLabel(
+    state: TodayUiState,
+    now: Instant = Instant.now(),
+): String? {
+    val account = state.account ?: return null
+    if (!account.enabled || account.status == AccountStatus.PAUSED) {
+        return "自动续火已暂停"
+    }
+    if (account.status !in setOf(AccountStatus.HEALTHY, AccountStatus.RUNNING)) {
+        return null
+    }
+    val nextMs = state.nextAutoTriggerAtEpochMs
+    return if (nextMs != null) {
+        formatSimpleWakeTime(nextMs, account.timezone, now).trim()
+    } else {
+        "每日 ${account.sendWindowStart}–${account.sendWindowEnd}"
+    }
+}
+
 private val SIMPLE_TIME_FORMATTER = DateTimeFormatter.ofPattern("HH:mm")
 private val SIMPLE_DATE_TIME_FORMATTER = DateTimeFormatter.ofPattern("MM-dd HH:mm")
 
@@ -590,6 +634,11 @@ fun SimpleTodayScreen(
     resolveJobScreenshotFile: (String) -> File? = { null },
     showTopBar: Boolean = true,
     showSnackbarHost: Boolean = true,
+    homeHeatmapStyle: HomeHeatmapStyle = HomeHeatmapStyle.CURRENT_ACCOUNT_GRID,
+    heatmapSnapshots: List<AccountHeatmapSnapshot> = emptyList(),
+    executionSnapshot: ExecutionSnapshot = ExecutionSnapshot(),
+    onSelectAccount: (String) -> Unit = {},
+    onOpenHistoryForDate: (LocalDate) -> Unit = { onOpenTab(MainTab.HISTORY) },
     modifier: Modifier = Modifier,
 ) {
     val palette = FlameThemeTokens.palette
@@ -600,22 +649,46 @@ fun SimpleTodayScreen(
         resolveSimpleLayoutMetrics(formFactor = formFactor, fontScale = fontScale)
     }
     val actionState = remember(state) { resolveSimpleActionState(state) }
-    val scheduleLine = remember(
+    val activeAccountId = state.account?.id
+        ?: heatmapSnapshots.firstOrNull()?.accountId
+        ?: ""
+    val activeHeatmapSnapshot = remember(heatmapSnapshots, activeAccountId) {
+        heatmapSnapshots.firstOrNull { it.accountId == activeAccountId }
+            ?: heatmapSnapshots.firstOrNull()
+    }
+    var selectedCellPair by remember(activeAccountId, homeHeatmapStyle) {
+        mutableStateOf<Pair<String, LocalDate>?>(null)
+    }
+    val hasTopOrRightHeatmapBand = !isInitialLoading(state) &&
+        homeHeatmapStyle != HomeHeatmapStyle.MINIMAL_TOP_ONLY &&
+        heatmapSnapshots.isNotEmpty()
+    val inlineSingleRibbonSnapshot = if (
+        !isInitialLoading(state) && homeHeatmapStyle == HomeHeatmapStyle.MINIMAL_TOP_ONLY
+    ) {
+        activeHeatmapSnapshot
+    } else {
+        null
+    }
+    val showForceResendLink = actionState is SimpleActionState.ReadyToSend &&
+        state.succeededTodayCount > 0 &&
+        state.boundEnabledTargetCount > 0
+    val compactNextWake = remember(
         state.account,
         state.nextAutoTriggerAtEpochMs,
         state.authRecheckAtEpochMs,
         state.businessDate,
     ) {
-        formatSimpleScheduleLine(state)
+        formatSimpleCompactNextLabel(state)
     }
     val isInitialLoading = state.isLoading && state.account == null
-    val setupHint = remember(setupReadiness) {
-        resolveSimpleSetupHint(setupReadiness)
-    }
     val showReloginHint = state.account?.status in setOf(
         AccountStatus.AUTH_EXPIRED,
         AccountStatus.VERIFICATION_REQUIRED,
     )
+    val onToggleCell: (String, io.github.oinzc.flamecontractor.domain.HeatmapDayCell) -> Unit = { acctId, cell ->
+        val nextPair = acctId to cell.date
+        selectedCellPair = if (selectedCellPair == nextPair) null else nextPair
+    }
 
     val handlePrimaryClick: () -> Unit = {
         when (actionState) {
@@ -682,64 +755,236 @@ fun SimpleTodayScreen(
             val isTabletPortrait = formFactor == FlameFormFactor.TABLET_PORTRAIT
 
             if (metrics.isTwoColumn && !isInitialLoading) {
-                val horizontalPadding = if (isShortLandscape) 20.dp else 32.dp
-                val verticalPadding = if (isShortLandscape) 6.dp else 18.dp
-                val paneSpacing = if (isShortLandscape) 20.dp else 40.dp
-                val leftWeight = if (isShortLandscape) 1.05f else 1.12f
-                val rightWeight = if (isShortLandscape) 0.95f else 0.88f
+                val horizontalPadding = when {
+                    hasTopOrRightHeatmapBand && isShortLandscape -> 28.dp
+                    hasTopOrRightHeatmapBand -> 48.dp
+                    isShortLandscape -> 40.dp
+                    else -> 64.dp
+                }
+                val verticalPadding = if (isShortLandscape) 8.dp else 20.dp
+                val paneSpacing = if (isShortLandscape) 24.dp else 40.dp
+                val containerMaxWidth = when {
+                    hasTopOrRightHeatmapBand && isShortLandscape -> 820.dp
+                    hasTopOrRightHeatmapBand -> 980.dp
+                    isShortLandscape -> 760.dp
+                    else -> 900.dp
+                }
+                val ctaMinWidth = if (isShortLandscape) 196.dp else 220.dp
+                val ctaMaxWidth = if (isShortLandscape) 256.dp else 284.dp
+                val ctaHeightDp = if (isShortLandscape) 44 else 48
 
+                // 横屏（手机 914×411dp & 平板）：Apple StandBy 无框居中单轴双栏（与竖屏视觉同源）
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
                         .verticalScroll(rememberScrollState())
-                        .navigationBarsPadding()
-                        .padding(horizontal = horizontalPadding, vertical = verticalPadding),
+                        .navigationBarsPadding(),
                     contentAlignment = Alignment.Center,
                 ) {
-                    Row(
+                    Box(
                         modifier = Modifier
-                            .widthIn(max = metrics.containerMaxWidthDp.dp)
-                            .fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(paneSpacing),
+                            .fillMaxWidth()
+                            .heightIn(min = availableHeight)
+                            .padding(horizontal = horizontalPadding, vertical = verticalPadding),
+                        contentAlignment = Alignment.Center,
                     ) {
-                        Column(
-                            modifier = Modifier.weight(leftWeight),
-                            horizontalAlignment = Alignment.Start,
-                        ) {
-                            SimpleHeroEditorialSection(
-                                state = state,
-                                actionState = actionState,
-                                scheduleLine = scheduleLine,
-                                setupHint = setupHint,
-                                isInitialLoading = false,
-                                metrics = metrics,
-                                leftAligned = true,
-                                showInlineNoteInHero = false,
-                                compactVertical = isShortLandscape,
-                                onOpenTargets = { onOpenTab(MainTab.TARGETS) },
-                                onOpenSchedule = { onOpenSettings(SettingsSection.SCHEDULE) },
-                                onOpenSurvival = { onOpenSettings(SettingsSection.SURVIVAL) },
-                                onBindDefaultTemplateToUnbound = onBindDefaultTemplateToUnbound,
-                            )
-                        }
+                        if (hasTopOrRightHeatmapBand) {
+                            val isMultiRow = homeHeatmapStyle == HomeHeatmapStyle.MULTI_ACCOUNT_ROWS &&
+                                heatmapSnapshots.size >= 2
+                            Row(
+                                modifier = Modifier
+                                    .widthIn(max = containerMaxWidth)
+                                    .fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(paneSpacing),
+                            ) {
+                                // 左栏：整栏统一居中单轴 + 明确两组疏密（数字/状态 vs 胶囊/底链）
+                                Column(
+                                    modifier = Modifier.weight(if (isShortLandscape) 0.94f else 0.92f),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(if (isShortLandscape) 26.dp else 34.dp),
+                                ) {
+                                    SimpleHeroEditorialSection(
+                                        state = state,
+                                        actionState = actionState,
+                                        compactNextWake = compactNextWake,
+                                        isInitialLoading = false,
+                                        formFactor = formFactor,
+                                        metrics = metrics,
+                                        leftAligned = false,
+                                        homeHeatmapStyle = homeHeatmapStyle,
+                                        inlineRibbonSnapshot = null,
+                                        executionSnapshot = executionSnapshot,
+                                        selectedCellPair = selectedCellPair,
+                                        onToggleCell = onToggleCell,
+                                        onOpenHistoryForDate = onOpenHistoryForDate,
+                                        onOpenTargets = { onOpenTab(MainTab.TARGETS) },
+                                        onOpenUnknownReview = onOpenUnknownReview,
+                                        onOpenCooldownDetail = onOpenCooldownDetail,
+                                        onOpenDiagnostics = { onOpenSettings(SettingsSection.DIAGNOSTICS) },
+                                        onOpenSchedule = { onOpenSettings(SettingsSection.SCHEDULE) },
+                                    )
 
-                        SimpleConsoleActionCard(
-                            state = state,
-                            actionState = actionState,
-                            metrics = metrics,
-                            compactVertical = isShortLandscape,
-                            showReloginHint = showReloginHint,
-                            onPrimaryClick = handlePrimaryClick,
-                            onOpenTargets = { onOpenTab(MainTab.TARGETS) },
-                            onOpenTemplates = { onOpenTab(MainTab.TEMPLATES) },
-                            onReloginClick = onReloginClick,
-                            onBindDefaultTemplateToUnbound = onBindDefaultTemplateToUnbound,
-                            modifier = Modifier.weight(rightWeight),
-                        )
+                                    SimpleSafetyCalloutsBlock(
+                                        state = state,
+                                        actionState = actionState,
+                                        leftAligned = false,
+                                        compact = isShortLandscape,
+                                        onOpenHistory = { onOpenTab(MainTab.HISTORY) },
+                                        onOpenUnknownReview = onOpenUnknownReview,
+                                        onBindDefaultTemplateToUnbound = onBindDefaultTemplateToUnbound,
+                                        modifier = Modifier.widthIn(max = 280.dp),
+                                    )
+
+                                    Column(
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        SimpleBottomPrimaryButton(
+                                            actionState = actionState,
+                                            state = state,
+                                            minHeightDp = ctaHeightDp,
+                                            fillWidth = false,
+                                            onClick = handlePrimaryClick,
+                                            modifier = Modifier.widthIn(min = ctaMinWidth, max = ctaMaxWidth),
+                                        )
+                                        if (showForceResendLink) {
+                                            Text(
+                                                text = "全量强制重发",
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = palette.inkTertiary,
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(999.dp))
+                                                    .clickable(role = Role.Button, onClick = onTriggerForceAllBatch)
+                                                    .padding(horizontal = 10.dp, vertical = 2.dp),
+                                            )
+                                        }
+                                        SimpleQuietFooterLinks(
+                                            enabledTargetCount = state.enabledTargetCount,
+                                            showReloginHint = showReloginHint,
+                                            leftAligned = false,
+                                            largerTouchTargets = !isShortLandscape,
+                                            onOpenTargets = { onOpenTab(MainTab.TARGETS) },
+                                            onOpenTemplates = { onOpenTab(MainTab.TEMPLATES) },
+                                            onOpenHistory = { onOpenTab(MainTab.HISTORY) },
+                                            onReloginClick = onReloginClick,
+                                        )
+                                    }
+                                }
+
+                                // 右栏：纯净浮空 7×12 无框草坪 或 多号 14 天丝带
+                                Box(
+                                    modifier = Modifier.weight(if (isShortLandscape) 1.06f else 1.08f),
+                                    contentAlignment = if (isMultiRow) Alignment.CenterEnd else Alignment.Center,
+                                ) {
+                                    SimpleHomeHeatmapBand(
+                                        style = homeHeatmapStyle,
+                                        snapshots = heatmapSnapshots,
+                                        activeSnapshot = activeHeatmapSnapshot,
+                                        activeAccountId = activeAccountId,
+                                        executionSnapshot = executionSnapshot,
+                                        selectedCellPair = selectedCellPair,
+                                        onSwitchAccount = { nextId ->
+                                            selectedCellPair = null
+                                            onSelectAccount(nextId)
+                                        },
+                                        onToggleCell = onToggleCell,
+                                        onOpenAccountManager = onOpenAccountSwitcher,
+                                        onOpenHistory = onOpenHistoryForDate,
+                                        compact = isShortLandscape,
+                                        captionAbove = true,
+                                        isTablet = !isShortLandscape,
+                                    )
+                                }
+                            }
+                        } else {
+                            // 方案 C（单行焰迹）或暂无热力快照：左右双居中对称双联构图
+                            Row(
+                                modifier = Modifier
+                                    .widthIn(max = containerMaxWidth)
+                                    .fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(paneSpacing),
+                            ) {
+                                Column(
+                                    modifier = Modifier.weight(1.1f),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(14.dp),
+                                ) {
+                                    SimpleHeroEditorialSection(
+                                        state = state,
+                                        actionState = actionState,
+                                        compactNextWake = compactNextWake,
+                                        isInitialLoading = false,
+                                        formFactor = formFactor,
+                                        metrics = metrics,
+                                        leftAligned = false,
+                                        homeHeatmapStyle = homeHeatmapStyle,
+                                        inlineRibbonSnapshot = inlineSingleRibbonSnapshot,
+                                        executionSnapshot = executionSnapshot,
+                                        selectedCellPair = selectedCellPair,
+                                        onToggleCell = onToggleCell,
+                                        onOpenHistoryForDate = onOpenHistoryForDate,
+                                        onOpenTargets = { onOpenTab(MainTab.TARGETS) },
+                                        onOpenUnknownReview = onOpenUnknownReview,
+                                        onOpenCooldownDetail = onOpenCooldownDetail,
+                                        onOpenDiagnostics = { onOpenSettings(SettingsSection.DIAGNOSTICS) },
+                                        onOpenSchedule = { onOpenSettings(SettingsSection.SCHEDULE) },
+                                    )
+                                    SimpleSafetyCalloutsBlock(
+                                        state = state,
+                                        actionState = actionState,
+                                        leftAligned = false,
+                                        compact = isShortLandscape,
+                                        onOpenHistory = { onOpenTab(MainTab.HISTORY) },
+                                        onOpenUnknownReview = onOpenUnknownReview,
+                                        onBindDefaultTemplateToUnbound = onBindDefaultTemplateToUnbound,
+                                        modifier = Modifier.widthIn(max = 320.dp),
+                                    )
+                                }
+
+                                Column(
+                                    modifier = Modifier.weight(0.9f),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    SimpleBottomPrimaryButton(
+                                        actionState = actionState,
+                                        state = state,
+                                        minHeightDp = ctaHeightDp,
+                                        fillWidth = false,
+                                        onClick = handlePrimaryClick,
+                                        modifier = Modifier.widthIn(min = ctaMinWidth, max = ctaMaxWidth),
+                                    )
+                                    if (showForceResendLink) {
+                                        Text(
+                                            text = "全量强制重发",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = palette.inkTertiary,
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(999.dp))
+                                                .clickable(role = Role.Button, onClick = onTriggerForceAllBatch)
+                                                .padding(horizontal = 12.dp, vertical = 2.dp),
+                                        )
+                                    }
+                                    SimpleQuietFooterLinks(
+                                        enabledTargetCount = state.enabledTargetCount,
+                                        showReloginHint = showReloginHint,
+                                        leftAligned = false,
+                                        largerTouchTargets = !isShortLandscape,
+                                        onOpenTargets = { onOpenTab(MainTab.TARGETS) },
+                                        onOpenTemplates = { onOpenTab(MainTab.TEMPLATES) },
+                                        onOpenHistory = { onOpenTab(MainTab.HISTORY) },
+                                        onReloginClick = onReloginClick,
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
             } else {
+                val isMultiRowPortrait = homeHeatmapStyle == HomeHeatmapStyle.MULTI_ACCOUNT_ROWS &&
+                    heatmapSnapshots.size >= 2
                 Column(
                     modifier = Modifier
                         .widthIn(max = metrics.containerMaxWidthDp.dp)
@@ -748,39 +993,102 @@ fun SimpleTodayScreen(
                         .verticalScroll(rememberScrollState())
                         .navigationBarsPadding()
                         .padding(
-                            horizontal = if (isTabletPortrait) 28.dp else 24.dp,
-                            vertical = if (isTabletPortrait) 18.dp else 12.dp,
+                            horizontal = when {
+                                isTabletPortrait -> 32.dp
+                                isMultiRowPortrait -> 18.dp
+                                else -> 26.dp
+                            },
+                            vertical = if (isTabletPortrait) 22.dp else 16.dp,
                         ),
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.SpaceBetween,
                 ) {
-                    // 上半留白，让数字视觉中心自然落在光学黄金偏上位置
-                    Spacer(modifier = Modifier.height(if (isTabletPortrait) 18.dp else 12.dp))
+                    // 顶部无框热力图带（方案 A 浮空 7×12 / 方案 B 多号 14 天丝带 / 方案 C 顶部留白）
+                    if (hasTopOrRightHeatmapBand) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(
+                                    top = if (isTabletPortrait) 10.dp else 8.dp,
+                                    bottom = if (isTabletPortrait) 20.dp else 16.dp,
+                                ),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            SimpleHomeHeatmapBand(
+                                style = homeHeatmapStyle,
+                                snapshots = heatmapSnapshots,
+                                activeSnapshot = activeHeatmapSnapshot,
+                                activeAccountId = activeAccountId,
+                                executionSnapshot = executionSnapshot,
+                                selectedCellPair = selectedCellPair,
+                                onSwitchAccount = { nextId ->
+                                    selectedCellPair = null
+                                    onSelectAccount(nextId)
+                                },
+                                onToggleCell = onToggleCell,
+                                onOpenAccountManager = onOpenAccountSwitcher,
+                                onOpenHistory = onOpenHistoryForDate,
+                                compact = false,
+                                captionAbove = false,
+                                isTablet = isTabletPortrait,
+                            )
+                        }
+                    } else {
+                        Spacer(modifier = Modifier.height(if (isTabletPortrait) 24.dp else 16.dp))
+                    }
 
-                    // 视觉主角区：大字重等宽数字 + 柔和圆点进度 + 单行状态/排班说明
-                    SimpleHeroEditorialSection(
-                        state = state,
-                        actionState = actionState,
-                        scheduleLine = scheduleLine,
-                        setupHint = setupHint,
-                        isInitialLoading = isInitialLoading,
-                        metrics = metrics,
-                        leftAligned = false,
-                        showInlineNoteInHero = true,
-                        compactVertical = false,
-                        onOpenTargets = { onOpenTab(MainTab.TARGETS) },
-                        onOpenSchedule = { onOpenSettings(SettingsSection.SCHEDULE) },
-                        onOpenSurvival = { onOpenSettings(SettingsSection.SURVIVAL) },
-                        onBindDefaultTemplateToUnbound = onBindDefaultTemplateToUnbound,
-                    )
+                    // 视觉主角区：大字重等宽数字 + 单行状态排班 +（多好友时微格 / 方案 C 时 1×14 丝带）+ 必要安全提示
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(14.dp),
+                    ) {
+                        SimpleHeroEditorialSection(
+                            state = state,
+                            actionState = actionState,
+                            compactNextWake = compactNextWake,
+                            isInitialLoading = isInitialLoading,
+                            formFactor = formFactor,
+                            metrics = metrics,
+                            leftAligned = false,
+                            homeHeatmapStyle = homeHeatmapStyle,
+                            inlineRibbonSnapshot = inlineSingleRibbonSnapshot,
+                            executionSnapshot = executionSnapshot,
+                            selectedCellPair = selectedCellPair,
+                            onToggleCell = onToggleCell,
+                            onOpenHistoryForDate = onOpenHistoryForDate,
+                            onOpenTargets = { onOpenTab(MainTab.TARGETS) },
+                            onOpenUnknownReview = onOpenUnknownReview,
+                            onOpenCooldownDetail = onOpenCooldownDetail,
+                            onOpenDiagnostics = { onOpenSettings(SettingsSection.DIAGNOSTICS) },
+                            onOpenSchedule = { onOpenSettings(SettingsSection.SCHEDULE) },
+                        )
+                        if (!isInitialLoading) {
+                            SimpleSafetyCalloutsBlock(
+                                state = state,
+                                actionState = actionState,
+                                leftAligned = false,
+                                compact = false,
+                                onOpenHistory = { onOpenTab(MainTab.HISTORY) },
+                                onOpenUnknownReview = onOpenUnknownReview,
+                                onBindDefaultTemplateToUnbound = onBindDefaultTemplateToUnbound,
+                                modifier = Modifier.padding(horizontal = if (isMultiRowPortrait) 8.dp else 0.dp),
+                            )
+                        }
+                    }
 
-                    // 底部拇指操作区：高对比单色主按钮 + 极轻文字次入口
+                    // 底部拇指操作区：无框浮空主按钮 + 极轻纯文字底链
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(top = if (isTabletPortrait) 32.dp else 28.dp, bottom = 6.dp),
+                            .padding(
+                                start = if (isMultiRowPortrait) 8.dp else 0.dp,
+                                end = if (isMultiRowPortrait) 8.dp else 0.dp,
+                                top = if (hasTopOrRightHeatmapBand) 20.dp else if (isTabletPortrait) 32.dp else 28.dp,
+                                bottom = 4.dp,
+                            ),
                         horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(if (isTabletPortrait) 16.dp else 14.dp),
+                        verticalArrangement = Arrangement.spacedBy(if (isTabletPortrait) 14.dp else 11.dp),
                     ) {
                         if (!isInitialLoading) {
                             val buttonModifier = if (metrics.primaryButtonMaxWidthDp != null) {
@@ -793,18 +1101,31 @@ fun SimpleTodayScreen(
                             SimpleBottomPrimaryButton(
                                 actionState = actionState,
                                 state = state,
-                                minHeightDp = metrics.primaryButtonMinHeightDp,
+                                minHeightDp = if (isTabletPortrait) 54 else 50,
                                 onClick = handlePrimaryClick,
                                 modifier = buttonModifier,
                             )
+                            if (showForceResendLink) {
+                                Text(
+                                    text = "全量强制重发",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = palette.inkTertiary,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .clickable(role = Role.Button, onClick = onTriggerForceAllBatch)
+                                        .padding(horizontal = 12.dp, vertical = 4.dp),
+                                )
+                            }
                         }
 
                         SimpleQuietFooterLinks(
                             enabledTargetCount = state.enabledTargetCount,
                             showReloginHint = showReloginHint,
+                            leftAligned = false,
                             largerTouchTargets = isTabletPortrait,
                             onOpenTargets = { onOpenTab(MainTab.TARGETS) },
                             onOpenTemplates = { onOpenTab(MainTab.TEMPLATES) },
+                            onOpenHistory = { onOpenTab(MainTab.HISTORY) },
                             onReloginClick = onReloginClick,
                         )
                     }
@@ -1071,16 +1392,6 @@ private fun SimpleTodayTopBar(
             }
         }
 
-        FlameDisplayModeToggle(
-            mode = UiDisplayMode.SIMPLE,
-            compact = isCompactPortrait || isShortLandscape,
-            onSelectMode = { next ->
-                if (next == UiDisplayMode.STANDARD) {
-                    onSwitchToStandardMode()
-                }
-            },
-        )
-
         if (!isCompactPortrait) {
             FlameFeedbackTopButton(
                 onClick = onOpenFeedback,
@@ -1117,270 +1428,6 @@ private fun SimpleTodayTopBar(
     }
 }
 
-@Composable
-private fun SimpleConsoleActionCard(
-    state: TodayUiState,
-    actionState: SimpleActionState,
-    metrics: SimpleLayoutMetrics,
-    compactVertical: Boolean,
-    showReloginHint: Boolean,
-    onPrimaryClick: () -> Unit,
-    onOpenTargets: () -> Unit,
-    onOpenTemplates: () -> Unit,
-    onReloginClick: () -> Unit,
-    onBindDefaultTemplateToUnbound: () -> Unit = {},
-    modifier: Modifier = Modifier,
-) {
-    val palette = FlameThemeTokens.palette
-    val isDark = FlameThemeTokens.isDark
-    val emberGlowColor = palette.emberBright
-    val inlineAlert = resolveSimpleInlineAlert(actionState = actionState, state = state)
-    val liveNote = remember(state.executionState) {
-        resolveSimpleLiveNote(state)
-    }
-
-    val statusHintText = when (actionState) {
-        is SimpleActionState.Submitting -> "正在提交「${actionState.label}」请求，请稍候…"
-        is SimpleActionState.Queued -> buildString {
-            append(actionState.reasonText)
-            if (actionState.aheadCount > 0) {
-                append("（前方还有 ${actionState.aheadCount} 项）")
-            }
-        }
-        is SimpleActionState.Executing -> "正在逐位发送并确认回执，完成后将自动更新今日进度。"
-        is SimpleActionState.NeedsUnknownReview -> null
-        is SimpleActionState.Guided -> actionState.subtitle
-        is SimpleActionState.ReadyToSend ->
-            "今日还有 ${actionState.pendingCount} 位好友待续火，点下方按钮立即发送。"
-
-        is SimpleActionState.AllCompletedToday ->
-            if (actionState.allSucceeded) {
-                "今日 ${actionState.totalCount} 位启用好友已全部安全点亮。"
-            } else {
-                "今日好友均已处理完毕，如需再发一次可点下方按钮。"
-            }
-    }
-
-    Surface(
-        modifier = modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(24.dp),
-        color = palette.surface,
-        contentColor = palette.ink,
-        border = BorderStroke(1.dp, palette.hairline),
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .drawBehind {
-                    if (isDark) {
-                        val glowRadius = size.maxDimension * 0.78f
-                        drawRect(
-                            brush = Brush.radialGradient(
-                                colors = listOf(
-                                    emberGlowColor.copy(alpha = 0.12f),
-                                    emberGlowColor.copy(alpha = 0.03f),
-                                    Color.Transparent,
-                                ),
-                                center = Offset(size.width * 0.85f, size.height * 0.18f),
-                                radius = glowRadius,
-                            ),
-                        )
-                    }
-                }
-                .padding(
-                    horizontal = if (compactVertical) 16.dp else 22.dp,
-                    vertical = if (compactVertical) 14.dp else 22.dp,
-                ),
-            verticalArrangement = Arrangement.spacedBy(if (compactVertical) 10.dp else 16.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-        ) {
-            if (inlineAlert != null) {
-                SimpleInlineCallout(
-                    text = inlineAlert.message,
-                    tone = inlineAlert.tone,
-                    maxLines = if (compactVertical) 2 else 4,
-                )
-            } else if (liveNote != null) {
-                SimpleInlineCallout(
-                    text = liveNote.first,
-                    tone = liveNote.second,
-                    maxLines = if (compactVertical) 2 else 4,
-                )
-            } else if (!statusHintText.isNullOrBlank()) {
-                Text(
-                    text = statusHintText,
-                    style = if (compactVertical) {
-                        MaterialTheme.typography.bodySmall
-                    } else {
-                        MaterialTheme.typography.bodyMedium
-                    },
-                    color = palette.inkSecondary,
-                    textAlign = TextAlign.Center,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-
-            if (state.unboundEnabledTargetCount > 0 && state.boundEnabledTargetCount > 0) {
-                SimpleInlineCallout(
-                    text = "${state.unboundEnabledTargetCount} 位启用好友未绑模板，续火将跳过 · 点此一键绑定",
-                    tone = FlameTone.WARNING,
-                    maxLines = 2,
-                    onClick = onBindDefaultTemplateToUnbound,
-                )
-            }
-
-            SimpleBottomPrimaryButton(
-                actionState = actionState,
-                state = state,
-                minHeightDp = metrics.primaryButtonMinHeightDp,
-                onClick = onPrimaryClick,
-            )
-
-            SimpleConsoleQuickActionsRow(
-                enabledTargetCount = state.enabledTargetCount,
-                showReloginHint = showReloginHint,
-                compact = compactVertical,
-                onOpenTargets = onOpenTargets,
-                onOpenTemplates = onOpenTemplates,
-                onReloginClick = onReloginClick,
-            )
-        }
-    }
-}
-
-@Composable
-private fun SimpleConsoleQuickActionsRow(
-    enabledTargetCount: Int,
-    showReloginHint: Boolean,
-    compact: Boolean,
-    onOpenTargets: () -> Unit,
-    onOpenTemplates: () -> Unit,
-    onReloginClick: () -> Unit,
-) {
-    val palette = FlameThemeTokens.palette
-    val haptics = LocalHapticFeedback.current
-    val targetsInteraction = remember { MutableInteractionSource() }
-    val templatesInteraction = remember { MutableInteractionSource() }
-    val reloginInteraction = remember { MutableInteractionSource() }
-    val pillMinHeight = if (compact) 36.dp else 42.dp
-
-    Column(
-        modifier = Modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(6.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(IntrinsicSize.Max),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Surface(
-                onClick = {
-                    haptics.performFlameLightTick()
-                    onOpenTargets()
-                },
-                interactionSource = targetsInteraction,
-                modifier = Modifier
-                    .weight(1f)
-                    .heightIn(min = pillMinHeight)
-                    .flamePressScale(interactionSource = targetsInteraction),
-                shape = RoundedCornerShape(14.dp),
-                color = palette.surfaceSubtle,
-                contentColor = palette.inkSecondary,
-                border = BorderStroke(1.dp, palette.hairline),
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.Center,
-                ) {
-                    Icon(
-                        imageVector = Icons.Outlined.Groups,
-                        contentDescription = null,
-                        modifier = Modifier.size(15.dp),
-                    )
-                    Spacer(modifier = Modifier.width(5.dp))
-                    Text(
-                        text = if (enabledTargetCount > 0) "续火好友 ($enabledTargetCount)" else "续火好友",
-                        style = MaterialTheme.typography.labelMedium,
-                        fontWeight = FontWeight.Medium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-            }
-
-            Surface(
-                onClick = {
-                    haptics.performFlameLightTick()
-                    onOpenTemplates()
-                },
-                interactionSource = templatesInteraction,
-                modifier = Modifier
-                    .weight(1f)
-                    .heightIn(min = pillMinHeight)
-                    .flamePressScale(interactionSource = templatesInteraction),
-                shape = RoundedCornerShape(14.dp),
-                color = palette.surfaceSubtle,
-                contentColor = palette.inkSecondary,
-                border = BorderStroke(1.dp, palette.hairline),
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.Center,
-                ) {
-                    Icon(
-                        imageVector = Icons.Outlined.Forum,
-                        contentDescription = null,
-                        modifier = Modifier.size(15.dp),
-                    )
-                    Spacer(modifier = Modifier.width(5.dp))
-                    Text(
-                        text = "续火模板",
-                        style = MaterialTheme.typography.labelMedium,
-                        fontWeight = FontWeight.Medium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-            }
-        }
-
-        if (showReloginHint) {
-            Surface(
-                onClick = {
-                    haptics.performFlameLightTick()
-                    onReloginClick()
-                },
-                interactionSource = reloginInteraction,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 36.dp)
-                    .flamePressScale(interactionSource = reloginInteraction),
-                shape = RoundedCornerShape(12.dp),
-                color = palette.surfaceSubtle,
-                contentColor = palette.inkSecondary,
-                border = BorderStroke(1.dp, palette.hairline),
-            ) {
-                Box(
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        text = "重新登录抖音账号",
-                        style = MaterialTheme.typography.labelMedium,
-                        fontWeight = FontWeight.Medium,
-                        maxLines = 1,
-                    )
-                }
-            }
-        }
-    }
-}
-
 private fun resolveSimpleLiveNote(state: TodayUiState): Pair<String, FlameTone>? = when {
     state.executionState.running -> null
     !state.executionState.lastErrorSummary.isNullOrBlank() ->
@@ -1396,24 +1443,104 @@ private fun resolveSimpleLiveNote(state: TodayUiState): Pair<String, FlameTone>?
 }
 
 @Composable
+private fun SimpleSafetyCalloutsBlock(
+    state: TodayUiState,
+    actionState: SimpleActionState,
+    leftAligned: Boolean,
+    compact: Boolean,
+    onOpenHistory: () -> Unit,
+    onOpenUnknownReview: (String?) -> Unit,
+    onBindDefaultTemplateToUnbound: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val inlineAlert = resolveSimpleInlineAlert(actionState = actionState, state = state)
+    val liveNote = remember(state.executionState) {
+        if (inlineAlert == null) resolveSimpleLiveNote(state) else null
+    }
+    val showHistoricalUnknown = state.historicalUnknownReviewJobs.isNotEmpty() &&
+        actionState !is SimpleActionState.NeedsUnknownReview
+    val showUnbound = state.unboundEnabledTargetCount > 0 && state.boundEnabledTargetCount > 0
+
+    if (inlineAlert == null && liveNote == null && !showHistoricalUnknown && !showUnbound) {
+        return
+    }
+
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        horizontalAlignment = if (leftAligned) Alignment.Start else Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        if (inlineAlert != null) {
+            SimpleInlineCallout(
+                text = inlineAlert.message,
+                tone = inlineAlert.tone,
+                leftAligned = leftAligned,
+                maxLines = if (compact) 2 else 4,
+            )
+        } else if (liveNote != null) {
+            val isErrorNote = liveNote.second == FlameTone.DANGER
+            SimpleInlineCallout(
+                text = if (isErrorNote) "${liveNote.first} · 查看记录 ›" else liveNote.first,
+                tone = liveNote.second,
+                leftAligned = leftAligned,
+                maxLines = if (compact) 2 else 3,
+                onClick = if (isErrorNote) onOpenHistory else null,
+            )
+        }
+
+        // 历史未明待核对始终独立外显（即使处于 COOLDOWN / DOM_BROKEN），不阻塞今日续火
+        if (showHistoricalUnknown) {
+            val hist = state.historicalUnknownReviewJobs
+            SimpleInlineCallout(
+                text = "历史有 ${hist.size} 条发送结果未明待核对（不阻塞今日续火）· 点此核对",
+                tone = FlameTone.DANGER,
+                leftAligned = leftAligned,
+                maxLines = 2,
+                onClick = { onOpenUnknownReview(hist.first().job.id) },
+            )
+        }
+
+        if (showUnbound) {
+            SimpleInlineCallout(
+                text = "${state.unboundEnabledTargetCount} 位启用好友未绑模板，续火将跳过 · 点此一键绑定",
+                tone = FlameTone.WARNING,
+                leftAligned = leftAligned,
+                maxLines = 2,
+                onClick = onBindDefaultTemplateToUnbound,
+            )
+        }
+    }
+}
+
+@Composable
 private fun SimpleHeroEditorialSection(
     state: TodayUiState,
     actionState: SimpleActionState,
-    scheduleLine: String,
-    setupHint: SimpleSetupHint?,
+    compactNextWake: String?,
     isInitialLoading: Boolean,
+    formFactor: FlameFormFactor,
     metrics: SimpleLayoutMetrics,
     leftAligned: Boolean,
-    showInlineNoteInHero: Boolean,
-    compactVertical: Boolean,
+    homeHeatmapStyle: HomeHeatmapStyle,
+    inlineRibbonSnapshot: AccountHeatmapSnapshot?,
+    executionSnapshot: ExecutionSnapshot,
+    selectedCellPair: Pair<String, LocalDate>?,
+    onToggleCell: (String, io.github.oinzc.flamecontractor.domain.HeatmapDayCell) -> Unit,
+    onOpenHistoryForDate: (LocalDate) -> Unit,
     onOpenTargets: () -> Unit,
+    onOpenUnknownReview: (String?) -> Unit,
+    onOpenCooldownDetail: () -> Unit,
+    onOpenDiagnostics: () -> Unit,
     onOpenSchedule: () -> Unit,
-    onOpenSurvival: () -> Unit,
-    onBindDefaultTemplateToUnbound: () -> Unit = {},
 ) {
     val palette = FlameThemeTokens.palette
+    val isDark = FlameThemeTokens.isDark
     val reducedMotion = rememberReducedMotion()
     val fontScale = LocalDensity.current.fontScale
+    val largeFont = fontScale > 1.25f
+    val isShortLandscape = formFactor == FlameFormFactor.COMPACT_HEIGHT_LANDSCAPE
+    val isTablet = formFactor == FlameFormFactor.TABLET_LANDSCAPE ||
+        formFactor == FlameFormFactor.TABLET_PORTRAIT
     val horizontalAlign = if (leftAligned) Alignment.Start else Alignment.CenterHorizontally
     val textAlign = if (leftAligned) TextAlign.Start else TextAlign.Center
 
@@ -1440,9 +1567,27 @@ private fun SimpleHeroEditorialSection(
         return
     }
 
-    val eyebrowSpec = resolveSimpleEyebrowSpec(actionState = actionState, state = state)
-    val heroNumberSize = metrics.heroNumberSp.sp
-    val heroDenomSize = metrics.heroDenomSp.sp
+    val heroNumberSize = if (largeFont) {
+        metrics.heroNumberSp.sp
+    } else {
+        when (formFactor) {
+            FlameFormFactor.COMPACT_PORTRAIT -> 76.sp
+            FlameFormFactor.TABLET_PORTRAIT -> 84.sp
+            FlameFormFactor.TABLET_LANDSCAPE -> 88.sp
+            FlameFormFactor.COMPACT_HEIGHT_LANDSCAPE -> 72.sp
+        }
+    }
+    val heroDenomSize = if (largeFont) {
+        metrics.heroDenomSp.sp
+    } else {
+        when (formFactor) {
+            FlameFormFactor.COMPACT_PORTRAIT -> 28.sp
+            FlameFormFactor.TABLET_PORTRAIT -> 34.sp
+            FlameFormFactor.TABLET_LANDSCAPE -> 34.sp
+            FlameFormFactor.COMPACT_HEIGHT_LANDSCAPE -> 26.sp
+        }
+    }
+    val denomColor = if (isDark) Color(0xFF5E6778) else Color(0xFF9AA3B3)
 
     val showNumericHero = state.enabledTargetCount > 0 && when (actionState) {
         is SimpleActionState.Submitting,
@@ -1463,19 +1608,8 @@ private fun SimpleHeroEditorialSection(
         modifier = Modifier.fillMaxWidth(),
         horizontalAlignment = horizontalAlign,
     ) {
-        // 顶部柔和语义眉标（无重框）
-        SimpleStatusEyebrowPill(
-            text = eyebrowSpec.text,
-            icon = eyebrowSpec.icon,
-            tone = eyebrowSpec.tone,
-            showSpinner = actionState is SimpleActionState.Executing || actionState is SimpleActionState.Submitting,
-        )
-
-        Spacer(modifier = Modifier.height(if (compactVertical) 10.dp else 18.dp))
-
-        // 视觉主角：大号等宽数字（或引导态标题）
         AnimatedContent(
-            targetState = Pair(showNumericHero, actionState),
+            targetState = showNumericHero,
             transitionSpec = {
                 if (reducedMotion) {
                     EnterTransition.None togetherWith ExitTransition.None
@@ -1485,34 +1619,15 @@ private fun SimpleHeroEditorialSection(
                 }
             },
             label = "simple_hero_editorial",
-        ) { (numeric, current) ->
+        ) { numeric ->
             Column(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalAlignment = horizontalAlign,
             ) {
                 if (numeric) {
-                    val numerator = when (current) {
-                        is SimpleActionState.Executing -> if (current.progressTotal > 0) {
-                            current.progressCurrent
-                        } else {
-                            state.succeededTodayCount
-                        }
-
-                        is SimpleActionState.ReadyToSend -> current.succeededCount
-                        is SimpleActionState.AllCompletedToday -> current.succeededCount
-                        else -> state.succeededTodayCount
-                    }
-                    val denominator = when (current) {
-                        is SimpleActionState.Executing -> if (current.progressTotal > 0) {
-                            current.progressTotal
-                        } else {
-                            state.enabledTargetCount
-                        }
-
-                        is SimpleActionState.ReadyToSend -> current.totalCount
-                        is SimpleActionState.AllCompletedToday -> current.totalCount
-                        else -> state.enabledTargetCount
-                    }
+                    // 首页大数字固定反映今日已完成 / 已启用好友数，与进度微格口径严格一致
+                    val numerator = state.succeededTodayCount
+                    val denominator = state.enabledTargetCount
 
                     Row(
                         verticalAlignment = Alignment.Bottom,
@@ -1522,299 +1637,287 @@ private fun SimpleHeroEditorialSection(
                             text = numerator.toString(),
                             style = MaterialTheme.typography.displaySmall.copy(
                                 fontSize = heroNumberSize,
-                                lineHeight = heroNumberSize * 1.04f,
+                                lineHeight = heroNumberSize * 0.94f,
                                 fontWeight = FontWeight.Bold,
-                                letterSpacing = (-2).sp,
+                                letterSpacing = (-2.8).sp,
                                 fontFeatureSettings = "tnum",
                             ),
                             color = palette.ink,
                             modifier = Modifier.alignByBaseline(),
                         )
-                        Spacer(modifier = Modifier.width(6.dp))
+                        Spacer(modifier = Modifier.width(3.dp))
                         Text(
                             text = "/ $denominator",
                             style = MaterialTheme.typography.headlineMedium.copy(
                                 fontSize = heroDenomSize,
-                                lineHeight = heroDenomSize * 1.1f,
-                                fontWeight = FontWeight.Medium,
+                                lineHeight = heroDenomSize * 1.02f,
+                                fontWeight = FontWeight.Normal,
+                                letterSpacing = (-0.8).sp,
                                 fontFeatureSettings = "tnum",
                             ),
-                            color = palette.inkTertiary,
+                            color = denomColor,
                             modifier = Modifier.alignByBaseline(),
                         )
                     }
 
-                    Spacer(modifier = Modifier.height(if (compactVertical) 4.dp else 10.dp))
+                    Spacer(modifier = Modifier.height(if (isShortLandscape) 4.dp else 7.dp))
 
-                    val subtitleText = buildString {
-                        append(
-                            when (current) {
-                                is SimpleActionState.Submitting ->
-                                    "正在向后台服务确认状态…"
+                    // 合并后的唯一一行状态 + 排班（彻底消除眉标 + 副标题 + 排班三处重复）
+                    SimpleMergedStatusLine(
+                        state = state,
+                        actionState = actionState,
+                        compactNextWake = compactNextWake,
+                        leftAligned = leftAligned,
+                        onClick = {
+                            when (actionState) {
+                                is SimpleActionState.NeedsUnknownReview ->
+                                    onOpenUnknownReview(actionState.firstJobId)
 
-                                is SimpleActionState.Queued -> buildString {
-                                    append(current.reasonText)
-                                    if (current.aheadCount > 0) {
-                                        append(" · 前方 ${current.aheadCount} 项")
-                                    }
+                                is SimpleActionState.Guided -> when (actionState.action) {
+                                    SimpleGuidedAction.RECOVER_COOLDOWN -> onOpenCooldownDetail()
+                                    SimpleGuidedAction.OPEN_DIAGNOSTICS -> onOpenDiagnostics()
+                                    else -> onOpenSchedule()
                                 }
 
-                                is SimpleActionState.AllCompletedToday ->
-                                    if (current.allSucceeded) "今日已全部安全点亮" else "今日已全部处理"
-
-                                is SimpleActionState.Executing ->
-                                    state.executionState.currentTask?.takeIf { it.isNotBlank() }
-                                        ?: current.stageLabel
-                                        ?: "正在逐位确认送达…"
-
-                                is SimpleActionState.NeedsUnknownReview ->
-                                    "已暂停自动重发，请先人工核对"
-
-                                else -> "今日已点亮火花好友"
-                            },
-                        )
-                        val maxSpark = state.maxOfficialSparkDays
-                        if (maxSpark != null && maxSpark > 0 &&
-                            current !is SimpleActionState.Executing &&
-                            current !is SimpleActionState.Queued &&
-                            current !is SimpleActionState.Submitting
-                        ) {
-                            append(" · 最长 ")
-                            append(maxSpark)
-                            append(" 天")
-                        }
-                    }
-
-                    Text(
-                        text = subtitleText,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = palette.inkTertiary,
-                        textAlign = textAlign,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
+                                else -> onOpenSchedule()
+                            }
+                        },
                     )
                 } else {
-                    val (headline, description) = resolveGuidedHeroCopy(actionState = current, state = state)
+                    val (headline, description) = resolveGuidedHeroCopy(actionState = actionState, state = state)
                     val guidedTitleSp = when {
-                        compactVertical -> if (fontScale > 1.25f) 24.sp else 26.sp
-                        leftAligned -> if (fontScale > 1.25f) 32.sp else 38.sp
-                        else -> if (fontScale > 1.25f) 28.sp else 32.sp
+                        isShortLandscape -> if (largeFont) 24.sp else 28.sp
+                        leftAligned -> if (largeFont) 32.sp else 36.sp
+                        else -> if (largeFont) 28.sp else 31.sp
                     }
                     Text(
                         text = headline,
                         style = MaterialTheme.typography.displaySmall.copy(
                             fontSize = guidedTitleSp,
-                            lineHeight = guidedTitleSp * 1.22f,
+                            lineHeight = guidedTitleSp * 1.18f,
                             fontWeight = FontWeight.Bold,
-                            letterSpacing = (-0.5).sp,
+                            letterSpacing = (-0.6).sp,
                         ),
                         color = palette.ink,
                         textAlign = textAlign,
                     )
-                    Spacer(modifier = Modifier.height(if (compactVertical) 6.dp else 10.dp))
+                    Spacer(modifier = Modifier.height(8.dp))
                     Text(
                         text = description,
                         style = MaterialTheme.typography.bodyMedium,
-                        color = palette.inkSecondary,
+                        color = palette.inkTertiary,
                         textAlign = textAlign,
-                        modifier = if (leftAligned) {
-                            Modifier.widthIn(max = 360.dp)
-                        } else {
-                            Modifier.widthIn(max = 320.dp)
-                        },
+                        modifier = Modifier.widthIn(max = if (leftAligned) 320.dp else 300.dp),
                     )
                 }
             }
         }
 
-        // 极简圆点进度条（可点击直接进入续火好友列表）
-        if (state.enabledTargetCount > 0) {
+        // 仅在启用好友 >= 2 时显示圆角进度微格（单好友 1/1 不再出现孤立单点；方案 C 仅在有待核对告警时保留）
+        val showMicroSquares = showNumericHero &&
+            state.enabledTargetCount >= 2 &&
+            (homeHeatmapStyle != HomeHeatmapStyle.MINIMAL_TOP_ONLY || state.progressUnknownTodayCount > 0)
+        if (showMicroSquares) {
             val dotModel = remember(
                 state.enabledTargetCount,
-                state.succeededTodayCount,
-                state.unknownReviewJobs.size,
+                state.progressLocalSucceededTodayCount,
+                state.progressOfficialLitOnlyTodayCount,
+                state.progressUnknownTodayCount,
                 actionState,
             ) {
                 buildSimpleProgressDots(
                     totalCount = state.enabledTargetCount,
-                    succeededCount = state.succeededTodayCount,
-                    unknownCount = state.unknownReviewJobs.size,
+                    succeededCount = state.progressLocalSucceededTodayCount + state.progressOfficialLitOnlyTodayCount,
+                    unknownCount = state.progressUnknownTodayCount,
                     allCompleted = actionState is SimpleActionState.AllCompletedToday,
+                    officialLitOnlyCount = state.progressOfficialLitOnlyTodayCount,
                 )
             }
-            Spacer(modifier = Modifier.height(if (compactVertical) 10.dp else 22.dp))
+            Spacer(modifier = Modifier.height(if (isShortLandscape) 6.dp else 10.dp))
             SimpleProgressDotStrip(
                 model = dotModel,
-                singleRowDotSizeDp = metrics.singleRowDotSizeDp,
-                multiRowDotSizeDp = metrics.multiRowDotSizeDp,
-                dotGapDp = metrics.dotGapDp,
+                isTablet = isTablet,
                 leftAligned = leftAligned,
                 onClick = onOpenTargets,
             )
         }
 
-        if (showInlineNoteInHero) {
-            val inlineAlert = resolveSimpleInlineAlert(actionState = actionState, state = state)
-            if (inlineAlert != null) {
-                Spacer(modifier = Modifier.height(20.dp))
-                SimpleInlineCallout(
-                    text = inlineAlert.message,
-                    tone = inlineAlert.tone,
-                )
-            } else {
-                val liveNote = remember(state.executionState) {
-                    resolveSimpleLiveNote(state)
-                }
-                if (liveNote != null) {
-                    Spacer(modifier = Modifier.height(18.dp))
-                    SimpleInlineCallout(
-                        text = liveNote.first,
-                        tone = liveNote.second,
-                    )
-                }
-
-                Spacer(modifier = Modifier.height(22.dp))
-                SimpleQuietScheduleRow(
-                    text = scheduleLine,
-                    isActive = state.account?.enabled == true &&
-                        state.account.status in setOf(AccountStatus.HEALTHY, AccountStatus.RUNNING),
-                    onClick = onOpenSchedule,
-                )
-                if (setupHint != null) {
-                    Spacer(modifier = Modifier.height(2.dp))
-                    SimpleQuietSetupHintRow(
-                        hint = setupHint,
-                        onClick = onOpenSurvival,
-                    )
-                }
-            }
-
-            if (state.unboundEnabledTargetCount > 0 && state.boundEnabledTargetCount > 0) {
-                Spacer(modifier = Modifier.height(12.dp))
-                SimpleInlineCallout(
-                    text = "${state.unboundEnabledTargetCount} 位启用好友未绑模板，续火将跳过 · 点此一键绑定",
-                    tone = FlameTone.WARNING,
-                    maxLines = 2,
-                    onClick = onBindDefaultTemplateToUnbound,
-                )
-            }
-        } else {
-            Spacer(modifier = Modifier.height(if (compactVertical) 8.dp else 18.dp))
-            SimpleQuietScheduleRow(
-                text = scheduleLine,
-                isActive = state.account?.enabled == true &&
-                    state.account.status in setOf(AccountStatus.HEALTHY, AccountStatus.RUNNING),
-                onClick = onOpenSchedule,
+        // 方案 C · 单行焰迹：大数字下方紧跟一条无框 1×14 丝带
+        if (inlineRibbonSnapshot != null && showNumericHero) {
+            Spacer(modifier = Modifier.height(if (isShortLandscape) 18.dp else 22.dp))
+            SingleAccount14DayRibbon(
+                snapshot = inlineRibbonSnapshot,
+                execution = executionSnapshot.account(inlineRibbonSnapshot.accountId),
+                selectedDate = selectedCellPair?.takeIf { it.first == inlineRibbonSnapshot.accountId }?.second,
+                onSelectCell = { cell -> onToggleCell(inlineRibbonSnapshot.accountId, cell) },
+                onOpenHistory = onOpenHistoryForDate,
+                centered = !leftAligned,
+                compact = isShortLandscape,
+                maxCellSize = when (formFactor) {
+                    FlameFormFactor.TABLET_LANDSCAPE, FlameFormFactor.TABLET_PORTRAIT -> 17.dp
+                    FlameFormFactor.COMPACT_HEIGHT_LANDSCAPE -> 15.dp
+                    FlameFormFactor.COMPACT_PORTRAIT -> 14.dp
+                },
+                tileGap = if (isTablet) 5.dp else 4.dp,
             )
-            if (setupHint != null) {
-                Spacer(modifier = Modifier.height(if (compactVertical) 0.dp else 2.dp))
-                SimpleQuietSetupHintRow(
-                    hint = setupHint,
-                    onClick = onOpenSurvival,
-                )
-            }
         }
     }
 }
 
-private data class SimpleEyebrowSpec(
-    val text: String,
-    val icon: ImageVector,
-    val tone: FlameTone,
-)
-
-private fun resolveSimpleEyebrowSpec(
-    actionState: SimpleActionState,
+@Composable
+private fun SimpleMergedStatusLine(
     state: TodayUiState,
-): SimpleEyebrowSpec = when (actionState) {
-    is SimpleActionState.Submitting -> SimpleEyebrowSpec(
-        text = "正在提交 · ${actionState.label}",
-        icon = Icons.Outlined.Schedule,
-        tone = FlameTone.NEUTRAL,
-    )
+    actionState: SimpleActionState,
+    compactNextWake: String?,
+    leftAligned: Boolean,
+    onClick: () -> Unit,
+) {
+    val palette = FlameThemeTokens.palette
+    val semantics = FlameThemeTokens.semanticColors
+    val heatmap = FlameThemeTokens.heatmapColors
+    val haptics = LocalHapticFeedback.current
+    val interaction = remember { MutableInteractionSource() }
 
-    is SimpleActionState.Queued -> SimpleEyebrowSpec(
-        text = if (actionState.aheadCount > 0) {
-            "排队中 · 前方 ${actionState.aheadCount} 项"
-        } else {
-            "排队中 · ${actionState.label}"
-        },
-        icon = if (actionState.isDuplicateUidWarning) Icons.Outlined.WarningAmber else Icons.Outlined.Schedule,
-        tone = if (actionState.isDuplicateUidWarning) FlameTone.WARNING else FlameTone.NEUTRAL,
-    )
+    val authRecheckAt = state.authRecheckAtEpochMs
+        ?.takeIf { state.account?.authFailCount == 1 }
+    val isSpinner = actionState is SimpleActionState.Executing || actionState is SimpleActionState.Submitting
+    val isHollow = actionState is SimpleActionState.Queued
+    val interactive = !isSpinner
 
-    is SimpleActionState.Executing -> SimpleEyebrowSpec(
-        text = if (!actionState.stageLabel.isNullOrBlank() && actionState.progressTotal > 0) {
-            "${actionState.stageLabel} · ${actionState.progressText}"
-        } else {
-            "正在续火 · ${actionState.progressText}"
-        },
-        icon = Icons.Filled.LocalFireDepartment,
-        tone = FlameTone.EMBER,
-    )
-
-    is SimpleActionState.NeedsUnknownReview -> SimpleEyebrowSpec(
-        text = "${actionState.unknownCount} 位发送结果待核对",
-        icon = Icons.AutoMirrored.Outlined.HelpOutline,
-        tone = FlameTone.DANGER,
-    )
-
-    is SimpleActionState.ReadyToSend -> SimpleEyebrowSpec(
-        text = "今日待续 ${actionState.pendingCount} 位",
-        icon = Icons.Filled.LocalFireDepartment,
-        tone = FlameTone.NEUTRAL,
-    )
-
-    is SimpleActionState.AllCompletedToday -> SimpleEyebrowSpec(
-        text = if (actionState.allSucceeded) "今日已全部点亮" else "今日已全部处理",
-        icon = Icons.Outlined.CheckCircle,
-        tone = FlameTone.HEALTHY,
-    )
-
-    is SimpleActionState.Guided -> when (actionState.action) {
-        SimpleGuidedAction.LOGIN -> when (state.account?.status) {
-            AccountStatus.AUTH_EXPIRED -> SimpleEyebrowSpec(
-                text = "登录态已失效",
-                icon = Icons.Outlined.QrCodeScanner,
-                tone = FlameTone.DANGER,
-            )
-
-            AccountStatus.VERIFICATION_REQUIRED -> SimpleEyebrowSpec(
-                text = "需本人安全验证",
-                icon = Icons.Outlined.Security,
-                tone = FlameTone.WARNING,
-            )
-
-            else -> SimpleEyebrowSpec(
-                text = "尚未绑定抖音号",
-                icon = Icons.Outlined.QrCodeScanner,
-                tone = FlameTone.NEUTRAL,
-            )
+    val dotColor = when {
+        actionState is SimpleActionState.NeedsUnknownReview -> semantics.danger
+        actionState is SimpleActionState.Executing -> heatmap.accent
+        actionState is SimpleActionState.Queued -> if (actionState.isDuplicateUidWarning) semantics.warning else heatmap.accent
+        actionState is SimpleActionState.Submitting -> palette.inkSecondary
+        authRecheckAt != null -> semantics.warning
+        actionState is SimpleActionState.Guided -> when (actionState.action) {
+            SimpleGuidedAction.RECOVER_COOLDOWN -> semantics.warning
+            SimpleGuidedAction.OPEN_DIAGNOSTICS -> semantics.danger
+            else -> palette.inkTertiary
         }
 
-        SimpleGuidedAction.SELECT_TARGETS -> SimpleEyebrowSpec(
-            text = if (state.enabledTargetCount == 0) "尚未挑选续火好友" else "好友未绑定模板",
-            icon = Icons.Outlined.GroupAdd,
-            tone = FlameTone.NEUTRAL,
-        )
+        actionState is SimpleActionState.ReadyToSend -> heatmap.accent
+        else -> semantics.healthy
+    }
 
-        SimpleGuidedAction.RECOVER_COOLDOWN -> SimpleEyebrowSpec(
-            text = "连续失败已暂停保护",
-            icon = Icons.Outlined.WarningAmber,
-            tone = FlameTone.WARNING,
-        )
+    val lineText = when {
+        actionState is SimpleActionState.Submitting ->
+            "正在提交 · ${actionState.label}"
 
-        SimpleGuidedAction.OPEN_DIAGNOSTICS -> SimpleEyebrowSpec(
-            text = "网页结构异常",
-            icon = Icons.Outlined.Build,
-            tone = FlameTone.DANGER,
-        )
+        actionState is SimpleActionState.Queued -> buildString {
+            append("排队中 · ")
+            append(actionState.reasonText)
+            if (actionState.aheadCount > 0) append(" · 前方 ${actionState.aheadCount} 项")
+        }
 
-        SimpleGuidedAction.OPEN_SCHEDULE -> SimpleEyebrowSpec(
-            text = "自动续火已暂停",
-            icon = Icons.Outlined.Schedule,
-            tone = FlameTone.NEUTRAL,
+        actionState is SimpleActionState.Executing -> buildString {
+            val base = state.executionState.currentTask?.takeIf { it.isNotBlank() }
+                ?: actionState.stageLabel
+                ?: "正在逐位确认送达…"
+            append(base)
+            if (actionState.progressTotal > 0 && !base.contains("/")) {
+                append(" · ${actionState.progressCurrent}/${actionState.progressTotal}")
+            }
+        }
+
+        actionState is SimpleActionState.NeedsUnknownReview ->
+            "${actionState.unknownCount} 位结果待核对"
+
+        authRecheckAt != null && state.account != null -> {
+            val recheck = formatSimpleWakeTime(authRecheckAt, state.account.timezone, Instant.now()).trim()
+            "登录态待复检 · 预计 $recheck"
+        }
+
+        actionState is SimpleActionState.AllCompletedToday -> buildString {
+            append(if (actionState.allSucceeded) "已点亮" else "已处理")
+            if (!compactNextWake.isNullOrBlank()) append(" · $compactNextWake")
+        }
+
+        actionState is SimpleActionState.ReadyToSend -> buildString {
+            append("待续 ${actionState.pendingCount} 位")
+            if (!compactNextWake.isNullOrBlank()) append(" · $compactNextWake")
+        }
+
+        actionState is SimpleActionState.Guided -> when (actionState.action) {
+            SimpleGuidedAction.RECOVER_COOLDOWN -> "连续失败已暂停"
+            SimpleGuidedAction.OPEN_DIAGNOSTICS -> "页面结构异常"
+            SimpleGuidedAction.OPEN_SCHEDULE -> "自动续火已暂停"
+            else -> actionState.subtitle
+        }
+
+        else -> compactNextWake.orEmpty()
+    }
+
+    Row(
+        modifier = Modifier
+            .flamePressScale(interactionSource = interaction, enabled = interactive)
+            .clip(RoundedCornerShape(999.dp))
+            .then(
+                if (interactive) {
+                    Modifier.clickable(
+                        interactionSource = interaction,
+                        indication = null,
+                        role = Role.Button,
+                        onClick = {
+                            haptics.performFlameLightTick()
+                            onClick()
+                        },
+                    )
+                } else {
+                    Modifier
+                },
+            )
+            .heightIn(min = 28.dp)
+            .padding(
+                start = if (leftAligned) 0.dp else 8.dp,
+                end = 6.dp,
+                top = 2.dp,
+                bottom = 2.dp,
+            ),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        when {
+            isSpinner -> CircularProgressIndicator(
+                modifier = Modifier.size(11.dp),
+                strokeWidth = 1.7.dp,
+                color = dotColor,
+                trackColor = dotColor.copy(alpha = 0.22f),
+            )
+
+            isHollow -> Box(
+                modifier = Modifier
+                    .size(6.dp)
+                    .border(1.4.dp, dotColor, CircleShape),
+            )
+
+            else -> Box(
+                modifier = Modifier
+                    .size(5.5.dp)
+                    .clip(CircleShape)
+                    .background(dotColor),
+            )
+        }
+        Text(
+            text = lineText,
+            style = MaterialTheme.typography.bodySmall.copy(
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Normal,
+                fontFeatureSettings = "tnum",
+            ),
+            color = palette.inkSecondary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f, fill = false),
         )
+        if (interactive) {
+            Icon(
+                imageVector = Icons.AutoMirrored.Outlined.KeyboardArrowRight,
+                contentDescription = "调整定时或查看详情",
+                tint = palette.inkTertiary,
+                modifier = Modifier.size(14.dp),
+            )
+        }
     }
 }
 
@@ -1824,20 +1927,20 @@ private fun resolveGuidedHeroCopy(
 ): Pair<String, String> = when (actionState) {
     is SimpleActionState.Guided -> when (actionState.action) {
         SimpleGuidedAction.LOGIN -> when (state.account?.status) {
-            AccountStatus.AUTH_EXPIRED -> "登录已失效" to "重新登录抖音账号后，即可恢复一键与自动续火"
+            AccountStatus.AUTH_EXPIRED -> "登录已失效" to "重新登录抖音账号后，即可恢复自动续火"
             AccountStatus.VERIFICATION_REQUIRED -> "需要安全验证" to "网页触发了安全验证，请亲自打开页面完成验证"
-            else -> "先登录抖音" to "绑定你的抖音账号后，每天一键即可给好友续火花"
+            else -> "先登录抖音" to "绑定后按设定时间自动续火"
         }
 
         SimpleGuidedAction.SELECT_TARGETS -> if (state.enabledTargetCount == 0) {
-            "准备开始" to "先扫描抖音会话挑选续火好友，之后每天一键即可完成"
+            "准备开始" to "先扫描会话挑选续火好友，之后每天一键完成"
         } else {
-            "绑定发送模板" to "已启用 ${state.enabledTargetCount} 位好友，先给他们选择默认续火内容"
+            "绑定发送模板" to "已启用 ${state.enabledTargetCount} 位好友，先选择默认续火内容"
         }
 
-        SimpleGuidedAction.RECOVER_COOLDOWN -> "续火已暂停" to "连续失败触发保护，查看原因并恢复后再继续发送"
-        SimpleGuidedAction.OPEN_DIAGNOSTICS -> "页面结构变动" to "检测到抖音聊天页改版，为防误发已暂停自动发送"
-        SimpleGuidedAction.OPEN_SCHEDULE -> "自动续火已关" to "开启排班开关后，每天会在设定时段自动帮你续火"
+        SimpleGuidedAction.RECOVER_COOLDOWN -> "续火已暂停" to "连续失败触发保护，查看原因并恢复后再继续"
+        SimpleGuidedAction.OPEN_DIAGNOSTICS -> "页面结构变动" to "检测到聊天页改版，为防误发已暂停自动发送"
+        SimpleGuidedAction.OPEN_SCHEDULE -> "自动续火已关" to "开启排班开关后，每天会在设定时段自动续火"
     }
 
     else -> "今日续火" to "一切就绪"
@@ -1859,7 +1962,7 @@ private fun resolveSimpleInlineAlert(
 
     is SimpleActionState.Guided -> when (actionState.action) {
         SimpleGuidedAction.RECOVER_COOLDOWN -> SimpleInlineAlert(
-            message = "已连续 ${state.account?.failureStreak ?: 0} 轮发送失败，自动续火已暂停保护。点击下方按钮查看原因并恢复。",
+            message = "已连续 ${state.account?.failureStreak ?: 0} 轮发送失败，自动续火已暂停保护。点击按钮查看原因并恢复。",
             tone = FlameTone.WARNING,
         )
 
@@ -1875,77 +1978,27 @@ private fun resolveSimpleInlineAlert(
 }
 
 @Composable
-private fun SimpleStatusEyebrowPill(
-    text: String,
-    icon: ImageVector,
-    tone: FlameTone,
-    showSpinner: Boolean,
-) {
-    val palette = FlameThemeTokens.palette
-    val toneColors = resolveFlameToneColors(tone)
-    val bgColor = if (tone == FlameTone.NEUTRAL) palette.surfaceSubtle else toneColors.container
-    val fgColor = if (tone == FlameTone.NEUTRAL) palette.inkSecondary else toneColors.fg
-
-    Surface(
-        shape = RoundedCornerShape(999.dp),
-        color = bgColor,
-        contentColor = fgColor,
-    ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            if (showSpinner) {
-                CircularProgressIndicator(
-                    modifier = Modifier.size(13.dp),
-                    strokeWidth = 2.dp,
-                    color = fgColor,
-                    trackColor = fgColor.copy(alpha = 0.2f),
-                )
-            } else {
-                Icon(
-                    imageVector = icon,
-                    contentDescription = null,
-                    tint = fgColor,
-                    modifier = Modifier.size(14.dp),
-                )
-            }
-            Text(
-                text = text,
-                style = MaterialTheme.typography.labelLarge,
-                fontWeight = FontWeight.Medium,
-                color = fgColor,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
-    }
-}
-
-@Composable
 private fun SimpleProgressDotStrip(
     model: SimpleProgressDotStripModel,
-    singleRowDotSizeDp: Int,
-    multiRowDotSizeDp: Int,
-    dotGapDp: Int,
+    isTablet: Boolean,
     leftAligned: Boolean,
     onClick: () -> Unit,
 ) {
     val palette = FlameThemeTokens.palette
     val semantics = FlameThemeTokens.semanticColors
+    val heatmap = FlameThemeTokens.heatmapColors
     val haptics = LocalHapticFeedback.current
     val interaction = remember { MutableInteractionSource() }
     val rows = remember(model.dots) { layoutSimpleProgressDotRows(model.dots) }
-    val isMultiRow = rows.size > 1
-    val dotSize = if (isMultiRow) multiRowDotSizeDp.dp else singleRowDotSizeDp.dp
-    val dotGap = dotGapDp.dp
+    val tileSize = if (isTablet) 8.dp else 7.dp
+    val tileGap = if (isTablet) 6.dp else 5.dp
+    val tileShape = RoundedCornerShape(2.dp)
     val horizontalAlign = if (leftAligned) Alignment.Start else Alignment.CenterHorizontally
 
     Column(
         modifier = Modifier
             .flamePressScale(interactionSource = interaction)
-            .clip(RoundedCornerShape(16.dp))
+            .clip(RoundedCornerShape(10.dp))
             .clickable(
                 interactionSource = interaction,
                 indication = null,
@@ -1957,30 +2010,31 @@ private fun SimpleProgressDotStrip(
             )
             .semantics { contentDescription = "查看续火好友列表" }
             .padding(
-                start = if (leftAligned) 0.dp else 12.dp,
-                end = 12.dp,
-                top = 8.dp,
-                bottom = 8.dp,
+                start = if (leftAligned) 0.dp else 10.dp,
+                end = 10.dp,
+                top = 4.dp,
+                bottom = 4.dp,
             ),
         horizontalAlignment = horizontalAlign,
-        verticalArrangement = Arrangement.spacedBy(dotGap),
+        verticalArrangement = Arrangement.spacedBy(tileGap),
     ) {
         rows.forEach { rowDots ->
             Row(
-                horizontalArrangement = Arrangement.spacedBy(dotGap, horizontalAlign),
+                horizontalArrangement = Arrangement.spacedBy(tileGap, horizontalAlign),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 rowDots.forEach { kind ->
                     val dotColor = when (kind) {
-                        SimpleProgressDotKind.DONE_EMBER -> palette.ember
-                        SimpleProgressDotKind.DONE_HEALTHY -> semantics.healthy
+                        SimpleProgressDotKind.DONE_EMBER -> heatmap.scale[3]
+                        SimpleProgressDotKind.DONE_OFFICIAL -> heatmap.officialDot
+                        SimpleProgressDotKind.DONE_HEALTHY -> heatmap.scale[3]
                         SimpleProgressDotKind.UNKNOWN_DANGER -> semantics.danger
-                        SimpleProgressDotKind.PENDING -> palette.hairlineStrong
+                        SimpleProgressDotKind.PENDING -> heatmap.colorForLevel(0)
                     }
                     Box(
                         modifier = Modifier
-                            .size(dotSize)
-                            .clip(CircleShape)
+                            .size(tileSize)
+                            .clip(tileShape)
                             .background(dotColor),
                     )
                 }
@@ -2001,92 +2055,37 @@ private fun SimpleProgressDotStrip(
 private fun SimpleInlineCallout(
     text: String,
     tone: FlameTone,
+    leftAligned: Boolean = false,
     maxLines: Int = 4,
     onClick: (() -> Unit)? = null,
 ) {
     val palette = FlameThemeTokens.palette
     val toneColors = resolveFlameToneColors(tone)
     val bgColor = if (tone == FlameTone.NEUTRAL) palette.surfaceSubtle else toneColors.container
-    val borderColor = if (tone == FlameTone.NEUTRAL) palette.hairline else toneColors.border
     val textColor = if (tone == FlameTone.NEUTRAL) palette.inkSecondary else toneColors.onContainer
 
-    Surface(
+    Box(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(16.dp))
+            .clip(RoundedCornerShape(12.dp))
+            .background(bgColor)
             .then(
                 if (onClick != null) {
                     Modifier.clickable(role = Role.Button, onClick = onClick)
                 } else {
                     Modifier
                 },
-            ),
-        shape = RoundedCornerShape(16.dp),
-        color = bgColor,
-        border = BorderStroke(1.dp, borderColor),
+            )
+            .padding(horizontal = 14.dp, vertical = 10.dp),
     ) {
         Text(
             text = text,
             style = MaterialTheme.typography.bodySmall,
             color = textColor,
-            textAlign = TextAlign.Center,
+            textAlign = if (leftAligned) TextAlign.Start else TextAlign.Center,
             maxLines = maxLines,
             overflow = TextOverflow.Ellipsis,
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 12.dp),
-        )
-    }
-}
-
-@Composable
-private fun SimpleQuietScheduleRow(
-    text: String,
-    isActive: Boolean,
-    onClick: () -> Unit,
-) {
-    val palette = FlameThemeTokens.palette
-    val semantics = FlameThemeTokens.semanticColors
-    val haptics = LocalHapticFeedback.current
-    val interaction = remember { MutableInteractionSource() }
-
-    Row(
-        modifier = Modifier
-            .flamePressScale(interactionSource = interaction)
-            .clip(RoundedCornerShape(999.dp))
-            .clickable(
-                interactionSource = interaction,
-                indication = null,
-                role = Role.Button,
-                onClick = {
-                    haptics.performFlameLightTick()
-                    onClick()
-                },
-            )
-            .heightIn(min = 38.dp)
-            .padding(horizontal = 12.dp, vertical = 6.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
-    ) {
-        Icon(
-            imageVector = Icons.Outlined.Schedule,
-            contentDescription = null,
-            tint = if (isActive) semantics.healthy else palette.inkTertiary,
-            modifier = Modifier.size(15.dp),
-        )
-        Text(
-            text = text,
-            style = MaterialTheme.typography.bodySmall,
-            fontWeight = FontWeight.Medium,
-            color = palette.inkSecondary,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
-        Icon(
-            imageVector = Icons.AutoMirrored.Outlined.KeyboardArrowRight,
-            contentDescription = "调整定时设置",
-            tint = palette.inkTertiary,
-            modifier = Modifier.size(15.dp),
+            modifier = Modifier.fillMaxWidth(),
         )
     }
 }
@@ -2113,79 +2112,33 @@ internal fun resolveSimpleSetupHint(readiness: SetupReadinessSnapshot?): SimpleS
 }
 
 @Composable
-private fun SimpleQuietSetupHintRow(
-    hint: SimpleSetupHint,
-    onClick: () -> Unit,
-) {
-    val palette = FlameThemeTokens.palette
-    val semantics = FlameThemeTokens.semanticColors
-    val haptics = LocalHapticFeedback.current
-    val interaction = remember { MutableInteractionSource() }
-
-    Row(
-        modifier = Modifier
-            .flamePressScale(interactionSource = interaction)
-            .clip(RoundedCornerShape(999.dp))
-            .clickable(
-                interactionSource = interaction,
-                indication = null,
-                role = Role.Button,
-                onClick = {
-                    haptics.performFlameLightTick()
-                    onClick()
-                },
-            )
-            .heightIn(min = 34.dp)
-            .padding(horizontal = 12.dp, vertical = 4.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
-    ) {
-        Box(
-            modifier = Modifier
-                .size(6.dp)
-                .clip(CircleShape)
-                .background(if (hint.isRequiredPending) semantics.warning else palette.inkTertiary),
-        )
-        Text(
-            text = hint.text,
-            style = MaterialTheme.typography.labelMedium,
-            fontWeight = FontWeight.Medium,
-            color = if (hint.isRequiredPending) palette.inkSecondary else palette.inkTertiary,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f, fill = false),
-        )
-        Icon(
-            imageVector = Icons.AutoMirrored.Outlined.KeyboardArrowRight,
-            contentDescription = "查看初始化与权限清单",
-            tint = palette.inkTertiary,
-            modifier = Modifier.size(14.dp),
-        )
-    }
-}
-
-@Composable
 private fun SimpleBottomPrimaryButton(
     actionState: SimpleActionState,
     state: TodayUiState,
-    minHeightDp: Int = 56,
+    minHeightDp: Int = 50,
+    fillWidth: Boolean = true,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val palette = FlameThemeTokens.palette
     val semantics = FlameThemeTokens.semanticColors
+    val heatmap = FlameThemeTokens.heatmapColors
+    val isDark = FlameThemeTokens.isDark
     val reducedMotion = rememberReducedMotion()
     val haptics = LocalHapticFeedback.current
     val interaction = remember { MutableInteractionSource() }
     val enabled = actionState !is SimpleActionState.Executing && actionState !is SimpleActionState.Submitting
-    val animDuration = if (reducedMotion) 0 else 200
+    val animDuration = if (reducedMotion) 0 else 180
+
+    val quietBg = if (isDark) Color.White.copy(alpha = 0.06f) else Color(0xFF111318).copy(alpha = 0.055f)
+    val quietFg = if (isDark) Color(0xFFDCE1EA) else Color(0xFF1D212B)
 
     val targetContainer = when (actionState) {
-        is SimpleActionState.Submitting -> palette.surfaceSubtle
-        is SimpleActionState.Queued -> palette.surface
-        is SimpleActionState.Executing -> palette.emberContainer
+        is SimpleActionState.Submitting -> quietBg
+        is SimpleActionState.Queued -> quietBg
+        is SimpleActionState.Executing -> heatmap.softBg
         is SimpleActionState.NeedsUnknownReview -> Color(0xFFDC2626)
-        is SimpleActionState.AllCompletedToday -> palette.surface
+        is SimpleActionState.AllCompletedToday -> quietBg
         is SimpleActionState.ReadyToSend -> palette.monoCtaContainer
         is SimpleActionState.Guided -> when (actionState.action) {
             SimpleGuidedAction.OPEN_DIAGNOSTICS -> Color(0xFFDC2626)
@@ -2195,21 +2148,14 @@ private fun SimpleBottomPrimaryButton(
     val targetContent = when (actionState) {
         is SimpleActionState.Submitting -> palette.inkSecondary
         is SimpleActionState.Queued -> palette.ink
-        is SimpleActionState.Executing -> palette.ember
+        is SimpleActionState.Executing -> heatmap.accent
         is SimpleActionState.NeedsUnknownReview -> Color.White
-        is SimpleActionState.AllCompletedToday -> palette.ink
+        is SimpleActionState.AllCompletedToday -> quietFg
         is SimpleActionState.ReadyToSend -> palette.monoCtaContent
         is SimpleActionState.Guided -> when (actionState.action) {
             SimpleGuidedAction.OPEN_DIAGNOSTICS -> Color.White
             else -> palette.monoCtaContent
         }
-    }
-    val targetBorder = when (actionState) {
-        is SimpleActionState.Submitting -> palette.hairline
-        is SimpleActionState.Queued -> palette.hairlineStrong
-        is SimpleActionState.Executing -> palette.emberBorder
-        is SimpleActionState.AllCompletedToday -> palette.hairlineStrong
-        else -> Color.Transparent
     }
 
     val containerColor by animateColorAsState(
@@ -2221,11 +2167,6 @@ private fun SimpleBottomPrimaryButton(
         targetValue = targetContent,
         animationSpec = tween(durationMillis = animDuration, easing = FlameMotionSpec.easeOut),
         label = "simple_cta_fg",
-    )
-    val borderColor by animateColorAsState(
-        targetValue = targetBorder,
-        animationSpec = tween(durationMillis = animDuration, easing = FlameMotionSpec.easeOut),
-        label = "simple_cta_border",
     )
 
     val label = remember(actionState, state.account?.status, state.enabledTargetCount) {
@@ -2240,7 +2181,7 @@ private fun SimpleBottomPrimaryButton(
         enabled = enabled,
         interactionSource = interaction,
         modifier = modifier
-            .fillMaxWidth()
+            .then(if (fillWidth) Modifier.fillMaxWidth() else Modifier)
             .flamePressScale(
                 interactionSource = interaction,
                 pressedScale = FlameMotionSpec.PRESS_SCALE_DEFAULT,
@@ -2250,17 +2191,36 @@ private fun SimpleBottomPrimaryButton(
         shape = RoundedCornerShape(999.dp),
         color = containerColor,
         contentColor = contentColor,
-        border = if (borderColor == Color.Transparent) null else BorderStroke(1.dp, borderColor),
     ) {
         Row(
             modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 20.dp, vertical = if (minHeightDp <= 50) 11.dp else 14.dp),
+                .then(if (fillWidth) Modifier.fillMaxWidth() else Modifier)
+                .padding(horizontal = if (fillWidth) 20.dp else 22.dp, vertical = if (minHeightDp <= 46) 9.dp else 13.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.Center,
         ) {
             when (actionState) {
                 is SimpleActionState.Submitting -> {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(15.dp),
+                        strokeWidth = 2.dp,
+                        color = contentColor,
+                        trackColor = contentColor.copy(alpha = 0.22f),
+                    )
+                    Spacer(modifier = Modifier.width(7.dp))
+                }
+
+                is SimpleActionState.Queued -> {
+                    Icon(
+                        imageVector = Icons.Outlined.Schedule,
+                        contentDescription = null,
+                        tint = palette.inkSecondary,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(modifier = Modifier.width(7.dp))
+                }
+
+                is SimpleActionState.Executing -> {
                     CircularProgressIndicator(
                         modifier = Modifier.size(16.dp),
                         strokeWidth = 2.dp,
@@ -2270,44 +2230,24 @@ private fun SimpleBottomPrimaryButton(
                     Spacer(modifier = Modifier.width(8.dp))
                 }
 
-                is SimpleActionState.Queued -> {
-                    Icon(
-                        imageVector = Icons.Outlined.Schedule,
-                        contentDescription = null,
-                        tint = palette.inkSecondary,
-                        modifier = Modifier.size(18.dp),
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                }
-
-                is SimpleActionState.Executing -> {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(18.dp),
-                        strokeWidth = 2.2.dp,
-                        color = contentColor,
-                        trackColor = contentColor.copy(alpha = 0.22f),
-                    )
-                    Spacer(modifier = Modifier.width(10.dp))
-                }
-
                 is SimpleActionState.ReadyToSend -> {
                     Icon(
                         imageVector = Icons.Filled.LocalFireDepartment,
                         contentDescription = null,
-                        tint = palette.emberBright,
-                        modifier = Modifier.size(19.dp),
+                        tint = heatmap.accent,
+                        modifier = Modifier.size(17.dp),
                     )
-                    Spacer(modifier = Modifier.width(8.dp))
+                    Spacer(modifier = Modifier.width(7.dp))
                 }
 
                 is SimpleActionState.AllCompletedToday -> {
                     Icon(
-                        imageVector = Icons.Outlined.CheckCircle,
+                        imageVector = Icons.Outlined.Check,
                         contentDescription = null,
                         tint = semantics.healthy,
-                        modifier = Modifier.size(19.dp),
+                        modifier = Modifier.size(17.dp),
                     )
-                    Spacer(modifier = Modifier.width(8.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
                 }
 
                 is SimpleActionState.NeedsUnknownReview -> {
@@ -2315,9 +2255,9 @@ private fun SimpleBottomPrimaryButton(
                         imageVector = Icons.Outlined.ErrorOutline,
                         contentDescription = null,
                         tint = contentColor,
-                        modifier = Modifier.size(19.dp),
+                        modifier = Modifier.size(17.dp),
                     )
-                    Spacer(modifier = Modifier.width(8.dp))
+                    Spacer(modifier = Modifier.width(7.dp))
                 }
 
                 is SimpleActionState.Guided -> {
@@ -2332,16 +2272,19 @@ private fun SimpleBottomPrimaryButton(
                         imageVector = guidedIcon,
                         contentDescription = null,
                         tint = contentColor,
-                        modifier = Modifier.size(19.dp),
+                        modifier = Modifier.size(17.dp),
                     )
-                    Spacer(modifier = Modifier.width(8.dp))
+                    Spacer(modifier = Modifier.width(7.dp))
                 }
             }
 
             Text(
                 text = label,
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.SemiBold,
+                style = MaterialTheme.typography.titleSmall.copy(
+                    fontSize = 14.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    letterSpacing = (-0.15).sp,
+                ),
                 color = contentColor,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
@@ -2354,29 +2297,46 @@ private fun SimpleBottomPrimaryButton(
 private fun SimpleQuietFooterLinks(
     enabledTargetCount: Int,
     showReloginHint: Boolean,
+    leftAligned: Boolean = false,
     largerTouchTargets: Boolean = false,
     onOpenTargets: () -> Unit,
     onOpenTemplates: () -> Unit,
+    onOpenHistory: () -> Unit,
     onReloginClick: () -> Unit,
 ) {
     val palette = FlameThemeTokens.palette
     val haptics = LocalHapticFeedback.current
     val targetsInteraction = remember { MutableInteractionSource() }
     val templatesInteraction = remember { MutableInteractionSource() }
+    val historyInteraction = remember { MutableInteractionSource() }
     val reloginInteraction = remember { MutableInteractionSource() }
-    val textStyle = if (largerTouchTargets) {
-        MaterialTheme.typography.bodyMedium
-    } else {
-        MaterialTheme.typography.bodySmall
+    val textStyle = MaterialTheme.typography.bodySmall.copy(
+        fontSize = if (largerTouchTargets) 13.sp else 12.5.sp,
+        fontWeight = FontWeight.Normal,
+        fontFeatureSettings = "tnum",
+    )
+    val linkMinHeight = if (largerTouchTargets) 40.dp else 36.dp
+    val separatorColor = palette.inkTertiary.copy(alpha = 0.48f)
+
+    val friendsLabel = remember(enabledTargetCount, palette.inkSecondary, palette.inkTertiary) {
+        buildAnnotatedString {
+            withStyle(SpanStyle(color = palette.inkSecondary)) {
+                append("好友")
+            }
+            if (enabledTargetCount > 0) {
+                withStyle(SpanStyle(color = palette.inkTertiary)) {
+                    append(" $enabledTargetCount")
+                }
+            }
+        }
     }
-    val linkMinHeight = if (largerTouchTargets) 44.dp else 40.dp
 
     Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.Center,
+        modifier = if (leftAligned) Modifier else Modifier.fillMaxWidth(),
+        horizontalArrangement = if (leftAligned) Arrangement.Start else Arrangement.Center,
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Row(
+        Box(
             modifier = Modifier
                 .flamePressScale(interactionSource = targetsInteraction)
                 .clip(RoundedCornerShape(999.dp))
@@ -2390,31 +2350,18 @@ private fun SimpleQuietFooterLinks(
                     },
                 )
                 .heightIn(min = linkMinHeight)
-                .padding(horizontal = if (largerTouchTargets) 12.dp else 10.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                .padding(
+                    start = if (leftAligned) 4.dp else 10.dp,
+                    end = 10.dp,
+                    top = 6.dp,
+                    bottom = 6.dp,
+                ),
+            contentAlignment = Alignment.Center,
         ) {
-            Icon(
-                imageVector = Icons.Outlined.Groups,
-                contentDescription = null,
-                tint = palette.inkSecondary,
-                modifier = Modifier.size(if (largerTouchTargets) 16.dp else 15.dp),
-            )
-            Text(
-                text = if (enabledTargetCount > 0) "续火好友 ($enabledTargetCount)" else "续火好友",
-                style = textStyle,
-                fontWeight = FontWeight.Medium,
-                color = palette.inkSecondary,
-                maxLines = 1,
-            )
+            Text(text = friendsLabel, style = textStyle, maxLines = 1)
         }
 
-        Text(
-            text = "·",
-            style = textStyle,
-            color = palette.hairlineStrong,
-            modifier = Modifier.padding(horizontal = 4.dp),
-        )
+        Text(text = "·", style = textStyle, color = separatorColor)
 
         if (showReloginHint) {
             Box(
@@ -2431,26 +2378,15 @@ private fun SimpleQuietFooterLinks(
                         },
                     )
                     .heightIn(min = linkMinHeight)
-                    .padding(horizontal = if (largerTouchTargets) 12.dp else 10.dp, vertical = 8.dp),
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
                 contentAlignment = Alignment.Center,
             ) {
-                Text(
-                    text = "重登抖音",
-                    style = textStyle,
-                    fontWeight = FontWeight.Medium,
-                    color = palette.inkSecondary,
-                    maxLines = 1,
-                )
+                Text(text = "重登", style = textStyle, color = palette.inkSecondary, maxLines = 1)
             }
-            Text(
-                text = "·",
-                style = textStyle,
-                color = palette.hairlineStrong,
-                modifier = Modifier.padding(horizontal = 4.dp),
-            )
+            Text(text = "·", style = textStyle, color = separatorColor)
         }
 
-        Row(
+        Box(
             modifier = Modifier
                 .flamePressScale(interactionSource = templatesInteraction)
                 .clip(RoundedCornerShape(999.dp))
@@ -2464,22 +2400,107 @@ private fun SimpleQuietFooterLinks(
                     },
                 )
                 .heightIn(min = linkMinHeight)
-                .padding(horizontal = if (largerTouchTargets) 12.dp else 10.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                .padding(horizontal = 10.dp, vertical = 6.dp),
+            contentAlignment = Alignment.Center,
         ) {
-            Icon(
-                imageVector = Icons.Outlined.Forum,
-                contentDescription = null,
-                tint = palette.inkSecondary,
-                modifier = Modifier.size(if (largerTouchTargets) 16.dp else 15.dp),
+            Text(text = "模板", style = textStyle, color = palette.inkSecondary, maxLines = 1)
+        }
+
+        Text(text = "·", style = textStyle, color = separatorColor)
+
+        Box(
+            modifier = Modifier
+                .flamePressScale(interactionSource = historyInteraction)
+                .clip(RoundedCornerShape(999.dp))
+                .clickable(
+                    interactionSource = historyInteraction,
+                    indication = null,
+                    role = Role.Button,
+                    onClick = {
+                        haptics.performFlameLightTick()
+                        onOpenHistory()
+                    },
+                )
+                .heightIn(min = linkMinHeight)
+                .padding(horizontal = 10.dp, vertical = 6.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(text = "记录", style = textStyle, color = palette.inkSecondary, maxLines = 1)
+        }
+    }
+}
+
+private fun isInitialLoading(state: TodayUiState): Boolean =
+    state.isLoading && state.account == null
+
+@Composable
+private fun SimpleHomeHeatmapBand(
+    style: HomeHeatmapStyle,
+    snapshots: List<AccountHeatmapSnapshot>,
+    activeSnapshot: AccountHeatmapSnapshot?,
+    activeAccountId: String,
+    executionSnapshot: ExecutionSnapshot,
+    selectedCellPair: Pair<String, LocalDate>?,
+    onSwitchAccount: (String) -> Unit,
+    onToggleCell: (String, io.github.oinzc.flamecontractor.domain.HeatmapDayCell) -> Unit,
+    onOpenAccountManager: () -> Unit,
+    onOpenHistory: (LocalDate) -> Unit,
+    compact: Boolean,
+    captionAbove: Boolean = false,
+    isTablet: Boolean = false,
+) {
+    when {
+        style == HomeHeatmapStyle.MULTI_ACCOUNT_ROWS && snapshots.size >= 2 -> {
+            MultiAccountHeatmapRowsBand(
+                snapshots = snapshots,
+                activeAccountId = activeAccountId,
+                executionSnapshot = executionSnapshot,
+                selectedCellPair = selectedCellPair,
+                onSwitchAccount = onSwitchAccount,
+                onSelectCell = onToggleCell,
+                onOpenAccountManager = onOpenAccountManager,
+                onOpenHistory = onOpenHistory,
+                compact = compact,
+                maxCellSize = when {
+                    isTablet -> 18.dp
+                    compact -> 16.dp
+                    else -> 14.5.dp
+                },
+                tileGap = when {
+                    isTablet -> 4.5.dp
+                    compact -> 4.dp
+                    else -> 3.5.dp
+                },
+                modifier = if (compact || isTablet) {
+                    Modifier.widthIn(max = if (isTablet) 440.dp else 390.dp)
+                } else {
+                    Modifier
+                },
             )
-            Text(
-                text = "续火模板",
-                style = textStyle,
-                fontWeight = FontWeight.Medium,
-                color = palette.inkSecondary,
-                maxLines = 1,
+        }
+
+        style != HomeHeatmapStyle.MINIMAL_TOP_ONLY && activeSnapshot != null -> {
+            GitHeatmap7x12Card(
+                snapshot = activeSnapshot,
+                execution = executionSnapshot.account(activeSnapshot.accountId),
+                selectedDate = selectedCellPair?.takeIf { it.first == activeSnapshot.accountId }?.second,
+                onSelectCell = { cell -> onToggleCell(activeSnapshot.accountId, cell) },
+                caption = "近 12 周",
+                showInspector = true,
+                onOpenHistory = onOpenHistory,
+                compact = compact,
+                frameless = true,
+                captionAbove = captionAbove,
+                maxCellSize = when {
+                    isTablet -> 24.dp
+                    compact -> 21.dp
+                    else -> 21.dp
+                },
+                tileGap = when {
+                    isTablet -> 6.dp
+                    compact -> 5.5.dp
+                    else -> 5.dp
+                },
             )
         }
     }

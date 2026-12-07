@@ -97,7 +97,7 @@ internal fun SettingsHubScreen(
         title = "设置与维护",
         onBack = onBack,
         modifier = modifier,
-        embeddedInSplitPane = chromeHandlesGlobalNav && themePreference.displayMode == UiDisplayMode.STANDARD,
+        embeddedInSplitPane = false,
         trailingAction = {
             if (uiState.accountDisplayName.isNotBlank()) {
                 Text(
@@ -213,7 +213,7 @@ internal fun SettingsHubScreen(
 
             // 1. 个性化
             val appearanceSummary =
-                "${themeModeLabel(themePreference.mode)} · ${displayModeLabel(themePreference.displayMode)}"
+                "${themeModeLabel(themePreference.mode)} · ${themePreference.heatmapPalette.displayName} · ${themePreference.homeHeatmapStyle.shortLabel}"
 
             FlameGroupedSection(title = "个性化") {
                 FlameListRow(
@@ -664,7 +664,7 @@ internal fun SettingsMasterDirectoryPane(
         SettingsDirectoryGroupLabel("个性化与执行")
         SettingsDirectoryItem(
             title = SettingsSection.APPEARANCE.title,
-            subtitle = "${themeModeLabel(themePreference.mode)} · ${displayModeLabel(themePreference.displayMode)}",
+            subtitle = "${themeModeLabel(themePreference.mode)} · ${themePreference.heatmapPalette.displayName} · ${themePreference.homeHeatmapStyle.shortLabel}",
             icon = Icons.Outlined.Palette,
             selected = selectedSection == SettingsSection.APPEARANCE,
             onClick = {
