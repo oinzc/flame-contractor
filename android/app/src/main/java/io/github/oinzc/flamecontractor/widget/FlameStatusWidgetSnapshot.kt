@@ -7,6 +7,7 @@ import io.github.oinzc.flamecontractor.data.db.DEFAULT_ACCOUNT_ID
 import io.github.oinzc.flamecontractor.data.db.JobStatus
 import io.github.oinzc.flamecontractor.data.db.SendJobEntity
 import io.github.oinzc.flamecontractor.domain.SendGuard
+import io.github.oinzc.flamecontractor.execution.AccountExecutionSnapshot
 import io.github.oinzc.flamecontractor.domain.SparkDeteriorationDetector
 import io.github.oinzc.flamecontractor.execution.ScanReconciliationBuilder
 import io.github.oinzc.flamecontractor.scheduler.DailySchedulePlanner
@@ -166,6 +167,7 @@ object FlameStatusWidgetCalculator {
         minWidthDp: Int = 0,
         networkDeferCountToday: Int = 0,
         recentJobs7Days: List<SendJobEntity> = todayJobs,
+        accountExecution: AccountExecutionSnapshot? = null,
     ): FlameStatusWidgetSnapshot {
         val cleanAccountId = account?.id?.trim()?.takeIf { it.isNotEmpty() } ?: DEFAULT_ACCOUNT_ID
         val cleanAccountName = account?.displayName?.trim()?.takeIf { it.isNotEmpty() }
@@ -191,7 +193,13 @@ object FlameStatusWidgetCalculator {
 
         val safeUnknownCount = unknownReviewCount.coerceAtLeast(0)
 
-        val (statusLabel, statusTone, isAlert) = when {
+        val execution = accountExecution?.takeIf { it.accountId == cleanAccountId }
+        val runtimeLabel = when {
+            execution?.isRunning == true || account?.status == AccountStatus.RUNNING -> "执行中"
+            execution?.isQueued == true || execution?.isSubmitting == true -> "排队中"
+            else -> null
+        }
+        val (accountLabel, accountTone, isAlert) = when {
             safeUnknownCount > 0 -> Triple(
                 "待核对 $safeUnknownCount 条",
                 WidgetStatusTone.DANGER,
@@ -237,12 +245,6 @@ object FlameStatusWidgetCalculator {
             account.status == AccountStatus.PENDING_LOGIN -> Triple(
                 "待登录",
                 WidgetStatusTone.WARNING,
-                false,
-            )
-
-            account.status == AccountStatus.RUNNING -> Triple(
-                "执行中",
-                WidgetStatusTone.RUNNING,
                 false,
             )
 
@@ -295,7 +297,7 @@ object FlameStatusWidgetCalculator {
             account.status == AccountStatus.PENDING_LOGIN ->
                 "发送窗口 ${account.sendWindowStart}-${account.sendWindowEnd}"
 
-            account.status == AccountStatus.RUNNING -> "正在执行今日续火"
+            runtimeLabel != null -> runtimeLabel
             enabledCount > 0 && succeededCount >= enabledCount -> "今日已全部完成"
             nextWakeAt != null -> {
                 val hhmm = ZonedDateTime.ofInstant(nextWakeAt, zoneId).format(HHMM_FORMATTER)
@@ -309,7 +311,7 @@ object FlameStatusWidgetCalculator {
             safeUnknownCount > 0 -> "待核对"
             account == null -> "待登录"
             !account.enabled || account.status == AccountStatus.PAUSED -> "已停用"
-            account.status == AccountStatus.RUNNING -> "执行中"
+            runtimeLabel != null -> runtimeLabel
             nextWakeFormatted != null -> nextWakeFormatted
             enabledCount > 0 && succeededCount >= enabledCount -> "明日${account.sendWindowStart}"
             else -> account.sendWindowStart
@@ -346,11 +348,12 @@ object FlameStatusWidgetCalculator {
         val actionLabel = if (isAlert) ACTION_LABEL_HANDLE_NOW else ACTION_LABEL_SCAN_TARGETS
         val actionCategory = if (isAlert) MainNavState.SHORTCUT_TODAY else MainNavState.SHORTCUT_TARGETS
 
+        val showRuntimeStatus = runtimeLabel != null && safeUnknownCount == 0
         return FlameStatusWidgetSnapshot(
             accountId = cleanAccountId,
             accountName = cleanAccountName,
-            statusLabel = statusLabel,
-            statusTone = statusTone,
+            statusLabel = if (showRuntimeStatus) runtimeLabel!! else accountLabel,
+            statusTone = if (showRuntimeStatus) WidgetStatusTone.RUNNING else accountTone,
             isAlert = isAlert,
             succeededTodayCount = succeededCount,
             enabledTargetCount = enabledCount,

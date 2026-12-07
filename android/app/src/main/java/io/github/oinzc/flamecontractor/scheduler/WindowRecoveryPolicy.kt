@@ -43,6 +43,51 @@ object WindowRecoveryPolicy {
         }
         return result
     }
+
+    internal data class PlannedWindowRecovery(
+        val triggerAt: Instant,
+        val armedKeys: Set<String>,
+        val preservedRunningKeys: Set<String> = emptySet(),
+    )
+
+    /**
+     * 计算多账号补救闹钟：保护仍在 `RUNNING` 账号已预武装的未来保险闹钟，同时不阻塞其余
+     * `HEALTHY` 账号继续参与最早补救闹钟计算；当其他账号需要更早闹钟时，保留 `RUNNING`
+     * 账号未到期的记录不被撤销，以便在补救触发或单账号收尾重排时继续接力。
+     */
+    internal fun planNextRecovery(
+        aggregation: MultiAccountScheduleAggregation,
+        now: Instant,
+        store: WindowRecoveryBudgetStore,
+    ): PlannedWindowRecovery? {
+        val runningAccountIds = aggregation.snapshots
+            .asSequence()
+            .filter { it.accountStatus == io.github.oinzc.flamecontractor.data.db.AccountStatus.RUNNING }
+            .map { it.accountId }
+            .toSet()
+        val candidates = ArrayList<Pair<String, Instant>>()
+        for (snapshot in aggregation.schedulableSnapshots) {
+            candidates += candidates(snapshot, now, store)
+        }
+        val runningArmedKeys = LinkedHashSet<String>()
+        if (runningAccountIds.isNotEmpty()) {
+            for ((key, armedAt) in store.armedEntries()) {
+                val accountId = key.substringAfter('/', missingDelimiterValue = "")
+                if (accountId in runningAccountIds && armedAt.isAfter(now)) {
+                    candidates += key to armedAt
+                    runningArmedKeys += key
+                }
+            }
+        }
+        val earliest = candidates.minOfOrNull { it.second } ?: return null
+        val armedKeys = candidates.filter { it.second == earliest }.map { it.first }.toSet()
+        val preserved = runningArmedKeys - armedKeys
+        return PlannedWindowRecovery(
+            triggerAt = earliest,
+            armedKeys = armedKeys,
+            preservedRunningKeys = preserved,
+        )
+    }
 }
 
 data class WindowRecoveryBudget(
@@ -76,10 +121,21 @@ class WindowRecoveryBudgetStore(
 
     @Synchronized fun budget(key: String): WindowRecoveryBudget = state[key] ?: WindowRecoveryBudget()
 
-    @Synchronized fun arm(keys: Set<String>, recoveryAtEpochMs: Long? = null): Long {
+    @Synchronized fun armedEntries(): List<Pair<String, Instant>> =
+        state.entries.mapNotNull { (key, value) ->
+            val at = value.recoveryAtEpochMs?.takeIf { value.armed } ?: return@mapNotNull null
+            key to Instant.ofEpochMilli(at)
+        }
+
+    @Synchronized fun arm(
+        keys: Set<String>,
+        recoveryAtEpochMs: Long? = null,
+        preserveKeys: Set<String> = emptySet(),
+    ): Long {
         if (keys.isEmpty()) {
             var changed = false
             state.keys.toList().forEach { key ->
+                if (key in preserveKeys) return@forEach
                 val old = state.getValue(key)
                 if (old.armed || old.armedGeneration != null) {
                     state[key] = old.copy(armed = false, armedGeneration = null)
@@ -90,8 +146,9 @@ class WindowRecoveryBudgetStore(
             return 0L
         }
 
+        val expectedArmed = keys + preserveKeys.filter { state[it]?.armed == true }
         val currentArmedKeys = state.filterValues { it.armed }.keys
-        if (currentArmedKeys == keys) {
+        if (currentArmedKeys == expectedArmed) {
             val existingGens = keys.mapNotNull { state[it]?.armedGeneration }.toSet()
             val allSameTarget = keys.all { state[it]?.recoveryAtEpochMs == recoveryAtEpochMs }
             if (allSameTarget && existingGens.size == 1) {
@@ -102,7 +159,7 @@ class WindowRecoveryBudgetStore(
         generationCounter += 1L
         val nextGeneration = generationCounter
         state.keys.toList().forEach { key ->
-            if (key !in keys) {
+            if (key !in keys && key !in preserveKeys) {
                 val old = state.getValue(key)
                 if (old.armed || old.armedGeneration != null) {
                     state[key] = old.copy(armed = false, armedGeneration = null)
@@ -117,7 +174,7 @@ class WindowRecoveryBudgetStore(
             )
         }
         // Retain bounded recent local budget history; no identifiers are exported to diagnostics.
-        state.keys.sorted().dropLast(256).filter { it !in keys }.forEach { state.remove(it) }
+        state.keys.sorted().dropLast(256).filter { it !in keys && it !in preserveKeys }.forEach { state.remove(it) }
         onPersist?.invoke(state.toMap(), generationCounter)
         return nextGeneration
     }

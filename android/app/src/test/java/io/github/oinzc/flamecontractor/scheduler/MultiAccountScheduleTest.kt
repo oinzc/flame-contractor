@@ -78,6 +78,52 @@ class MultiAccountScheduleTest {
     }
 
     @Test
+    fun windowRecoveryPlansEarlierSiblingWhilePreservingRunningAccountAlarm() = runTest {
+        val now = instantAt("2026-12-06T20:00:00")
+        val accounts = FakeAccountDao()
+        val targets = FakeTargetDao()
+        accounts.upsert(
+            account(id = "acct_running", sendTimeHhmm = "20:00")
+                .copy(status = AccountStatus.RUNNING, sendWindowStart = "20:00", sendWindowEnd = "22:00"),
+        )
+        accounts.upsert(
+            account(id = "acct_b", sendTimeHhmm = "20:00")
+                .copy(status = AccountStatus.HEALTHY, sendWindowStart = "20:00", sendWindowEnd = "21:00"),
+        )
+        targets.upsert(target(id = "tb", accountId = "acct_b", sendTimeHhmm = "20:00"))
+
+        val agg = MultiAccountSchedulePlanner.evaluateAllAccounts(
+            accounts, targets, FakeSendJobDao(), FakeScanRunDao(), now,
+        )
+        assertTrue(agg.hasRunningAccount)
+
+        // 1) acct_running 已预武装 20:15 保险闹钟，但 acct_b 在 20:05 需要更早补救 -> 必须选 20:05 且保留 acct_running 的预武装记录
+        val storeEarlierSibling = WindowRecoveryBudgetStore()
+        storeEarlierSibling.arm(setOf("2026-12-06/acct_running"), instantAt("2026-12-06T20:15:00").toEpochMilli())
+        val planSibling = WindowRecoveryPolicy.planNextRecovery(agg, now, storeEarlierSibling)!!
+        assertEquals(instantAt("2026-12-06T20:05:00"), planSibling.triggerAt)
+        assertEquals(setOf("2026-12-06/acct_b"), planSibling.armedKeys)
+        assertEquals(setOf("2026-12-06/acct_running"), planSibling.preservedRunningKeys)
+        val genB = storeEarlierSibling.arm(
+            keys = planSibling.armedKeys,
+            recoveryAtEpochMs = planSibling.triggerAt.toEpochMilli(),
+            preserveKeys = planSibling.preservedRunningKeys,
+        )
+        assertTrue(storeEarlierSibling.budget("2026-12-06/acct_running").armed)
+        assertTrue(storeEarlierSibling.recordAlarmReceived(instantAt("2026-12-06T20:05:00").toEpochMilli(), genB))
+        assertEquals(1, storeEarlierSibling.budget("2026-12-06/acct_b").attempts)
+        assertEquals(0, storeEarlierSibling.budget("2026-12-06/acct_running").attempts)
+        assertTrue(storeEarlierSibling.budget("2026-12-06/acct_running").armed)
+
+        // 2) acct_running 已预武装 20:02 保险闹钟（早于 acct_b 的 20:05）-> 必须保留 20:02 保护运行中账号
+        val storeEarlierRunning = WindowRecoveryBudgetStore()
+        storeEarlierRunning.arm(setOf("2026-12-06/acct_running"), instantAt("2026-12-06T20:02:00").toEpochMilli())
+        val planRunning = WindowRecoveryPolicy.planNextRecovery(agg, now, storeEarlierRunning)
+        assertEquals(instantAt("2026-12-06T20:02:00"), planRunning?.triggerAt)
+        assertEquals(setOf("2026-12-06/acct_running"), planRunning?.armedKeys)
+    }
+
+    @Test
     fun autoScanClaimIsWrittenBeforeDispatchAndRejectsConcurrentStalePlans() = runTest {
         val now = instantAt("2026-12-02T14:00:00")
         val accounts = FakeAccountDao()

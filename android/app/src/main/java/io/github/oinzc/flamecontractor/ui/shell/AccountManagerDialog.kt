@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -31,6 +32,7 @@ import androidx.compose.material.icons.outlined.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -58,6 +60,8 @@ import io.github.oinzc.flamecontractor.core.account.AccountManager
 import io.github.oinzc.flamecontractor.data.db.AccountEntity
 import io.github.oinzc.flamecontractor.data.db.AccountStatus
 import io.github.oinzc.flamecontractor.data.db.DEFAULT_ACCOUNT_ID
+import io.github.oinzc.flamecontractor.execution.AccountExecutionSnapshot
+import io.github.oinzc.flamecontractor.execution.ExecutionSnapshot
 import io.github.oinzc.flamecontractor.ui.components.FlameCard
 import io.github.oinzc.flamecontractor.ui.components.FlameMiniTag
 import io.github.oinzc.flamecontractor.ui.components.FlameModalSheet
@@ -177,6 +181,10 @@ fun AccountManagerDialog(
     onSelectAccount: (String) -> Unit,
     onOpenLoginForAccount: (String) -> Unit,
     onDismiss: () -> Unit,
+    executionSnapshot: ExecutionSnapshot = ExecutionSnapshot(),
+    onCancelQueuedRequest: (accountId: String, requestId: String) -> Unit = { _, _ -> },
+    onLoadAllAccountsResumePreview: (suspend () -> List<AllAccountsResumePreviewItem>)? = null,
+    onDispatchAllAccountsResume: ((List<AllAccountsResumePreviewItem>) -> AllAccountsResumeDispatchResult)? = null,
 ) {
     AccountManagerSheet(
         accounts = accounts,
@@ -187,6 +195,10 @@ fun AccountManagerDialog(
         onSelectAccount = onSelectAccount,
         onOpenLoginForAccount = onOpenLoginForAccount,
         onDismiss = onDismiss,
+        executionSnapshot = executionSnapshot,
+        onCancelQueuedRequest = onCancelQueuedRequest,
+        onLoadAllAccountsResumePreview = onLoadAllAccountsResumePreview,
+        onDispatchAllAccountsResume = onDispatchAllAccountsResume,
     )
 }
 
@@ -200,6 +212,10 @@ fun AccountManagerSheet(
     onSelectAccount: (String) -> Unit,
     onOpenLoginForAccount: (String) -> Unit,
     onDismiss: () -> Unit,
+    executionSnapshot: ExecutionSnapshot = ExecutionSnapshot(),
+    onCancelQueuedRequest: (accountId: String, requestId: String) -> Unit = { _, _ -> },
+    onLoadAllAccountsResumePreview: (suspend () -> List<AllAccountsResumePreviewItem>)? = null,
+    onDispatchAllAccountsResume: ((List<AllAccountsResumePreviewItem>) -> AllAccountsResumeDispatchResult)? = null,
 ) {
     val palette = FlameThemeTokens.palette
     val semantics = FlameThemeTokens.semanticColors
@@ -219,10 +235,33 @@ fun AccountManagerSheet(
 
     var deletingAccount by remember { mutableStateOf<AccountEntity?>(null) }
 
+    var allResumePreview by remember { mutableStateOf<List<AllAccountsResumePreviewItem>?>(null) }
+    var selectedResumeIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+
+    val execSummary = executionSnapshot.summary
+    val sheetSubtitle = buildString {
+        append("共 ${accounts.size} 个账号")
+        when {
+            execSummary.runningAccountCount > 0 && execSummary.queuedTaskCount > 0 ->
+                append(" · ${execSummary.runningAccountCount} 执行中 · ${execSummary.queuedTaskCount} 排队中")
+            execSummary.runningAccountCount > 0 ->
+                append(" · ${execSummary.runningAccountCount} 执行中")
+            execSummary.queuedTaskCount > 0 ->
+                append(" · ${execSummary.queuedTaskCount} 排队中")
+            isMultiProfileSupported ->
+                append(" · 独立环境隔离（自动并行上限 ${execSummary.effectiveCapacity}）")
+            else ->
+                append(" · 仅支持默认账号串行")
+        }
+        if (execSummary.capacityDegradedReason != null && execSummary.hasAnyActiveOrQueued) {
+            append(" · 临时单路")
+        }
+    }
+
     FlameModalSheet(
         onDismissRequest = { if (!isBusy) onDismiss() },
         title = "多账号管理与切换",
-        subtitle = "共 ${accounts.size} 个账号 · WebView Profile 隔离运行",
+        subtitle = sheetSubtitle,
         trailingHeader = {
             FlameTopPillButton(
                 text = "新增",
@@ -312,6 +351,72 @@ fun AccountManagerSheet(
             }
         }
 
+        if (accounts.size > 1 &&
+            onLoadAllAccountsResumePreview != null &&
+            onDispatchAllAccountsResume != null
+        ) {
+            Surface(
+                color = palette.surfaceSubtle,
+                border = BorderStroke(1.dp, palette.hairline),
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 10.dp),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        Text(
+                            text = "一键全账号补发未完成",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = palette.ink,
+                        )
+                        Text(
+                            text = "先预览可补发账号与跳过原因，分别独立入队（不含强制重发）",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = palette.inkSecondary,
+                        )
+                    }
+                    FlameTopPillButton(
+                        text = "预览补发",
+                        primary = false,
+                        enabled = !isBusy,
+                        onClick = {
+                            errorMessage = null
+                            feedbackMessage = null
+                            isBusy = true
+                            coroutineScope.launch {
+                                try {
+                                    val preview = withContext(Dispatchers.IO) {
+                                        onLoadAllAccountsResumePreview()
+                                    }
+                                    allResumePreview = preview
+                                    selectedResumeIds = preview
+                                        .filter { it.eligible }
+                                        .map { it.accountId }
+                                        .toSet()
+                                } catch (ce: CancellationException) {
+                                    throw ce
+                                } catch (ex: Throwable) {
+                                    errorMessage = ex.message ?: "生成全账号补发预览失败"
+                                } finally {
+                                    isBusy = false
+                                }
+                            }
+                        },
+                    )
+                }
+            }
+        }
+
         LazyColumn(
             modifier = Modifier
                 .fillMaxWidth()
@@ -321,13 +426,18 @@ fun AccountManagerSheet(
         ) {
             items(items = accounts, key = { it.id }) { acc ->
                 val unknownCount = unknownCountByAccount[acc.id] ?: 0
+                val accountExecution = executionSnapshot.account(acc.id)
                 val deleteNotice = buildAccountDeleteNotice(acc.id, accounts.size)
                 AccountSheetItemCard(
                     account = acc,
                     isActive = acc.id == activeAccountId,
                     unknownCount = unknownCount,
-                    canDelete = deleteNotice.canDelete,
+                    accountExecution = accountExecution,
+                    canDelete = deleteNotice.canDelete && !accountExecution.isBusy,
                     busy = isBusy,
+                    onCancelQueued = { reqId ->
+                        onCancelQueuedRequest(acc.id, reqId)
+                    },
                     onSelect = {
                         onSelectAccount(acc.id)
                         onDismiss()
@@ -592,6 +702,114 @@ fun AccountManagerSheet(
             },
         )
     }
+
+    val previewItems = allResumePreview
+    if (previewItems != null && onDispatchAllAccountsResume != null) {
+        val eligibleItems = previewItems.filter { it.eligible }
+        val checkedItems = eligibleItems.filter { it.accountId in selectedResumeIds }
+        AlertDialog(
+            onDismissRequest = { allResumePreview = null },
+            title = { Text("一键补发未完成预览") },
+            text = {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = if (eligibleItems.isEmpty()) {
+                            "当前没有可补发的账号，下方列出各账号跳过原因："
+                        } else {
+                            "共 ${eligibleItems.size} 个账号可补发；确认后各自生成独立请求，最多 ${execSummary.effectiveCapacity} 个并行，其余自动排队。"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.inkSecondary,
+                    )
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 320.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        items(items = previewItems, key = { it.accountId }) { item ->
+                            val isChecked = item.eligible && item.accountId in selectedResumeIds
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable(enabled = item.eligible) {
+                                        selectedResumeIds = if (isChecked) {
+                                            selectedResumeIds - item.accountId
+                                        } else {
+                                            selectedResumeIds + item.accountId
+                                        }
+                                    }
+                                    .padding(horizontal = 4.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Checkbox(
+                                    checked = isChecked,
+                                    enabled = item.eligible,
+                                    onCheckedChange = if (item.eligible) { checked ->
+                                        selectedResumeIds = if (checked) {
+                                            selectedResumeIds + item.accountId
+                                        } else {
+                                            selectedResumeIds - item.accountId
+                                        }
+                                    } else {
+                                        null
+                                    },
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = item.displayName,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = FontWeight.Medium,
+                                        color = if (item.eligible) palette.ink else palette.inkTertiary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        text = if (item.eligible) {
+                                            "待补发 ${item.pendingCount} / ${item.enabledTargetCount} 位好友"
+                                        } else {
+                                            "跳过：${item.skipReason ?: "暂不可执行"}"
+                                        },
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (item.eligible) palette.inkSecondary else palette.inkTertiary,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = checkedItems.isNotEmpty(),
+                    onClick = {
+                        val result = onDispatchAllAccountsResume(checkedItems)
+                        allResumePreview = null
+                        if (result.failedAccountNames.isEmpty()) {
+                            feedbackMessage = "已提交 ${result.submittedCount} 个账号独立补发，可随时在各账号查看进度或取消排队"
+                        } else if (result.submittedCount > 0) {
+                            feedbackMessage = "已提交 ${result.submittedCount} 个账号补发"
+                            errorMessage = "以下账号未能启动服务：${result.failedAccountNames.joinToString("、")}"
+                        } else {
+                            errorMessage = "未能启动执行服务，请检查前台状态与后台权限"
+                        }
+                    },
+                ) {
+                    Text(if (checkedItems.isEmpty()) "无可选账号" else "补发已选（${checkedItems.size}）")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { allResumePreview = null }) {
+                    Text("关闭")
+                }
+            },
+        )
+    }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -600,8 +818,10 @@ private fun AccountSheetItemCard(
     account: AccountEntity,
     isActive: Boolean,
     unknownCount: Int,
+    accountExecution: AccountExecutionSnapshot,
     canDelete: Boolean,
     busy: Boolean,
+    onCancelQueued: (String) -> Unit,
     onSelect: () -> Unit,
     onToggleEnabled: (Boolean) -> Unit,
     onOpenLogin: () -> Unit,
@@ -690,12 +910,44 @@ private fun AccountSheetItemCard(
                 text = style.label,
                 tone = tone,
             )
+            accountExecution.active?.let { run ->
+                val tagText = if (run.progressTotal > 0) {
+                    "${run.stage.userMessage} ${run.progressCurrent}/${run.progressTotal}"
+                } else {
+                    run.stage.userMessage
+                }
+                FlameMiniTag(text = tagText, tone = FlameTone.EMBER)
+            }
+            if (accountExecution.isSubmitting && !accountExecution.isRunning) {
+                FlameMiniTag(text = "正在提交", tone = FlameTone.NEUTRAL)
+            }
+            accountExecution.primaryQueued?.let { queued ->
+                val qText = when {
+                    accountExecution.queued.size > 1 -> "排队中 ×${accountExecution.queued.size}"
+                    queued.aheadCount > 0 -> "排队中 · 前方${queued.aheadCount}"
+                    else -> "排队中"
+                }
+                FlameMiniTag(text = qText, tone = FlameTone.NEUTRAL)
+            }
+            if (!accountExecution.duplicateSelfUidWarning.isNullOrBlank()) {
+                FlameMiniTag(text = "疑似重复绑定", tone = FlameTone.WARNING)
+            }
             if (!account.enabled) {
                 FlameMiniTag(text = "自动调度已停用", tone = FlameTone.NEUTRAL)
             }
             if (unknownCount > 0) {
                 FlameMiniTag(text = "$unknownCount 条待核对", tone = FlameTone.DANGER)
             }
+        }
+        accountExecution.primaryQueued?.queueReason?.userMessage?.let { reason ->
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                text = reason,
+                style = MaterialTheme.typography.labelSmall,
+                color = palette.inkSecondary,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
         }
 
         Spacer(modifier = Modifier.height(10.dp))
@@ -707,30 +959,53 @@ private fun AccountSheetItemCard(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-            Surface(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(999.dp))
-                    .clickable(enabled = !busy, onClick = onOpenLogin),
-                shape = RoundedCornerShape(999.dp),
-                color = palette.surface,
-                contentColor = palette.ink,
-                border = BorderStroke(1.dp, palette.hairline),
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
+                Surface(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .clickable(enabled = !busy, onClick = onOpenLogin),
+                    shape = RoundedCornerShape(999.dp),
+                    color = palette.surface,
+                    contentColor = palette.ink,
+                    border = BorderStroke(1.dp, palette.hairline),
                 ) {
-                    Icon(
-                        imageVector = Icons.Outlined.QrCodeScanner,
-                        contentDescription = null,
-                        modifier = Modifier.size(15.dp),
-                    )
-                    Spacer(modifier = Modifier.width(5.dp))
-                    Text(
-                        text = "账号登录",
-                        style = MaterialTheme.typography.labelMedium,
-                        fontWeight = FontWeight.Medium,
-                    )
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.QrCodeScanner,
+                            contentDescription = null,
+                            modifier = Modifier.size(15.dp),
+                        )
+                        Spacer(modifier = Modifier.width(5.dp))
+                        Text(
+                            text = "账号登录",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Medium,
+                        )
+                    }
+                }
+                accountExecution.primaryQueued?.let { queued ->
+                    Surface(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .clickable(enabled = !busy) { onCancelQueued(queued.requestId) },
+                        shape = RoundedCornerShape(999.dp),
+                        color = palette.surfaceSubtle,
+                        contentColor = palette.inkSecondary,
+                        border = BorderStroke(1.dp, palette.hairlineStrong),
+                    ) {
+                        Text(
+                            text = "取消排队",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        )
+                    }
                 }
             }
 

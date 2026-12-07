@@ -29,6 +29,79 @@ interface TemplateImageStorage {
     suspend fun importFromStream(input: InputStream, mimeTypeHint: String?): StoredTemplateImage
     fun deleteIfUnreferenced(storedPath: String?, referencedPaths: Set<String>): Boolean
     fun contentUriFor(file: File): Uri?
+    fun acquireInFlightPin(storedPath: String?): AutoCloseable? = null
+}
+
+/**
+ * 进程级模板图片在途引用表：离屏 WebView 文件选择与上传期间短期 pin 住目标文件的规范路径，
+ * 防止并发模板删除/替换在同一时刻把正在上传的图片文件删掉。
+ */
+object TemplateImagePinRegistry {
+
+    private val lock = Any()
+    private val refCounts = LinkedHashMap<String, Int>()
+
+    class Lease internal constructor(
+        private val canonicalPath: String,
+    ) : AutoCloseable {
+        @Volatile
+        private var released: Boolean = false
+
+        override fun close() {
+            if (released) return
+            synchronized(lock) {
+                if (released) return
+                released = true
+                val cur = refCounts[canonicalPath] ?: return
+                if (cur <= 1) {
+                    refCounts.remove(canonicalPath)
+                } else {
+                    refCounts[canonicalPath] = cur - 1
+                }
+            }
+        }
+    }
+
+    fun normalizeCanonicalPath(rawPath: String?): String? {
+        val clean = rawPath?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        return try {
+            File(clean).canonicalPath
+        } catch (_: Throwable) {
+            clean
+        }
+    }
+
+    fun pin(rawPath: String?): Lease? {
+        val canonical = normalizeCanonicalPath(rawPath) ?: return null
+        synchronized(lock) {
+            refCounts[canonical] = (refCounts[canonical] ?: 0) + 1
+        }
+        return Lease(canonical)
+    }
+
+    fun isPinned(rawPath: String?): Boolean {
+        val canonical = normalizeCanonicalPath(rawPath) ?: return false
+        return synchronized(lock) {
+            (refCounts[canonical] ?: 0) > 0
+        }
+    }
+
+    internal fun <T> withDeleteGuard(rawPath: String?, deleteIfNotPinned: () -> T): T? {
+        val canonical = normalizeCanonicalPath(rawPath) ?: return null
+        return synchronized(lock) {
+            if ((refCounts[canonical] ?: 0) > 0) {
+                null
+            } else {
+                deleteIfNotPinned()
+            }
+        }
+    }
+
+    internal fun resetForTest() {
+        synchronized(lock) {
+            refCounts.clear()
+        }
+    }
 }
 
 object TemplateImageStoreUtils {
@@ -204,6 +277,11 @@ class AndroidTemplateImageStore(
         }
     }
 
+    override fun acquireInFlightPin(storedPath: String?): AutoCloseable? {
+        val file = resolveExistingFile(storedPath) ?: return null
+        return TemplateImagePinRegistry.pin(file.canonicalPath)
+    }
+
     override fun deleteIfUnreferenced(
         storedPath: String?,
         referencedPaths: Set<String>,
@@ -215,11 +293,13 @@ class AndroidTemplateImageStore(
             resolvedRef.canonicalPath == targetCanonical
         }
         if (stillReferenced) return false
-        return try {
-            file.delete()
-        } catch (_: Throwable) {
-            false
-        }
+        return TemplateImagePinRegistry.withDeleteGuard(targetCanonical) {
+            try {
+                file.delete()
+            } catch (_: Throwable) {
+                false
+            }
+        } ?: false
     }
 
     override fun contentUriFor(file: File): Uri? = try {

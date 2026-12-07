@@ -121,6 +121,7 @@ fun AdaptiveNavShell(
     currentAccount: AccountEntity? = null,
     totalAccountCount: Int = 1,
     otherAccountAlertBadge: Boolean = false,
+    executionSummaryPillText: String? = null,
     enabledTargetCount: Int? = null,
     isSettingsSelected: Boolean = false,
     appVersionLabel: String? = null,
@@ -259,6 +260,7 @@ fun AdaptiveNavShell(
                             currentAccount = currentAccount,
                             totalAccountCount = totalAccountCount,
                             otherAccountAlertBadge = otherAccountAlertBadge,
+                            executionSummaryPillText = executionSummaryPillText,
                             appVersionLabel = appVersionLabel,
                             unreadFeedbackCount = unreadFeedbackCount,
                             onOpenAccountSwitcher = onOpenAccountSwitcher,
@@ -850,6 +852,7 @@ private fun FlamePermanentSidebar(
     currentAccount: AccountEntity?,
     totalAccountCount: Int,
     otherAccountAlertBadge: Boolean,
+    executionSummaryPillText: String? = null,
     appVersionLabel: String?,
     unreadFeedbackCount: Int = 0,
     onOpenAccountSwitcher: (() -> Unit)?,
@@ -983,7 +986,16 @@ private fun FlamePermanentSidebar(
                                         text = statusStyle.label,
                                         tone = statusTone,
                                     )
-                                    if (totalAccountCount > 1) {
+                                    if (!executionSummaryPillText.isNullOrBlank()) {
+                                        FlameMiniTag(
+                                            text = executionSummaryPillText,
+                                            tone = if (executionSummaryPillText.contains("执行")) {
+                                                FlameTone.EMBER
+                                            } else {
+                                                FlameTone.NEUTRAL
+                                            },
+                                        )
+                                    } else if (totalAccountCount > 1) {
                                         FlameMiniTag(
                                             text = "共${totalAccountCount}号",
                                             tone = FlameTone.NEUTRAL,

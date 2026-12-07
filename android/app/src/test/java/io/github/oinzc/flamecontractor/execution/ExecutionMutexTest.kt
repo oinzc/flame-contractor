@@ -16,6 +16,58 @@ import org.junit.Test
 class ExecutionMutexTest {
 
     @Test
+    fun accountDeletionUsesTheSameProfileLockAndFallsBackToGlobal() {
+        val deletion = ExecutionMutex.tryAcquireAccountDeletionLock("acct_a", "delete", multiProfileSupported = true)
+        assertNotNull(deletion)
+        try {
+            assertFalse(ExecutionMutex.isAccountDeletionAllowed("acct_a", multiProfileSupported = true))
+            assertTrue(ExecutionMutex.isAccountDeletionAllowed("acct_b", multiProfileSupported = true))
+            assertFalse(ExecutionMutex.isAccountDeletionAllowed("acct_b", multiProfileSupported = false))
+            assertNull(ExecutionMutex.tryAcquireSession("login", deletion!!.scopeKey))
+            assertEquals(setOf(deletion.scopeKey), ExecutionMutex.activeScopedKeys())
+            assertTrue(ExecutionMutex.hasActiveDispatchOrLock())
+        } finally {
+            ExecutionMutex.releaseSession(deletion)
+        }
+        val global = ExecutionMutex.tryAcquireAccountDeletionLock("acct_b", "delete", multiProfileSupported = false)
+        try {
+            assertEquals(ExecutionMutex.GLOBAL_SCOPE, global?.scopeKey)
+            assertFalse(ExecutionMutex.isAccountDeletionAllowed("acct_a", multiProfileSupported = true))
+        } finally {
+            ExecutionMutex.releaseSession(global)
+        }
+    }
+
+    @Test
+    fun installHandoffWaitsForEveryDispatchAndUnderflowKeepsCounterAtZero() {
+        assertTrue(ExecutionMutex.tryEnterExecutionDispatch())
+        try {
+            assertTrue(ExecutionMutex.tryEnterExecutionDispatch())
+            try {
+                assertEquals(2, ExecutionMutex.activeDispatchCount())
+                assertTrue(ExecutionMutex.hasActiveDispatchOrLock())
+                assertFalse(ExecutionMutex.armInstallHandoffIfIdle("test"))
+            } finally {
+                ExecutionMutex.leaveExecutionDispatch()
+            }
+            assertEquals(1, ExecutionMutex.activeDispatchCount())
+            assertFalse(ExecutionMutex.armInstallHandoffIfIdle("test"))
+        } finally {
+            ExecutionMutex.leaveExecutionDispatch()
+        }
+        ExecutionMutex.leaveExecutionDispatch()
+        assertEquals(0, ExecutionMutex.activeDispatchCount())
+        assertFalse(ExecutionMutex.hasActiveDispatchOrLock())
+        try {
+            assertTrue(ExecutionMutex.armInstallHandoffIfIdle("test"))
+            assertFalse(ExecutionMutex.tryEnterExecutionDispatch())
+            assertNull(ExecutionMutex.tryAcquireAccountDeletionLock("acct_a", "delete", multiProfileSupported = true))
+        } finally {
+            ExecutionMutex.clearInstallHandoff()
+        }
+    }
+
+    @Test
     fun scopeKeyForAccountIsolatesByProfileWhenMultiProfileSupportedAndDegradesToGlobalOtherwise() {
         assertEquals(
             WebViewProfileRegistry.DEFAULT_PROFILE_NAME,

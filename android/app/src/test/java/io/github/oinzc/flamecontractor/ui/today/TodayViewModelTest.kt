@@ -19,7 +19,16 @@ import io.github.oinzc.flamecontractor.data.db.TemplateType
 import io.github.oinzc.flamecontractor.domain.AccountHealthReducer
 import io.github.oinzc.flamecontractor.domain.LocalStreakCounter
 import io.github.oinzc.flamecontractor.domain.SendGuard
+import io.github.oinzc.flamecontractor.execution.AccountExecutionSnapshot
+import io.github.oinzc.flamecontractor.execution.ActiveRunSummary
+import io.github.oinzc.flamecontractor.execution.ExecutionCommandKind
 import io.github.oinzc.flamecontractor.execution.ExecutionLiveState
+import io.github.oinzc.flamecontractor.execution.ExecutionRequestPhase
+import io.github.oinzc.flamecontractor.execution.ExecutionRunStage
+import io.github.oinzc.flamecontractor.execution.ExecutionRuntimeBus
+import io.github.oinzc.flamecontractor.execution.ExecutionSnapshot
+import io.github.oinzc.flamecontractor.execution.ExecutionSummary
+import io.github.oinzc.flamecontractor.execution.QueuedTaskInfo
 import io.github.oinzc.flamecontractor.execution.LoginMode
 import io.github.oinzc.flamecontractor.scheduler.DailySchedulePlanner
 import java.io.File
@@ -35,11 +44,14 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
@@ -468,6 +480,11 @@ class TodayViewModelTest {
         assertEquals("批量发火", state.otherRunningTaskLabel)
         assertFalse(state.executionState.running)
         assertNull(state.executionState.lastMessage)
+
+        liveState.value = liveState.value.copy(activeAccountId = null)
+        advanceUntilIdle()
+        assertFalse(vm.uiState.value.executionState.running)
+        assertNull(vm.uiState.value.otherRunningAccountName)
     }
 
     @Test
@@ -1068,15 +1085,196 @@ class TodayViewModelTest {
         assertEquals(1, scheduler.rescheduleCount)
     }
 
+    @Test
+    fun projectsConcurrentAccountsAndSubmissionLifecycleIndependently() = runTest {
+        ExecutionRuntimeBus.resetForTest()
+        try {
+            val dispatcher = StandardTestDispatcher(testScheduler)
+            val secondId = "acct-2"
+            val second = sampleAccount().copy(id = secondId, displayName = "小号二")
+            val repo = FakeTodayRepository(
+                initialAccount = sampleAccount(),
+                extraAccounts = listOf(second),
+                initialTargets = listOf(sampleTarget("t1", "好友甲")),
+            )
+            val launcher = FakeTodayExecutionLauncher()
+            val vm = createViewModel(repo, FakeTodayScheduleGateway(), launcher, dispatcher,
+                liveState = ExecutionRuntimeBus.state)
+            val secondVm = createViewModel(repo, FakeTodayScheduleGateway(), launcher, dispatcher,
+                liveState = ExecutionRuntimeBus.state, accountId = secondId)
+            val ownId = DEFAULT_ACCOUNT_ID
+            val otherRun = ActiveRunSummary("other-run", secondId, ExecutionCommandKind.MANUAL_SCAN,
+                stage = ExecutionRunStage.SCANNING, progressCurrent = 6, progressTotal = 8)
+            ExecutionRuntimeBus.applyCoordinatorState(
+                mapOf(secondId to otherRun), emptyMap(), ExecutionSummary(runningAccountCount = 1), 1L,
+            )
+            runCurrent()
+
+            assertFalse(vm.uiState.value.executionState.running)
+            assertEquals(listOf("小号二"), vm.uiState.value.otherRunningAccountNames)
+            assertEquals("扫描中", vm.uiState.value.otherRunningTaskLabel)
+            assertEquals("1 执行中", vm.uiState.value.multiAccountSummaryPillText)
+            assertEquals(6, secondVm.uiState.value.executionState.progressCurrent)
+
+            vm.onTriggerManualBatchClick()
+            val submitting = checkNotNull(ExecutionRuntimeBus.currentAccount(ownId).submitting)
+            assertEquals(todayDate, submitting.queuedBusinessDate)
+            vm.onTriggerManualBatchClick()
+            assertEquals(1, launcher.manualBatchCalls)
+            runCurrent()
+            assertEquals(ExecutionRequestPhase.SUBMITTING, vm.uiState.value.accountExecution.submitting?.phase)
+            assertFalse(secondVm.uiState.value.accountExecution.isSubmitting)
+
+            val queued = submitting.copy(phase = ExecutionRequestPhase.QUEUED)
+            ExecutionRuntimeBus.applyCoordinatorState(
+                mapOf(secondId to otherRun), mapOf(ownId to listOf(queued)),
+                ExecutionSummary(runningAccountCount = 1), fixedInstant.toEpochMilli(),
+            )
+            runCurrent()
+            assertEquals(queued, vm.uiState.value.accountExecution.primaryQueued)
+            assertFalse(vm.uiState.value.accountExecution.isSubmitting)
+            assertFalse(vm.uiState.value.executionState.running)
+
+            val ownRun = ActiveRunSummary(submitting.requestId, ownId, submitting.kind,
+                stage = ExecutionRunStage.CONFIRMING, progressCurrent = 2, progressTotal = 4)
+            val next = QueuedTaskInfo("next", secondId, ExecutionCommandKind.MANUAL_PROBE)
+            ExecutionRuntimeBus.applyCoordinatorState(
+                mapOf(ownId to ownRun, secondId to otherRun), mapOf(secondId to listOf(next)),
+                ExecutionSummary(runningAccountCount = 2), fixedInstant.toEpochMilli(),
+            )
+            runCurrent()
+            assertEquals("2 执行 · 1 排队", vm.uiState.value.multiAccountSummaryPillText)
+            assertEquals("确认中", vm.uiState.value.executionState.currentTask)
+            assertEquals(2, vm.uiState.value.executionState.progressCurrent)
+            assertFalse(vm.uiState.value.accountExecution.isQueued)
+            assertEquals(next, secondVm.uiState.value.accountExecution.primaryQueued)
+            assertEquals(6, secondVm.uiState.value.executionState.progressCurrent)
+
+            advanceTimeBy(8_000L)
+            runCurrent()
+            assertTrue(vm.uiState.value.accountExecution.isRunning)
+            assertFalse(ExecutionRuntimeBus.isRequestStaleOrRejected(submitting.requestId))
+        } finally {
+            ExecutionRuntimeBus.resetForTest()
+        }
+    }
+
+    @Test
+    fun unconfirmedManualSubmissionTimesOutAndInvalidatesLateIntent() = runTest {
+        ExecutionRuntimeBus.resetForTest()
+        try {
+            val dispatcher = StandardTestDispatcher(testScheduler)
+            val repo = FakeTodayRepository(
+                initialAccount = sampleAccount(),
+                initialTargets = listOf(sampleTarget("t1", "好友甲")),
+            )
+            val vm = createViewModel(repo, FakeTodayScheduleGateway(), FakeTodayExecutionLauncher(), dispatcher,
+                liveState = ExecutionRuntimeBus.state)
+            runCurrent()
+            vm.onTriggerForceAllBatchClick()
+            val requestId = checkNotNull(ExecutionRuntimeBus.currentAccount(DEFAULT_ACCOUNT_ID).submitting).requestId
+            runCurrent()
+            advanceTimeBy(7_999L)
+            runCurrent()
+            assertEquals(requestId, vm.uiState.value.accountExecution.submitting?.requestId)
+
+            advanceTimeBy(1L)
+            runCurrent()
+            val state = vm.uiState.value
+            assertFalse(state.accountExecution.isSubmitting)
+            assertEquals(requestId, state.accountExecution.lastReceipt?.requestId)
+            assertEquals(ExecutionRequestPhase.REJECTED, state.accountExecution.lastReceipt?.phase)
+            assertEquals("服务未响应，请重试", state.executionState.lastMessage)
+            assertTrue(ExecutionRuntimeBus.isRequestStaleOrRejected(requestId))
+        } finally {
+            ExecutionRuntimeBus.resetForTest()
+        }
+    }
+
+    @Test
+    fun cancelQueuedRequestValidatesIdAndReportsIfRunAlreadyStarted() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val ownId = DEFAULT_ACCOUNT_ID
+        val active = ActiveRunSummary("running", ownId, ExecutionCommandKind.MANUAL_RESUME_BATCH)
+        val queued = QueuedTaskInfo("queued", ownId, ExecutionCommandKind.MANUAL_SCAN)
+        val snapshots = MutableStateFlow(
+            ExecutionSnapshot(
+                byAccount = mapOf(ownId to AccountExecutionSnapshot(
+                    ownId, active = active, queued = listOf(queued),
+                )),
+                updatedAtEpochMs = 1L,
+            ),
+        )
+        val launcher = FakeTodayExecutionLauncher()
+        val vm = createViewModel(FakeTodayRepository(initialAccount = sampleAccount()), FakeTodayScheduleGateway(),
+            launcher, dispatcher, executionSnapshotFlow = snapshots)
+        val feedback = mutableListOf<TodayUiEffect>()
+        backgroundScope.launch(dispatcher) { vm.effects.collect { feedback += it } }
+        runCurrent()
+
+        vm.onCancelQueuedRequest(" ")
+        vm.onCancelQueuedRequest("queued")
+        vm.onCancelQueuedRequest("running")
+        runCurrent()
+
+        assertEquals(listOf(ownId to "queued", ownId to "running"), launcher.cancellationCalls)
+        assertEquals(
+            listOf(TodayUiEffect.ShowSnackbar("已取消排队"), TodayUiEffect.ShowSnackbar("任务已开始执行，无法取消")),
+            feedback,
+        )
+    }
+
+    @Test
+    fun triggerManualBatchAfterForegroundMidnightRefreshesInsteadOfBlocking() = runTest {
+        ExecutionRuntimeBus.resetForTest()
+        try {
+            val dispatcher = StandardTestDispatcher(testScheduler)
+            var nowInstant = fixedClock.instant()
+            val mutableClock = object : Clock() {
+                override fun getZone() = testZone
+                override fun withZone(zone: java.time.ZoneId?) = this
+                override fun instant() = nowInstant
+            }
+            val repo = FakeTodayRepository(
+                initialAccount = sampleAccount(),
+                initialTargets = listOf(sampleTarget("t1", "小红")),
+                initialJobs = listOf(sampleJob("j1", "t1", SendGuard.DAILY_SLOT_ID, JobStatus.SUCCEEDED)),
+            )
+            val launcher = FakeTodayExecutionLauncher()
+            val vm = createViewModel(repo, FakeTodayScheduleGateway(), launcher, dispatcher, clock = mutableClock)
+            val feedback = mutableListOf<TodayUiEffect>()
+            backgroundScope.launch(dispatcher) { vm.effects.collect { feedback += it } }
+            runCurrent()
+
+            assertEquals(todayDate, vm.uiState.value.businessDate)
+            assertEquals(0, vm.uiState.value.pendingTargetCount)
+
+            // Cross midnight while staying in foreground (no ON_RESUME yet)
+            nowInstant = nowInstant.plusSeconds(24 * 3600)
+            val nextDate = nowInstant.atZone(testZone).toLocalDate().toString()
+            vm.onTriggerManualBatchClick()
+            runCurrent()
+
+            assertEquals(nextDate, vm.uiState.value.businessDate)
+            assertEquals(1, vm.uiState.value.pendingTargetCount)
+            assertNull(vm.uiState.value.manualBatchFeedback)
+            assertTrue(feedback.contains(TodayUiEffect.ShowSnackbar("已跨入新的一天，正在刷新今日进度，请再点一次")))
+        } finally {
+            ExecutionRuntimeBus.resetForTest()
+        }
+    }
+
     private fun createViewModel(
         repo: FakeTodayRepository,
         scheduler: FakeTodayScheduleGateway,
         launcher: FakeTodayExecutionLauncher,
         dispatcher: CoroutineDispatcher,
-        liveState: MutableStateFlow<ExecutionLiveState> = MutableStateFlow(ExecutionLiveState()),
+        liveState: StateFlow<ExecutionLiveState> = MutableStateFlow(ExecutionLiveState()),
         accountId: String = DEFAULT_ACCOUNT_ID,
         imageStore: TemplateImageStorage? = null,
         officialSparkLitStore: OfficialSparkLitStore? = null,
+        executionSnapshotFlow: StateFlow<ExecutionSnapshot> = ExecutionRuntimeBus.snapshot,
+        clock: Clock = fixedClock,
     ): TodayViewModel {
         val vmScope = CoroutineScope(SupervisorJob() + dispatcher)
         createdScopes += vmScope
@@ -1088,9 +1286,10 @@ class TodayViewModelTest {
             accountId = accountId,
             imageStore = imageStore,
             officialSparkLitStore = officialSparkLitStore,
-            clock = fixedClock,
+            clock = clock,
             ioDispatcher = dispatcher,
             customScope = vmScope,
+            executionSnapshotFlow = executionSnapshotFlow,
         )
     }
 
@@ -1165,6 +1364,13 @@ class TodayViewModelTest {
         var manualBatchCalls = 0
         var forceAllBatchCalls = 0
         var returnValue = true
+        val cancellationCalls = mutableListOf<Pair<String, String>>()
+
+        override fun cancelQueuedRequest(accountId: String, requestId: String): Boolean {
+            cancellationCalls += accountId to requestId
+            return requestId == "queued"
+        }
+
         override fun enqueueManualBatch(accountId: String): Boolean {
             manualBatchCalls += 1
             return returnValue

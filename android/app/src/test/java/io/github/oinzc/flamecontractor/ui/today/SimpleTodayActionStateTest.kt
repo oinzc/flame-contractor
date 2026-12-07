@@ -366,6 +366,44 @@ class SimpleTodayActionStateTest {
         assertEquals(28, largeFontLandscape.heroDenomSp)
     }
 
+    @Test
+    fun `resolves Submitting and Queued states with honest queue reason and cancel label`() {
+        val submittingState = baseHealthyState().copy(
+            accountExecution = io.github.oinzc.flamecontractor.execution.AccountExecutionSnapshot(
+                accountId = "default",
+                submitting = io.github.oinzc.flamecontractor.execution.QueuedTaskInfo(
+                    requestId = "req-sub",
+                    accountId = "default",
+                    kind = io.github.oinzc.flamecontractor.execution.ExecutionCommandKind.MANUAL_RESUME_BATCH,
+                    phase = io.github.oinzc.flamecontractor.execution.ExecutionRequestPhase.SUBMITTING,
+                ),
+            ),
+        )
+        val subAction = resolveSimpleActionState(submittingState)
+        assertTrue(subAction is SimpleActionState.Submitting)
+        assertEquals("正在提交…", resolveSimplePrimaryCtaLabel(subAction, submittingState))
+
+        val queuedState = baseHealthyState().copy(
+            accountExecution = io.github.oinzc.flamecontractor.execution.AccountExecutionSnapshot(
+                accountId = "default",
+                queued = listOf(
+                    io.github.oinzc.flamecontractor.execution.QueuedTaskInfo(
+                        requestId = "req-q1",
+                        accountId = "default",
+                        kind = io.github.oinzc.flamecontractor.execution.ExecutionCommandKind.MANUAL_RESUME_BATCH,
+                        queueReason = io.github.oinzc.flamecontractor.execution.QueueReason.LOW_MEMORY,
+                        aheadCount = 1,
+                    ),
+                ),
+            ),
+        )
+        val qAction = resolveSimpleActionState(queuedState) as SimpleActionState.Queued
+        assertEquals("req-q1", qAction.requestId)
+        assertEquals(io.github.oinzc.flamecontractor.execution.QueueReason.LOW_MEMORY.userMessage, qAction.reasonText)
+        assertEquals(1, qAction.aheadCount)
+        assertEquals("取消排队", resolveSimplePrimaryCtaLabel(qAction, queuedState))
+    }
+
     private fun baseAccount(
         status: AccountStatus = AccountStatus.HEALTHY,
         enabled: Boolean = true,

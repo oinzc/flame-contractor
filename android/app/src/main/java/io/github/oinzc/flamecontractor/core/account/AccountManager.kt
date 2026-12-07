@@ -4,6 +4,7 @@ import androidx.room.withTransaction
 import io.github.oinzc.flamecontractor.core.storage.TemplateImageStorage
 import io.github.oinzc.flamecontractor.data.db.AccountEntity
 import io.github.oinzc.flamecontractor.data.db.FlameDatabase
+import io.github.oinzc.flamecontractor.execution.ExecutionMutex
 import java.time.ZoneId
 import java.util.UUID
 import kotlin.coroutines.resume
@@ -18,6 +19,15 @@ class AccountManager(
     private val onClearAccountCookies: (suspend (String) -> Unit)? = null,
     private val onScheduleChanged: suspend () -> Unit = {},
     private val isAccountBusy: (String) -> Boolean = { false },
+    private val tryAcquireDeletionLock: (String) -> AutoCloseable? = { accountId ->
+        ExecutionMutex.tryAcquireAccountDeletionLock(
+            accountId = accountId,
+            owner = "account_delete:$accountId",
+            multiProfileSupported = isMultiProfileSupported(),
+        )?.let { token ->
+            AutoCloseable { ExecutionMutex.releaseSession(token) }
+        }
+    },
     private val clockMillis: () -> Long = { System.currentTimeMillis() },
 ) {
 
@@ -80,52 +90,58 @@ class AccountManager(
     }
 
     suspend fun deleteAccount(accountId: String): Boolean {
-        if (isAccountBusy(accountId)) {
-            throw IllegalStateException("该账号正在执行后台任务，请等待完成后再删除")
-        }
-        val accounts = database.accountDao().listAll()
-        if (accounts.none { it.id == accountId }) return false
-        if (accounts.size <= 1) {
-            throw IllegalStateException("至少保留 1 个抖音账号")
-        }
-
-        val candidatePaths = database.templateDao().listTemplates(accountId)
-            .mapNotNull { it.imagePath?.trim()?.takeIf { p -> p.isNotEmpty() } }
-            .toSet()
-
-        database.withTransaction {
-            database.sendJobDao().deleteAllByAccount(accountId)
-            database.targetDao().deleteAllByAccount(accountId)
-            database.scanRunDao().deleteAllByAccount(accountId)
-            database.templateDao().deleteAllByAccount(accountId)
-            database.accountDao().deleteById(accountId)
-        }
-
-        if (candidatePaths.isNotEmpty()) {
-            val remainingRefs = database.templateDao().listAllReferencedImagePaths().toSet()
-            for (path in candidatePaths) {
-                imageStore.deleteIfUnreferenced(path, remainingRefs)
+        val deletionLock = tryAcquireDeletionLock(accountId)
+            ?: throw IllegalStateException("该账号正在执行后台任务，请等待完成后再删除")
+        return try {
+            if (isAccountBusy(accountId)) {
+                throw IllegalStateException("该账号正在执行后台任务，请等待完成后再删除")
             }
-        }
+            val accounts = database.accountDao().listAll()
+            if (accounts.none { it.id == accountId }) return false
+            if (accounts.size <= 1) {
+                throw IllegalStateException("至少保留 1 个抖音账号")
+            }
 
-        if (onClearAccountCookies != null) {
-            onClearAccountCookies.invoke(accountId)
-        } else {
-            defaultClearAccountCookies(accountId)
-        }
-        val profileName = WebViewProfileRegistry.profileNameForAccount(accountId)
-        if (profileName != WebViewProfileRegistry.DEFAULT_PROFILE_NAME) {
-            pendingProfileCleanupStore.enqueue(profileName)
-        }
+            val candidatePaths = database.templateDao().listTemplates(accountId)
+                .mapNotNull { it.imagePath?.trim()?.takeIf { p -> p.isNotEmpty() } }
+                .toSet()
 
-        val remainingIds = database.accountDao().listAll().map { it.id }
-        io.github.oinzc.flamecontractor.core.storage.OfficialSparkLitStore.globalOrNull()
-            ?.clearForAccount(accountId)
-        io.github.oinzc.flamecontractor.core.storage.SchedulePreferencesStore.globalOrNull()
-            ?.clearForAccount(accountId)
-        activeAccountStore.reconcileWithAvailableAccounts(remainingIds)
-        onScheduleChanged()
-        return true
+            database.withTransaction {
+                database.sendJobDao().deleteAllByAccount(accountId)
+                database.targetDao().deleteAllByAccount(accountId)
+                database.scanRunDao().deleteAllByAccount(accountId)
+                database.templateDao().deleteAllByAccount(accountId)
+                database.accountDao().deleteById(accountId)
+            }
+
+            if (candidatePaths.isNotEmpty()) {
+                val remainingRefs = database.templateDao().listAllReferencedImagePaths().toSet()
+                for (path in candidatePaths) {
+                    imageStore.deleteIfUnreferenced(path, remainingRefs)
+                }
+            }
+
+            if (onClearAccountCookies != null) {
+                onClearAccountCookies.invoke(accountId)
+            } else {
+                defaultClearAccountCookies(accountId)
+            }
+            val profileName = WebViewProfileRegistry.profileNameForAccount(accountId)
+            if (profileName != WebViewProfileRegistry.DEFAULT_PROFILE_NAME) {
+                pendingProfileCleanupStore.enqueue(profileName)
+            }
+
+            val remainingIds = database.accountDao().listAll().map { it.id }
+            io.github.oinzc.flamecontractor.core.storage.OfficialSparkLitStore.globalOrNull()
+                ?.clearForAccount(accountId)
+            io.github.oinzc.flamecontractor.core.storage.SchedulePreferencesStore.globalOrNull()
+                ?.clearForAccount(accountId)
+            activeAccountStore.reconcileWithAvailableAccounts(remainingIds)
+            onScheduleChanged()
+            true
+        } finally {
+            runCatching { deletionLock.close() }
+        }
     }
 
     private suspend fun defaultClearAccountCookies(accountId: String) {

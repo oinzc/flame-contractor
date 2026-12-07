@@ -232,6 +232,23 @@ class SendConfirmerTest {
             ClickDispatchOutcome.ABORT_RETRYABLE,
             SendConfirmer.classifyIrreversibleClickResult(mapOf("clicked" to false)),
         )
+        // 非空但缺少明确 clicked == false（例如空对象、报错对象、null 或非布尔值）绝不可退回可重试
+        assertEquals(
+            ClickDispatchOutcome.PROCEED_TO_CONFIRM,
+            SendConfirmer.classifyIrreversibleClickResult(emptyMap()),
+        )
+        assertEquals(
+            ClickDispatchOutcome.PROCEED_TO_CONFIRM,
+            SendConfirmer.classifyIrreversibleClickResult(mapOf("error" to "timeout")),
+        )
+        assertEquals(
+            ClickDispatchOutcome.PROCEED_TO_CONFIRM,
+            SendConfirmer.classifyIrreversibleClickResult(mapOf("clicked" to null)),
+        )
+        assertEquals(
+            ClickDispatchOutcome.PROCEED_TO_CONFIRM,
+            SendConfirmer.classifyIrreversibleClickResult(mapOf("clicked" to "false")),
+        )
 
         // 1) 文本发送：clickResult == null（求值超时）且未出现成功证据时必须落 UNKNOWN_REQUIRES_REVIEW，绝不重发
         var fakeNow = 1_000L

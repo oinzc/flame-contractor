@@ -8,6 +8,11 @@ import io.github.oinzc.flamecontractor.data.db.DEFAULT_ACCOUNT_ID
 import io.github.oinzc.flamecontractor.data.db.JobStatus
 import io.github.oinzc.flamecontractor.data.db.SendJobEntity
 import io.github.oinzc.flamecontractor.domain.SendGuard
+import io.github.oinzc.flamecontractor.execution.AccountExecutionSnapshot
+import io.github.oinzc.flamecontractor.execution.ActiveRunSummary
+import io.github.oinzc.flamecontractor.execution.ExecutionCommandKind
+import io.github.oinzc.flamecontractor.execution.ExecutionRequestPhase
+import io.github.oinzc.flamecontractor.execution.QueuedTaskInfo
 import io.github.oinzc.flamecontractor.ui.shell.MainNavState
 import java.time.Instant
 import java.time.LocalDateTime
@@ -78,6 +83,47 @@ class FlameStatusWidgetSnapshotTest {
         messageSlotId = slotId,
         status = status,
     )
+
+    @Test
+    fun `selected account shows submitting queued and running with Room fallback`() {
+        val account = sampleAccount(id = "acct-2")
+        val task = QueuedTaskInfo("request", account.id, ExecutionCommandKind.MANUAL_RESUME_BATCH)
+        val queued = AccountExecutionSnapshot(account.id, queued = listOf(task))
+        val active = ActiveRunSummary(task.requestId, account.id, task.kind)
+        fun calculate(execution: AccountExecutionSnapshot?, status: AccountStatus = AccountStatus.HEALTHY) =
+            FlameStatusWidgetCalculator.calculate(
+                account = account.copy(status = status),
+                enabledTargets = emptyList(),
+                todayJobs = emptyList(),
+                unknownReviewCount = 0,
+                now = instantAt(2026, 11, 23, 18, 0),
+                accountExecution = execution,
+            )
+
+        assertEquals("排队中", calculate(queued).statusLabel)
+        assertEquals("排队中", calculate(queued.copy(
+            queued = emptyList(),
+            submitting = task.copy(phase = ExecutionRequestPhase.SUBMITTING),
+        )).statusLabel)
+        val running = calculate(queued.copy(active = active))
+        assertEquals("执行中", running.statusLabel)
+        assertEquals(WidgetStatusTone.RUNNING, running.statusTone)
+        assertEquals("运行正常", calculate(queued.copy(accountId = DEFAULT_ACCOUNT_ID)).statusLabel)
+        assertEquals("执行中", calculate(null, AccountStatus.RUNNING).statusLabel)
+
+        // 待核对告警优先于执行中/排队中展示，防止用户忽略 UNKNOWN_REQUIRES_REVIEW
+        val withUnknown = FlameStatusWidgetCalculator.calculate(
+            account = account,
+            enabledTargets = emptyList(),
+            todayJobs = emptyList(),
+            unknownReviewCount = 2,
+            now = instantAt(2026, 11, 23, 18, 0),
+            accountExecution = queued.copy(active = active),
+        )
+        assertEquals(WidgetStatusTone.DANGER, withUnknown.statusTone)
+        assertTrue(withUnknown.isAlert)
+        assertFalse(withUnknown.statusLabel == "执行中")
+    }
 
     @Test
     fun `normal progress renders healthy pill next wake time and scan action`() {

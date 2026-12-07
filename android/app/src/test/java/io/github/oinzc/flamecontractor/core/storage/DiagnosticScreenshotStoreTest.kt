@@ -153,4 +153,26 @@ class DiagnosticScreenshotStoreTest {
             assertNotNull("Expected fresh job job-%02d kept".format(i), store.resolveJobLatestFile("job-%02d".format(i)))
         }
     }
+
+    @Test
+    fun globalCaptureSlotAllowsOnlyOneInFlightCaptureAndReleasesAfterFailure() {
+        assertFalse(DiagnosticScreenshotStore.isCaptureInFlight())
+        var nestedResult: String? = "not-called"
+        val outer = DiagnosticScreenshotStore.tryWithGlobalCaptureSlot {
+            assertTrue(DiagnosticScreenshotStore.isCaptureInFlight())
+            nestedResult = DiagnosticScreenshotStore.tryWithGlobalCaptureSlot { "second" }
+            "first"
+        }
+        assertEquals("first", outer)
+        assertNull(nestedResult)
+        assertFalse(DiagnosticScreenshotStore.isCaptureInFlight())
+
+        val threw = runCatching {
+            DiagnosticScreenshotStore.tryWithGlobalCaptureSlot<Unit> {
+                throw IllegalStateException("boom")
+            }
+        }.isFailure
+        assertTrue(threw)
+        assertFalse(DiagnosticScreenshotStore.isCaptureInFlight())
+    }
 }

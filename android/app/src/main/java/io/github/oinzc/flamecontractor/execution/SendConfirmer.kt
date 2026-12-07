@@ -84,7 +84,7 @@ object SendConfirmer {
      * - 若求值超时或异常返回 `null`（点击结果未知），绝不退回可重试，必须进入确认轮询并在未证实时落 `UNKNOWN_REQUIRES_REVIEW`。
      */
     fun classifyIrreversibleClickResult(clickResult: Map<String, Any?>?): ClickDispatchOutcome {
-        if (clickResult != null && !clickResult.boolOrDefault("clicked", false)) {
+        if (clickResult != null && clickResult["clicked"] == false) {
             return ClickDispatchOutcome.ABORT_RETRYABLE
         }
         return ClickDispatchOutcome.PROCEED_TO_CONFIRM

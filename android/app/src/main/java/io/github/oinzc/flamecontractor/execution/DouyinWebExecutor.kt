@@ -23,18 +23,22 @@ import io.github.oinzc.flamecontractor.core.identity.IdentityRecord
 import io.github.oinzc.flamecontractor.core.identity.MatchStatus
 import io.github.oinzc.flamecontractor.core.selectors.SelectorBundle
 import io.github.oinzc.flamecontractor.core.selectors.SelectorBundleStore
+import io.github.oinzc.flamecontractor.core.storage.TemplateImagePinRegistry
 import io.github.oinzc.flamecontractor.core.storage.TemplateImageStoreUtils
 import io.github.oinzc.flamecontractor.data.db.ContractTargetEntity
 import io.github.oinzc.flamecontractor.data.db.DEFAULT_ACCOUNT_ID
 import io.github.oinzc.flamecontractor.data.db.FailureClass
 import io.github.oinzc.flamecontractor.data.db.JobStatus
 import io.github.oinzc.flamecontractor.domain.AuthProbeOutcome
+import io.github.oinzc.flamecontractor.execution.webview.CookieFlushCoordinator
 import io.github.oinzc.flamecontractor.execution.webview.DesktopWebViewFactory
 import java.io.File
 import java.io.FileInputStream
+import java.util.Collections
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -111,6 +115,8 @@ class DouyinWebExecutor(
         SelectorBundleStore(context.applicationContext ?: context),
 ) {
     private val appContext: Context = context.applicationContext ?: context
+    private val sessionGenerationSeq = AtomicLong(0L)
+    private val deadWebViews: MutableSet<WebView> = Collections.newSetFromMap(ConcurrentHashMap())
 
     class SessionHandle internal constructor(
         internal val webView: WebView,
@@ -124,10 +130,13 @@ class DouyinWebExecutor(
         val accountId: String = DEFAULT_ACCOUNT_ID,
         val profileName: String = WebViewProfileRegistry.DEFAULT_PROFILE_NAME,
         internal val fileChooserSlot: PendingFileChooserSlot<Uri> = PendingFileChooserSlot(),
+        internal val renderProcessGone: AtomicBoolean = AtomicBoolean(false),
+        val sessionGeneration: Long = 0L,
     ) {
         internal var warmedUp: Boolean = false
         internal var cachedIdentitiesLoaded: Boolean = false
         internal var fallbackHookInjected: Boolean = false
+        val isRenderProcessGone: Boolean get() = renderProcessGone.get()
     }
 
     /**
@@ -138,17 +147,23 @@ class DouyinWebExecutor(
     internal class PendingFileChooserSlot<T : Any> {
         private val lock = Any()
         private var currentRequest: Request<T>? = null
+        private var currentGeneration: Long = 0L
 
         class Request<T : Any>(
             val id: String = UUID.randomUUID().toString(),
             val payload: T,
             val triggered: CompletableDeferred<Boolean> = CompletableDeferred(),
+            val generation: Long = 0L,
         )
 
         fun arm(payload: T): Request<T> {
-            val req = Request(payload = payload)
-            val prev = synchronized(lock) {
-                currentRequest.also { currentRequest = req }
+            val prev: Request<T>?
+            val req = synchronized(lock) {
+                currentGeneration += 1L
+                val created = Request(payload = payload, generation = currentGeneration)
+                prev = currentRequest
+                currentRequest = created
+                created
             }
             if (prev != null && !prev.triggered.isCompleted) {
                 prev.triggered.complete(false)
@@ -158,8 +173,9 @@ class DouyinWebExecutor(
 
         fun disarm(request: Request<T>) {
             synchronized(lock) {
-                if (currentRequest?.id == request.id) {
+                if (currentRequest?.id == request.id && currentRequest?.generation == request.generation) {
                     currentRequest = null
+                    currentGeneration += 1L
                 }
             }
             if (!request.triggered.isCompleted) {
@@ -169,6 +185,7 @@ class DouyinWebExecutor(
 
         fun clear() {
             val prev = synchronized(lock) {
+                currentGeneration += 1L
                 currentRequest.also { currentRequest = null }
             }
             if (prev != null && !prev.triggered.isCompleted) {
@@ -176,9 +193,26 @@ class DouyinWebExecutor(
             }
         }
 
-        fun handleShowFileChooser(deliverResult: (Array<T>?) -> Unit): Boolean {
+        fun handleShowFileChooser(
+            isAcceptable: () -> Boolean = { true },
+            deliverResult: (Array<T>?) -> Unit,
+        ): Boolean {
+            if (!isAcceptable()) {
+                try {
+                    deliverResult(null)
+                } catch (_: Throwable) {
+                }
+                return true
+            }
             val req = synchronized(lock) {
-                currentRequest.also { currentRequest = null }
+                val candidate = currentRequest
+                if (candidate != null && candidate.generation == currentGeneration) {
+                    currentRequest = null
+                    currentGeneration += 1L
+                    candidate
+                } else {
+                    null
+                }
             }
             if (req == null) {
                 try {
@@ -587,10 +621,16 @@ class DouyinWebExecutor(
 
     suspend fun <T> withOffscreenSession(
         accountId: String = DEFAULT_ACCOUNT_ID,
+        coldStartDelayMs: Long = 0L,
+        onRenderProcessGone: ((didCrash: Boolean, rendererPriorityAtExit: Int) -> Unit)? = null,
         block: suspend (SessionHandle) -> T,
     ): T {
+        if (coldStartDelayMs > 0L) {
+            delay(coldStartDelayMs)
+        }
         val bundle = selectorBundleStore.current()
         val profileName = WebViewProfileRegistry.profileNameForAccount(accountId)
+        val sessionGen = sessionGenerationSeq.incrementAndGet()
         val fileChooserSlot = PendingFileChooserSlot<Uri>()
         val bridgeScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         val identityStore = IdentityStore()
@@ -598,7 +638,9 @@ class DouyinWebExecutor(
         val mainFrameError = AtomicReference<Pair<Int, String>?>(null)
         val httpError = AtomicReference<Pair<Int, String>?>(null)
         val pageFinished = AtomicBoolean(false)
+        val renderProcessGone = AtomicBoolean(false)
         val webViewRef = AtomicReference<WebView?>(null)
+        val createdViewForCleanup = AtomicReference<WebView?>(null)
 
         return try {
             val session = withContext(Dispatchers.Main) {
@@ -610,7 +652,18 @@ class DouyinWebExecutor(
                         fileChooserParams: FileChooserParams?,
                     ): Boolean {
                         if (filePathCallback == null) return false
-                        return fileChooserSlot.handleShowFileChooser { uris ->
+                        val expectedWebView = webViewRef.get()
+                        return fileChooserSlot.handleShowFileChooser(
+                            isAcceptable = {
+                                !renderProcessGone.get() &&
+                                    expectedWebView != null &&
+                                    (webView == null || webView === expectedWebView) &&
+                                    isAcceptableImageChooserParams(
+                                        mode = fileChooserParams?.mode,
+                                        acceptTypes = fileChooserParams?.acceptTypes?.toList(),
+                                    )
+                            },
+                        ) { uris ->
                             filePathCallback.onReceiveValue(uris)
                         }
                     }
@@ -620,7 +673,9 @@ class DouyinWebExecutor(
                     widthPx = 1440,
                     heightPx = 900,
                     onPageFinished = { originPath ->
-                        if (originPath.startsWith("http://") || originPath.startsWith("https://")) {
+                        if (!renderProcessGone.get() &&
+                            (originPath.startsWith("http://") || originPath.startsWith("https://"))
+                        ) {
                             pageFinished.set(true)
                         }
                     },
@@ -633,8 +688,31 @@ class DouyinWebExecutor(
                     },
                     profileName = profileName,
                     webChromeClient = webChromeClient,
+                    onRenderProcessGone = { didCrash, priority ->
+                        if (renderProcessGone.compareAndSet(false, true)) {
+                            fileChooserSlot.clear()
+                            webViewRef.getAndSet(null)?.let { crashedView ->
+                                deadWebViews.add(crashedView)
+                                runCatching {
+                                    crashedView.removeJavascriptInterface(DouyinJsScripts.DEFAULT_BRIDGE_NAME)
+                                    crashedView.destroy()
+                                }
+                            }
+                            ProcessWebViewSlotRegistry.shared.recordRenderProcessGone()
+                            DiagnosticLogStore.recordGlobal(
+                                category = "WEBVIEW",
+                                event = "render_process_gone",
+                                level = "WARN",
+                                detail = "didCrash=$didCrash priority=$priority gen=$sessionGen",
+                                accountTag = DiagnosticLogStore.safeAccountTag(accountId),
+                            )
+                            runCatching { onRenderProcessGone?.invoke(didCrash, priority) }
+                        }
+                        true
+                    },
                 )
                 createdWebView.addJavascriptInterface(bridge, DouyinJsScripts.DEFAULT_BRIDGE_NAME)
+                createdViewForCleanup.set(createdWebView)
                 webViewRef.set(createdWebView)
                 val webViewPkgVersion = WebViewCompat.getCurrentWebViewPackage(appContext)?.versionName.orEmpty()
                 createdWebView.loadUrl(bundle.chatUrl)
@@ -650,6 +728,8 @@ class DouyinWebExecutor(
                     accountId = accountId,
                     profileName = profileName,
                     fileChooserSlot = fileChooserSlot,
+                    renderProcessGone = renderProcessGone,
+                    sessionGeneration = sessionGen,
                 )
             }
             block(session)
@@ -658,12 +738,12 @@ class DouyinWebExecutor(
                 fileChooserSlot.clear()
                 bridge.clearAll()
                 bridgeScope.coroutineContext[Job]?.cancel()
-                withContext(Dispatchers.Main) {
-                    try {
-                        WebViewProfileRegistry.cookieManagerForProfileName(profileName).flush()
-                    } catch (_: Throwable) {
-                    }
-                    webViewRef.get()?.let { wv ->
+                val resolvedCookieManager = withContext(Dispatchers.Main) {
+                    val cm = runCatching {
+                        WebViewProfileRegistry.cookieManagerForProfileName(profileName)
+                    }.getOrNull()
+                    webViewRef.getAndSet(null)?.let { wv ->
+                        deadWebViews.add(wv)
                         try {
                             wv.stopLoading()
                             wv.removeJavascriptInterface(DouyinJsScripts.DEFAULT_BRIDGE_NAME)
@@ -671,7 +751,15 @@ class DouyinWebExecutor(
                         } catch (_: Throwable) {
                         }
                     }
+                    createdViewForCleanup.getAndSet(null)?.let(deadWebViews::remove)
+                    cm
                 }
+                // 使用有界异步合并落盘替代 Main 线程同步 flush()，超时则转后台继续完成
+                CookieFlushCoordinator.flushNow(
+                    profileName = profileName,
+                    preResolvedCookieManager = resolvedCookieManager,
+                    timeoutMs = 1_200L,
+                )
             }
         }
     }
@@ -791,6 +879,7 @@ class DouyinWebExecutor(
         onStageSending: (suspend () -> Unit)? = null,
         onStageConfirming: (suspend () -> Unit)? = null,
         accountId: String = DEFAULT_ACCOUNT_ID,
+        canDispatchFallbackClick: (() -> Boolean)? = null,
     ): SendExecutionResult {
         if (session == null) {
             return withOffscreenSession(accountId = accountId) { created ->
@@ -812,6 +901,7 @@ class DouyinWebExecutor(
                     fallbackIndex = fallbackIndex,
                     onStageSending = onStageSending,
                     onStageConfirming = onStageConfirming,
+                    canDispatchFallbackClick = canDispatchFallbackClick,
                 )
             }
         }
@@ -824,6 +914,7 @@ class DouyinWebExecutor(
             fallbackIndex = fallbackIndex,
             onStageSending = onStageSending,
             onStageConfirming = onStageConfirming,
+            canDispatchFallbackClick = canDispatchFallbackClick,
         )
     }
 
@@ -1139,6 +1230,7 @@ class DouyinWebExecutor(
         fallbackIndex: Int? = null,
         onStageSending: (suspend () -> Unit)? = null,
         onStageConfirming: (suspend () -> Unit)? = null,
+        canDispatchFallbackClick: (() -> Boolean)? = null,
     ): SendExecutionResult {
         val bundle = selectorBundleStore.current()
         val opened = openConversation(
@@ -1207,7 +1299,7 @@ class DouyinWebExecutor(
                 }
             }
 
-            // 必须在表情面板就绪后、点击表情前一刻采样发送前媒体基线，防止历史气泡延迟渲染误判成功
+            // 必须在表情面板就绪后、点击表情前一刻采样发送前媒体基线与编辑器草稿基线，防止历史气泡或旧草稿误判
             val beforeMediaObj = evalObject(
                 session.webView,
                 DouyinJsScripts.buildSampleOutgoingMediaMultisetJs(bundle),
@@ -1215,6 +1307,15 @@ class DouyinWebExecutor(
             val beforeMultiset = SendConfirmer.toMultiset(
                 beforeMediaObj?.stringListOrEmpty("signatures").orEmpty(),
             )
+            val hadFailureMarkerBeforeClick =
+                beforeMediaObj?.boolOrDefault("failureMarkerHit", false) == true
+            val beforeDraftProbe = evalObject(
+                session.webView,
+                DouyinJsScripts.buildInspectPendingStickerDraftJs(bundle),
+            )
+            val editorWasEmptyBeforeClick =
+                beforeDraftProbe?.boolOrDefault("editorFound", false) == true &&
+                    beforeDraftProbe.boolOrDefault("hasDraft", true) == false
 
             onStageConfirming?.invoke()
 
@@ -1262,7 +1363,20 @@ class DouyinWebExecutor(
                     observedConversationType = opened.observedConversationType,
                 )
             }
+            val firstClickExplicitlyTrue = clickStickerRes?.get("clicked") == true
             if (firstOutcome == ConfirmOutcome.RETRYABLE_FAILURE) {
+                if (!firstClickExplicitlyTrue || hadFailureMarkerBeforeClick) {
+                    return SendExecutionResult(
+                        jobStatus = JobStatus.UNKNOWN_REQUIRES_REVIEW,
+                        failureClass = FailureClass.UNKNOWN_OUTCOME,
+                        inputMethodUsed = "sticker_click",
+                        summaryDetail = "表情点击结果未明或页面原有发送失败标记，为防误判自动重发已转人工核对",
+                        observedPlatformUserId = opened.observedPlatformUserId,
+                        observedPlatformHandle = opened.observedPlatformHandle,
+                        observedPlatformConversationId = opened.observedPlatformConversationId,
+                        observedConversationType = opened.observedConversationType,
+                    )
+                }
                 return SendExecutionResult(
                     jobStatus = JobStatus.FAILED_RETRYABLE,
                     failureClass = FailureClass.OTHER,
@@ -1271,39 +1385,60 @@ class DouyinWebExecutor(
                 )
             }
 
-            // 未一点即发时，仅在发布按钮明确可用（或求值结果未知）时补点一次发布按钮并再次轮询 15s
-            val sendBtnRes = evalObject(session.webView, DouyinJsScripts.buildClickSendButtonJs(bundle))
-            if (SendConfirmer.classifyIrreversibleClickResult(sendBtnRes) ==
-                ClickDispatchOutcome.PROCEED_TO_CONFIRM
-            ) {
-                val secondOutcome = SendConfirmer.confirmStickerAfterClick(
-                    clickResult = sendBtnRes,
-                    beforeMultiset = beforeMultiset,
-                    postClickSettleMs = 0L,
-                    timeoutMs = SendConfirmer.DEFAULT_CONFIRM_TIMEOUT_MS,
-                    pollIntervalMs = SendConfirmer.DEFAULT_POLL_INTERVAL_MS,
-                    clockMs = { SystemClock.elapsedRealtime() },
-                ) {
-                    sampleStickerPoll(session, bundle)
-                }
-                if (secondOutcome == ConfirmOutcome.SUCCEEDED) {
-                    return SendExecutionResult(
-                        jobStatus = JobStatus.SUCCEEDED,
-                        inputMethodUsed = "sticker_click",
-                        summaryDetail = "表情通过发布按钮补发后已确认成功",
-                        observedPlatformUserId = opened.observedPlatformUserId,
-                        observedPlatformHandle = opened.observedPlatformHandle,
-                        observedPlatformConversationId = opened.observedPlatformConversationId,
-                        observedConversationType = opened.observedConversationType,
-                    )
-                }
-                if (secondOutcome == ConfirmOutcome.RETRYABLE_FAILURE) {
-                    return SendExecutionResult(
-                        jobStatus = JobStatus.FAILED_RETRYABLE,
-                        failureClass = FailureClass.OTHER,
-                        inputMethodUsed = "sticker_click",
-                        summaryDetail = "表情发送触发失败重试标记",
-                    )
+            // 仅当首击明确返回 clicked == true、点击前编辑器确认为空、点击后观测到新增待发送草稿，
+            // 且尚未跨日/超过定时发送截止时间时，才补点一次发布按钮；否则一律转人工核对。
+            val canAttemptFallback = firstClickExplicitlyTrue && editorWasEmptyBeforeClick
+            val editorHasPendingDraft = if (canAttemptFallback) {
+                val draftProbe = evalObject(
+                    session.webView,
+                    DouyinJsScripts.buildInspectPendingStickerDraftJs(bundle),
+                )
+                draftProbe?.boolOrDefault("editorFound", false) == true &&
+                    draftProbe.boolOrDefault("hasDraft", false) == true
+            } else {
+                false
+            }
+            var skippedFallbackDueToBoundary = false
+            if (canAttemptFallback && editorHasPendingDraft) {
+                if (canDispatchFallbackClick?.invoke() == false) {
+                    skippedFallbackDueToBoundary = true
+                } else {
+                    val sendBtnRes = evalObject(session.webView, DouyinJsScripts.buildClickSendButtonJs(bundle))
+                    if (SendConfirmer.classifyIrreversibleClickResult(sendBtnRes) ==
+                        ClickDispatchOutcome.PROCEED_TO_CONFIRM
+                    ) {
+                        val secondOutcome = SendConfirmer.confirmStickerAfterClick(
+                            clickResult = sendBtnRes,
+                            beforeMultiset = beforeMultiset,
+                            postClickSettleMs = 0L,
+                            timeoutMs = SendConfirmer.DEFAULT_CONFIRM_TIMEOUT_MS,
+                            pollIntervalMs = SendConfirmer.DEFAULT_POLL_INTERVAL_MS,
+                            clockMs = { SystemClock.elapsedRealtime() },
+                        ) {
+                            sampleStickerPoll(session, bundle)
+                        }
+                        if (secondOutcome == ConfirmOutcome.SUCCEEDED) {
+                            return SendExecutionResult(
+                                jobStatus = JobStatus.SUCCEEDED,
+                                inputMethodUsed = "sticker_click",
+                                summaryDetail = "表情通过发布按钮补发后已确认成功",
+                                observedPlatformUserId = opened.observedPlatformUserId,
+                                observedPlatformHandle = opened.observedPlatformHandle,
+                                observedPlatformConversationId = opened.observedPlatformConversationId,
+                                observedConversationType = opened.observedConversationType,
+                            )
+                        }
+                        // 首击已进入不确定态（可能已发出），即使二次补点轮询命中失败标记也绝不降级为可重试，
+                        // 统一保留 UNKNOWN_REQUIRES_REVIEW 交由人工核对。
+                        if (secondOutcome == ConfirmOutcome.RETRYABLE_FAILURE) {
+                            return SendExecutionResult(
+                                jobStatus = JobStatus.UNKNOWN_REQUIRES_REVIEW,
+                                failureClass = FailureClass.UNKNOWN_OUTCOME,
+                                inputMethodUsed = "sticker_click",
+                                summaryDetail = "表情首击结果未明且补点发送出现失败标记，已转人工核对以防重复发送",
+                            )
+                        }
+                    }
                 }
             }
 
@@ -1311,7 +1446,11 @@ class DouyinWebExecutor(
                 jobStatus = JobStatus.UNKNOWN_REQUIRES_REVIEW,
                 failureClass = FailureClass.UNKNOWN_OUTCOME,
                 inputMethodUsed = "sticker_click",
-                summaryDetail = "已点击目标表情（$clickMethod/$targetTag，发送前媒体数 ${beforeMultiset.values.sum()}）但未检测到新增媒体气泡，已阻止重复点击",
+                summaryDetail = if (skippedFallbackDueToBoundary) {
+                    "已点击目标表情（$clickMethod/$targetTag）但未检测到新增媒体气泡，且已超过业务日或定时截止时间，已停止补点并转人工核对"
+                } else {
+                    "已点击目标表情（$clickMethod/$targetTag，发送前媒体数 ${beforeMultiset.values.sum()}）但未检测到新增媒体气泡，已阻止重复点击"
+                },
                 observedPlatformUserId = opened.observedPlatformUserId,
                 observedPlatformHandle = opened.observedPlatformHandle,
                 observedPlatformConversationId = opened.observedPlatformConversationId,
@@ -1332,9 +1471,32 @@ class DouyinWebExecutor(
         onStageSending: (suspend () -> Unit)? = null,
         onStageConfirming: (suspend () -> Unit)? = null,
     ): SendExecutionResult {
-        if (!isValidImageFile(imageFile)) {
-            return missingImageTerminalResult()
+        val imagePin = TemplateImagePinRegistry.pin(imageFile?.absolutePath)
+        return try {
+            if (!isValidImageFile(imageFile)) {
+                return missingImageTerminalResult()
+            }
+            sendImageInSessionPinned(
+                session = session,
+                target = target,
+                imageFile = imageFile!!,
+                imageContentUri = imageContentUri,
+                onStageSending = onStageSending,
+                onStageConfirming = onStageConfirming,
+            )
+        } finally {
+            runCatching { imagePin?.close() }
         }
+    }
+
+    private suspend fun sendImageInSessionPinned(
+        session: SessionHandle,
+        target: ContractTargetEntity,
+        imageFile: File,
+        imageContentUri: Uri?,
+        onStageSending: (suspend () -> Unit)? = null,
+        onStageConfirming: (suspend () -> Unit)? = null,
+    ): SendExecutionResult {
         val bundle = selectorBundleStore.current()
         val transport = object : ImageSendTransport {
             override suspend fun openTargetConversation(
@@ -2700,9 +2862,11 @@ class DouyinWebExecutor(
             }
         }
 
-    private suspend fun evalJsRaw(webView: WebView, script: String): String? =
-        withTimeoutOrNull(JS_EVAL_TIMEOUT_MS) {
+    private suspend fun evalJsRaw(webView: WebView, script: String): String? {
+        if (deadWebViews.contains(webView)) return null
+        return withTimeoutOrNull(JS_EVAL_TIMEOUT_MS) {
             withContext(Dispatchers.Main) {
+                if (deadWebViews.contains(webView)) return@withContext null
                 suspendCancellableCoroutine { cont ->
                     try {
                         webView.evaluateJavascript(script) { value ->
@@ -2718,6 +2882,7 @@ class DouyinWebExecutor(
                 }
             }
         }
+    }
 
     @Suppress("UNCHECKED_CAST")
     private suspend fun evalObject(webView: WebView, script: String): Map<String, Any?>? {
@@ -3144,6 +3309,28 @@ class DouyinWebExecutor(
             if (clientHeight <= 0) return SCAN_DEFAULT_STEP_PX
             return (clientHeight * 0.60).toInt().coerceIn(SCAN_MIN_STEP_PX, SCAN_MAX_STEP_PX)
         }
+
+        internal fun isAcceptableImageChooserParams(
+            mode: Int?,
+            acceptTypes: List<String>?,
+        ): Boolean {
+            if (mode == WebChromeClient.FileChooserParams.MODE_SAVE) return false
+            val normalized = acceptTypes
+                ?.flatMap { it.split(',') }
+                ?.map { it.trim().lowercase() }
+                ?.filter { it.isNotEmpty() }
+                .orEmpty()
+            if (normalized.isEmpty()) return true
+            return normalized.any { token ->
+                token == "*/*" ||
+                    token.startsWith("image/") ||
+                    token in IMAGE_FILE_EXTENSIONS
+            }
+        }
+
+        private val IMAGE_FILE_EXTENSIONS = setOf(
+            ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".heic", ".heif",
+        )
 
         internal fun decideNextScanScrollStep(
             state: ScanScrollState,

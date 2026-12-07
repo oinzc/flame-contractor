@@ -191,6 +191,26 @@ class AccountManagerTest {
         }
         assertNotNull(db.fakeAccountDao.getAccount("acct-2"))
         assertFalse(manager.deleteAccount("missing-id"))
+
+        // 同账号持有 ExecutionMutex Profile 锁时，即使 isAccountBusy 回调返回 false 也必须原子拒绝删号
+        busyAccountId = null
+        val scopeKey = io.github.oinzc.flamecontractor.execution.ExecutionMutex.scopeKeyForAccount(
+            accountId = "acct-2",
+            multiProfileSupported = true,
+        )
+        val token = io.github.oinzc.flamecontractor.execution.ExecutionMutex.tryAcquireSession(
+            owner = "test_run",
+            scopeKey = scopeKey,
+        )
+        assertNotNull(token)
+        try {
+            assertFailsWithMessage("正在执行后台任务") {
+                manager.deleteAccount("acct-2")
+            }
+            assertNotNull(db.fakeAccountDao.getAccount("acct-2"))
+        } finally {
+            io.github.oinzc.flamecontractor.execution.ExecutionMutex.releaseSession(token)
+        }
     }
 
     @Test

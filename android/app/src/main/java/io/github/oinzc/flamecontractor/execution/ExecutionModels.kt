@@ -1,11 +1,15 @@
 package io.github.oinzc.flamecontractor.execution
 
 import io.github.oinzc.flamecontractor.core.identity.MatchStatus
+import io.github.oinzc.flamecontractor.data.db.DEFAULT_ACCOUNT_ID
+import java.util.Collections
 import java.util.Locale
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 
 enum class LoginMode {
     PRESERVE_SESSION,
@@ -294,25 +298,484 @@ data class ExecutionLiveState(
     val lastBatchMode: String? = null,
 )
 
-object ExecutionRuntimeBus {
+enum class ExecutionCommandKind(
+    val defaultLabel: String,
+    val isSend: Boolean = false,
+    val isAutomatic: Boolean = false,
+    val isScan: Boolean = false,
+) {
+    MANUAL_RESUME_BATCH("补发未完成", isSend = true),
+    MANUAL_FORCE_BATCH("全量强制重发", isSend = true),
+    MANUAL_SINGLE_SEND("单发", isSend = true),
+    MANUAL_SCAN("扫描会话", isScan = true),
+    MANUAL_PROBE("结构体检"),
+    SCHEDULED_SEND("定时续火", isSend = true, isAutomatic = true),
+    AUTH_RECHECK("登录复检", isAutomatic = true),
+    AUTO_SCAN("自动扫描", isAutomatic = true, isScan = true),
+    WAKE_SELF_TEST("唤醒自测"),
+    OTHER("执行任务"),
+}
 
+enum class ExecutionRequestPhase {
+    SUBMITTING, QUEUED, RUNNING, COMPLETED, FAILED, REJECTED, CANCELLED, EXPIRED,
+}
+
+enum class ExecutionRunStage(val userMessage: String) {
+    PREPARING("准备中"),
+    AUTH("鉴权中"),
+    LOCATING("定位好友"),
+    SENDING("发送中"),
+    CONFIRMING("确认中"),
+    SCANNING("扫描中"),
+    FINISHING("收尾中"),
+}
+
+enum class QueueReason(val userMessage: String) {
+    SLOTS_FULL("2 个账号正在执行，等待空位"),
+    SAME_ACCOUNT_BUSY("等待本账号当前任务完成"),
+    ACCOUNT_LOGIN_ACTIVE("等待该账号登录完成"),
+    LOGIN_WAITING_PRIORITY("等待登录页优先使用空位"),
+    AUTO_SLOT_LIMIT("已有定时任务执行中，排队等待空位"),
+    LOW_MEMORY("设备可用内存紧张，临时单账号执行，等待空位"),
+    RENDERER_COOLDOWN("WebView 刚恢复，临时单账号执行，等待空位"),
+    NO_MULTI_PROFILE("当前 WebView 不支持多账号隔离，排队串行中"),
+    DUPLICATE_SELF_UID("疑似与运行中账号绑定同一抖音号，等待串行执行"),
+    IDENTITY_UNVERIFIED("账号身份尚未核验，等待串行执行"),
+}
+
+data class QueuedTaskInfo(
+    val requestId: String,
+    val accountId: String,
+    val kind: ExecutionCommandKind,
+    val label: String = kind.defaultLabel,
+    val phase: ExecutionRequestPhase = ExecutionRequestPhase.QUEUED,
+    val queueReason: QueueReason? = null,
+    val aheadCount: Int = 0,
+    val enqueuedAtEpochMs: Long = 0L,
+    val queuedBusinessDate: String? = null,
+    val targetId: String? = null,
+)
+
+data class ActiveRunSummary(
+    val requestId: String,
+    val accountId: String,
+    val kind: ExecutionCommandKind,
+    val label: String = kind.defaultLabel,
+    val stage: ExecutionRunStage = ExecutionRunStage.PREPARING,
+    val currentTask: String? = null,
+    val progressCurrent: Int = 0,
+    val progressTotal: Int = 0,
+    val scanDiscoveredCount: Int = 0,
+    val startedAtEpochMs: Long = 0L,
+    val isAutomatic: Boolean = kind.isAutomatic,
+)
+
+data class ExecutionReceipt(
+    val requestId: String,
+    val accountId: String,
+    val kind: ExecutionCommandKind,
+    val phase: ExecutionRequestPhase,
+    val message: String? = null,
+    val skipSummary: String? = null,
+    val errorSummary: String? = null,
+    val batchMode: String? = null,
+    val successCount: Int = 0,
+    val skippedCount: Int = 0,
+    val failedCount: Int = 0,
+    val unknownReviewCount: Int = 0,
+    val scanRunId: String? = null,
+    val finishedAtEpochMs: Long,
+)
+
+data class AccountExecutionSnapshot(
+    val accountId: String,
+    val submitting: QueuedTaskInfo? = null,
+    val active: ActiveRunSummary? = null,
+    val queued: List<QueuedTaskInfo> = emptyList(),
+    val lastReceipt: ExecutionReceipt? = null,
+    val recentReceipts: Map<String, ExecutionReceipt> = emptyMap(),
+    val requestAliases: Map<String, String> = emptyMap(),
+    val latestScanSnapshot: ScanReconciliationSnapshot? = null,
+    val latestProbeReport: StructureProbeReport? = null,
+    val needsLoginChoicePrompt: Boolean = false,
+    val duplicateSelfUidWarning: String? = null,
+    val lastUpdatedAtEpochMs: Long = 0L,
+) {
+    val isBusy: Boolean get() = isSubmitting || isRunning || isQueued
+    val isRunning: Boolean get() = active != null
+    val isQueued: Boolean get() = queued.isNotEmpty()
+    val isSubmitting: Boolean get() = submitting != null
+    val primaryQueued: QueuedTaskInfo? get() = queued.firstOrNull()
+    fun receiptFor(requestId: String): ExecutionReceipt? {
+        var current = requestId
+        val visited = HashSet<String>(4)
+        while (visited.add(current)) {
+            recentReceipts[current]?.let { return it }
+            lastReceipt?.takeIf { it.requestId == current }?.let { return it }
+            current = requestAliases[current] ?: break
+        }
+        return null
+    }
+}
+
+data class ExecutionSummary(
+    val runningAccountCount: Int = 0,
+    val queuedTaskCount: Int = 0,
+    val activeLoginCount: Int = 0,
+    val waitingLoginCount: Int = 0,
+    val effectiveCapacity: Int = 2,
+    val capacityDegradedReason: QueueReason? = null,
+    val hasAnyActiveOrQueued: Boolean = runningAccountCount > 0 || queuedTaskCount > 0 ||
+        activeLoginCount > 0 || waitingLoginCount > 0,
+)
+
+data class ExecutionSnapshot(
+    val byAccount: Map<String, AccountExecutionSnapshot> = emptyMap(),
+    val summary: ExecutionSummary = ExecutionSummary(),
+    val updatedAtEpochMs: Long = 0L,
+) {
+    fun account(accountId: String): AccountExecutionSnapshot =
+        byAccount[accountId] ?: AccountExecutionSnapshot(accountId)
+}
+
+object ExecutionRuntimeBus {
+    private const val RECENT_STALE_REQUEST_LIMIT = 1024
+    private const val RECENT_RECEIPTS_PER_ACCOUNT_LIMIT = 16
+    private const val RECENT_REQUEST_ALIASES_PER_ACCOUNT_LIMIT = 32
+    private val lock = Any()
+    // Coordinator admission consults only this lock. A snapshot observer can call the
+    // coordinator while publishing under the state lock without reversing the lock order.
+    private val requestLock = Any()
+    private val staleRequestIds = LinkedHashSet<String>()
+    private val submittingIds = HashSet<String>()
+    private val acknowledgedSubmissions = HashSet<String>()
+    private val _snapshot = MutableStateFlow(ExecutionSnapshot())
+    val snapshot: StateFlow<ExecutionSnapshot> = _snapshot.asStateFlow()
     private val _state = MutableStateFlow(ExecutionLiveState())
     val state: StateFlow<ExecutionLiveState> = _state.asStateFlow()
 
+    /** Legacy writers continue to own this projection until their callers migrate. */
     fun update(transform: (ExecutionLiveState) -> ExecutionLiveState) {
-        _state.update(transform)
+        synchronized(lock) { _state.value = transform(_state.value) }
     }
 
-    fun clearScanSnapshot() {
-        _state.update { it.copy(latestScanSnapshot = null) }
+    fun observeAccount(accountId: String): Flow<AccountExecutionSnapshot> =
+        snapshot.map { it.account(accountId) }.distinctUntilChanged()
+
+    fun currentAccount(accountId: String): AccountExecutionSnapshot = snapshot.value.account(accountId)
+
+    fun markSubmitting(
+        accountId: String,
+        requestId: String,
+        kind: ExecutionCommandKind,
+        label: String = kind.defaultLabel,
+        nowMs: Long = System.currentTimeMillis(),
+        queuedBusinessDate: String? = null,
+        targetId: String? = null,
+    ): Boolean = synchronized(lock) {
+        val account = currentAccount(accountId)
+        if (account.isSubmitting || account.lastReceipt?.requestId == requestId ||
+            account.active?.requestId == requestId || account.queued.any { it.requestId == requestId }
+        ) return false
+        synchronized(requestLock) {
+            if (requestId in staleRequestIds || !submittingIds.add(requestId)) return false
+        }
+        val task = QueuedTaskInfo(
+            requestId, accountId, kind, label, ExecutionRequestPhase.SUBMITTING,
+            enqueuedAtEpochMs = nowMs, queuedBusinessDate = queuedBusinessDate, targetId = targetId,
+        )
+        replaceAccount(account.copy(submitting = task), nowMs)
+        true
     }
 
-    fun clearProbeReport() {
-        _state.update { it.copy(latestProbeReport = null) }
+    /** Linearizes service acceptance against a UI timeout without clearing the visible placeholder early. */
+    internal fun acknowledgeRequest(requestId: String): Boolean = synchronized(requestLock) {
+        if (requestId in staleRequestIds) return false
+        if (requestId in submittingIds) acknowledgedSubmissions.add(requestId)
+        true
     }
 
-    fun clearLoginChoicePrompt() {
-        _state.update { it.copy(needsLoginChoicePrompt = false) }
+    fun rejectSubmitting(accountId: String, requestId: String, message: String, nowMs: Long): Boolean =
+        synchronized(lock) {
+            val account = currentAccount(accountId)
+            val item = account.submitting?.takeIf { it.requestId == requestId } ?: return false
+            synchronized(requestLock) {
+                if (requestId in acknowledgedSubmissions) return false
+                finishSubmissionLocked(requestId, stale = true)
+            }
+            publishReceipt(ExecutionReceipt(
+                requestId, accountId, item.kind, ExecutionRequestPhase.REJECTED, message, finishedAtEpochMs = nowMs,
+            ))
+            true
+        }
+
+    fun clearSubmitting(accountId: String, requestId: String): Boolean = synchronized(lock) {
+        val account = currentAccount(accountId)
+        if (account.submitting?.requestId != requestId) return false
+        synchronized(requestLock) { finishSubmissionLocked(requestId, stale = false) }
+        replaceAccount(account.copy(submitting = null), System.currentTimeMillis())
+        true
+    }
+
+    /** Records that a deduplicated request shares the lifecycle and terminal receipt of [existingRequestId]. */
+    fun recordRequestAlias(
+        accountId: String,
+        duplicateRequestId: String,
+        existingRequestId: String,
+        nowMs: Long = System.currentTimeMillis(),
+    ) = synchronized(lock) {
+        if (duplicateRequestId == existingRequestId) return@synchronized
+        val account = currentAccount(accountId)
+        val submitting = account.submitting?.takeUnless { it.requestId == duplicateRequestId }
+        if (submitting == null && account.submitting != null) {
+            synchronized(requestLock) { finishSubmissionLocked(duplicateRequestId, stale = false) }
+        }
+        val nextAliases = LinkedHashMap<String, String>(account.requestAliases)
+        nextAliases.remove(duplicateRequestId)
+        nextAliases[duplicateRequestId] = existingRequestId
+        while (nextAliases.size > RECENT_REQUEST_ALIASES_PER_ACCOUNT_LIMIT) {
+            nextAliases.remove(nextAliases.keys.first())
+        }
+        replaceAccount(
+            account.copy(
+                submitting = submitting,
+                requestAliases = Collections.unmodifiableMap(nextAliases),
+            ),
+            nowMs,
+        )
+    }
+
+    fun isRequestStaleOrRejected(requestId: String): Boolean = synchronized(requestLock) { requestId in staleRequestIds }
+
+    fun applyCoordinatorState(
+        activeByAccount: Map<String, ActiveRunSummary>,
+        queuedByAccount: Map<String, List<QueuedTaskInfo>>,
+        summary: ExecutionSummary,
+        nowMs: Long,
+        duplicateSelfUidWarnings: Map<String, String> = emptyMap(),
+    ) = synchronized(lock) {
+        val previous = _snapshot.value
+        val accounts = previous.byAccount.keys + activeByAccount.keys + queuedByAccount.keys
+        val merged = accounts.associateWith { id ->
+            val before = previous.account(id)
+            val incoming = activeByAccount[id]
+            val active = before.active?.takeIf { it.requestId == incoming?.requestId } ?: incoming
+            val queued = Collections.unmodifiableList(queuedByAccount[id].orEmpty().filterNot {
+                isRequestStaleOrRejected(it.requestId)
+            })
+            val acknowledged = before.submitting?.takeIf { item ->
+                active?.requestId == item.requestId || queued.any { it.requestId == item.requestId }
+            }
+            if (acknowledged != null) synchronized(requestLock) {
+                finishSubmissionLocked(acknowledged.requestId, stale = false)
+            }
+            val warning = duplicateSelfUidWarnings[id] ?: queued.firstOrNull {
+                it.queueReason == QueueReason.DUPLICATE_SELF_UID
+            }?.queueReason?.userMessage
+            val after = before.copy(
+                submitting = if (acknowledged != null) null else before.submitting,
+                active = active,
+                queued = queued,
+                duplicateSelfUidWarning = warning,
+            )
+            if (before == after) before else after.copy(lastUpdatedAtEpochMs = maxOf(before.lastUpdatedAtEpochMs, nowMs))
+        }
+        publish(merged, summary.copy(queuedTaskCount = merged.values.sumOf { it.queued.size }), nowMs)
+    }
+
+    fun applyCoordinatorState(coordinatorSnapshot: ExecutionSnapshot) {
+        val accounts = coordinatorSnapshot.byAccount
+        applyCoordinatorState(
+            activeByAccount = accounts.mapNotNull { (id, value) -> value.active?.let { id to it } }.toMap(),
+            queuedByAccount = accounts.mapValues { it.value.queued },
+            summary = coordinatorSnapshot.summary,
+            nowMs = coordinatorSnapshot.updatedAtEpochMs,
+            duplicateSelfUidWarnings = accounts.mapNotNull { (id, value) ->
+                value.duplicateSelfUidWarning?.let { id to it }
+            }.toMap(),
+        )
+    }
+
+    fun updateActiveProgress(
+        accountId: String,
+        requestId: String,
+        stage: ExecutionRunStage? = null,
+        currentTask: String? = null,
+        progressCurrent: Int? = null,
+        progressTotal: Int? = null,
+        scanDiscoveredCount: Int? = null,
+        nowMs: Long = System.currentTimeMillis(),
+    ): Boolean = synchronized(lock) {
+        val account = currentAccount(accountId)
+        val active = account.active?.takeIf { it.requestId == requestId } ?: return false
+        replaceAccount(account.copy(active = active.copy(
+            stage = stage ?: active.stage,
+            currentTask = currentTask ?: active.currentTask,
+            progressCurrent = progressCurrent ?: active.progressCurrent,
+            progressTotal = progressTotal ?: active.progressTotal,
+            scanDiscoveredCount = scanDiscoveredCount ?: active.scanDiscoveredCount,
+        )), nowMs)
+        true
+    }
+
+    fun recordReceipt(receipt: ExecutionReceipt) = synchronized(lock) {
+        val stale = when (receipt.phase) {
+            ExecutionRequestPhase.REJECTED, ExecutionRequestPhase.CANCELLED, ExecutionRequestPhase.EXPIRED -> true
+            ExecutionRequestPhase.COMPLETED, ExecutionRequestPhase.FAILED -> false
+            else -> error("Receipt requires a terminal phase")
+        }
+        synchronized(requestLock) { finishSubmissionLocked(receipt.requestId, stale) }
+        publishReceipt(receipt)
+    }
+
+    private fun finishSubmissionLocked(requestId: String, stale: Boolean) {
+        submittingIds.remove(requestId)
+        acknowledgedSubmissions.remove(requestId)
+        if (stale) {
+            staleRequestIds.add(requestId)
+            if (staleRequestIds.size > RECENT_STALE_REQUEST_LIMIT) staleRequestIds.remove(staleRequestIds.first())
+        }
+    }
+
+    private fun publishReceipt(receipt: ExecutionReceipt) {
+        val account = currentAccount(receipt.accountId)
+        val submitting = account.submitting?.takeUnless { it.requestId == receipt.requestId }
+        val latest = account.lastReceipt?.takeIf { it.finishedAtEpochMs > receipt.finishedAtEpochMs } ?: receipt
+        val nextRecent = LinkedHashMap<String, ExecutionReceipt>(account.recentReceipts)
+        nextRecent.remove(receipt.requestId)
+        nextRecent[receipt.requestId] = receipt
+        while (nextRecent.size > RECENT_RECEIPTS_PER_ACCOUNT_LIMIT) {
+            nextRecent.remove(nextRecent.keys.first())
+        }
+        replaceAccount(
+            account.copy(
+                submitting = submitting,
+                lastReceipt = latest,
+                recentReceipts = Collections.unmodifiableMap(nextRecent),
+            ),
+            receipt.finishedAtEpochMs,
+        )
+    }
+
+    fun recordAccountScanSnapshot(accountId: String, snapshot: ScanReconciliationSnapshot, nowMs: Long) = synchronized(lock) {
+        val copy = snapshot.copy(candidates = Collections.unmodifiableList(snapshot.candidates.toList()))
+        replaceAccount(currentAccount(accountId).copy(latestScanSnapshot = copy), nowMs)
+    }
+
+    fun clearScanSnapshot() = clearScanSnapshot(null)
+
+    fun clearScanSnapshot(accountId: String?) = clearAccountField(accountId, { state ->
+        if (accountId == null || (state.latestScanSnapshotAccountId ?: DEFAULT_ACCOUNT_ID) == accountId) {
+            state.copy(latestScanSnapshot = null)
+        } else state
+    }) { it.copy(latestScanSnapshot = null) }
+
+    fun recordAccountProbeReport(accountId: String, report: StructureProbeReport, nowMs: Long) = synchronized(lock) {
+        val copy = report.copy(items = Collections.unmodifiableList(report.items.toList()))
+        replaceAccount(currentAccount(accountId).copy(latestProbeReport = copy), nowMs)
+    }
+
+    fun clearProbeReport() = clearProbeReport(null)
+
+    fun clearProbeReport(accountId: String?) = clearAccountField(accountId, { state ->
+        if (accountId == null || (state.activeAccountId ?: DEFAULT_ACCOUNT_ID) == accountId) {
+            state.copy(latestProbeReport = null)
+        } else state
+    }) { it.copy(latestProbeReport = null) }
+
+    fun setLoginChoicePrompt(accountId: String, needed: Boolean, nowMs: Long) = synchronized(lock) {
+        replaceAccount(currentAccount(accountId).copy(needsLoginChoicePrompt = needed), nowMs)
+    }
+
+    fun clearLoginChoicePrompt() = clearLoginChoicePrompt(null)
+
+    fun clearLoginChoicePrompt(accountId: String?) = clearAccountField(accountId, { state ->
+        if (accountId == null || (state.activeAccountId ?: DEFAULT_ACCOUNT_ID) == accountId) {
+            state.copy(needsLoginChoicePrompt = false)
+        } else state
+    }) { it.copy(needsLoginChoicePrompt = false) }
+
+    fun setDuplicateSelfUidWarning(accountId: String, warning: String?, nowMs: Long) = synchronized(lock) {
+        replaceAccount(currentAccount(accountId).copy(duplicateSelfUidWarning = warning), nowMs)
+    }
+
+    fun resetForTest() = synchronized(lock) {
+        synchronized(requestLock) {
+            staleRequestIds.clear()
+            submittingIds.clear()
+            acknowledgedSubmissions.clear()
+        }
+        _snapshot.value = ExecutionSnapshot()
+        _state.value = ExecutionLiveState()
+    }
+
+    private fun clearAccountField(
+        accountId: String?,
+        clearLegacy: (ExecutionLiveState) -> ExecutionLiveState,
+        clear: (AccountExecutionSnapshot) -> AccountExecutionSnapshot,
+    ) = synchronized(lock) {
+        val previous = _snapshot.value
+        val nowMs = System.currentTimeMillis()
+        val accounts = previous.byAccount.mapValues { (id, current) ->
+            if (accountId != null && accountId != id) return@mapValues current
+            val cleared = clear(current)
+            if (cleared == current) current else cleared.copy(lastUpdatedAtEpochMs = nowMs)
+        }
+        if (accounts != previous.byAccount) {
+            publish(accounts, previous.summary, nowMs)
+        } else {
+            _state.value = clearLegacy(_state.value)
+        }
+    }
+
+    private fun replaceAccount(account: AccountExecutionSnapshot, nowMs: Long) {
+        val previous = _snapshot.value
+        val before = previous.account(account.accountId)
+        if (before == account) return
+        val updated = account.copy(lastUpdatedAtEpochMs = maxOf(before.lastUpdatedAtEpochMs, nowMs))
+        publish(previous.byAccount + (account.accountId to updated), previous.summary, nowMs)
+    }
+
+    private fun publish(accounts: Map<String, AccountExecutionSnapshot>, summary: ExecutionSummary, nowMs: Long) {
+        val next = ExecutionSnapshot(
+            byAccount = Collections.unmodifiableMap(accounts),
+            summary = summary.copy(
+                hasAnyActiveOrQueued = summary.runningAccountCount > 0 || summary.queuedTaskCount > 0 ||
+                    summary.activeLoginCount > 0 || summary.waitingLoginCount > 0 || accounts.values.any { it.isBusy },
+            ),
+            updatedAtEpochMs = maxOf(_snapshot.value.updatedAtEpochMs, nowMs),
+        )
+        if (_snapshot.value == next) return
+        _snapshot.value = next
+        if (_snapshot.value === next) _state.value = next.toLegacyState()
+    }
+
+    private fun ExecutionSnapshot.toLegacyState(): ExecutionLiveState {
+        // Legacy consumers can represent only one account. Keep all projected fields on the same account.
+        val focus = byAccount.values.filter { it.isRunning }
+            .minWithOrNull(compareBy({ it.active?.startedAtEpochMs }, { it.accountId }))
+            ?: byAccount.values.filter {
+                it.lastReceipt != null || it.latestScanSnapshot != null || it.latestProbeReport != null || it.needsLoginChoicePrompt
+            }.maxByOrNull { it.lastUpdatedAtEpochMs }
+        val active = focus?.active
+        val receipt = focus?.lastReceipt
+        return ExecutionLiveState(
+            running = active != null,
+            activeAccountId = focus?.accountId,
+            currentTask = active?.currentTask ?: active?.stage?.userMessage,
+            progressCurrent = active?.progressCurrent ?: 0,
+            progressTotal = active?.progressTotal ?: 0,
+            scanDiscoveredCount = active?.scanDiscoveredCount ?: 0,
+            latestScanSnapshotAccountId = focus?.latestScanSnapshot?.let { focus.accountId },
+            latestScanSnapshot = focus?.latestScanSnapshot,
+            latestProbeReport = focus?.latestProbeReport,
+            lastMessage = receipt?.message,
+            needsLoginChoicePrompt = focus?.needsLoginChoicePrompt ?: false,
+            lastUpdatedAtEpochMs = focus?.lastUpdatedAtEpochMs ?: updatedAtEpochMs,
+            lastSkipSummary = receipt?.skipSummary,
+            lastErrorSummary = receipt?.errorSummary,
+            lastBatchMode = receipt?.batchMode,
+        )
     }
 }
 

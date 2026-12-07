@@ -162,8 +162,7 @@ class AppContainer(context: Context) {
         },
         onScheduleChanged = { scheduleCoordinator.rescheduleAll() },
         isAccountBusy = { accountId ->
-            val live = ExecutionRuntimeBus.state.value
-            live.running && (live.activeAccountId == null || live.activeAccountId == accountId)
+            ExecutionRuntimeBus.currentAccount(accountId).isBusy
         },
     )
     val backupManager: BackupManager = BackupManager(

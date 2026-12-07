@@ -1,6 +1,11 @@
 package io.github.oinzc.flamecontractor.ui.today
 
+import io.github.oinzc.flamecontractor.execution.AccountExecutionSnapshot
+import io.github.oinzc.flamecontractor.execution.ExecutionCommandKind
 import io.github.oinzc.flamecontractor.execution.ExecutionLiveState
+import io.github.oinzc.flamecontractor.execution.ExecutionReceipt
+import io.github.oinzc.flamecontractor.execution.ExecutionRequestPhase
+import io.github.oinzc.flamecontractor.execution.QueuedTaskInfo
 import io.github.oinzc.flamecontractor.ui.components.FlameTone
 import org.junit.Assert.assertEquals
 import org.junit.Test
@@ -109,5 +114,94 @@ class TodayHeroStripToneTest {
                 ),
             ),
         )
+    }
+
+    @Test
+    fun `accountExecution phase and queued state drive strip tone without green false positive`() {
+        val queued = AccountExecutionSnapshot(
+            accountId = "acct-1",
+            queued = listOf(QueuedTaskInfo("q1", "acct-1", ExecutionCommandKind.MANUAL_RESUME_BATCH)),
+            lastReceipt = ExecutionReceipt(
+                requestId = "r0",
+                accountId = "acct-1",
+                kind = ExecutionCommandKind.MANUAL_RESUME_BATCH,
+                phase = ExecutionRequestPhase.FAILED,
+                message = "上次失败",
+                finishedAtEpochMs = 1L,
+            ),
+        )
+        assertEquals(FlameTone.NEUTRAL, resolveHeroLiveStripTone(ExecutionLiveState(lastMessage = "上次失败"), queued))
+
+        val cancelled = AccountExecutionSnapshot(
+            accountId = "acct-1",
+            lastReceipt = ExecutionReceipt(
+                requestId = "r1",
+                accountId = "acct-1",
+                kind = ExecutionCommandKind.MANUAL_SCAN,
+                phase = ExecutionRequestPhase.CANCELLED,
+                message = "已取消排队任务",
+                finishedAtEpochMs = 2L,
+            ),
+        )
+        assertEquals(FlameTone.NEUTRAL, resolveHeroLiveStripTone(ExecutionLiveState(lastMessage = "已取消排队任务"), cancelled))
+
+        val failedLogin = AccountExecutionSnapshot(
+            accountId = "acct-1",
+            lastReceipt = ExecutionReceipt(
+                requestId = "r2",
+                accountId = "acct-1",
+                kind = ExecutionCommandKind.MANUAL_PROBE,
+                phase = ExecutionRequestPhase.FAILED,
+                message = "页面存在扫码或登录提示，请重新扫码登录",
+                finishedAtEpochMs = 3L,
+            ),
+        )
+        assertEquals(
+            FlameTone.DANGER,
+            resolveHeroLiveStripTone(ExecutionLiveState(lastMessage = "页面存在扫码或登录提示，请重新扫码登录"), failedLogin),
+        )
+
+        val reloginCompleted = AccountExecutionSnapshot(
+            accountId = "acct-1",
+            lastReceipt = ExecutionReceipt(
+                requestId = "r3",
+                accountId = "acct-1",
+                kind = ExecutionCommandKind.MANUAL_PROBE,
+                phase = ExecutionRequestPhase.COMPLETED,
+                message = "页面存在扫码或登录提示，请重新扫码登录",
+                finishedAtEpochMs = 4L,
+            ),
+        )
+        assertEquals(
+            FlameTone.WARNING,
+            resolveHeroLiveStripTone(ExecutionLiveState(lastMessage = "页面存在扫码或登录提示，请重新扫码登录"), reloginCompleted),
+        )
+
+        val expired = AccountExecutionSnapshot(
+            accountId = "acct-1",
+            lastReceipt = ExecutionReceipt(
+                requestId = "r4",
+                accountId = "acct-1",
+                kind = ExecutionCommandKind.MANUAL_FORCE_BATCH,
+                phase = ExecutionRequestPhase.EXPIRED,
+                message = "已跨入新的一天，任务已失效",
+                finishedAtEpochMs = 5L,
+            ),
+        )
+        assertEquals(FlameTone.WARNING, resolveHeroLiveStripTone(ExecutionLiveState(lastMessage = "已跨入新的一天，任务已失效"), expired))
+
+        val unknownReview = AccountExecutionSnapshot(
+            accountId = "acct-1",
+            lastReceipt = ExecutionReceipt(
+                requestId = "r5",
+                accountId = "acct-1",
+                kind = ExecutionCommandKind.MANUAL_RESUME_BATCH,
+                phase = ExecutionRequestPhase.COMPLETED,
+                message = "执行结束",
+                unknownReviewCount = 1,
+                finishedAtEpochMs = 6L,
+            ),
+        )
+        assertEquals(FlameTone.DANGER, resolveHeroLiveStripTone(ExecutionLiveState(lastMessage = "执行结束"), unknownReview))
     }
 }

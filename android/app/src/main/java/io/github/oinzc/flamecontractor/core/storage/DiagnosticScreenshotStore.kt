@@ -8,6 +8,7 @@ import android.webkit.WebView
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -34,6 +35,8 @@ class DiagnosticScreenshotStore(
         ),
     )
 
+    private val fileLock = Any()
+
     fun resolveAttemptFile(attemptId: String): File? {
         if (attemptId.isBlank()) return null
         return resolveExistingInRoot(attemptFileName(attemptId))
@@ -54,68 +57,71 @@ class DiagnosticScreenshotStore(
         webView: WebView,
         jobId: String,
         attemptId: String,
+        skipForMemoryPressure: Boolean = false,
     ): File? {
-        if (jobId.isBlank() || attemptId.isBlank()) return null
-        var capturedBitmap: Bitmap? = null
-        return try {
-            withTimeoutOrNull(CAPTURE_TIMEOUT_MS) {
-                capturedBitmap = withContext(Dispatchers.Main) {
-                    val srcWidth = webView.width
-                    val srcHeight = webView.height
-                    if (srcWidth <= 0 || srcHeight <= 0) {
-                        return@withContext null
-                    }
-                    val (targetWidth, targetHeight) = computeScaledDimensions(
-                        srcWidth = srcWidth,
-                        srcHeight = srcHeight,
-                    )
-                    val bitmap = Bitmap.createBitmap(
-                        targetWidth,
-                        targetHeight,
-                        Bitmap.Config.ARGB_8888,
-                    )
-                    try {
-                        val canvas = Canvas(bitmap)
-                        canvas.drawColor(Color.WHITE)
-                        canvas.scale(
-                            targetWidth.toFloat() / srcWidth.toFloat(),
-                            targetHeight.toFloat() / srcHeight.toFloat(),
-                        )
-                        webView.draw(canvas)
-                        bitmap
-                    } catch (exc: Throwable) {
-                        if (!bitmap.isRecycled) {
-                            bitmap.recycle()
+        if (jobId.isBlank() || attemptId.isBlank() || skipForMemoryPressure) return null
+        return tryWithGlobalCaptureSlot {
+            var capturedBitmap: Bitmap? = null
+            try {
+                withTimeoutOrNull(CAPTURE_TIMEOUT_MS) {
+                    capturedBitmap = withContext(Dispatchers.Main) {
+                        val srcWidth = webView.width
+                        val srcHeight = webView.height
+                        if (srcWidth <= 0 || srcHeight <= 0) {
+                            return@withContext null
                         }
-                        throw exc
+                        val (targetWidth, targetHeight) = computeScaledDimensions(
+                            srcWidth = srcWidth,
+                            srcHeight = srcHeight,
+                        )
+                        val bitmap = Bitmap.createBitmap(
+                            targetWidth,
+                            targetHeight,
+                            Bitmap.Config.ARGB_8888,
+                        )
+                        try {
+                            val canvas = Canvas(bitmap)
+                            canvas.drawColor(Color.WHITE)
+                            canvas.scale(
+                                targetWidth.toFloat() / srcWidth.toFloat(),
+                                targetHeight.toFloat() / srcHeight.toFloat(),
+                            )
+                            webView.draw(canvas)
+                            bitmap
+                        } catch (exc: Throwable) {
+                            if (!bitmap.isRecycled) {
+                                bitmap.recycle()
+                            }
+                            throw exc
+                        }
                     }
-                }
 
-                val bitmap = capturedBitmap ?: return@withTimeoutOrNull null
-                withContext(Dispatchers.IO) {
-                    val out = ByteArrayOutputStream()
-                    val compressed = bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
-                    if (!compressed) {
-                        return@withContext null
+                    val bitmap = capturedBitmap ?: return@withTimeoutOrNull null
+                    withContext(Dispatchers.IO) {
+                        val out = ByteArrayOutputStream()
+                        val compressed = bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
+                        if (!compressed) {
+                            return@withContext null
+                        }
+                        writePngBytes(
+                            jobId = jobId,
+                            attemptId = attemptId,
+                            pngBytes = out.toByteArray(),
+                        )
                     }
-                    writePngBytes(
-                        jobId = jobId,
-                        attemptId = attemptId,
-                        pngBytes = out.toByteArray(),
-                    )
                 }
-            }
-        } catch (ce: CancellationException) {
-            if (!currentCoroutineContext().isActive) {
-                throw ce
-            }
-            null
-        } catch (_: Throwable) {
-            null
-        } finally {
-            capturedBitmap?.let { bmp ->
-                if (!bmp.isRecycled) {
-                    bmp.recycle()
+            } catch (ce: CancellationException) {
+                if (!currentCoroutineContext().isActive) {
+                    throw ce
+                }
+                null
+            } catch (_: Throwable) {
+                null
+            } finally {
+                capturedBitmap?.let { bmp ->
+                    if (!bmp.isRecycled) {
+                        bmp.recycle()
+                    }
                 }
             }
         }
@@ -125,15 +131,15 @@ class DiagnosticScreenshotStore(
         jobId: String,
         attemptId: String,
         pngBytes: ByteArray,
-    ): File? {
-        if (jobId.isBlank() || attemptId.isBlank() || pngBytes.isEmpty()) return null
-        return try {
+    ): File? = synchronized(fileLock) {
+        if (jobId.isBlank() || attemptId.isBlank() || pngBytes.isEmpty()) return@synchronized null
+        try {
             if (!screenshotsDir.exists() && !screenshotsDir.mkdirs() && !screenshotsDir.isDirectory) {
-                return null
+                return@synchronized null
             }
             val nowMs = clockMillis()
-            val attemptDest = resolveTargetInRoot(attemptFileName(attemptId)) ?: return null
-            val jobLatestDest = resolveTargetInRoot(jobLatestFileName(jobId)) ?: return null
+            val attemptDest = resolveTargetInRoot(attemptFileName(attemptId)) ?: return@synchronized null
+            val jobLatestDest = resolveTargetInRoot(jobLatestFileName(jobId)) ?: return@synchronized null
 
             writeAtomic(attemptDest, pngBytes, nowMs)
             writeAtomic(jobLatestDest, pngBytes, nowMs)
@@ -145,10 +151,10 @@ class DiagnosticScreenshotStore(
         }
     }
 
-    fun pruneExpiredAndExcess(nowMs: Long = clockMillis()): Int {
-        return try {
-            if (!screenshotsDir.isDirectory) return 0
-            val files = screenshotsDir.listFiles() ?: return 0
+    fun pruneExpiredAndExcess(nowMs: Long = clockMillis()): Int = synchronized(fileLock) {
+        try {
+            if (!screenshotsDir.isDirectory) return@synchronized 0
+            val files = screenshotsDir.listFiles() ?: return@synchronized 0
             val cutoffMs = nowMs - RETENTION_MS
             var deletedCount = 0
             val survivingPngs = ArrayList<File>(files.size)
@@ -256,6 +262,22 @@ class DiagnosticScreenshotStore(
         const val MAX_FILES: Int = 60
         const val TARGET_WIDTH_PX: Int = 960
         const val TARGET_HEIGHT_PX: Int = 600
+
+        /** 进程级截图并发限流闸门：同一时刻最多允许 1 张诊断截图在抓图或 PNG 编码，避免双账号同时失败叠加位图内存。 */
+        private val globalCaptureInFlight = AtomicBoolean(false)
+
+        fun isCaptureInFlight(): Boolean = globalCaptureInFlight.get()
+
+        internal inline fun <T> tryWithGlobalCaptureSlot(block: () -> T): T? {
+            if (!globalCaptureInFlight.compareAndSet(false, true)) {
+                return null
+            }
+            return try {
+                block()
+            } finally {
+                globalCaptureInFlight.set(false)
+            }
+        }
 
         private const val CAPTURE_TIMEOUT_MS: Long = 3_000L
         private const val STALE_TMP_MS: Long = 60_000L

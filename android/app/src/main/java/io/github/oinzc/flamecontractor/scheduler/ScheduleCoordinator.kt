@@ -650,34 +650,33 @@ class ScheduleCoordinator private constructor(
     }
 
     private fun scheduleWindowRecovery(aggregation: MultiAccountScheduleAggregation, now: Instant, source: String) {
-        // The running account is intentionally absent from planner candidates. Preserve its
-        // prearmed insurance until service_done evaluates its final healthy state.
-        if (aggregation.hasRunningAccount) return
         val store = WindowRecoveryBudgetStore.resolve(appContext)
-        val candidates = aggregation.schedulableSnapshots.flatMap { snapshot ->
-            WindowRecoveryPolicy.candidates(snapshot, now, store)
-        }
-        val earliest = candidates.minOfOrNull { it.second }
-        if (earliest == null) {
+        val planned = WindowRecoveryPolicy.planNextRecovery(aggregation, now, store)
+        if (planned == null) {
+            // 仅在无账号 RUNNING 时撤除旧保险闹钟；存在 RUNNING 账号且其无未来记录时留待 service_done 重评。
             if (!aggregation.hasRunningAccount) {
                 cancelAlarm(REQUEST_CODE_WINDOW_RECOVERY, KIND_WINDOW_RECOVERY)
                 store.arm(emptySet())
             }
             return
         }
-        // Record only the accounts covered by this alarm, not unrelated later account windows.
-        val armedKeys = candidates.filter { it.second == earliest }.map { it.first }.toSet()
-        val generation = store.arm(armedKeys, earliest.toEpochMilli())
+        val generation = store.arm(
+            keys = planned.armedKeys,
+            recoveryAtEpochMs = planned.triggerAt.toEpochMilli(),
+            preserveKeys = planned.preservedRunningKeys,
+        )
         val pending = createAlarmPendingIntent(
             requestCode = REQUEST_CODE_WINDOW_RECOVERY,
             kind = KIND_WINDOW_RECOVERY,
             recoveryGeneration = generation,
         )
         if (pending == null) {
-            store.arm(emptySet())
+            if (!aggregation.hasRunningAccount) {
+                store.arm(emptySet())
+            }
             return
         }
-        scheduleAlarmAt(earliest.toEpochMilli(), pending, KIND_WINDOW_RECOVERY, source = source)
+        scheduleAlarmAt(planned.triggerAt.toEpochMilli(), pending, KIND_WINDOW_RECOVERY, source = source)
     }
 
     fun scheduleAuthRecheckIn10Minutes(now: Instant = Instant.now()): Instant {

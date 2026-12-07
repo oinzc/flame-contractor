@@ -254,6 +254,9 @@ class MainActivity : AppCompatActivity(), ApkInstallLauncherHost {
                         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
                     }
 
+                    val executionSnapshot by io.github.oinzc.flamecontractor.execution.ExecutionRuntimeBus.snapshot
+                        .collectAsState()
+
                     val unknownCountsByAccount by remember(container) {
                         container.database.accountDao().observeAll().flatMapLatest { list ->
                             if (list.isEmpty()) {
@@ -626,6 +629,8 @@ class MainActivity : AppCompatActivity(), ApkInstallLauncherHost {
                             currentAccount = currentAccount,
                             totalAccountCount = accounts.size.coerceAtLeast(1),
                             otherAccountAlertBadge = hasOtherAccountAlert,
+                            executionSummaryPillText = io.github.oinzc.flamecontractor.ui.today
+                                .formatExecutionSummaryPill(executionSnapshot.summary),
                             enabledTargetCount = activeEnabledTargetCount.takeIf { it >= 0 },
                             isSettingsSelected = showEmbeddedSettings,
                             appVersionLabel = shortVersionLabel,
@@ -863,12 +868,45 @@ class MainActivity : AppCompatActivity(), ApkInstallLauncherHost {
                     }
 
                     if (showAccountManagerSheet) {
+                        val multiProfileSupported = WebViewProfileRegistry.isMultiProfileSupported()
                         AccountManagerSheet(
                             accounts = accounts,
                             activeAccountId = activeAccountId,
                             unknownCountByAccount = unknownCountsByAccount,
-                            isMultiProfileSupported = WebViewProfileRegistry.isMultiProfileSupported(),
+                            isMultiProfileSupported = multiProfileSupported,
                             accountManager = container.accountManager,
+                            executionSnapshot = executionSnapshot,
+                            onCancelQueuedRequest = { targetAccountId, requestId ->
+                                io.github.oinzc.flamecontractor.execution.ExecutionForegroundService
+                                    .cancelQueuedRequest(applicationContext, targetAccountId, requestId)
+                            },
+                            onLoadAllAccountsResumePreview = {
+                                AllAccountsResumeCoordinator.buildPreview(
+                                    database = container.database,
+                                    accounts = accounts,
+                                    executionSnapshot = io.github.oinzc.flamecontractor.execution.ExecutionRuntimeBus.snapshot.value,
+                                    isMultiProfileSupported = multiProfileSupported,
+                                    officialSparkLitStore = container.officialSparkLitStore,
+                                    schedulePreferencesStore = container.schedulePreferencesStore,
+                                )
+                            },
+                            onDispatchAllAccountsResume = { selectedItems ->
+                                val result = AllAccountsResumeCoordinator.dispatchSelected(
+                                    context = applicationContext,
+                                    selectedItems = selectedItems,
+                                )
+                                if (result.submittedRequests.isNotEmpty()) {
+                                    lifecycleScope.launch {
+                                        kotlinx.coroutines.delay(8_000L)
+                                        val nowMs = System.currentTimeMillis()
+                                        for ((acctId, reqId) in result.submittedRequests) {
+                                            io.github.oinzc.flamecontractor.execution.ExecutionRuntimeBus
+                                                .rejectSubmitting(acctId, reqId, "服务未响应，请重试", nowMs)
+                                        }
+                                    }
+                                }
+                                result
+                            },
                             onSelectAccount = { id ->
                                 if (id != activeAccountId) {
                                     showAccountManagerSheet = false

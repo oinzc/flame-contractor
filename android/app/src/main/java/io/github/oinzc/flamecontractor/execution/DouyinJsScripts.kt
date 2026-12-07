@@ -3172,6 +3172,27 @@ object DouyinJsScripts {
         """.trimIndent()
     }
 
+    /** 仅当可见编辑器存在且确实包含待发送文本或嵌入式表情节点（img / slate-void）时返回 hasDraft=true。 */
+    fun buildInspectPendingStickerDraftJs(bundle: SelectorBundle): String {
+        val selectorsLit = jsStringArrayLiteral(editorSelectors(bundle))
+        return """
+            (function () {
+              $DOM_HELPERS_JS
+              var hit = __flameFirstVisible($selectorsLit);
+              if (!hit || !hit.el) {
+                return { editorFound: false, hasDraft: false };
+              }
+              var raw = String(hit.el.innerText || hit.el.textContent || '');
+              var stripped = raw.replace(/[\s\u200B\u200C\u200D\uFEFF]+/g, '');
+              var hasEmbedded = !!hit.el.querySelector('img, [data-slate-void="true"], canvas');
+              return {
+                editorFound: true,
+                hasDraft: stripped.length > 0 || hasEmbedded
+              };
+            })();
+        """.trimIndent()
+    }
+
     fun buildInsertTextExecCommandJs(bundle: SelectorBundle, text: String): String {
         val selectorsLit = jsStringArrayLiteral(editorSelectors(bundle))
         val textLit = jsStringLiteral(text)

@@ -1194,7 +1194,9 @@ class SettingsViewModelTest {
     @Test
     fun runtimeBusProbeGatewayFiltersEventsFromOtherAccounts() = runTest {
         val dummyContext = android.content.ContextWrapper(null)
-        val gatewayAcc2 = RuntimeBusProbeGateway(dummyContext, accountId = "acc-2")
+        val gatewayAcc2 = RuntimeBusProbeGateway(
+            dummyContext, accountId = "acc-2", legacyLiveState = ExecutionRuntimeBus.state,
+        )
         val sampleReport = StructureProbeReport(
             checkedAtEpochMs = 1234L,
             loggedIn = true,
@@ -1231,6 +1233,43 @@ class SettingsViewModelTest {
             assertEquals("二号体检完成", gatewayAcc2.runtimeMessage.first())
         } finally {
             ExecutionRuntimeBus.update { previous }
+        }
+    }
+
+    @Test
+    fun probeReportsFollowAccountAndClearingLeavesSiblingReportIntact() = runTest {
+        ExecutionRuntimeBus.resetForTest()
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val vmScope = CoroutineScope(SupervisorJob() + dispatcher)
+        try {
+            val ownId = DEFAULT_ACCOUNT_ID
+            val siblingId = "acc-2"
+            val context = android.content.ContextWrapper(null)
+            val ownGateway = RuntimeBusProbeGateway(context, ownId)
+            val otherGateway = RuntimeBusProbeGateway(context, siblingId)
+            val ownReport = StructureProbeReport(
+                checkedAtEpochMs = 1_000L, loggedIn = true, coreSkeletonOk = false,
+                bundleDigest = "digest", webViewVersion = "157", items = emptyList(), summary = "主账号报告",
+            )
+            val siblingReport = ownReport.copy(checkedAtEpochMs = 2_000L, summary = "二号报告")
+            val vm = createViewModel(vmScope = vmScope, dispatcher = dispatcher, probeGateway = ownGateway)
+
+            ExecutionRuntimeBus.recordAccountProbeReport(siblingId, siblingReport, 2_000L)
+            advanceUntilIdle()
+            assertNull(vm.uiState.value.latestProbeReport)
+            assertEquals(siblingReport, otherGateway.probeReports.first())
+
+            ExecutionRuntimeBus.recordAccountProbeReport(ownId, ownReport, 3_000L)
+            advanceUntilIdle()
+            assertEquals(ownReport, vm.uiState.value.latestProbeReport)
+
+            ownGateway.clearLatestProbeReport()
+            advanceUntilIdle()
+            assertNull(vm.uiState.value.latestProbeReport)
+            assertEquals(siblingReport, otherGateway.probeReports.first())
+        } finally {
+            vmScope.cancel()
+            ExecutionRuntimeBus.resetForTest()
         }
     }
 
@@ -1864,7 +1903,7 @@ class SettingsViewModelTest {
         scheduleGateway: FakeScheduleGateway = FakeScheduleGateway(),
         selectorGateway: SettingsSelectorGateway = StoreSettingsSelectorGateway(createRealSelectorStore("default-${System.nanoTime()}")),
         barkGateway: SettingsBarkGateway = FakeBarkGateway(),
-        probeGateway: FakeProbeGateway = FakeProbeGateway(),
+        probeGateway: SettingsProbeGateway = FakeProbeGateway(),
         survivalGateway: SettingsSurvivalGateway = FakeSurvivalGateway(),
         envProvider: SettingsDiagnosticsEnvProvider = FakeDiagnosticsEnvProvider(),
         backupGateway: SettingsBackupGateway = FakeBackupGateway(),

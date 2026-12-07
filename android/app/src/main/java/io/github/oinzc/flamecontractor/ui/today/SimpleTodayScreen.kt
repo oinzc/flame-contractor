@@ -122,10 +122,23 @@ internal enum class SimpleGuidedAction {
 }
 
 internal sealed interface SimpleActionState {
+    data class Submitting(
+        val label: String = "续火",
+    ) : SimpleActionState
+
+    data class Queued(
+        val requestId: String,
+        val label: String,
+        val reasonText: String,
+        val aheadCount: Int = 0,
+        val isDuplicateUidWarning: Boolean = false,
+    ) : SimpleActionState
+
     data class Executing(
         val progressCurrent: Int,
         val progressTotal: Int,
         val progressText: String,
+        val stageLabel: String? = null,
     ) : SimpleActionState
 
     data class NeedsUnknownReview(
@@ -230,22 +243,45 @@ internal fun buildSimpleProgressDots(
 internal fun resolveSimpleActionState(state: TodayUiState): SimpleActionState {
     val account = state.account
     val status = account?.status ?: AccountStatus.PENDING_LOGIN
-    val isExecuting = state.executionState.running || status == AccountStatus.RUNNING
+    val acctExec = state.accountExecution
+    val isExecuting = acctExec.isRunning || state.executionState.running || status == AccountStatus.RUNNING
 
     if (isExecuting) {
+        val active = acctExec.active
+        val cur = active?.progressCurrent ?: state.executionState.progressCurrent
+        val total = active?.progressTotal ?: state.executionState.progressTotal
+        val taskText = active?.currentTask?.takeIf { it.isNotBlank() }
+            ?: state.executionState.currentTask?.takeIf { it.isNotBlank() }
+        val stageLabel = active?.stage?.userMessage
         val progressText = when {
-            state.executionState.progressTotal > 0 ->
-                "${state.executionState.progressCurrent} / ${state.executionState.progressTotal}"
-
-            !state.executionState.currentTask.isNullOrBlank() ->
-                state.executionState.currentTask
-
+            total > 0 -> "$cur / $total"
+            taskText != null -> taskText
+            stageLabel != null -> stageLabel
             else -> "请稍候"
         }
         return SimpleActionState.Executing(
-            progressCurrent = state.executionState.progressCurrent,
-            progressTotal = state.executionState.progressTotal,
+            progressCurrent = cur,
+            progressTotal = total,
             progressText = progressText,
+            stageLabel = stageLabel,
+        )
+    }
+
+    acctExec.primaryQueued?.let { queued ->
+        val reasonText = queued.queueReason?.userMessage ?: "等待空位自动开始"
+        return SimpleActionState.Queued(
+            requestId = queued.requestId,
+            label = queued.label,
+            reasonText = reasonText,
+            aheadCount = queued.aheadCount,
+            isDuplicateUidWarning = queued.queueReason == io.github.oinzc.flamecontractor.execution.QueueReason.DUPLICATE_SELF_UID ||
+                !acctExec.duplicateSelfUidWarning.isNullOrBlank(),
+        )
+    }
+
+    acctExec.submitting?.let { submitting ->
+        return SimpleActionState.Submitting(
+            label = submitting.label,
         )
     }
 
@@ -362,6 +398,8 @@ internal fun resolveSimplePrimaryCtaLabel(
     actionState: SimpleActionState,
     state: TodayUiState,
 ): String = when (actionState) {
+    is SimpleActionState.Submitting -> "正在提交…"
+    is SimpleActionState.Queued -> "取消排队"
     is SimpleActionState.Executing -> "正在续火（${actionState.progressText}）"
     is SimpleActionState.NeedsUnknownReview -> "去核对结果（${actionState.unknownCount} 位）"
     is SimpleActionState.ReadyToSend -> "立即续火（还差 ${actionState.pendingCount} 位）"
@@ -536,6 +574,7 @@ fun SimpleTodayScreen(
     onConfirmForceAllBatch: () -> Unit = {},
     onDismissForceAllConfirm: () -> Unit = {},
     onTriggerManualBatch: () -> Unit,
+    onCancelQueuedRequest: (String) -> Unit = {},
     onDismissManualBatchFeedback: () -> Unit,
     onOpenTab: (MainTab) -> Unit,
     onOpenSettings: (SettingsSection?) -> Unit = {},
@@ -580,6 +619,8 @@ fun SimpleTodayScreen(
 
     val handlePrimaryClick: () -> Unit = {
         when (actionState) {
+            is SimpleActionState.Submitting -> Unit
+            is SimpleActionState.Queued -> onCancelQueuedRequest(actionState.requestId)
             is SimpleActionState.Executing -> Unit
             is SimpleActionState.NeedsUnknownReview -> onOpenUnknownReview(actionState.firstJobId)
             is SimpleActionState.Guided -> when (actionState.action) {
@@ -608,6 +649,8 @@ fun SimpleTodayScreen(
                     account = state.account,
                     formFactor = formFactor,
                     otherAccountAlertBadge = otherAccountAlertBadge,
+                    summaryPillText = state.multiAccountSummaryPillText,
+                    hasRunningSummary = state.executionSummary.runningAccountCount > 0,
                     onOpenAccountSwitcher = onOpenAccountSwitcher,
                     onSwitchToStandardMode = onSwitchToStandardMode,
                     onOpenFeedback = onOpenFeedback,
@@ -878,6 +921,8 @@ private fun SimpleTodayTopBar(
     account: AccountEntity?,
     formFactor: FlameFormFactor,
     otherAccountAlertBadge: Boolean,
+    summaryPillText: String? = null,
+    hasRunningSummary: Boolean = false,
     onOpenAccountSwitcher: () -> Unit,
     onSwitchToStandardMode: () -> Unit,
     onOpenFeedback: () -> Unit,
@@ -983,6 +1028,49 @@ private fun SimpleTodayTopBar(
             }
         }
 
+        if (!summaryPillText.isNullOrBlank()) {
+            val pillInteraction = remember { MutableInteractionSource() }
+            Surface(
+                onClick = {
+                    haptics.performFlameLightTick()
+                    onOpenAccountSwitcher()
+                },
+                interactionSource = pillInteraction,
+                shape = RoundedCornerShape(999.dp),
+                color = palette.surfaceSubtle,
+                contentColor = palette.ink,
+                border = BorderStroke(1.dp, palette.hairline),
+                modifier = Modifier
+                    .flamePressScale(interactionSource = pillInteraction)
+                    .heightIn(min = if (isShortLandscape) 30.dp else 32.dp)
+                    .semantics {
+                        role = Role.Button
+                        contentDescription = "多账号执行状态：$summaryPillText，点击查看详情"
+                    },
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(6.dp)
+                            .clip(CircleShape)
+                            .background(if (hasRunningSummary) palette.ember else palette.inkTertiary),
+                    )
+                    Text(
+                        text = summaryPillText,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Medium,
+                        color = palette.inkSecondary,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                }
+            }
+        }
+
         FlameDisplayModeToggle(
             mode = UiDisplayMode.SIMPLE,
             compact = isCompactPortrait || isShortLandscape,
@@ -1052,6 +1140,13 @@ private fun SimpleConsoleActionCard(
     }
 
     val statusHintText = when (actionState) {
+        is SimpleActionState.Submitting -> "正在提交「${actionState.label}」请求，请稍候…"
+        is SimpleActionState.Queued -> buildString {
+            append(actionState.reasonText)
+            if (actionState.aheadCount > 0) {
+                append("（前方还有 ${actionState.aheadCount} 项）")
+            }
+        }
         is SimpleActionState.Executing -> "正在逐位发送并确认回执，完成后将自动更新今日进度。"
         is SimpleActionState.NeedsUnknownReview -> null
         is SimpleActionState.Guided -> actionState.subtitle
@@ -1292,7 +1387,7 @@ private fun resolveSimpleLiveNote(state: TodayUiState): Pair<String, FlameTone>?
         state.executionState.lastErrorSummary to FlameTone.DANGER
 
     !state.executionState.lastMessage.isNullOrBlank() -> {
-        val tone = resolveHeroLiveStripTone(state.executionState)
+        val tone = resolveHeroLiveStripTone(state.executionState, state.accountExecution)
         val displayTone = if (tone == FlameTone.HEALTHY) FlameTone.NEUTRAL else tone
         state.executionState.lastMessage to displayTone
     }
@@ -1350,6 +1445,8 @@ private fun SimpleHeroEditorialSection(
     val heroDenomSize = metrics.heroDenomSp.sp
 
     val showNumericHero = state.enabledTargetCount > 0 && when (actionState) {
+        is SimpleActionState.Submitting,
+        is SimpleActionState.Queued,
         is SimpleActionState.ReadyToSend,
         is SimpleActionState.AllCompletedToday,
         is SimpleActionState.Executing,
@@ -1371,7 +1468,7 @@ private fun SimpleHeroEditorialSection(
             text = eyebrowSpec.text,
             icon = eyebrowSpec.icon,
             tone = eyebrowSpec.tone,
-            showSpinner = actionState is SimpleActionState.Executing,
+            showSpinner = actionState is SimpleActionState.Executing || actionState is SimpleActionState.Submitting,
         )
 
         Spacer(modifier = Modifier.height(if (compactVertical) 10.dp else 18.dp))
@@ -1452,11 +1549,22 @@ private fun SimpleHeroEditorialSection(
                     val subtitleText = buildString {
                         append(
                             when (current) {
+                                is SimpleActionState.Submitting ->
+                                    "正在向后台服务确认状态…"
+
+                                is SimpleActionState.Queued -> buildString {
+                                    append(current.reasonText)
+                                    if (current.aheadCount > 0) {
+                                        append(" · 前方 ${current.aheadCount} 项")
+                                    }
+                                }
+
                                 is SimpleActionState.AllCompletedToday ->
                                     if (current.allSucceeded) "今日已全部安全点亮" else "今日已全部处理"
 
                                 is SimpleActionState.Executing ->
                                     state.executionState.currentTask?.takeIf { it.isNotBlank() }
+                                        ?: current.stageLabel
                                         ?: "正在逐位确认送达…"
 
                                 is SimpleActionState.NeedsUnknownReview ->
@@ -1466,7 +1574,11 @@ private fun SimpleHeroEditorialSection(
                             },
                         )
                         val maxSpark = state.maxOfficialSparkDays
-                        if (maxSpark != null && maxSpark > 0 && current !is SimpleActionState.Executing) {
+                        if (maxSpark != null && maxSpark > 0 &&
+                            current !is SimpleActionState.Executing &&
+                            current !is SimpleActionState.Queued &&
+                            current !is SimpleActionState.Submitting
+                        ) {
                             append(" · 最长 ")
                             append(maxSpark)
                             append(" 天")
@@ -1615,8 +1727,28 @@ private fun resolveSimpleEyebrowSpec(
     actionState: SimpleActionState,
     state: TodayUiState,
 ): SimpleEyebrowSpec = when (actionState) {
+    is SimpleActionState.Submitting -> SimpleEyebrowSpec(
+        text = "正在提交 · ${actionState.label}",
+        icon = Icons.Outlined.Schedule,
+        tone = FlameTone.NEUTRAL,
+    )
+
+    is SimpleActionState.Queued -> SimpleEyebrowSpec(
+        text = if (actionState.aheadCount > 0) {
+            "排队中 · 前方 ${actionState.aheadCount} 项"
+        } else {
+            "排队中 · ${actionState.label}"
+        },
+        icon = if (actionState.isDuplicateUidWarning) Icons.Outlined.WarningAmber else Icons.Outlined.Schedule,
+        tone = if (actionState.isDuplicateUidWarning) FlameTone.WARNING else FlameTone.NEUTRAL,
+    )
+
     is SimpleActionState.Executing -> SimpleEyebrowSpec(
-        text = "正在续火 · ${actionState.progressText}",
+        text = if (!actionState.stageLabel.isNullOrBlank() && actionState.progressTotal > 0) {
+            "${actionState.stageLabel} · ${actionState.progressText}"
+        } else {
+            "正在续火 · ${actionState.progressText}"
+        },
         icon = Icons.Filled.LocalFireDepartment,
         tone = FlameTone.EMBER,
     )
@@ -2045,10 +2177,12 @@ private fun SimpleBottomPrimaryButton(
     val reducedMotion = rememberReducedMotion()
     val haptics = LocalHapticFeedback.current
     val interaction = remember { MutableInteractionSource() }
-    val enabled = actionState !is SimpleActionState.Executing
+    val enabled = actionState !is SimpleActionState.Executing && actionState !is SimpleActionState.Submitting
     val animDuration = if (reducedMotion) 0 else 200
 
     val targetContainer = when (actionState) {
+        is SimpleActionState.Submitting -> palette.surfaceSubtle
+        is SimpleActionState.Queued -> palette.surface
         is SimpleActionState.Executing -> palette.emberContainer
         is SimpleActionState.NeedsUnknownReview -> Color(0xFFDC2626)
         is SimpleActionState.AllCompletedToday -> palette.surface
@@ -2059,6 +2193,8 @@ private fun SimpleBottomPrimaryButton(
         }
     }
     val targetContent = when (actionState) {
+        is SimpleActionState.Submitting -> palette.inkSecondary
+        is SimpleActionState.Queued -> palette.ink
         is SimpleActionState.Executing -> palette.ember
         is SimpleActionState.NeedsUnknownReview -> Color.White
         is SimpleActionState.AllCompletedToday -> palette.ink
@@ -2069,6 +2205,8 @@ private fun SimpleBottomPrimaryButton(
         }
     }
     val targetBorder = when (actionState) {
+        is SimpleActionState.Submitting -> palette.hairline
+        is SimpleActionState.Queued -> palette.hairlineStrong
         is SimpleActionState.Executing -> palette.emberBorder
         is SimpleActionState.AllCompletedToday -> palette.hairlineStrong
         else -> Color.Transparent
@@ -2122,6 +2260,26 @@ private fun SimpleBottomPrimaryButton(
             horizontalArrangement = Arrangement.Center,
         ) {
             when (actionState) {
+                is SimpleActionState.Submitting -> {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(16.dp),
+                        strokeWidth = 2.dp,
+                        color = contentColor,
+                        trackColor = contentColor.copy(alpha = 0.22f),
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                }
+
+                is SimpleActionState.Queued -> {
+                    Icon(
+                        imageVector = Icons.Outlined.Schedule,
+                        contentDescription = null,
+                        tint = palette.inkSecondary,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                }
+
                 is SimpleActionState.Executing -> {
                     CircularProgressIndicator(
                         modifier = Modifier.size(18.dp),

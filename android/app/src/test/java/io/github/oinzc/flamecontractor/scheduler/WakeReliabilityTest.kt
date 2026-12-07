@@ -29,13 +29,17 @@ class WakeReliabilityTest {
     }
     @Test fun swipeAwayOnlyRecordsDiagnosticAndKeepsActiveSendingMarkers() {
         val service = ExecutionForegroundService()
-        val job = ExecutionForegroundService::class.java.getDeclaredField("activeConfirmingJobId").apply { isAccessible = true }
-        val attempt = ExecutionForegroundService::class.java.getDeclaredField("activeConfirmingAttemptNo").apply { isAccessible = true }
-        job.set(service, "job-in-confirmation")
-        attempt.set(service, 1)
+        val activeRunsField = ExecutionForegroundService::class.java.getDeclaredField("activeRuns").apply { isAccessible = true }
+        val admissionClosedField = ExecutionForegroundService::class.java.getDeclaredField("admissionClosed").apply { isAccessible = true }
+        val serviceJobField = ExecutionForegroundService::class.java.getDeclaredField("serviceJob").apply { isAccessible = true }
+        @Suppress("UNCHECKED_CAST")
+        val activeRuns = activeRunsField.get(service) as MutableMap<String, Any?>
+        val sentinel = Any()
+        activeRuns["acct-in-confirmation"] = sentinel
         service.onTaskRemoved(null)
-        assertEquals("job-in-confirmation", job.get(service))
-        assertEquals(1, attempt.get(service))
+        assertSame(sentinel, activeRuns["acct-in-confirmation"])
+        assertEquals(false, admissionClosedField.getBoolean(service))
+        assertTrue((serviceJobField.get(service) as kotlinx.coroutines.Job).isActive)
     }
 
     @Test fun selfTestGenerationsAndAggregateEvaluationDoNotSwallowPerAccountCommands() {

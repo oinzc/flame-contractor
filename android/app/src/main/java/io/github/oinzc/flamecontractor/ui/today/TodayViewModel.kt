@@ -1,5 +1,6 @@
 package io.github.oinzc.flamecontractor.ui.today
 
+import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
@@ -23,20 +24,29 @@ import io.github.oinzc.flamecontractor.data.db.SendJobEntity
 import io.github.oinzc.flamecontractor.data.db.TemplateType
 import io.github.oinzc.flamecontractor.domain.AccountHealthReducer
 import io.github.oinzc.flamecontractor.domain.SendGuard
+import io.github.oinzc.flamecontractor.execution.AccountExecutionSnapshot
+import io.github.oinzc.flamecontractor.execution.ExecutionCommandKind
+import io.github.oinzc.flamecontractor.execution.ExecutionForegroundService
 import io.github.oinzc.flamecontractor.execution.ExecutionLiveState
 import io.github.oinzc.flamecontractor.execution.ExecutionRuntimeBus
+import io.github.oinzc.flamecontractor.execution.ExecutionSnapshot
+import io.github.oinzc.flamecontractor.execution.ExecutionSummary
 import io.github.oinzc.flamecontractor.execution.LoginMode
 import io.github.oinzc.flamecontractor.scheduler.DailySchedulePlanner
 import io.github.oinzc.flamecontractor.ui.targets.TargetsViewModel
 import java.time.Clock
+import java.time.Duration
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZonedDateTime
+import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -44,6 +54,7 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
@@ -79,6 +90,50 @@ interface TodayScheduleGateway {
 interface TodayExecutionLauncher {
     fun enqueueManualBatch(accountId: String): Boolean
     fun enqueueManualBatchForceAll(accountId: String): Boolean = enqueueManualBatch(accountId)
+    fun submitManualBatch(accountId: String, requestId: String, queuedBusinessDate: String?): String? =
+        if (enqueueManualBatch(accountId)) requestId else null
+
+    fun submitManualBatchForceAll(accountId: String, requestId: String, queuedBusinessDate: String?): String? =
+        if (enqueueManualBatchForceAll(accountId)) requestId else null
+
+    fun submitManualBatchForceAll(
+        accountId: String,
+        requestId: String,
+        queuedBusinessDate: String?,
+        confirmedResend: Boolean,
+    ): String? = submitManualBatchForceAll(accountId, requestId, queuedBusinessDate)
+
+    fun cancelQueuedRequest(accountId: String, requestId: String): Boolean = false
+}
+
+private class AndroidTodayExecutionLauncher(private val context: Context) : TodayExecutionLauncher {
+    override fun enqueueManualBatch(accountId: String): Boolean =
+        ExecutionForegroundService.enqueueManualBatch(context, accountId)
+
+    override fun enqueueManualBatchForceAll(accountId: String): Boolean =
+        ExecutionForegroundService.enqueueManualBatchForceAll(context, accountId)
+
+    override fun submitManualBatch(accountId: String, requestId: String, queuedBusinessDate: String?): String? =
+        ExecutionForegroundService.submitManualResumeBatch(
+            context, accountId, reason = "ui_manual_batch", requestId = requestId, queuedBusinessDate = queuedBusinessDate,
+        )
+
+    override fun submitManualBatchForceAll(
+        accountId: String,
+        requestId: String,
+        queuedBusinessDate: String?,
+        confirmedResend: Boolean,
+    ): String? =
+        ExecutionForegroundService.submitManualForceBatch(
+            context, accountId, reason = "ui_manual_batch_force_all", requestId = requestId,
+            queuedBusinessDate = queuedBusinessDate, confirmedResend = confirmedResend,
+        )
+
+    override fun submitManualBatchForceAll(accountId: String, requestId: String, queuedBusinessDate: String?): String? =
+        submitManualBatchForceAll(accountId, requestId, queuedBusinessDate, confirmedResend = false)
+
+    override fun cancelQueuedRequest(accountId: String, requestId: String): Boolean =
+        ExecutionForegroundService.cancelQueuedRequest(context, accountId, requestId)
 }
 
 class RoomTodayRepository(
@@ -315,7 +370,19 @@ data class TodayUiState(
     val maxLocalStreakDays: Int = 0,
     val maxOfficialSparkDays: Int? = null,
     val pausedTargetCount: Int = 0,
+    val accountExecution: AccountExecutionSnapshot = AccountExecutionSnapshot(DEFAULT_ACCOUNT_ID),
+    val executionSummary: ExecutionSummary = ExecutionSummary(),
+    val otherRunningAccountNames: List<String> = emptyList(),
+    val multiAccountSummaryPillText: String? = null,
 )
+
+fun formatExecutionSummaryPill(summary: ExecutionSummary): String? = when {
+    summary.runningAccountCount > 0 && summary.queuedTaskCount > 0 ->
+        "${summary.runningAccountCount} 执行 · ${summary.queuedTaskCount} 排队"
+    summary.runningAccountCount > 0 -> "${summary.runningAccountCount} 执行中"
+    summary.queuedTaskCount > 0 -> "${summary.queuedTaskCount} 排队中"
+    else -> null
+}
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class TodayViewModel(
@@ -329,11 +396,26 @@ class TodayViewModel(
     private val clock: Clock = Clock.systemDefaultZone(),
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     customScope: CoroutineScope? = null,
+    private val executionSnapshotFlow: StateFlow<ExecutionSnapshot> = ExecutionRuntimeBus.snapshot,
 ) : ViewModel() {
 
     private val vmScope: CoroutineScope = customScope ?: viewModelScope
+    private val submissionScope = customScope ?: submissionWatchdogScope
+    private val usesRuntimeSnapshot = executionSnapshotFlow === ExecutionRuntimeBus.snapshot
+    private val hasLegacyExecutionSource = usesRuntimeSnapshot && executionStateFlow !== ExecutionRuntimeBus.state
+    private val executionFlow = if (hasLegacyExecutionSource) {
+        combine(executionSnapshotFlow, executionStateFlow) { snapshot, live ->
+            snapshot to live.takeIf { snapshot.updatedAtEpochMs == 0L }
+        }
+    } else {
+        executionSnapshotFlow.map { snapshot -> snapshot to null }
+    }
 
-    private val businessDateFlow = MutableStateFlow(currentBusinessDate())
+    private val accountFlow: Flow<AccountEntity?> = repository.observeAccount(accountId)
+    private val dateTickFlow = MutableStateFlow(0L)
+    private val businessDateFlow: Flow<String> = combine(accountFlow, dateTickFlow) { account, _ ->
+        currentBusinessDate(account?.timezone)
+    }.distinctUntilChanged()
     private val controlFlow = MutableStateFlow(ControlState())
     private val refreshTickFlow = MutableStateFlow(0L)
     private val resolvingJobIds = HashSet<String>()
@@ -342,15 +424,21 @@ class TodayViewModel(
     private val _effects = MutableSharedFlow<TodayUiEffect>(extraBufferCapacity = 16)
     val effects: SharedFlow<TodayUiEffect> = _effects.asSharedFlow()
 
+    private val datedTodayJobsFlow: Flow<Pair<String, List<SendJobEntity>>> =
+        businessDateFlow.flatMapLatest { date ->
+            repository.observeJobsForDate(accountId, date).map { jobs -> date to jobs }
+        }
+
     private val dataFlow: Flow<DbSnapshot> = combine(
-        repository.observeAccount(accountId),
+        accountFlow,
         repository.observeActiveTargets(accountId),
-        businessDateFlow.flatMapLatest { date -> repository.observeJobsForDate(accountId, date) },
+        datedTodayJobsFlow,
         repository.observeJobsByStatus(accountId, JobStatus.UNKNOWN_REQUIRES_REVIEW),
         repository.observeRecentJobs(accountId, RECENT_JOBS_LIMIT),
-    ) { account, targets, todayJobs, unknownJobs, recentJobs ->
+    ) { account, targets, (businessDate, todayJobs), unknownJobs, recentJobs ->
         DbSnapshot(
             account = account,
+            businessDate = businessDate,
             targets = targets,
             todayJobs = todayJobs,
             unknownJobs = unknownJobs,
@@ -377,16 +465,15 @@ class TodayViewModel(
     private val metaFlow: Flow<MetaSnapshot> = combine(
         templatesWithMissingFlow,
         repository.observeAllAccounts(),
-        executionStateFlow,
-        businessDateFlow,
+        executionFlow,
         controlFlow,
-    ) { templatePair, allAccounts, execState, date, controls ->
+    ) { templatePair, allAccounts, (executionSnapshot, legacyExecutionState), controls ->
         MetaSnapshot(
             templates = templatePair.first,
             missingImageTemplateIds = templatePair.second,
             allAccounts = allAccounts,
-            executionState = execState,
-            businessDate = date,
+            executionSnapshot = executionSnapshot,
+            legacyExecutionState = legacyExecutionState,
             controls = controls,
         )
     }
@@ -403,10 +490,15 @@ class TodayViewModel(
     }.stateIn(
         scope = vmScope,
         started = SharingStarted.Eagerly,
-        initialValue = TodayUiState(
-            isLoading = true,
-            businessDate = businessDateFlow.value,
-        ),
+        initialValue = executionSnapshotFlow.value.let { snapshot ->
+            TodayUiState(
+                isLoading = true,
+                businessDate = currentBusinessDate(),
+                accountExecution = snapshot.account(accountId),
+                executionSummary = snapshot.summary,
+                multiAccountSummaryPillText = formatExecutionSummaryPill(snapshot.summary),
+            )
+        },
     )
 
     init {
@@ -475,13 +567,23 @@ class TodayViewModel(
                 }
             }
         }
+        if (customScope == null) {
+            vmScope.launch {
+                accountFlow
+                    .map { it?.timezone }
+                    .distinctUntilChanged()
+                    .collectLatest { timezone ->
+                        while (true) {
+                            delay(millisUntilNextBusinessDate(timezone))
+                            dateTickFlow.value += 1L
+                        }
+                    }
+            }
+        }
     }
 
     fun refreshBusinessDate() {
-        val current = currentBusinessDate()
-        if (businessDateFlow.value != current) {
-            businessDateFlow.value = current
-        }
+        dateTickFlow.value += 1L
         refreshTickFlow.value += 1L
     }
 
@@ -680,15 +782,29 @@ class TodayViewModel(
      * 若今日已有 >= 1 位好友成功发过，先弹轻量二次确认弹窗；否则直接入队。
      */
     fun onTriggerForceAllBatchClick() {
+        if (executionSnapshotFlow.value.account(accountId).isSubmitting) return
         val snapshot = uiState.value
         val account = validateManualBatchPreconditions(snapshot) ?: return
+        val liveBusinessDate = currentBusinessDate(account.timezone)
+        if (snapshot.businessDate != liveBusinessDate) {
+            refreshBusinessDate()
+            _effects.tryEmit(TodayUiEffect.ShowSnackbar("已跨入新的一天，正在刷新今日进度，请再点一次"))
+            return
+        }
 
-        if (snapshot.succeededTodayCount > 0) {
+        if (snapshot.succeededTodayCount > 0 ||
+            snapshot.accountExecution.queued.any { it.kind.isSend }
+        ) {
             controlFlow.update { it.copy(showForceAllConfirmDialog = true) }
             return
         }
 
-        dispatchForceAllBatch(account.id, snapshot.enabledTargetCount)
+        dispatchManualBatch(
+            targetAccountId = account.id,
+            queuedBusinessDate = liveBusinessDate,
+            kind = ExecutionCommandKind.MANUAL_FORCE_BATCH,
+            confirmedResend = false,
+        )
     }
 
     fun dismissForceAllConfirmDialog() {
@@ -697,35 +813,36 @@ class TodayViewModel(
 
     fun confirmForceAllBatch() {
         controlFlow.update { it.copy(showForceAllConfirmDialog = false) }
+        if (executionSnapshotFlow.value.account(accountId).isSubmitting) return
         val snapshot = uiState.value
         val account = validateManualBatchPreconditions(snapshot) ?: return
-        dispatchForceAllBatch(account.id, snapshot.enabledTargetCount)
-    }
-
-    private fun dispatchForceAllBatch(targetAccountId: String, enabledTargetCount: Int) {
-        val started = executionLauncher.enqueueManualBatchForceAll(targetAccountId)
-        if (!started) {
-            controlFlow.update {
-                it.copy(
-                    manualBatchFeedback = ManualBatchFeedback(
-                        reason = ManualBatchBlockReason.SERVICE_START_FAILED,
-                        title = "未能启动执行服务",
-                        message = "系统当前限制启动前台服务，请确认应用在前台并检查后台稳定性权限。",
-                        canJumpToSettings = true,
-                    ),
-                )
-            }
-        } else {
-            _effects.tryEmit(TodayUiEffect.ShowSnackbar("已开始对全部 $enabledTargetCount 位启用好友执行续火"))
+        val liveBusinessDate = currentBusinessDate(account.timezone)
+        if (snapshot.businessDate != liveBusinessDate) {
+            refreshBusinessDate()
+            _effects.tryEmit(TodayUiEffect.ShowSnackbar("已跨入新的一天，正在刷新今日进度，请再点一次"))
+            return
         }
+        dispatchManualBatch(
+            targetAccountId = account.id,
+            queuedBusinessDate = liveBusinessDate,
+            kind = ExecutionCommandKind.MANUAL_FORCE_BATCH,
+            confirmedResend = true,
+        )
     }
 
     /**
      * 次按钮「补发」：仅向今日尚未发送成功的启用好友执行每日续火（DAILY_SLOT_ID）。
      */
     fun onTriggerManualBatchClick() {
+        if (executionSnapshotFlow.value.account(accountId).isSubmitting) return
         val snapshot = uiState.value
         val account = validateManualBatchPreconditions(snapshot) ?: return
+        val liveBusinessDate = currentBusinessDate(account.timezone)
+        if (snapshot.businessDate != liveBusinessDate) {
+            refreshBusinessDate()
+            _effects.tryEmit(TodayUiEffect.ShowSnackbar("已跨入新的一天，正在刷新今日进度，请再点一次"))
+            return
+        }
 
         if (snapshot.pendingTargetCount == 0) {
             val detailMessage = when {
@@ -751,8 +868,43 @@ class TodayViewModel(
             return
         }
 
-        val started = executionLauncher.enqueueManualBatch(account.id)
-        if (!started) {
+        dispatchManualBatch(
+            targetAccountId = account.id,
+            queuedBusinessDate = currentBusinessDate(account.timezone),
+            kind = ExecutionCommandKind.MANUAL_RESUME_BATCH,
+        )
+    }
+
+    private fun dispatchManualBatch(
+        targetAccountId: String,
+        queuedBusinessDate: String,
+        kind: ExecutionCommandKind,
+        confirmedResend: Boolean = false,
+    ) {
+        val requestId = UUID.randomUUID().toString()
+        val snapshot = executionSnapshotFlow.value
+        val execution = snapshot.account(targetAccountId)
+        if (execution.isSubmitting) return
+        val trackSubmission = usesRuntimeSnapshot && (!hasLegacyExecutionSource || snapshot.updatedAtEpochMs != 0L)
+        if (trackSubmission && !ExecutionRuntimeBus.markSubmitting(
+                targetAccountId, requestId, kind, nowMs = clock.millis(), queuedBusinessDate = queuedBusinessDate,
+            )
+        ) return
+
+        val submittedId = if (kind == ExecutionCommandKind.MANUAL_FORCE_BATCH) {
+            executionLauncher.submitManualBatchForceAll(
+                accountId = targetAccountId,
+                requestId = requestId,
+                queuedBusinessDate = queuedBusinessDate,
+                confirmedResend = confirmedResend,
+            )
+        } else {
+            executionLauncher.submitManualBatch(targetAccountId, requestId, queuedBusinessDate)
+        }
+        if (submittedId == null) {
+            if (trackSubmission) {
+                ExecutionRuntimeBus.rejectSubmitting(targetAccountId, requestId, "未能启动执行服务", clock.millis())
+            }
             controlFlow.update {
                 it.copy(
                     manualBatchFeedback = ManualBatchFeedback(
@@ -763,9 +915,29 @@ class TodayViewModel(
                     ),
                 )
             }
-        } else {
-            _effects.tryEmit(TodayUiEffect.ShowSnackbar("已开始补发今日未发好友（${snapshot.pendingTargetCount} 位）"))
+            return
         }
+
+        if (snapshot.summary.runningAccountCount >= snapshot.summary.effectiveCapacity || execution.isRunning) {
+            _effects.tryEmit(TodayUiEffect.ShowSnackbar("已提交，正在排队"))
+        }
+        if (trackSubmission) {
+            submissionScope.launch {
+                delay(SUBMISSION_CONFIRM_TIMEOUT_MS)
+                ExecutionRuntimeBus.rejectSubmitting(targetAccountId, requestId, "服务未响应，请重试", clock.millis())
+            }
+        }
+    }
+
+    fun onCancelQueuedRequest(requestId: String) {
+        if (requestId.isBlank()) return
+        val message = when {
+            executionLauncher.cancelQueuedRequest(accountId, requestId) -> "已取消排队"
+            executionSnapshotFlow.value.account(accountId).active?.requestId == requestId ->
+                "任务已开始执行，无法取消"
+            else -> return
+        }
+        _effects.tryEmit(TodayUiEffect.ShowSnackbar(message))
     }
 
     fun bindDefaultTemplateToUnboundTargets() {
@@ -1004,11 +1176,7 @@ class TodayViewModel(
             .maxOrNull()
         val todayJobsByTarget = db.todayJobs.groupBy { it.targetId }
 
-        val sparkBusinessDate = account?.timezone?.takeIf { it.isNotBlank() }?.let { tz ->
-            ZonedDateTime.ofInstant(clock.instant(), DailySchedulePlanner.resolveZoneId(tz))
-                .toLocalDate()
-                .toString()
-        } ?: meta.businessDate
+        val sparkBusinessDate = db.businessDate
 
         val localSucceededTargets = db.todayJobs
             .filter { it.status == JobStatus.SUCCEEDED && it.targetId in enabledTargetIds }
@@ -1055,29 +1223,45 @@ class TodayViewModel(
         val missingIds = meta.missingImageTemplateIds
         val missingEnabledTargetCount = enabledTargets.count { it.templateId in missingIds }
 
-        val rawExec = meta.executionState
-        val execBelongsToCurrent = rawExec.activeAccountId == accountId ||
-            (rawExec.activeAccountId == null && accountId == DEFAULT_ACCOUNT_ID)
-        val scopedExecutionState = if (execBelongsToCurrent) {
-            rawExec
+        val accountExecution = meta.executionSnapshot.account(accountId)
+        val summary = meta.executionSnapshot.summary
+        val active = accountExecution.active
+        val receipt = accountExecution.lastReceipt
+        val legacy = meta.legacyExecutionState
+        val scopedExecutionState = if (legacy != null) {
+            legacy.takeIf { it.activeAccountId == accountId } ?: ExecutionLiveState()
         } else {
             ExecutionLiveState(
-                running = false,
-                activeAccountId = rawExec.activeAccountId,
+                running = accountExecution.isRunning,
+                activeAccountId = accountId.takeIf { accountExecution.isRunning },
+                currentTask = active?.currentTask ?: active?.stage?.userMessage,
+                progressCurrent = active?.progressCurrent ?: 0,
+                progressTotal = active?.progressTotal ?: 0,
+                scanDiscoveredCount = active?.scanDiscoveredCount ?: 0,
+                latestScanSnapshotAccountId = accountId.takeIf { accountExecution.latestScanSnapshot != null },
+                latestScanSnapshot = accountExecution.latestScanSnapshot,
+                latestProbeReport = accountExecution.latestProbeReport,
+                lastMessage = receipt?.message,
+                needsLoginChoicePrompt = accountExecution.needsLoginChoicePrompt,
+                lastUpdatedAtEpochMs = accountExecution.lastUpdatedAtEpochMs,
+                lastSkipSummary = receipt?.skipSummary,
+                lastErrorSummary = receipt?.errorSummary,
+                lastBatchMode = receipt?.batchMode,
             )
         }
-        val otherRunningAccountName = if (rawExec.running &&
-            rawExec.activeAccountId != null &&
-            rawExec.activeAccountId != accountId
-        ) {
-            meta.allAccounts.firstOrNull { it.id == rawExec.activeAccountId }?.displayName ?: "其他账号"
-        } else {
-            null
+        val otherRuns = meta.executionSnapshot.byAccount.filter { (id, execution) ->
+            id != accountId && execution.isRunning
         }
-        val otherRunningTaskLabel = if (otherRunningAccountName != null) {
-            rawExec.currentTask
+        val otherLegacyId = legacy?.takeIf { it.running }?.activeAccountId?.takeIf { it != accountId }
+        val otherRunningIds = if (legacy != null) listOfNotNull(otherLegacyId) else otherRuns.keys
+        val otherRunningAccountNames = otherRunningIds.map { id ->
+            meta.allAccounts.firstOrNull { it.id == id }?.displayName ?: "其他账号"
+        }
+        val otherActive = otherRuns.values.firstOrNull()?.active
+        val otherRunningTaskLabel = if (otherLegacyId != null) {
+            legacy?.currentTask
         } else {
-            null
+            otherActive?.currentTask ?: otherActive?.stage?.userMessage
         }
 
         val unknownItems = db.unknownJobs.map { job ->
@@ -1119,12 +1303,12 @@ class TodayViewModel(
 
         val recentJobsSectionTitle = resolveRecentJobsSectionTitle(
             recentJobs = recentItems,
-            businessDate = meta.businessDate,
+            businessDate = db.businessDate,
         )
 
         return TodayUiState(
             isLoading = false,
-            businessDate = meta.businessDate,
+            businessDate = db.businessDate,
             account = account,
             enabledTargetCount = enabledTargets.size,
             boundEnabledTargetCount = boundEnabledTargetCount,
@@ -1141,7 +1325,7 @@ class TodayViewModel(
             recentJobsSectionTitle = recentJobsSectionTitle,
             cooldownFailureStats = failureStats,
             executionState = scopedExecutionState,
-            otherRunningAccountName = otherRunningAccountName,
+            otherRunningAccountName = otherRunningAccountNames.firstOrNull(),
             otherRunningTaskLabel = otherRunningTaskLabel,
             missingImageTemplateCount = missingIds.size,
             missingImageEnabledTargetCount = missingEnabledTargetCount,
@@ -1157,6 +1341,10 @@ class TodayViewModel(
             maxLocalStreakDays = maxLocalStreakDays,
             maxOfficialSparkDays = maxOfficialSparkDays,
             pausedTargetCount = pausedTargetCount,
+            accountExecution = accountExecution,
+            executionSummary = summary,
+            otherRunningAccountNames = otherRunningAccountNames,
+            multiAccountSummaryPillText = formatExecutionSummaryPill(summary),
         )
     }
 
@@ -1185,10 +1373,30 @@ class TodayViewModel(
         }
     }
 
-    private fun currentBusinessDate(): String = LocalDate.now(clock).toString()
+    private fun currentBusinessDate(timezone: String? = null): String {
+        val zone = if (timezone.isNullOrBlank()) {
+            clock.zone
+        } else {
+            DailySchedulePlanner.resolveZoneId(timezone)
+        }
+        return java.time.ZonedDateTime.ofInstant(clock.instant(), zone).toLocalDate().toString()
+    }
+
+    private fun millisUntilNextBusinessDate(timezone: String? = null): Long {
+        val zone = if (timezone.isNullOrBlank()) {
+            clock.zone
+        } else {
+            DailySchedulePlanner.resolveZoneId(timezone)
+        }
+        val now = clock.instant()
+        val nextMidnight = now.atZone(zone).toLocalDate().plusDays(1).atStartOfDay(zone).toInstant()
+        return (Duration.between(now, nextMidnight).toMillis() + MIDNIGHT_ROLLOVER_BUFFER_MS)
+            .coerceAtLeast(1_000L)
+    }
 
     private data class DbSnapshot(
         val account: AccountEntity?,
+        val businessDate: String,
         val targets: List<ContractTargetEntity>,
         val todayJobs: List<SendJobEntity>,
         val unknownJobs: List<SendJobEntity>,
@@ -1199,8 +1407,8 @@ class TodayViewModel(
         val templates: List<MessageTemplateEntity>,
         val missingImageTemplateIds: Set<String>,
         val allAccounts: List<AccountEntity>,
-        val executionState: ExecutionLiveState,
-        val businessDate: String,
+        val executionSnapshot: ExecutionSnapshot,
+        val legacyExecutionState: ExecutionLiveState?,
         val controls: ControlState,
     )
 
@@ -1221,6 +1429,11 @@ class TodayViewModel(
 
     companion object {
         private const val RECENT_JOBS_LIMIT = 40
+        private const val SUBMISSION_CONFIRM_TIMEOUT_MS = 8_000L
+        private const val MIDNIGHT_ROLLOVER_BUFFER_MS = 250L
+
+        // The process-wide placeholder must still expire after leaving this screen or switching accounts.
+        private val submissionWatchdogScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
         fun factory(
             container: AppContainer,
@@ -1235,15 +1448,7 @@ class TodayViewModel(
                             override suspend fun rescheduleAll(now: Instant): Instant? =
                                 container.scheduleCoordinator.rescheduleAll(now)
                         },
-                        executionLauncher = object : TodayExecutionLauncher {
-                            override fun enqueueManualBatch(accountId: String): Boolean =
-                                io.github.oinzc.flamecontractor.execution.ExecutionForegroundService
-                                    .enqueueManualBatch(container.appContext, accountId)
-
-                            override fun enqueueManualBatchForceAll(accountId: String): Boolean =
-                                io.github.oinzc.flamecontractor.execution.ExecutionForegroundService
-                                    .enqueueManualBatchForceAll(container.appContext, accountId)
-                        },
+                        executionLauncher = AndroidTodayExecutionLauncher(container.appContext),
                         accountId = accountId,
                         imageStore = container.templateImageStore,
                         officialSparkLitStore = container.officialSparkLitStore,

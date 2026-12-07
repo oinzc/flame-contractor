@@ -46,6 +46,9 @@ class OfficialSparkLitStore(
     )
 
     private val lock = Any()
+    private val persistLock = Any()
+    private var latestRevision: Long = 0L
+    private var persistedRevision: Long = 0L
     private val _records = MutableStateFlow(normalizeInitial(initialRecords))
     val records: StateFlow<Map<String, OfficialSparkLitRecord>> = _records.asStateFlow()
 
@@ -61,7 +64,7 @@ class OfficialSparkLitStore(
 
         val incomingParsedDate = parseIsoDateOrNull(cleanDate)
 
-        val snapshot: Map<String, OfficialSparkLitRecord> = synchronized(lock) {
+        synchronized(lock) {
             val next = LinkedHashMap<String, OfficialSparkLitRecord>()
             for ((key, record) in _records.value) {
                 if (record.accountId == cleanAccount) {
@@ -70,8 +73,8 @@ class OfficialSparkLitStore(
                         next[key] = record
                     }
                 } else {
-                    // 跨账号容忍 ±1 天时区差，仅清理明显过期的跨日旧记录
-                    if (!isExpiredAcrossAccounts(record.businessDate, incomingParsedDate)) {
+                    // 跨账号容忍全球最大时区跨度（UTC-12 至 UTC+14，最多 ±2 自然日）与 48 小时采集间隔
+                    if (!isExpiredAcrossAccounts(record, incomingParsedDate, scannedAtEpochMs)) {
                         next[key] = record
                     }
                 }
@@ -93,11 +96,10 @@ class OfficialSparkLitStore(
                 }
             }
 
-            val immutable = next.toMap()
-            _records.value = immutable
-            immutable
+            _records.value = next.toMap()
+            latestRevision += 1L
         }
-        onPersist?.invoke(snapshot)
+        flushLatestSnapshot()
     }
 
     fun isOfficiallyLitToday(targetId: String, businessDate: String): Boolean =
@@ -130,28 +132,28 @@ class OfficialSparkLitStore(
     fun clearForTarget(targetId: String) {
         val cleanTarget = targetId.trim()
         if (cleanTarget.isEmpty()) return
-        val snapshot: Map<String, OfficialSparkLitRecord>? = synchronized(lock) {
+        val changed = synchronized(lock) {
             if (!_records.value.containsKey(cleanTarget)) {
-                return@synchronized null
+                return@synchronized false
             }
             val next = LinkedHashMap(_records.value)
             next.remove(cleanTarget)
-            val immutable = next.toMap()
-            _records.value = immutable
-            immutable
+            _records.value = next.toMap()
+            latestRevision += 1L
+            true
         }
-        if (snapshot != null) {
-            onPersist?.invoke(snapshot)
+        if (changed) {
+            flushLatestSnapshot()
         }
     }
 
     fun clearForAccount(accountId: String) {
         val cleanAccount = accountId.trim()
         if (cleanAccount.isEmpty()) return
-        val snapshot: Map<String, OfficialSparkLitRecord>? = synchronized(lock) {
+        val changed = synchronized(lock) {
             val current = _records.value
             if (current.values.none { it.accountId == cleanAccount }) {
-                return@synchronized null
+                return@synchronized false
             }
             val next = LinkedHashMap<String, OfficialSparkLitRecord>()
             for ((key, record) in current) {
@@ -159,12 +161,36 @@ class OfficialSparkLitStore(
                     next[key] = record
                 }
             }
-            val immutable = next.toMap()
-            _records.value = immutable
-            immutable
+            _records.value = next.toMap()
+            latestRevision += 1L
+            true
         }
-        if (snapshot != null) {
-            onPersist?.invoke(snapshot)
+        if (changed) {
+            flushLatestSnapshot()
+        }
+    }
+
+    /**
+     * 串行按 revision 单调持久化最新快照，避免双账号并发扫描时旧快照在锁外晚于新快照写回覆盖。
+     */
+    private fun flushLatestSnapshot() {
+        val persist = onPersist ?: return
+        synchronized(persistLock) {
+            while (true) {
+                val pending = synchronized(lock) {
+                    if (latestRevision <= persistedRevision) {
+                        null
+                    } else {
+                        latestRevision to _records.value
+                    }
+                } ?: return
+                persist.invoke(pending.second)
+                synchronized(lock) {
+                    if (pending.first > persistedRevision) {
+                        persistedRevision = pending.first
+                    }
+                }
+            }
         }
     }
 
@@ -210,13 +236,23 @@ class OfficialSparkLitStore(
             null
         }
 
+        private const val CROSS_ACCOUNT_MAX_AGE_MS: Long = 48L * 60L * 60L * 1000L
+        private const val CROSS_ACCOUNT_MAX_DATE_GAP_DAYS: Long = 2L
+
         private fun isExpiredAcrossAccounts(
-            recordDateStr: String,
+            record: OfficialSparkLitRecord,
             referenceDate: LocalDate?,
+            referenceScannedAtEpochMs: Long,
         ): Boolean {
+            if (record.scannedAtEpochMs > 0L &&
+                referenceScannedAtEpochMs > record.scannedAtEpochMs &&
+                (referenceScannedAtEpochMs - record.scannedAtEpochMs) > CROSS_ACCOUNT_MAX_AGE_MS
+            ) {
+                return true
+            }
             if (referenceDate == null) return false
-            val parsed = parseIsoDateOrNull(recordDateStr) ?: return true
-            return parsed.isBefore(referenceDate.minusDays(1L))
+            val parsed = parseIsoDateOrNull(record.businessDate) ?: return true
+            return parsed.isBefore(referenceDate.minusDays(CROSS_ACCOUNT_MAX_DATE_GAP_DAYS))
         }
 
         internal fun encodeRecords(records: Map<String, OfficialSparkLitRecord>): String {

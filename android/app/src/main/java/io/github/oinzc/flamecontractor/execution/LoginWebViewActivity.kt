@@ -15,6 +15,7 @@ import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
 import android.webkit.WebStorage
 import android.webkit.WebView
 import androidx.activity.SystemBarStyle
@@ -59,6 +60,7 @@ import io.github.oinzc.flamecontractor.execution.login.NativeVerificationPhase
 import io.github.oinzc.flamecontractor.execution.login.QrConnectStatus
 import io.github.oinzc.flamecontractor.execution.login.QrVisualStage
 import io.github.oinzc.flamecontractor.execution.login.VerificationStepAction
+import io.github.oinzc.flamecontractor.execution.webview.CookieFlushCoordinator
 import io.github.oinzc.flamecontractor.execution.webview.DesktopWebViewFactory
 import io.github.oinzc.flamecontractor.scheduler.ScheduleCoordinator
 import io.github.oinzc.flamecontractor.ui.components.ProvideFlameWindowLayout
@@ -67,12 +69,14 @@ import io.github.oinzc.flamecontractor.ui.login.LoginScreen
 import io.github.oinzc.flamecontractor.ui.login.LoginScreenState
 import io.github.oinzc.flamecontractor.ui.theme.FlameTheme
 import java.io.ByteArrayInputStream
+import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.resume
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -151,7 +155,8 @@ internal class KeepAliveLoginWebView(context: Context) : WebView(context) {
  */
 class LoginWebViewActivity : AppCompatActivity() {
 
-    private lateinit var webView: KeepAliveLoginWebView
+    private var webView: KeepAliveLoginWebView? = null
+    private var webViewState by mutableStateOf<WebView?>(null)
     private lateinit var loginMode: LoginMode
     private lateinit var accountId: String
     private lateinit var profileName: String
@@ -165,6 +170,11 @@ class LoginWebViewActivity : AppCompatActivity() {
     private var screenState by mutableStateOf(LoginScreenState())
 
     private var mutexSession: ExecutionMutex.SessionToken? = null
+    private var loginWaiterId: String? = null
+    private var loginSlotClaimed: Boolean = false
+    private var rendererNeedsReacquire: Boolean = false
+    private var bypassCacheNextLoad: Boolean = false
+    private var bootstrapJob: Job? = null
     private var pollJob: Job? = null
     private var tickerJob: Job? = null
     private var refreshWatchdogJob: Job? = null
@@ -244,49 +254,8 @@ class LoginWebViewActivity : AppCompatActivity() {
             statusHint = modeHintText(loginMode),
         )
 
-        webView = KeepAliveLoginWebView(this)
-        DesktopWebViewFactory.configureDesktopWebView(
-            webView = webView,
-            blockDeepLinks = true,
-            onPageFinished = {
-                val elapsed = if (loadStartedAtEpochMs > 0L) {
-                    System.currentTimeMillis() - loadStartedAtEpochMs
-                } else {
-                    -1L
-                }
-                Log.i(TAG, "PAGE_FINISHED elapsedMs=$elapsed hasQr=${screenState.qrBitmap != null}")
-                if (screenState.qrBitmap == null &&
-                    screenState.stage == QrVisualStage.CONNECTING
-                ) {
-                    screenState = screenState.copy(stage = QrVisualStage.GENERATING_QR)
-                }
-                if (!handlingLoginSuccess && screenState.accountSwitchPrompt == null) {
-                    triggerSingleLoginProbe(userInitiated = false)
-                }
-            },
-            onMainFrameError = { _, _ ->
-                if (screenState.qrBitmap == null) {
-                    screenState = screenState.copy(
-                        stage = QrVisualStage.LOAD_TIMEOUT,
-                        statusHint = "网络连接异常，请检查网络后重试",
-                    )
-                }
-            },
-            documentStartScript = DouyinJsScripts.buildLoginCaptureDocumentStartJs(),
-            profileName = profileName,
-            webChromeClient = object : WebChromeClient() {
-                override fun onProgressChanged(view: WebView?, newProgress: Int) {
-                    super.onProgressChanged(view, newProgress)
-                    if (screenState.qrBitmap == null && newProgress != screenState.loadProgressPercent) {
-                        screenState = screenState.copy(loadProgressPercent = newProgress.coerceIn(0, 100))
-                    }
-                }
-            },
-            interceptSubresource = ::interceptNativeQrSubresource,
-        )
-        webView.settings.blockNetworkImage = allowSubresourceFilter
-        webView.addJavascriptInterface(FlameLoginJsBridge(), DouyinJsScripts.DEFAULT_BRIDGE_NAME)
-
+        // 严格先获取共享 WebView 槽位许可与 ExecutionMutex Profile 锁，再延迟创建 WebView，
+        // 避免满 2 槽时出现第 3 个 WebView 同时驻留内存。
         val themeStore = (application as? FlameApplication)?.container?.themePreferencesStore
         setContent {
             val preference by (themeStore?.preference ?: flowOf(ThemePreference()))
@@ -309,7 +278,7 @@ class LoginWebViewActivity : AppCompatActivity() {
                 ProvideFlameWindowLayout {
                     LoginScreen(
                         state = screenState,
-                        webView = webView,
+                        webView = webViewState,
                         snackbarHostState = snackbarHostState,
                         onBack = { finish() },
                         onToggleDisplayMode = ::toggleDisplayMode,
@@ -348,10 +317,10 @@ class LoginWebViewActivity : AppCompatActivity() {
         disarmBackgroundKeepAlive()
         LoginKeepAliveService.stop(this)
         LoginReturnHelper.cancelReturnNotification(this)
-        if (::webView.isInitialized) {
+        webView?.let { activeWebView ->
             runCatching {
-                webView.onResume()
-                webView.resumeTimers()
+                // 不调用全局 webView.resumeTimers()，避免干扰并行运行中的其他账号离屏 WebView
+                activeWebView.onResume()
             }
         }
         if (::douyinLauncher.isInitialized) {
@@ -400,19 +369,20 @@ class LoginWebViewActivity : AppCompatActivity() {
     private fun armBackgroundKeepAlive() {
         backgroundKeepAliveJob?.cancel()
         fastPollUntilEpochMs = System.currentTimeMillis() + BG_KEEP_ALIVE_TIMEOUT_MS
-        if (::webView.isInitialized) {
-            webView.setKeepAliveInBackground(true)
+        webView?.let { activeWebView ->
+            activeWebView.setKeepAliveInBackground(true)
             runCatching {
-                webView.evaluateJavascript("window.__flameKeepAliveActive=true;", null)
+                activeWebView.evaluateJavascript("window.__flameKeepAliveActive=true;", null)
             }
         }
         Log.i(TAG, "BG_KEEP_ALIVE_ARMED")
         backgroundKeepAliveJob = lifecycleScope.launch {
             delay(BG_KEEP_ALIVE_TIMEOUT_MS)
-            if (::webView.isInitialized && !isActivityResumed) {
-                webView.setKeepAliveInBackground(false)
+            val currentView = webView
+            if (currentView != null && !isActivityResumed) {
+                currentView.setKeepAliveInBackground(false)
                 runCatching {
-                    webView.evaluateJavascript("window.__flameKeepAliveActive=false;", null)
+                    currentView.evaluateJavascript("window.__flameKeepAliveActive=false;", null)
                 }
                 Log.i(TAG, "BG_KEEP_ALIVE_TIMEOUT_DISARMED")
             }
@@ -422,24 +392,25 @@ class LoginWebViewActivity : AppCompatActivity() {
     private fun disarmBackgroundKeepAlive() {
         backgroundKeepAliveJob?.cancel()
         backgroundKeepAliveJob = null
-        if (::webView.isInitialized) {
-            webView.setKeepAliveInBackground(false)
+        webView?.let { activeWebView ->
+            activeWebView.setKeepAliveInBackground(false)
             runCatching {
-                webView.evaluateJavascript("window.__flameKeepAliveActive=false;", null)
+                activeWebView.evaluateJavascript("window.__flameKeepAliveActive=false;", null)
             }
         }
     }
 
     override fun onPause() {
         isActivityResumed = false
-        try {
-            WebViewProfileRegistry.cookieManagerForProfileName(profileName).flush()
-        } catch (_: Throwable) {
+        if (loginSlotClaimed && ::profileName.isInitialized) {
+            CookieFlushCoordinator.requestFlush(profileName)
         }
         super.onPause()
     }
 
     override fun onDestroy() {
+        bootstrapJob?.cancel()
+        bootstrapJob = null
         pollJob?.cancel()
         pollJob = null
         tickerJob?.cancel()
@@ -461,21 +432,124 @@ class LoginWebViewActivity : AppCompatActivity() {
             }
         }
 
-        ExecutionMutex.releaseSession(mutexSession)
-        mutexSession = null
-        if (::webView.isInitialized) {
-            try {
-                (webView.parent as? ViewGroup)?.removeView(webView)
-                webView.stopLoading()
-                webView.destroy()
-            } catch (_: Throwable) {
-            }
-        }
+        // 严格顺序：先销毁 WebView，再释放 Profile 互斥锁与共享 WebView 槽位
+        destroyWebViewAndReleaseSession()
         super.onDestroy()
     }
 
+    private fun ensureLoginWebViewInitialized(): KeepAliveLoginWebView {
+        webView?.let { return it }
+        val created = KeepAliveLoginWebView(this)
+        DesktopWebViewFactory.configureDesktopWebView(
+            webView = created,
+            blockDeepLinks = true,
+            onPageFinished = {
+                if (bypassCacheNextLoad) {
+                    bypassCacheNextLoad = false
+                    runCatching { created.settings.cacheMode = WebSettings.LOAD_DEFAULT }
+                }
+                val elapsed = if (loadStartedAtEpochMs > 0L) {
+                    System.currentTimeMillis() - loadStartedAtEpochMs
+                } else {
+                    -1L
+                }
+                Log.i(TAG, "PAGE_FINISHED elapsedMs=$elapsed hasQr=${screenState.qrBitmap != null}")
+                if (screenState.qrBitmap == null &&
+                    screenState.stage == QrVisualStage.CONNECTING
+                ) {
+                    screenState = screenState.copy(stage = QrVisualStage.GENERATING_QR)
+                }
+                if (!handlingLoginSuccess && screenState.accountSwitchPrompt == null) {
+                    triggerSingleLoginProbe(userInitiated = false)
+                }
+            },
+            onMainFrameError = { _, _ ->
+                if (bypassCacheNextLoad) {
+                    bypassCacheNextLoad = false
+                    runCatching { created.settings.cacheMode = WebSettings.LOAD_DEFAULT }
+                }
+                if (screenState.qrBitmap == null) {
+                    screenState = screenState.copy(
+                        stage = QrVisualStage.LOAD_TIMEOUT,
+                        statusHint = "网络连接异常，请检查网络后重试",
+                    )
+                }
+            },
+            documentStartScript = DouyinJsScripts.buildLoginCaptureDocumentStartJs(),
+            profileName = profileName,
+            webChromeClient = object : WebChromeClient() {
+                override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                    super.onProgressChanged(view, newProgress)
+                    if (screenState.qrBitmap == null && newProgress != screenState.loadProgressPercent) {
+                        screenState = screenState.copy(loadProgressPercent = newProgress.coerceIn(0, 100))
+                    }
+                }
+            },
+            interceptSubresource = ::interceptNativeQrSubresource,
+            onRenderProcessGone = { didCrash, priority ->
+                Log.w(TAG, "LOGIN_RENDER_PROCESS_GONE didCrash=$didCrash priority=$priority")
+                pollJob?.cancel()
+                pollJob = null
+                ProcessWebViewSlotRegistry.shared.recordRenderProcessGone()
+                rendererNeedsReacquire = true
+                if (screenState.isApplyingSwitchDecision) {
+                    // 正在提交换号事务时仅销毁失效 WebView，保留 Profile 锁直至事务结束统一释放
+                    destroyLoginWebViewOnly()
+                } else {
+                    // 销毁失效 WebView 后立即释放 Profile 锁与共享槽位，并撤销过期换号确认弹窗
+                    destroyWebViewAndReleaseSession()
+                    handlingLoginSuccess = false
+                    if (!isFinishing && !isDestroyed) {
+                        screenState = screenState.copy(
+                            stage = QrVisualStage.LOAD_TIMEOUT,
+                            isRefreshingQr = false,
+                            accountSwitchPrompt = null,
+                            isApplyingSwitchDecision = false,
+                            statusHint = "登录页面组件已恢复，请点击刷新重新获取槽位",
+                        )
+                    }
+                }
+                true
+            },
+        )
+        created.settings.blockNetworkImage = allowSubresourceFilter
+        created.addJavascriptInterface(FlameLoginJsBridge(), DouyinJsScripts.DEFAULT_BRIDGE_NAME)
+        webView = created
+        webViewState = created
+        return created
+    }
+
+    private fun destroyLoginWebViewOnly() {
+        val current = webView ?: return
+        webView = null
+        webViewState = null
+        try {
+            (current.parent as? ViewGroup)?.removeView(current)
+            current.stopLoading()
+            current.removeJavascriptInterface(DouyinJsScripts.DEFAULT_BRIDGE_NAME)
+            current.destroy()
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun destroyWebViewAndReleaseSession() {
+        destroyLoginWebViewOnly()
+        val token = mutexSession
+        mutexSession = null
+        ExecutionMutex.releaseSession(token)
+        val waiterId = loginWaiterId
+        if (waiterId != null) {
+            if (loginSlotClaimed) {
+                loginSlotClaimed = false
+                ProcessWebViewSlotRegistry.shared.releaseLoginSlot(waiterId)
+            }
+            ProcessWebViewSlotRegistry.shared.cancelLoginWaiter(waiterId)
+            loginWaiterId = null
+        }
+    }
+
     private fun bootstrapLoginSession() {
-        // 并发读取账号基础信息，不阻塞 WebView 立刻发起首帧网络加载
+        // 并发读取账号基础信息，不阻塞槽位准入
         lifecycleScope.launch {
             val acc = withContext(Dispatchers.IO) {
                 database.accountDao().getAccount(accountId)
@@ -487,33 +561,101 @@ class LoginWebViewActivity : AppCompatActivity() {
             }
         }
 
-        lifecycleScope.launch {
-            val scopeKey = ExecutionMutex.scopeKeyForAccount(accountId)
-            var token: ExecutionMutex.SessionToken? = ExecutionMutex.tryAcquireSession(
-                owner = MUTEX_OWNER,
-                scopeKey = scopeKey,
-            )
-            while (token == null && isActive) {
-                val hint = if (ExecutionMutex.isInstallHandoffActive()) ExecutionMutex.INSTALL_HANDOFF_MESSAGE
-                else "当前账号正在后台续火或扫描，等待完成后自动加载…"
-                screenState = screenState.copy(statusHint = hint)
-                token = ExecutionMutex.acquireSession(
-                    owner = MUTEX_OWNER,
-                    timeoutMs = 2_000L,
-                    scopeKey = scopeKey,
+        bootstrapJob?.cancel()
+        bootstrapJob = lifecycleScope.launch {
+            rendererNeedsReacquire = false
+            val registry = ProcessWebViewSlotRegistry.shared
+            val waiterId = "login:$accountId:${UUID.randomUUID()}"
+            loginWaiterId = waiterId
+            registry.registerLoginWaiter(waiterId, accountId)
+
+            var claimedToken: ExecutionMutex.SessionToken? = null
+            var claimed = false
+            while (!claimed && isActive && !isFinishing && !isDestroyed) {
+                val signals = CapacitySignalsReader.read(applicationContext)
+                if (!signals.multiProfileSupported && accountId != DEFAULT_ACCOUNT_ID) {
+                    screenState = screenState.copy(
+                        stage = QrVisualStage.LOAD_TIMEOUT,
+                        statusHint = "当前系统 WebView 不支持多账号隔离，请更新 WebView 后重试",
+                    )
+                    registry.cancelLoginWaiter(waiterId)
+                    loginWaiterId = null
+                    return@launch
+                }
+                val scopeKey = ExecutionMutex.scopeKeyForAccount(
+                    accountId = accountId,
+                    multiProfileSupported = signals.multiProfileSupported,
                 )
+                val observedVersion = registry.changes.value
+                var acquiredInAttempt: ExecutionMutex.SessionToken? = null
+                val ok = registry.tryClaimLoginSlot(
+                    waiterId = waiterId,
+                    accountId = accountId,
+                    signals = signals,
+                    isAccountLoginLocked = { targetAccountId ->
+                        ExecutionMutex.isLocked(
+                            ExecutionMutex.scopeKeyForAccount(
+                                accountId = targetAccountId,
+                                multiProfileSupported = signals.multiProfileSupported,
+                            ),
+                        )
+                    },
+                    onBeforeAcquireToken = {
+                        val candidate = ExecutionMutex.tryAcquireSession(
+                            owner = MUTEX_OWNER,
+                            scopeKey = scopeKey,
+                        )
+                        acquiredInAttempt = candidate
+                        candidate != null
+                    },
+                )
+                if (ok && acquiredInAttempt != null) {
+                    claimedToken = acquiredInAttempt
+                    claimed = true
+                    break
+                } else {
+                    ExecutionMutex.releaseSession(acquiredInAttempt)
+                }
+
+                val capacity = registry.effectiveCapacity(signals)
+                val hint = when {
+                    ExecutionMutex.isInstallHandoffActive() -> ExecutionMutex.INSTALL_HANDOFF_MESSAGE
+                    ExecutionMutex.isLocked(scopeKey) -> "当前账号正在后台续火或扫描，等待完成后自动加载…"
+                    capacity.degradedReason == QueueReason.LOW_MEMORY ->
+                        "设备可用内存紧张，等待当前执行中的账号结束后自动加载…"
+                    capacity.degradedReason == QueueReason.RENDERER_COOLDOWN ->
+                        "WebView 刚恢复，等待当前执行中的账号结束后自动加载…"
+                    else -> "等待 1 个执行中的账号结束，空出后自动加载登录页…"
+                }
+                screenState = screenState.copy(statusHint = hint)
+
+                withTimeoutOrNull(1_500L) {
+                    registry.changes.first { it != observedVersion }
+                }
             }
-            if (!isActive || isFinishing || isDestroyed) {
-                ExecutionMutex.releaseSession(token)
+
+            if (!claimed || claimedToken == null || !isActive || isFinishing || isDestroyed) {
+                ExecutionMutex.releaseSession(claimedToken)
+                if (claimed) {
+                    registry.releaseLoginSlot(waiterId)
+                }
+                registry.cancelLoginWaiter(waiterId)
+                if (loginWaiterId == waiterId) {
+                    loginWaiterId = null
+                    loginSlotClaimed = false
+                }
                 return@launch
             }
-            mutexSession = token
+
+            mutexSession = claimedToken
+            loginSlotClaimed = true
+            ensureLoginWebViewInitialized()
 
             val chatUrl = selectorStore.current().chatUrl
             if (loginMode == LoginMode.CLEAR_AND_RELOGIN) {
                 screenState = screenState.copy(statusHint = "正在清理旧登录态并请求新授权码…")
-                // 保留静态 JS/CSS 磁盘缓存，仅清理 Cookie 与站点存储，避免每次重登重新拉取数 MB 脚本
-                clearCookiesAndWebStorage(clearDiskCache = false) {
+                // 仅清理当前账号 Cookie 与站点存储，避免影响其他并行账号的共享静态磁盘缓存
+                clearCookiesAndWebStorage(bypassHttpCache = false) {
                     if (!isFinishing && !isDestroyed) {
                         beginChatLoad(chatUrl)
                         startPollingLoop()
@@ -529,6 +671,12 @@ class LoginWebViewActivity : AppCompatActivity() {
     private fun runWithLoginSession(action: () -> Unit) {
         if (mutexSession != null) {
             action()
+        } else if (rendererNeedsReacquire && bootstrapJob?.isActive != true) {
+            screenState = screenState.copy(
+                stage = QrVisualStage.CONNECTING,
+                statusHint = "正在重新申请登录环境…",
+            )
+            bootstrapLoginSession()
         } else if (ExecutionMutex.isInstallHandoffActive()) {
             showSnackbar(ExecutionMutex.INSTALL_HANDOFF_MESSAGE)
         }
@@ -566,7 +714,11 @@ class LoginWebViewActivity : AppCompatActivity() {
             isResendingVerification = false,
             statusHint = modeHintText(loginMode),
         )
-        webView.loadUrl(chatUrl)
+        val activeWebView = ensureLoginWebViewInitialized()
+        if (bypassCacheNextLoad) {
+            runCatching { activeWebView.settings.cacheMode = WebSettings.LOAD_NO_CACHE }
+        }
+        activeWebView.loadUrl(chatUrl)
     }
 
     private fun syncSubresourceFilterFlag(
@@ -575,9 +727,9 @@ class LoginWebViewActivity : AppCompatActivity() {
     ) {
         val enabled = displayMode == LoginDisplayMode.NATIVE_QR && !verificationRequired
         allowSubresourceFilter = enabled
-        if (::webView.isInitialized) {
+        webView?.let { activeWebView ->
             runCatching {
-                webView.settings.blockNetworkImage = enabled
+                activeWebView.settings.blockNetworkImage = enabled
             }
         }
     }
@@ -769,8 +921,8 @@ class LoginWebViewActivity : AppCompatActivity() {
 
     private fun handleClearCacheAndReload() {
         if (screenState.accountSwitchPrompt != null || loginMode == LoginMode.INSPECT_OR_VERIFY) return
-        screenState = screenState.copy(statusHint = "正在清理缓存并重新获取授权码…")
-        clearCookiesAndWebStorage(clearDiskCache = true) {
+        screenState = screenState.copy(statusHint = "正在重置本账号登录态并重新获取授权码…")
+        clearCookiesAndWebStorage(bypassHttpCache = true) {
             if (!isFinishing && !isDestroyed) {
                 beginChatLoad(selectorStore.current().chatUrl)
             }
@@ -1444,8 +1596,20 @@ class LoginWebViewActivity : AppCompatActivity() {
                         database.accountDao().updateStatus(accountId, AccountStatus.PAUSED, nowMs)
                     }
                 }
-                ScheduleCoordinator(this@LoginWebViewActivity, database).cancelAllAlarms()
+                ScheduleCoordinator(this@LoginWebViewActivity, database)
+                    .rescheduleAll(source = "account_switch_pending")
             }
+            ExecutionRuntimeBus.setLoginChoicePrompt(accountId, needed = true, nowMs = nowMs)
+            ExecutionRuntimeBus.recordReceipt(
+                ExecutionReceipt(
+                    requestId = "login-switch-pending:$accountId:$nowMs",
+                    accountId = accountId,
+                    kind = ExecutionCommandKind.OTHER,
+                    phase = ExecutionRequestPhase.COMPLETED,
+                    message = "检测到更换了抖音账号，已暂停本账号调度等待确认",
+                    finishedAtEpochMs = nowMs,
+                ),
+            )
             ExecutionRuntimeBus.update {
                 it.copy(
                     needsLoginChoicePrompt = true,
@@ -1532,10 +1696,18 @@ class LoginWebViewActivity : AppCompatActivity() {
             ScheduleCoordinator(this@LoginWebViewActivity, database).rescheduleAll()
         }
 
-        try {
-            WebViewProfileRegistry.cookieManagerForProfileName(profileName).flush()
-        } catch (_: Throwable) {
-        }
+        CookieFlushCoordinator.flushNow(profileName, timeoutMs = 1_500L)
+        ExecutionRuntimeBus.setLoginChoicePrompt(accountId, needed = false, nowMs = nowMs)
+        ExecutionRuntimeBus.recordReceipt(
+            ExecutionReceipt(
+                requestId = "login-ok:$accountId:$nowMs",
+                accountId = accountId,
+                kind = ExecutionCommandKind.OTHER,
+                phase = ExecutionRequestPhase.COMPLETED,
+                message = "登录状态已确认有效，自动调度已就绪",
+                finishedAtEpochMs = nowMs,
+            ),
+        )
         ExecutionRuntimeBus.update {
             it.copy(
                 needsLoginChoicePrompt = false,
@@ -1551,6 +1723,7 @@ class LoginWebViewActivity : AppCompatActivity() {
             )
         }
         cleanupBeforeFinish()
+        destroyWebViewAndReleaseSession()
         setResult(RESULT_OK)
         finish()
     }
@@ -1558,6 +1731,17 @@ class LoginWebViewActivity : AppCompatActivity() {
     private fun applyAccountSwitchDecision(wipeAndRescan: Boolean) {
         val prompt = screenState.accountSwitchPrompt ?: return
         if (screenState.isApplyingSwitchDecision) return
+        if (mutexSession == null || !loginSlotClaimed || rendererNeedsReacquire) {
+            screenState = screenState.copy(
+                accountSwitchPrompt = null,
+                isApplyingSwitchDecision = false,
+                statusHint = "登录会话已重置，请点击刷新重新验证后再切换账号",
+            )
+            lifecycleScope.launch {
+                snackbarHostState.showSnackbar("登录会话已重置，请重新刷新验证后再切换账号")
+            }
+            return
+        }
         screenState = screenState.copy(isApplyingSwitchDecision = true)
 
         lifecycleScope.launch {
@@ -1609,37 +1793,48 @@ class LoginWebViewActivity : AppCompatActivity() {
                     }
 
                     val coordinator = ScheduleCoordinator(this@LoginWebViewActivity, database)
-                    if (wipeAndRescan) {
-                        coordinator.rescheduleAll()
-                    } else {
-                        coordinator.cancelAllAlarms()
-                    }
+                    // 按最新账号状态统一重排闹钟，保留其他并行账号的定时调度
+                    coordinator.rescheduleAll(
+                        source = if (wipeAndRescan) "account_switch_wipe" else "account_switch_pause",
+                    )
                 }
 
                 try {
                     OfficialSparkLitStore.globalOrNull()?.clearForAccount(accountId)
                 } catch (_: Throwable) {
                 }
-                try {
-                    WebViewProfileRegistry.cookieManagerForProfileName(profileName).flush()
-                } catch (_: Throwable) {
+                CookieFlushCoordinator.flushNow(profileName, timeoutMs = 1_500L)
+                val switchMsg = if (wipeAndRescan) {
+                    "已清空旧号名单并切换为新账号，正在启动会话扫描"
+                } else {
+                    "已保留好友名单并解绑全部 ID，账号已暂停等待人工核对"
                 }
+                ExecutionRuntimeBus.setLoginChoicePrompt(accountId, needed = false, nowMs = nowMs)
+                if (wipeAndRescan) {
+                    ExecutionRuntimeBus.clearScanSnapshot(accountId)
+                }
+                ExecutionRuntimeBus.recordReceipt(
+                    ExecutionReceipt(
+                        requestId = "login-switch-done:$accountId:$nowMs",
+                        accountId = accountId,
+                        kind = ExecutionCommandKind.OTHER,
+                        phase = ExecutionRequestPhase.COMPLETED,
+                        message = switchMsg,
+                        finishedAtEpochMs = nowMs,
+                    ),
+                )
                 ExecutionRuntimeBus.update {
                     it.copy(
                         needsLoginChoicePrompt = false,
                         latestScanSnapshot = if (wipeAndRescan) null else it.latestScanSnapshot,
-                        lastMessage = if (wipeAndRescan) {
-                            "已清空旧号名单并切换为新账号，正在启动会话扫描"
-                        } else {
-                            "已保留好友名单并解绑全部 ID，账号已暂停等待人工核对"
-                        },
+                        lastMessage = switchMsg,
                         lastUpdatedAtEpochMs = nowMs,
                     )
                 }
 
                 cleanupBeforeFinish()
-                ExecutionMutex.releaseSession(mutexSession)
-                mutexSession = null
+                // 先销毁登录 WebView，再释放 Profile 锁与共享槽位，然后启动会话扫描
+                destroyWebViewAndReleaseSession()
                 if (wipeAndRescan) {
                     ExecutionForegroundService.enqueueManualScan(this@LoginWebViewActivity, accountId)
                 }
@@ -1661,7 +1856,7 @@ class LoginWebViewActivity : AppCompatActivity() {
     }
 
     private fun clearCookiesAndWebStorage(
-        clearDiskCache: Boolean,
+        bypassHttpCache: Boolean,
         onCleared: () -> Unit,
     ) {
         lifecycleScope.launch {
@@ -1687,13 +1882,15 @@ class LoginWebViewActivity : AppCompatActivity() {
                         } catch (_: Throwable) {
                         }
                     }
-                    try {
-                        if (clearDiskCache) {
-                            webView.clearCache(true)
+                    // 不调用 webView.clearCache(true)（会清空全应用共享资源缓存，影响其他并行账号）；
+                    // 改为下一次加载临时使用 LOAD_NO_CACHE 绕过 HTTP 缓存，加载完成后自动恢复 LOAD_DEFAULT。
+                    bypassCacheNextLoad = bypassHttpCache
+                    webView?.let { activeWebView ->
+                        try {
+                            activeWebView.clearFormData()
+                            activeWebView.clearHistory()
+                        } catch (_: Throwable) {
                         }
-                        webView.clearFormData()
-                        webView.clearHistory()
-                    } catch (_: Throwable) {
                     }
                     onCleared()
                 }
@@ -1704,9 +1901,10 @@ class LoginWebViewActivity : AppCompatActivity() {
     private suspend fun evaluateJsOnMain(script: String): String? =
         withTimeoutOrNull(EVALUATE_JS_TIMEOUT_MS) {
             withContext(Dispatchers.Main) {
+                val activeWebView = webView ?: return@withContext null
                 suspendCancellableCoroutine { cont ->
                     try {
-                        webView.evaluateJavascript(script) { value ->
+                        activeWebView.evaluateJavascript(script) { value ->
                             if (cont.isActive) cont.resume(value)
                         }
                     } catch (_: Throwable) {

@@ -25,6 +25,7 @@ import io.github.oinzc.flamecontractor.data.db.DEFAULT_ACCOUNT_ID
 import io.github.oinzc.flamecontractor.data.db.FailureClass
 import io.github.oinzc.flamecontractor.data.db.JobStatus
 import io.github.oinzc.flamecontractor.data.db.SendJobEntity
+import io.github.oinzc.flamecontractor.execution.ExecutionRuntimeBus
 import io.github.oinzc.flamecontractor.scheduler.DailySchedulePlanner
 import io.github.oinzc.flamecontractor.ui.shell.MainActivity
 import io.github.oinzc.flamecontractor.ui.shell.MainNavState
@@ -338,6 +339,7 @@ abstract class BaseFlameAppWidgetProvider(
     ) {
         val theme = resolveVisualTheme(queryData.surface)
         val density = context.resources.displayMetrics.density
+        val accountExecution = queryData.account?.let { ExecutionRuntimeBus.currentAccount(it.id) }
         for (widgetId in appWidgetIds) {
             val widthDp = overrideWidthById[widgetId]
                 ?: runCatching {
@@ -355,6 +357,7 @@ abstract class BaseFlameAppWidgetProvider(
                 minWidthDp = widthDp,
                 networkDeferCountToday = queryData.networkDeferCountToday,
                 recentJobs7Days = queryData.recentJobs7Days,
+                accountExecution = accountExecution,
             )
             val views = buildRemoteViews(
                 context = context,
@@ -630,7 +633,7 @@ abstract class BaseFlameAppWidgetProvider(
         )
 
         val headerText = when {
-            snapshot.isAlert -> "● ${snapshot.statusLabel}"
+            snapshot.isAlert || snapshot.statusTone == WidgetStatusTone.RUNNING -> snapshot.statusPillText
             snapshot.isAllDoneToday -> "● 已全部续完"
             else -> "● ${snapshot.accountName}"
         }
@@ -876,9 +879,11 @@ abstract class BaseFlameAppWidgetProvider(
         views.setTextColor(R.id.widget_friends_progress, theme.sparkColor)
 
         val (pillText, pillTone) = when {
+            snapshot.unknownReviewCount > 0 -> snapshot.statusPillText to snapshot.statusTone
             refreshState.isRefreshing -> refreshState.compactStatusHintText to WidgetStatusTone.WARNING
             refreshState.isJustUpdated -> refreshState.statusHintText to WidgetStatusTone.HEALTHY
-            snapshot.isAlert -> snapshot.statusPillText to snapshot.statusTone
+            snapshot.isAlert || snapshot.statusTone == WidgetStatusTone.RUNNING ->
+                snapshot.statusPillText to snapshot.statusTone
             else -> "${snapshot.nextScheduleShort} 自动" to WidgetStatusTone.HEALTHY
         }
         bindStatusPill(views, R.id.widget_status_pill, pillText, pillTone, theme)

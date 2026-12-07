@@ -39,7 +39,10 @@ import io.github.oinzc.flamecontractor.data.db.ScanRunEntity
 import io.github.oinzc.flamecontractor.data.db.SendAttemptEntity
 import io.github.oinzc.flamecontractor.data.db.SendJobEntity
 import io.github.oinzc.flamecontractor.domain.AccountHealthReducer
+import io.github.oinzc.flamecontractor.execution.AccountExecutionSnapshot
+import io.github.oinzc.flamecontractor.execution.ExecutionCommandKind
 import io.github.oinzc.flamecontractor.execution.ExecutionForegroundService
+import io.github.oinzc.flamecontractor.execution.ExecutionLiveState
 import io.github.oinzc.flamecontractor.execution.ExecutionRuntimeBus
 import io.github.oinzc.flamecontractor.execution.StructureProbeReport
 import io.github.oinzc.flamecontractor.scheduler.DailySchedulePlanner
@@ -58,14 +61,18 @@ import java.time.LocalTime
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
@@ -317,7 +324,7 @@ class SettingsViewModel(
         DiagnosticLogStore.globalOrNull()?.recentLines(DIAGNOSTICS_LOG_LINE_LIMIT).orEmpty()
     },
     private val recentSkipSummaryProvider: () -> String? = {
-        ExecutionRuntimeBus.state.value.lastSkipSummary
+        ExecutionRuntimeBus.currentAccount(accountId).lastReceipt?.skipSummary
     },
     private val schedulePreferencesStore: SchedulePreferencesStore? = SchedulePreferencesStore.globalOrNull(),
     private val wakeSelfTestManager: WakeSelfTestManager? = null,
@@ -326,7 +333,9 @@ class SettingsViewModel(
     private val wasForceStoppedProvider: () -> Boolean? = {
         SystemBackgroundDiagnosticsCollector.wasForceStoppedOnLastStart
     },
-    private val isExecutionRunningProvider: () -> Boolean = { ExecutionRuntimeBus.state.value.running },
+    private val isExecutionRunningProvider: () -> Boolean = {
+        ExecutionRuntimeBus.snapshot.value.summary.hasAnyActiveOrQueued
+    },
 ) : ViewModel() {
 
     private val scope: CoroutineScope = coroutineScope ?: viewModelScope
@@ -546,7 +555,12 @@ class SettingsViewModel(
                 val isNewEmission = awaitingProbeResult ||
                     (report !== initialProbeReportRef && report !== lastHandledProbeReportRef)
 
-                _uiState.update { it.copy(latestProbeReport = report) }
+                _uiState.update {
+                    it.copy(
+                        latestProbeReport = report,
+                        isProbeRunning = if (isNewEmission) false else it.isProbeRunning,
+                    )
+                }
 
                 if (isNewEmission) {
                     awaitingProbeResult = false
@@ -1522,6 +1536,7 @@ class SettingsViewModel(
     }
 
     fun triggerStructureProbe() {
+        if (_uiState.value.isProbeRunning) return
         awaitingProbeResult = true
         probeGateway.clearLatestProbeReport()
         val launched = probeGateway.triggerStructureProbe()
@@ -1531,6 +1546,7 @@ class SettingsViewModel(
         _uiState.update {
             it.copy(
                 showProbeDialog = true,
+                isProbeRunning = launched,
                 domRecoveryMessage = null,
                 probeRuntimeMessage = if (launched) {
                     "已请求启动只读网页结构体检…"
@@ -1878,9 +1894,6 @@ class SettingsViewModel(
                                     ?.recentLines(DIAGNOSTICS_LOG_LINE_LIMIT)
                                     .orEmpty()
                             },
-                            recentSkipSummaryProvider = {
-                                ExecutionRuntimeBus.state.value.lastSkipSummary
-                            },
                             schedulePreferencesStore = SchedulePreferencesStore.resolve(appContext),
                             wakeSelfTestManager = WakeSelfTestManager.resolve(appContext),
                             systemDiagnosticsProvider = {
@@ -1921,10 +1934,8 @@ class SettingsViewModel(
             val recentAttempts = repo.listRecentAttempts(resolvedAccountId, limit = 50)
             val latestAutoScan = repo.getLatestAutoScanRun(resolvedAccountId)
             val survival = RomSurvivalChecker.inspect(appContext)
-            val liveState = ExecutionRuntimeBus.state.value
-            val latestProbe = liveState.latestProbeReport?.takeIf {
-                liveState.activeAccountId == null || liveState.activeAccountId == resolvedAccountId
-            }
+            val execution = ExecutionRuntimeBus.currentAccount(resolvedAccountId)
+            val latestProbe = execution.latestProbeReport
             val runtimeLines = (diagnosticLogStore ?: DiagnosticLogStore.globalOrNull())
                 ?.recentLines(DIAGNOSTICS_LOG_LINE_LIMIT)
                 .orEmpty()
@@ -1968,7 +1979,7 @@ class SettingsViewModel(
                     latestAutoScan = latestAutoScan,
                     totalAccountCount = totalAccountCount,
                     runtimeLogLines = runtimeLines,
-                    recentSkipSummary = liveState.lastSkipSummary,
+                    recentSkipSummary = execution.lastReceipt?.skipSummary,
                     unboundTemplateTargetCount = unboundTemplateTargetCount,
                     deviceManufacturer = envProvider.deviceManufacturer().takeIf { it.isNotBlank() }
                         ?: survival.manufacturer,
@@ -2212,36 +2223,66 @@ internal class AndroidBarkGateway(
 internal class RuntimeBusProbeGateway(
     private val appContext: Context,
     private val accountId: String = DEFAULT_ACCOUNT_ID,
+    private val legacyLiveState: StateFlow<ExecutionLiveState>? = null,
 ) : SettingsProbeGateway {
 
+    private val accountExecution = ExecutionRuntimeBus.observeAccount(accountId)
+
     override val probeReports: Flow<StructureProbeReport?> =
-        ExecutionRuntimeBus.state.map { state ->
-            if (state.activeAccountId == null || state.activeAccountId == accountId) {
-                state.latestProbeReport
-            } else {
-                null
-            }
-        }.distinctUntilChanged()
+        observeField({ it.latestProbeReport }, { it.latestProbeReport }).distinctUntilChanged()
 
     override val runtimeRunning: Flow<Boolean> =
-        ExecutionRuntimeBus.state.map { state ->
-            state.running && (state.activeAccountId == null || state.activeAccountId == accountId)
-        }.distinctUntilChanged()
+        observeField({ execution ->
+            execution.submitting?.kind == ExecutionCommandKind.MANUAL_PROBE ||
+                execution.queued.any { it.kind == ExecutionCommandKind.MANUAL_PROBE } ||
+                execution.active?.kind == ExecutionCommandKind.MANUAL_PROBE
+        }, { it.running })
 
     override val runtimeMessage: Flow<String?> =
-        ExecutionRuntimeBus.state.map { state ->
-            if (state.activeAccountId == null || state.activeAccountId == accountId) {
-                state.lastMessage
-            } else {
-                null
+        observeField({ execution ->
+            val active = execution.active?.takeIf { it.kind == ExecutionCommandKind.MANUAL_PROBE }
+            val queued = execution.queued.firstOrNull { it.kind == ExecutionCommandKind.MANUAL_PROBE }
+            when {
+                active != null -> active.currentTask ?: active.stage.userMessage
+                queued != null -> queued.queueReason?.userMessage ?: "排队中"
+                execution.submitting?.kind == ExecutionCommandKind.MANUAL_PROBE -> "正在提交只读网页结构体检…"
+                else -> execution.lastReceipt?.takeIf { it.kind == ExecutionCommandKind.MANUAL_PROBE }?.message
             }
-        }.distinctUntilChanged()
+        }, { it.lastMessage }).distinctUntilChanged()
 
-    override fun triggerStructureProbe(): Boolean =
-        ExecutionForegroundService.enqueueStructureProbe(appContext, accountId = accountId)
+    private fun <T> observeField(
+        project: (AccountExecutionSnapshot) -> T,
+        projectLegacy: (ExecutionLiveState) -> T,
+    ): Flow<T> = legacyLiveState?.let { legacy ->
+        combine(ExecutionRuntimeBus.snapshot, legacy) { snapshot, live ->
+            if (snapshot.updatedAtEpochMs == 0L) {
+                projectLegacy(live.takeIf { it.activeAccountId == accountId } ?: ExecutionLiveState())
+            } else {
+                project(snapshot.account(accountId))
+            }
+        }
+    } ?: accountExecution.map(project)
+
+    override fun triggerStructureProbe(): Boolean {
+        val requestId = UUID.randomUUID().toString()
+        if (!ExecutionRuntimeBus.markSubmitting(accountId, requestId, ExecutionCommandKind.MANUAL_PROBE)) return false
+        if (ExecutionForegroundService.submitStructureProbe(appContext, accountId, requestId) == null) {
+            ExecutionRuntimeBus.rejectSubmitting(accountId, requestId, "未能启动体检服务", System.currentTimeMillis())
+            return false
+        }
+        submissionScope.launch {
+            delay(8_000L)
+            ExecutionRuntimeBus.rejectSubmitting(accountId, requestId, "服务未响应，请重试", System.currentTimeMillis())
+        }
+        return true
+    }
 
     override fun clearLatestProbeReport() {
-        ExecutionRuntimeBus.clearProbeReport()
+        ExecutionRuntimeBus.clearProbeReport(accountId)
+    }
+
+    companion object {
+        private val submissionScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     }
 }
 

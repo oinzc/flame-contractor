@@ -606,6 +606,164 @@ interface SendJobDao {
         updatedAt: Long,
     )
 
+    // Room wraps these defaults in a real transaction. Reuse the mapped queries so existing
+    // SendJobDao implementations can still implement the original set of abstract methods.
+    @Transaction
+    suspend fun updateJobOutcomeIfStatus(
+        accountId: String,
+        id: String,
+        expectedStatuses: List<JobStatus>,
+        status: JobStatus,
+        failureClass: FailureClass?,
+        summaryDetail: String?,
+        confirmedAt: Long?,
+        updatedAt: Long,
+    ): Int {
+        matchingJob(accountId, id, expectedStatuses) ?: return 0
+        updateJobOutcome(id, status, failureClass, summaryDetail, confirmedAt, updatedAt)
+        return 1
+    }
+
+    @Transaction
+    suspend fun updateJobStatusIfExpected(
+        accountId: String,
+        id: String,
+        expectedStatuses: List<JobStatus>,
+        status: JobStatus,
+        updatedAt: Long,
+    ): Int {
+        val job = matchingJob(accountId, id, expectedStatuses) ?: return 0
+        updateJob(job.copy(status = status, updatedAt = updatedAt))
+        return 1
+    }
+
+    @Transaction
+    suspend fun updateAttemptOutcomeIfStatus(
+        accountId: String,
+        jobId: String,
+        attemptNo: Int,
+        expectedStatuses: List<AttemptStatus>,
+        status: AttemptStatus,
+        failureClass: FailureClass?,
+        inputMethodUsed: String?,
+        errorCode: String?,
+        finishedAt: Long?,
+        stage: String? = null,
+    ): Int {
+        if (getJobById(jobId)?.accountId != accountId) return 0
+        val attempt = listAttemptsForJob(jobId).firstOrNull {
+            it.attemptNo == attemptNo && it.status in expectedStatuses
+        } ?: return 0
+        updateAttempt(attempt.copy(
+            stage = stage ?: attempt.stage,
+            status = status,
+            failureClass = failureClass,
+            inputMethodUsed = inputMethodUsed ?: attempt.inputMethodUsed,
+            errorCode = errorCode,
+            finishedAt = finishedAt,
+        ))
+        return 1
+    }
+
+    @Transaction
+    suspend fun transitionJobAndAttemptToConfirming(
+        accountId: String,
+        jobId: String,
+        attemptNo: Int,
+        expectedStatuses: List<JobStatus>,
+        inputMethodUsed: String,
+        updatedAt: Long,
+    ): Boolean {
+        require(JobStatus.CONFIRMING !in expectedStatuses)
+        val job = matchingJob(accountId, jobId, expectedStatuses) ?: return false
+        val attempt = latestRunningAttempt(jobId, attemptNo) ?: return false
+        updateJob(job.copy(status = JobStatus.CONFIRMING, updatedAt = updatedAt))
+        updateAttempt(attempt.copy(stage = "confirming", inputMethodUsed = inputMethodUsed))
+        return true
+    }
+
+    @Transaction
+    suspend fun finalizeJobAndAttemptCas(
+        accountId: String,
+        jobId: String,
+        attemptNo: Int,
+        expectedStatuses: List<JobStatus>,
+        status: JobStatus,
+        failureClass: FailureClass?,
+        summaryDetail: String?,
+        updatedAt: Long,
+        inputMethodUsed: String? = null,
+        errorCode: String? = failureClass?.wireValue,
+    ): Boolean {
+        require(status == JobStatus.FAILED_RETRYABLE || status == JobStatus.FAILED_TERMINAL ||
+            status == JobStatus.UNKNOWN_REQUIRES_REVIEW || status == JobStatus.CANCELLED)
+        val attempt = latestRunningAttempt(jobId, attemptNo) ?: return false
+        return finalizeMatchedAttempt(
+            accountId, attempt, expectedStatuses, status, failureClass, summaryDetail,
+            confirmedAt = null, updatedAt = updatedAt, inputMethodUsed = inputMethodUsed, errorCode = errorCode,
+        )
+    }
+
+    /** `targetDao` must come from the same FlameDatabase instance as this DAO. */
+    @Transaction
+    suspend fun finalizeConfirmedSuccessCas(
+        accountId: String,
+        jobId: String,
+        attemptNo: Int,
+        expectedStatuses: List<JobStatus>,
+        summaryDetail: String?,
+        confirmedAt: Long,
+        zoneId: ZoneId,
+        targetDao: TargetDao,
+        updatedAt: Long = confirmedAt,
+        inputMethodUsed: String? = null,
+    ): Boolean {
+        val job = matchingJob(accountId, jobId, expectedStatuses) ?: return false
+        val attempt = latestRunningAttempt(jobId, attemptNo) ?: return false
+        if (targetDao.getById(job.targetId)?.accountId != accountId) return false
+        if (!finalizeMatchedAttempt(
+                accountId, attempt, expectedStatuses, JobStatus.SUCCEEDED, failureClass = null, summaryDetail,
+                confirmedAt, updatedAt, inputMethodUsed, errorCode = null,
+            )
+        ) return false
+        targetDao.recordSendConfirmedOncePerDay(job.targetId, confirmedAt, zoneId)
+        return true
+    }
+
+    private suspend fun matchingJob(accountId: String, id: String, expectedStatuses: List<JobStatus>): SendJobEntity? =
+        getJobById(id)?.takeIf { it.accountId == accountId && it.status in expectedStatuses }
+
+    private suspend fun latestRunningAttempt(jobId: String, attemptNo: Int): SendAttemptEntity? =
+        listAttemptsForJob(jobId).lastOrNull()?.takeIf {
+            it.attemptNo == attemptNo && it.status == AttemptStatus.RUNNING && it.finishedAt == null
+        }
+
+    private suspend fun finalizeMatchedAttempt(
+        accountId: String,
+        attempt: SendAttemptEntity,
+        expectedStatuses: List<JobStatus>,
+        status: JobStatus,
+        failureClass: FailureClass?,
+        summaryDetail: String?,
+        confirmedAt: Long?,
+        updatedAt: Long,
+        inputMethodUsed: String?,
+        errorCode: String?,
+    ): Boolean {
+        if (updateJobOutcomeIfStatus(
+                accountId, attempt.jobId, expectedStatuses, status, failureClass, summaryDetail, confirmedAt, updatedAt,
+            ) != 1
+        ) return false
+        updateAttempt(attempt.copy(
+            status = if (status == JobStatus.SUCCEEDED) AttemptStatus.SUCCEEDED else AttemptStatus.FAILED,
+            failureClass = failureClass,
+            inputMethodUsed = inputMethodUsed ?: attempt.inputMethodUsed,
+            errorCode = errorCode,
+            finishedAt = updatedAt,
+        ))
+        return true
+    }
+
     @Query("DELETE FROM send_jobs WHERE account_id = :accountId")
     suspend fun deleteAllByAccount(accountId: String)
 

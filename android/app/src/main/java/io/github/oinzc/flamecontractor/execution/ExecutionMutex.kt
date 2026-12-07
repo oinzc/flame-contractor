@@ -107,7 +107,15 @@ object ExecutionMutex {
     }
 
     internal fun leaveExecutionDispatch() = synchronized(stateLock) {
-        activeDispatches--
+        if (activeDispatches > 0) activeDispatches--
+    }
+
+    internal fun activeDispatchCount(): Int = synchronized(stateLock) { activeDispatches }
+
+    fun activeScopedKeys(): Set<String> = synchronized(stateLock) { scopedTokens.keys.toSet() }
+
+    fun hasActiveDispatchOrLock(): Boolean = synchronized(stateLock) {
+        activeDispatches > 0 || globalToken != null || scopedTokens.isNotEmpty()
     }
 
     fun scopeKeyForAccount(
@@ -116,6 +124,24 @@ object ExecutionMutex {
     ): String {
         if (!multiProfileSupported) return GLOBAL_SCOPE
         return WebViewProfileRegistry.profileNameForAccount(accountId)
+    }
+
+    fun isAccountDeletionAllowed(
+        accountId: String,
+        multiProfileSupported: Boolean = WebViewProfileRegistry.isMultiProfileSupported(),
+    ): Boolean = synchronized(stateLock) {
+        canDeleteAccountLocked(scopeKeyForAccount(accountId, multiProfileSupported))
+    }
+
+    /** Hold this token until account and Profile cleanup both finish. */
+    fun tryAcquireAccountDeletionLock(
+        accountId: String,
+        owner: String,
+        multiProfileSupported: Boolean = WebViewProfileRegistry.isMultiProfileSupported(),
+    ): SessionToken? = synchronized(stateLock) {
+        val scope = scopeKeyForAccount(accountId, multiProfileSupported)
+        if (!canDeleteAccountLocked(scope)) return null
+        allocateTokenLocked(owner, scope)
     }
 
     fun isAnyLocked(): Boolean = isLocked(null)
@@ -328,6 +354,9 @@ object ExecutionMutex {
         }
         return !scopedTokens.containsKey(normalizedScope)
     }
+
+    private fun canDeleteAccountLocked(scope: String): Boolean =
+        (scope != GLOBAL_SCOPE || activeDispatches == 0) && canAcquireLocked(scope)
 
     private fun allocateTokenLocked(
         owner: String,
