@@ -29,6 +29,7 @@ import io.github.oinzc.flamecontractor.execution.ExecutionForegroundService
 import io.github.oinzc.flamecontractor.execution.ExecutionServiceStoreOps
 import io.github.oinzc.flamecontractor.execution.PendingCommandKey
 import java.time.Instant
+import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.ZoneId
 import java.time.ZonedDateTime
@@ -801,6 +802,153 @@ class MultiAccountScheduleTest {
         assertEquals(FailureClass.OTHER, missingImgRes.failureClass)
         assertEquals("image_upload", missingImgRes.inputMethodUsed)
         assertTrue(missingImgRes.summaryDetail?.contains("模板") == true)
+    }
+
+    @Test
+    fun dispatchesAllWindowTargetsTogetherPerAccountWhenTwoAccountsAreDue() = runTest {
+        val day = LocalDate.of(2026, 12, 7)
+        val accountDao = FakeAccountDao()
+        val targetDao = FakeTargetDao()
+        val sendJobDao = FakeSendJobDao()
+        val scanRunDao = FakeScanRunDao()
+
+        val accA = account(id = DEFAULT_ACCOUNT_ID, displayName = "主号").copy(
+            sendWindowStart = "08:00",
+            sendWindowEnd = "10:00",
+            sendTimeHhmm = null,
+        )
+        val accB = account(id = "acct-b", displayName = "副号").copy(
+            sendWindowStart = "08:00",
+            sendWindowEnd = "10:00",
+            sendTimeHhmm = null,
+        )
+        accountDao.upsert(accA)
+        accountDao.upsert(accB)
+
+        val targetsA = listOf(
+            target(id = "a-1", accountId = DEFAULT_ACCOUNT_ID, sendTimeHhmm = null),
+            target(id = "a-2", accountId = DEFAULT_ACCOUNT_ID, sendTimeHhmm = null),
+            target(id = "a-3", accountId = DEFAULT_ACCOUNT_ID, sendTimeHhmm = null),
+        )
+        val targetsB = listOf(
+            target(id = "b-1", accountId = "acct-b", sendTimeHhmm = null),
+            target(id = "b-2", accountId = "acct-b", sendTimeHhmm = null),
+            target(id = "b-3", accountId = "acct-b", sendTimeHhmm = null),
+        )
+        (targetsA + targetsB).forEach { targetDao.upsert(it) }
+
+        val dueA = DailySchedulePlanner.computeTargetDueTime(day, accA, targetsA.first(), zoneId, targetsA.size).dueAt
+        val dueB = DailySchedulePlanner.computeTargetDueTime(day, accB, targetsB.first(), zoneId, targetsB.size).dueAt
+        val now = maxOf(dueA, dueB)
+        scanRunDao.insert(scanRun(id = "scan-a", accountId = DEFAULT_ACCOUNT_ID, finishedAt = now.minusSeconds(3600)))
+        scanRunDao.insert(scanRun(id = "scan-b", accountId = "acct-b", finishedAt = now.minusSeconds(3600)))
+
+        val aggregation = MultiAccountSchedulePlanner.evaluateAllAccounts(
+            accountDao = accountDao,
+            targetDao = targetDao,
+            sendJobDao = sendJobDao,
+            scanRunDao = scanRunDao,
+            now = now,
+        )
+
+        assertEquals(2, aggregation.dispatchPlans.size)
+        val plansByAccount = aggregation.dispatchPlans.associateBy { it.snapshot.accountId }
+        assertEquals(ExecutionDispatchContract.ACTION_RUN_SCHEDULED, plansByAccount[DEFAULT_ACCOUNT_ID]?.action)
+        assertEquals(ExecutionDispatchContract.ACTION_RUN_SCHEDULED, plansByAccount["acct-b"]?.action)
+        assertEquals(
+            setOf("a-1", "a-2", "a-3"),
+            plansByAccount[DEFAULT_ACCOUNT_ID]?.snapshot?.evaluation?.dueTargets?.map { it.target.id }?.toSet(),
+        )
+        assertEquals(
+            setOf("b-1", "b-2", "b-3"),
+            plansByAccount["acct-b"]?.snapshot?.evaluation?.dueTargets?.map { it.target.id }?.toSet(),
+        )
+    }
+
+    @Test
+    fun deferJobAndAttemptCasRestoresSchedulableStateWithoutConsumingRetryCount() = runTest {
+        val sendJobDao = FakeSendJobDao()
+        val tgt = target(id = "t-defer", accountId = DEFAULT_ACCOUNT_ID, sendTimeHhmm = null)
+        val businessDate = "2026-12-07"
+
+        // 1) 首次尝试在点击前因窗口推迟被顺延：恢复为 SCHEDULED 且 attemptCount=0，不写死 CANCELLED
+        val firstAlloc = ExecutionServiceStoreOps.allocateJobAndAttemptForSend(
+            accountId = DEFAULT_ACCOUNT_ID,
+            target = tgt,
+            templateId = "tpl-1",
+            businessDate = businessDate,
+            slotId = SendGuard.DAILY_SLOT_ID,
+            sendJobDao = sendJobDao,
+            nowMs = 10_000L,
+        )!!
+        assertEquals(JobStatus.SCHEDULED, firstAlloc.previousStatus)
+        assertEquals(0, firstAlloc.previousAttemptCount)
+
+        assertTrue(
+            sendJobDao.deferJobAndAttemptCas(
+                accountId = DEFAULT_ACCOUNT_ID,
+                jobId = firstAlloc.job.id,
+                attemptNo = firstAlloc.nextAttemptRowNo,
+                expectedStatuses = listOf(JobStatus.OPENING_CHAT, JobStatus.SENDING, JobStatus.CONFIRMING),
+                restoreStatus = firstAlloc.previousStatus,
+                restoreAttemptCount = firstAlloc.previousAttemptCount,
+                restoreFailureClass = firstAlloc.previousFailureClass,
+                restoreUpdatedAt = firstAlloc.previousUpdatedAt ?: 12_000L,
+                summaryDetail = "尚未进入今日定时发送窗口，未触发发送",
+                errorCode = "window_not_started",
+                finishedAt = 12_000L,
+            ),
+        )
+        val restoredFirst = sendJobDao.getJobById(firstAlloc.job.id)!!
+        assertEquals(JobStatus.SCHEDULED, restoredFirst.status)
+        assertEquals(0, restoredFirst.attemptCount)
+        assertTrue(SendGuard.canDispatchDaily(listOf(restoredFirst)))
+        assertEquals(AttemptStatus.FAILED, sendJobDao.listAttemptsForJob(firstAlloc.job.id).single().status)
+
+        // 2) 重试尝试（已有 attemptCount=1, FAILED_RETRYABLE）在点击前因改窗口被顺延：恢复原失败态、重试计数与时间戳
+        sendJobDao.updateJob(
+            restoredFirst.copy(
+                status = JobStatus.FAILED_RETRYABLE,
+                attemptCount = 1,
+                failureClass = FailureClass.OTHER,
+                updatedAt = 20_000L,
+            ),
+        )
+        val retryAlloc = ExecutionServiceStoreOps.allocateJobAndAttemptForSend(
+            accountId = DEFAULT_ACCOUNT_ID,
+            target = tgt,
+            templateId = "tpl-1",
+            businessDate = businessDate,
+            slotId = SendGuard.DAILY_SLOT_ID,
+            sendJobDao = sendJobDao,
+            nowMs = 30_000L,
+        )!!
+        assertEquals(JobStatus.FAILED_RETRYABLE, retryAlloc.previousStatus)
+        assertEquals(1, retryAlloc.previousAttemptCount)
+        assertEquals(FailureClass.OTHER, retryAlloc.previousFailureClass)
+        assertEquals(20_000L, retryAlloc.previousUpdatedAt)
+
+        assertTrue(
+            sendJobDao.deferJobAndAttemptCas(
+                accountId = DEFAULT_ACCOUNT_ID,
+                jobId = retryAlloc.job.id,
+                attemptNo = retryAlloc.nextAttemptRowNo,
+                expectedStatuses = listOf(JobStatus.OPENING_CHAT, JobStatus.SENDING, JobStatus.CONFIRMING),
+                restoreStatus = retryAlloc.previousStatus,
+                restoreAttemptCount = retryAlloc.previousAttemptCount,
+                restoreFailureClass = retryAlloc.previousFailureClass,
+                restoreUpdatedAt = retryAlloc.previousUpdatedAt ?: 32_000L,
+                summaryDetail = "定时发送时间已顺延调整，未触发发送",
+                errorCode = "window_expired",
+                finishedAt = 32_000L,
+            ),
+        )
+        val restoredRetry = sendJobDao.getJobById(retryAlloc.job.id)!!
+        assertEquals(JobStatus.FAILED_RETRYABLE, restoredRetry.status)
+        assertEquals(1, restoredRetry.attemptCount)
+        assertEquals(FailureClass.OTHER, restoredRetry.failureClass)
+        assertEquals(20_000L, restoredRetry.updatedAt)
+        assertTrue(SendGuard.canDispatchDaily(listOf(restoredRetry)))
     }
 
     private class FakeAccountDao : io.github.oinzc.flamecontractor.data.db.TargetedAccountDaoFake() {

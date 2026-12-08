@@ -62,6 +62,7 @@ import io.github.oinzc.flamecontractor.execution.webview.CookieFlushCoordinator
 import io.github.oinzc.flamecontractor.scheduler.AutoScanPlanner
 import io.github.oinzc.flamecontractor.scheduler.DailySchedulePlanner
 import io.github.oinzc.flamecontractor.scheduler.ExecutionDispatchContract
+import io.github.oinzc.flamecontractor.scheduler.LiveScheduledBoundaryFailure
 import io.github.oinzc.flamecontractor.scheduler.MultiAccountSchedulePlanner
 import io.github.oinzc.flamecontractor.scheduler.ScheduleCoordinator
 import io.github.oinzc.flamecontractor.scheduler.ScheduleEvaluation
@@ -73,6 +74,7 @@ import io.github.oinzc.flamecontractor.scheduler.safeAlarmKind
 import io.github.oinzc.flamecontractor.widget.FlameStatusWidgetUpdater
 import java.io.File
 import java.time.Instant
+import java.time.LocalDate
 import java.time.ZoneId
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
@@ -1224,18 +1226,18 @@ class ExecutionForegroundService : Service() {
                     setRunResult(run, message, ExecutionRequestPhase.EXPIRED)
                     break
                 }
-                if (scheduledOnly && !isScheduledTargetStillDue(latest, scheduledTargets.getValue(target.id), skipScheduledOfficialLit)) {
+                val scheduledBoundary = if (scheduledOnly) {
+                    resolveScheduledTargetBoundary(latest, scheduledTargets.getValue(target.id), skipScheduledOfficialLit)
+                } else {
+                    null
+                }
+                if (scheduledOnly && scheduledBoundary == null) {
                     skip("当前好友已不在可发送窗口")
                     continue
                 }
 
                 val progress = "正在执行今日续火任务 ${index + 1}/${eligibleTargets.size}"
                 updateProgressState(run, progress, index, eligibleTargets.size, ExecutionRunStage.LOCATING)
-                val scheduledTargetCutoffMs = if (scheduledOnly) {
-                    scheduledTargets[target.id]?.cutoffAt?.toEpochMilli()
-                } else {
-                    null
-                }
                 val outcome = executeSingleTargetJob(
                     run = run,
                     session = session,
@@ -1246,7 +1248,7 @@ class ExecutionForegroundService : Service() {
                     zoneId = zoneId,
                     overrideText = null,
                     skipIfOfficiallyLitToday = (!scheduledOnly && !forceAll) || skipScheduledOfficialLit,
-                    targetCutoffAtEpochMs = scheduledTargetCutoffMs,
+                    scheduledBoundary = scheduledBoundary,
                 )
                 when (outcome.outcomeType) {
                     TargetRunKind.SKIPPED -> skip(ExecutionServiceStoreOps.normalizeSkipReason(outcome.message))
@@ -1342,21 +1344,50 @@ class ExecutionForegroundService : Service() {
         )
     }
 
-    private suspend fun isScheduledTargetStillDue(
+    private data class ScheduledTargetBoundary(
+        val original: ScheduledTarget,
+        val cutoffAtEpochMs: Long,
+        val windowStartAtEpochMs: Long?,
+    )
+
+    private suspend fun resolveScheduledTargetBoundary(
         account: AccountEntity,
         original: ScheduledTarget,
         skipOfficialLit: Boolean,
-    ): Boolean {
+    ): ScheduledTargetBoundary? {
         val now = Instant.now()
-        if (!now.isBefore(original.cutoffAt)) return false
-        val target = database.targetDao().getById(original.target.id) ?: return false
-        if (target.accountId != account.id) return false
+        if (!now.isBefore(original.cutoffAt)) return null
+        if (original.schedule.windowStartAt != null && now.isBefore(original.schedule.windowStartAt)) return null
+        val enabledTargets = database.targetDao().listEnabledTargets(account.id)
+        if (enabledTargets.none { it.id == original.target.id }) return null
         val jobs = database.sendJobDao().listJobsForDate(account.id, original.schedule.businessDate.toString())
-        val evaluation = evaluateSendWindow(account.copy(status = AccountStatus.HEALTHY), now, listOf(target), jobs, skipOfficialLit)
-        if (evaluation.businessDate != original.schedule.businessDate) return false
-        if (evaluation.dueTargets.isNotEmpty()) return true
+        val evaluation = evaluateSendWindow(account.copy(status = AccountStatus.HEALTHY), now, enabledTargets, jobs, skipOfficialLit)
+        if (evaluation.businessDate != original.schedule.businessDate) return null
+        val latestDue = evaluation.dueTargets.firstOrNull { it.target.id == original.target.id }
+        if (latestDue != null) {
+            val effectiveCutoff = minOf(original.cutoffAt, latestDue.cutoffAt)
+            val effectiveWinStart = listOfNotNull(original.schedule.windowStartAt, latestDue.schedule.windowStartAt).maxOrNull()
+            if (!now.isBefore(effectiveCutoff)) return null
+            if (effectiveWinStart != null && now.isBefore(effectiveWinStart)) return null
+            return ScheduledTargetBoundary(
+                original = original,
+                cutoffAtEpochMs = effectiveCutoff.toEpochMilli(),
+                windowStartAtEpochMs = effectiveWinStart?.toEpochMilli(),
+            )
+        }
         // Preserve the original five-minute coalescing decision only while the planned slot is unchanged.
-        return evaluation.pendingTargets.any { it.effectiveDueAt == original.effectiveDueAt && it.cutoffAt == original.cutoffAt }
+        val preserved = evaluation.pendingTargets.firstOrNull {
+            it.target.id == original.target.id &&
+                it.effectiveDueAt == original.effectiveDueAt &&
+                it.cutoffAt == original.cutoffAt
+        } ?: return null
+        val effectiveWinStart = listOfNotNull(original.schedule.windowStartAt, preserved.schedule.windowStartAt).maxOrNull()
+        if (effectiveWinStart != null && now.isBefore(effectiveWinStart)) return null
+        return ScheduledTargetBoundary(
+            original = original,
+            cutoffAtEpochMs = original.cutoffAt.toEpochMilli(),
+            windowStartAtEpochMs = effectiveWinStart?.toEpochMilli(),
+        )
     }
 
     private suspend fun verifySendIdentity(run: ActiveRun, account: AccountEntity, auth: AuthCheckResult): Boolean {
@@ -1877,6 +1908,7 @@ class ExecutionForegroundService : Service() {
     private class PreClickBoundaryExpiredException(
         val userMessage: String,
         val skipCode: String,
+        val deferForReschedule: Boolean = false,
     ) : Exception(userMessage)
 
     private suspend fun executeSingleTargetJob(
@@ -1889,7 +1921,7 @@ class ExecutionForegroundService : Service() {
         zoneId: ZoneId,
         overrideText: String?,
         skipIfOfficiallyLitToday: Boolean = false,
-        targetCutoffAtEpochMs: Long? = null,
+        scheduledBoundary: ScheduledTargetBoundary? = null,
     ): TargetRunOutcome {
         checkRunOpen(run, session)
         val sendJobDao = database.sendJobDao()
@@ -1987,23 +2019,91 @@ class ExecutionForegroundService : Service() {
         val attemptNo = allocated.nextAttemptRowNo
         resolved.poolItemId?.let { database.templateDao().markPoolItemUsed(it, System.currentTimeMillis()) }
 
+        val liveCutoffAtEpochMs = AtomicReference<Long?>(scheduledBoundary?.cutoffAtEpochMs)
+        val liveWindowStartAtEpochMs = AtomicReference<Long?>(scheduledBoundary?.windowStartAtEpochMs)
+        val expectedLocalDate = LocalDate.parse(businessDate)
+
         fun isWithinPreClickTimeBoundary(): Boolean {
             val nowMs = System.currentTimeMillis()
             val liveDate = Instant.ofEpochMilli(nowMs).atZone(zoneId).toLocalDate().toString()
             if (liveDate != businessDate) return false
-            return targetCutoffAtEpochMs == null || nowMs < targetCutoffAtEpochMs
+            val winStart = liveWindowStartAtEpochMs.get()
+            if (winStart != null && nowMs < winStart) return false
+            val cutoff = liveCutoffAtEpochMs.get()
+            return cutoff == null || nowMs < cutoff
         }
 
-        fun verifyPreClickTimeBoundary() {
-            val nowMs = System.currentTimeMillis()
-            val liveDate = Instant.ofEpochMilli(nowMs).atZone(zoneId).toLocalDate().toString()
+        suspend fun verifyPreClickTimeBoundary(refreshLiveConfig: Boolean) {
+            val nowInstant = Instant.now()
+            val nowMs = nowInstant.toEpochMilli()
+            val liveDate = nowInstant.atZone(zoneId).toLocalDate().toString()
             if (liveDate != businessDate) {
                 throw PreClickBoundaryExpiredException(
                     userMessage = "已跨入新的一天，未触发发送，请重新确认",
                     skipCode = "crossed_midnight",
                 )
             }
-            if (targetCutoffAtEpochMs != null && nowMs >= targetCutoffAtEpochMs) {
+            if (scheduledBoundary != null && refreshLiveConfig) {
+                val liveAccount = database.accountDao().getAccount(account.id)
+                val liveEnabledTargets = database.targetDao().listEnabledTargets(account.id)
+                val validTemplateIds = database.templateDao().listTemplates(account.id)
+                    .asSequence()
+                    .filter { it.enabled }
+                    .map { it.id }
+                    .toSet()
+                val check = DailySchedulePlanner.verifyLiveScheduledBoundary(
+                    now = nowInstant,
+                    expectedBusinessDate = expectedLocalDate,
+                    original = scheduledBoundary.original,
+                    liveAccount = liveAccount,
+                    liveEnabledTargets = liveEnabledTargets,
+                    validTemplateIds = validTemplateIds,
+                )
+                check.effectiveCutoffAt?.toEpochMilli()?.let { latestCutoff ->
+                    val prev = liveCutoffAtEpochMs.get()
+                    liveCutoffAtEpochMs.set(if (prev == null) latestCutoff else minOf(prev, latestCutoff))
+                }
+                check.effectiveWindowStartAt?.toEpochMilli()?.let { latestStart ->
+                    val prev = liveWindowStartAtEpochMs.get()
+                    liveWindowStartAtEpochMs.set(if (prev == null) latestStart else maxOf(prev, latestStart))
+                }
+                if (!check.allowed) {
+                    when (check.failure) {
+                        LiveScheduledBoundaryFailure.CROSSED_MIDNIGHT -> throw PreClickBoundaryExpiredException(
+                            userMessage = "已跨入新的一天，未触发发送，请重新确认",
+                            skipCode = "crossed_midnight",
+                        )
+                        LiveScheduledBoundaryFailure.WINDOW_NOT_STARTED -> throw PreClickBoundaryExpiredException(
+                            userMessage = "尚未进入今日定时发送窗口，未触发发送",
+                            skipCode = "window_not_started",
+                            deferForReschedule = slotId == SendGuard.DAILY_SLOT_ID,
+                        )
+                        LiveScheduledBoundaryFailure.CONFIG_DISABLED -> throw PreClickBoundaryExpiredException(
+                            userMessage = "账号或好友定时配置已变更，未触发发送",
+                            skipCode = "window_expired",
+                        )
+                        LiveScheduledBoundaryFailure.RESCHEDULED_FUTURE -> throw PreClickBoundaryExpiredException(
+                            userMessage = "定时发送时间已顺延调整，未触发发送",
+                            skipCode = "window_expired",
+                            deferForReschedule = slotId == SendGuard.DAILY_SLOT_ID,
+                        )
+                        LiveScheduledBoundaryFailure.WINDOW_EXPIRED, null -> throw PreClickBoundaryExpiredException(
+                            userMessage = "已超过今日定时发送截止时间，未触发发送",
+                            skipCode = "window_expired",
+                        )
+                    }
+                }
+            }
+            val winStart = liveWindowStartAtEpochMs.get()
+            if (winStart != null && nowMs < winStart) {
+                throw PreClickBoundaryExpiredException(
+                    userMessage = "尚未进入今日定时发送窗口，未触发发送",
+                    skipCode = "window_not_started",
+                    deferForReschedule = slotId == SendGuard.DAILY_SLOT_ID,
+                )
+            }
+            val cutoff = liveCutoffAtEpochMs.get()
+            if (cutoff != null && nowMs >= cutoff) {
                 throw PreClickBoundaryExpiredException(
                     userMessage = "已超过今日定时发送截止时间，未触发发送",
                     skipCode = "window_expired",
@@ -2014,8 +2114,8 @@ class ExecutionForegroundService : Service() {
         val markStageSending: suspend () -> Unit = {
             run.persistenceLock.withLock {
                 checkRunOpen(run, session)
-                verifyPreClickTimeBoundary()
                 val advanced = database.withTransaction {
+                    verifyPreClickTimeBoundary(refreshLiveConfig = true)
                     val changed = sendJobDao.updateJobStatusIfExpected(
                         account.id, jobId, listOf(JobStatus.OPENING_CHAT), JobStatus.SENDING, System.currentTimeMillis(),
                     )
@@ -2034,24 +2134,26 @@ class ExecutionForegroundService : Service() {
         val markStageConfirming: suspend (String) -> Unit = { method ->
             run.persistenceLock.withLock {
                 checkRunOpen(run, session)
-                // 不可逆点击前一刻再次校验账号业务日与定时截止时间，防止 23:59 准备、00:00 后点击把待核对留在昨天
-                verifyPreClickTimeBoundary()
-                val advanced = sendJobDao.transitionJobAndAttemptToConfirming(
-                    accountId = account.id,
-                    jobId = jobId,
-                    attemptNo = attemptNo,
-                    expectedStatuses = listOf(JobStatus.SENDING),
-                    inputMethodUsed = method,
-                    updatedAt = System.currentTimeMillis(),
-                )
+                // 配置读取、边界校验与 CONFIRMING 阶段落库置于同一 Room 事务，与并发修改定时配置串行化
+                val advanced = database.withTransaction {
+                    verifyPreClickTimeBoundary(refreshLiveConfig = true)
+                    sendJobDao.transitionJobAndAttemptToConfirming(
+                        accountId = account.id,
+                        jobId = jobId,
+                        attemptNo = attemptNo,
+                        expectedStatuses = listOf(JobStatus.SENDING),
+                        inputMethodUsed = method,
+                        updatedAt = System.currentTimeMillis(),
+                    )
+                }
                 if (!advanced) throw CancellationException("发送任务已失去确认阶段所有权")
                 run.inFlightConfirming.set(true)
                 checkRunOpen(run, session)
             }
             updateRunStage(run, ExecutionRunStage.CONFIRMING)
             checkRunOpen(run, session)
-            // Room 落库挂起返回后、不可逆点击执行前再做一次同步时间边界复核；此时尚未执行任何 JS 点击，若已跨日/超窗可安全取消
-            verifyPreClickTimeBoundary()
+            // Room 落库挂起返回后、不可逆点击执行前再做一次零挂起同步时间边界复核；此时尚未执行任何 JS 点击，若已跨日/超窗可安全取消
+            verifyPreClickTimeBoundary(refreshLiveConfig = false)
         }
 
         checkRunOpen(run, session)
@@ -2097,19 +2199,36 @@ class ExecutionForegroundService : Service() {
             }
         } catch (expired: PreClickBoundaryExpiredException) {
             val cancelMs = System.currentTimeMillis()
+            val canDeferDaily = expired.deferForReschedule && slotId == SendGuard.DAILY_SLOT_ID
             run.persistenceLock.withLock {
                 withContext(NonCancellable) {
-                    val won = sendJobDao.finalizeJobAndAttemptCas(
-                        accountId = account.id,
-                        jobId = jobId,
-                        attemptNo = attemptNo,
-                        expectedStatuses = listOf(JobStatus.OPENING_CHAT, JobStatus.SENDING, JobStatus.CONFIRMING),
-                        status = JobStatus.CANCELLED,
-                        failureClass = null,
-                        summaryDetail = expired.userMessage,
-                        updatedAt = cancelMs,
-                        errorCode = expired.skipCode,
-                    )
+                    val won = if (canDeferDaily) {
+                        sendJobDao.deferJobAndAttemptCas(
+                            accountId = account.id,
+                            jobId = jobId,
+                            attemptNo = attemptNo,
+                            expectedStatuses = listOf(JobStatus.OPENING_CHAT, JobStatus.SENDING, JobStatus.CONFIRMING),
+                            restoreStatus = allocated.previousStatus,
+                            restoreAttemptCount = allocated.previousAttemptCount,
+                            restoreFailureClass = allocated.previousFailureClass,
+                            restoreUpdatedAt = allocated.previousUpdatedAt ?: cancelMs,
+                            summaryDetail = expired.userMessage,
+                            errorCode = expired.skipCode,
+                            finishedAt = cancelMs,
+                        )
+                    } else {
+                        sendJobDao.finalizeJobAndAttemptCas(
+                            accountId = account.id,
+                            jobId = jobId,
+                            attemptNo = attemptNo,
+                            expectedStatuses = listOf(JobStatus.OPENING_CHAT, JobStatus.SENDING, JobStatus.CONFIRMING),
+                            status = JobStatus.CANCELLED,
+                            failureClass = null,
+                            summaryDetail = expired.userMessage,
+                            updatedAt = cancelMs,
+                            errorCode = expired.skipCode,
+                        )
+                    }
                     if (won) {
                         run.currentJobId = null
                         run.currentAttemptNo = null
@@ -2119,7 +2238,7 @@ class ExecutionForegroundService : Service() {
             }
             return TargetRunOutcome(
                 outcomeType = TargetRunKind.SKIPPED,
-                finalJobStatus = JobStatus.CANCELLED,
+                finalJobStatus = if (canDeferDaily) allocated.previousStatus else JobStatus.CANCELLED,
                 message = expired.userMessage,
                 skipCode = expired.skipCode,
             )
@@ -2989,6 +3108,10 @@ internal data class AllocatedSendAttempt(
     val attempt: SendAttemptEntity,
     val nextRetryAttemptCount: Int,
     val nextAttemptRowNo: Int,
+    val previousStatus: JobStatus = JobStatus.SCHEDULED,
+    val previousAttemptCount: Int = 0,
+    val previousFailureClass: FailureClass? = null,
+    val previousUpdatedAt: Long? = null,
 )
 
 /**
@@ -3133,12 +3256,20 @@ internal object ExecutionServiceStoreOps {
         sendJobDao: SendJobDao,
         nowMs: Long,
     ): AllocatedSendAttempt? {
+        var previousStatus = JobStatus.SCHEDULED
+        var previousAttemptCount = 0
+        var previousFailureClass: FailureClass? = null
+        var previousUpdatedAt: Long? = null
         val job = if (slotId == SendGuard.DAILY_SLOT_ID) {
             val existing = sendJobDao.getJobBySlot(accountId, target.id, businessDate, slotId)
             if (existing != null) {
                 if (!SendGuard.canDispatchDaily(listOf(existing))) {
                     return null
                 }
+                previousStatus = existing.status
+                previousAttemptCount = existing.attemptCount
+                previousFailureClass = existing.failureClass
+                previousUpdatedAt = existing.updatedAt
                 existing
             } else {
                 val created = SendJobEntity(
@@ -3196,6 +3327,10 @@ internal object ExecutionServiceStoreOps {
             attempt = attempt,
             nextRetryAttemptCount = nextRetryAttemptCount,
             nextAttemptRowNo = nextAttemptRowNo,
+            previousStatus = previousStatus,
+            previousAttemptCount = previousAttemptCount,
+            previousFailureClass = previousFailureClass,
+            previousUpdatedAt = previousUpdatedAt,
         )
     }
 

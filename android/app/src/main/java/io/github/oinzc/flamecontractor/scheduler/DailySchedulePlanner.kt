@@ -23,6 +23,22 @@ data class TargetDueSchedule(
     val baseDueAt: Instant,
     val dueAt: Instant,
     val cutoffAt: Instant,
+    val windowStartAt: Instant? = null,
+)
+
+enum class LiveScheduledBoundaryFailure {
+    CROSSED_MIDNIGHT,
+    CONFIG_DISABLED,
+    WINDOW_NOT_STARTED,
+    WINDOW_EXPIRED,
+    RESCHEDULED_FUTURE,
+}
+
+data class LiveScheduledBoundaryCheck(
+    val allowed: Boolean,
+    val effectiveWindowStartAt: Instant? = null,
+    val effectiveCutoffAt: Instant? = null,
+    val failure: LiveScheduledBoundaryFailure? = null,
 )
 
 data class ScheduledTarget(
@@ -53,7 +69,9 @@ data class ScheduleEvaluation(
  *
  * 规则：
  * 1. 禁止跨午夜窗口，严格约束 00:00 <= start < end <= 23:55；
- * 2. 窗口目标确定性取点 + 0..15m 抖动并钳制 <= windowEnd - 2m；
+ * 2. 窗口目标按账号级确定性取点 + 0..15m 抖动，在 [windowStart, windowEnd - safetyMargin] 内无末端堆积分布
+ *    （按同账号启用窗口好友数与冷却上限自动预留 >= 2m 的批处理余量；同账号未单独设固定时刻的好友共享当日窗口时刻一次唤醒连续续火，
+ *    且 5 分钟合批绝不把窗口好友提前拉到 windowStart 之前发出）；
  * 3. 固定时刻享有 60 分钟宽限窗（以次日零点为排他上界），过窗即跳过不补发；
  * 4. 仅处理当日 businessDate，跨午夜昨日遗留单据直接失效；
  * 5. FAILED_RETRYABLE 退避 5m / 15m 且严格受 RETRY_MAX_COUNT = 2 与 cutoffAt 限制；
@@ -63,6 +81,8 @@ object DailySchedulePlanner {
 
     const val FIXED_TIME_GRACE_MINUTES = 60L
     const val WINDOW_END_SAFETY_MARGIN_MINUTES = 2L
+    const val WINDOW_BATCH_STARTUP_BUFFER_SECONDS = 30L
+    const val WINDOW_BATCH_PER_TARGET_BUFFER_SECONDS = 10L
     val MAX_WINDOW_END: LocalTime = LocalTime.of(23, 55)
     val RETRY_BACKOFF_MINUTES: List<Long> = listOf(5L, 15L)
     const val NETWORK_DEFER_INTERVAL_MINUTES = 10L
@@ -91,11 +111,30 @@ object DailySchedulePlanner {
         }
     }
 
+    fun isWindowTarget(account: AccountEntity, target: ContractTargetEntity): Boolean =
+        parseStrictHhmm(target.sendTimeHhmm ?: account.sendTimeHhmm) == null
+
+    internal fun computeWindowSafetyMarginSeconds(
+        account: AccountEntity,
+        windowBatchTargetCount: Int = 1,
+    ): Long {
+        val baseMarginSec = WINDOW_END_SAFETY_MARGIN_MINUTES * 60L
+        val count = windowBatchTargetCount.coerceAtLeast(1)
+        if (count <= 1) return baseMarginSec
+        val minCooldown = account.cooldownMinSec.coerceIn(0, 60)
+        val maxCooldown = account.cooldownMaxSec.coerceIn(minCooldown, 120).toLong()
+        val estimatedBatchSec = WINDOW_BATCH_STARTUP_BUFFER_SECONDS +
+            count * WINDOW_BATCH_PER_TARGET_BUFFER_SECONDS +
+            (count - 1L) * maxCooldown
+        return maxOf(baseMarginSec, estimatedBatchSec)
+    }
+
     fun computeTargetDueTime(
         businessDate: LocalDate,
         account: AccountEntity,
         target: ContractTargetEntity,
         zoneId: ZoneId = ZoneId.systemDefault(),
+        windowBatchTargetCount: Int = 1,
     ): TargetDueSchedule {
         val fixedTime = parseStrictHhmm(target.sendTimeHhmm ?: account.sendTimeHhmm)
         if (fixedTime != null) {
@@ -110,41 +149,127 @@ object DailySchedulePlanner {
                 baseDueAt = fixedInstant,
                 dueAt = fixedInstant,
                 cutoffAt = cutoffAt,
+                windowStartAt = null,
             )
         }
 
         val (startTime, endTime) = resolveClampedWindow(account.sendWindowStart, account.sendWindowEnd)
         val startInstant = ZonedDateTime.of(businessDate, startTime, zoneId).toInstant()
         val endInstant = ZonedDateTime.of(businessDate, endTime, zoneId).toInstant()
-        val windowSeconds = Duration.between(startInstant, endInstant).seconds.coerceAtLeast(1L)
+        val safetyMarginSec = computeWindowSafetyMarginSeconds(account, windowBatchTargetCount)
+        val safeMarginCeiling = endInstant.minusSeconds(safetyMarginSec)
+            .let { if (it.isBefore(startInstant)) startInstant else it }
+        val usableSeconds = Duration.between(startInstant, safeMarginCeiling).seconds.coerceAtLeast(0L)
 
-        val digest = sha256("$businessDate:${account.id}:${target.id}")
+        // 账号级确定性取点：同账号未单独设固定时刻的好友共享当日同一窗口时刻，避免拆散多次唤醒，
+        // 同时按当日窗口目标数与冷却上限预留足够执行余量，先在可用区间内拆分基础跨度与抖动跨度，避免集中堆积在窗口末端。
+        val digest = sha256("$businessDate:${account.id}")
         val baseBits = bytesToPositiveLong(digest, 0)
         val jitterBits = bytesToPositiveLong(digest, 8)
 
-        val baseOffsetSec = baseBits % windowSeconds
+        val jitterMaxSec = account.jitterMaxMinutes.coerceIn(0, MAX_JITTER_MINUTES) * 60L
+        val effectiveJitterMaxSec = minOf(jitterMaxSec, usableSeconds)
+        val baseSpanSec = (usableSeconds - effectiveJitterMaxSec).coerceAtLeast(0L)
+
+        val baseOffsetSec = if (baseSpanSec > 0L) baseBits % (baseSpanSec + 1L) else 0L
         val baseDueAt = startInstant.plusSeconds(baseOffsetSec)
 
-        val jitterMaxSec = account.jitterMaxMinutes.coerceIn(0, MAX_JITTER_MINUTES) * 60L
-        val jitterSec = if (jitterMaxSec > 0L) jitterBits % (jitterMaxSec + 1L) else 0L
-
-        val safeMarginCeiling = endInstant.minus(Duration.ofMinutes(WINDOW_END_SAFETY_MARGIN_MINUTES))
-            .let { if (it.isBefore(startInstant)) startInstant else it }
-
-        val rawWithJitter = baseDueAt.plusSeconds(jitterSec)
-        val clampedDueAt = when {
-            rawWithJitter.isBefore(startInstant) -> startInstant
-            rawWithJitter.isAfter(safeMarginCeiling) -> safeMarginCeiling
-            else -> rawWithJitter
-        }
+        val jitterSec = if (effectiveJitterMaxSec > 0L) jitterBits % (effectiveJitterMaxSec + 1L) else 0L
+        val dueAt = baseDueAt.plusSeconds(jitterSec)
 
         return TargetDueSchedule(
             targetId = target.id,
             businessDate = businessDate,
             isFixedTime = false,
             baseDueAt = baseDueAt,
-            dueAt = clampedDueAt,
+            dueAt = dueAt,
             cutoffAt = endInstant,
+            windowStartAt = startInstant,
+        )
+    }
+
+    /**
+     * 不可逆发送点击前的实时调度边界复核（不检查当前执行中 job 的每日槽位占用）：
+     * 防止在会话定位或准备期间用户缩短/推迟发送窗口、切为未来固定时刻、跨日或停用对象后仍按旧快照点发。
+     */
+    fun verifyLiveScheduledBoundary(
+        now: Instant,
+        expectedBusinessDate: LocalDate,
+        original: ScheduledTarget,
+        liveAccount: AccountEntity?,
+        liveEnabledTargets: List<ContractTargetEntity>,
+        validTemplateIds: Set<String>? = null,
+    ): LiveScheduledBoundaryCheck {
+        if (liveAccount == null ||
+            !liveAccount.enabled ||
+            (liveAccount.status != AccountStatus.RUNNING && liveAccount.status != AccountStatus.HEALTHY)
+        ) {
+            return LiveScheduledBoundaryCheck(allowed = false, failure = LiveScheduledBoundaryFailure.CONFIG_DISABLED)
+        }
+        val liveZoneId = resolveZoneId(liveAccount.timezone)
+        val liveDate = ZonedDateTime.ofInstant(now, liveZoneId).toLocalDate()
+        if (liveDate != expectedBusinessDate) {
+            return LiveScheduledBoundaryCheck(allowed = false, failure = LiveScheduledBoundaryFailure.CROSSED_MIDNIGHT)
+        }
+        if (original.schedule.windowStartAt != null && now.isBefore(original.schedule.windowStartAt)) {
+            return LiveScheduledBoundaryCheck(allowed = false, failure = LiveScheduledBoundaryFailure.WINDOW_NOT_STARTED)
+        }
+        if (!now.isBefore(original.cutoffAt)) {
+            return LiveScheduledBoundaryCheck(allowed = false, failure = LiveScheduledBoundaryFailure.WINDOW_EXPIRED)
+        }
+
+        val activeTargets = liveEnabledTargets.filter { target ->
+            target.enabled &&
+                target.deletedAt == null &&
+                (validTemplateIds == null || target.templateId?.trim()?.takeIf { it.isNotEmpty() } in validTemplateIds)
+        }
+        val liveTarget = activeTargets.firstOrNull { it.id == original.target.id }
+            ?: return LiveScheduledBoundaryCheck(allowed = false, failure = LiveScheduledBoundaryFailure.CONFIG_DISABLED)
+
+        val activeWindowTargetCount = activeTargets.count { isWindowTarget(liveAccount, it) }
+        val liveSchedule = computeTargetDueTime(
+            businessDate = expectedBusinessDate,
+            account = liveAccount,
+            target = liveTarget,
+            zoneId = liveZoneId,
+            windowBatchTargetCount = activeWindowTargetCount,
+        )
+
+        val effectiveCutoffAt = minOf(original.cutoffAt, liveSchedule.cutoffAt)
+        val effectiveWindowStartAt = listOfNotNull(original.schedule.windowStartAt, liveSchedule.windowStartAt).maxOrNull()
+        if (effectiveWindowStartAt != null && now.isBefore(effectiveWindowStartAt)) {
+            return LiveScheduledBoundaryCheck(
+                allowed = false,
+                effectiveWindowStartAt = effectiveWindowStartAt,
+                effectiveCutoffAt = effectiveCutoffAt,
+                failure = LiveScheduledBoundaryFailure.WINDOW_NOT_STARTED,
+            )
+        }
+        if (!now.isBefore(effectiveCutoffAt)) {
+            return LiveScheduledBoundaryCheck(
+                allowed = false,
+                effectiveWindowStartAt = effectiveWindowStartAt,
+                effectiveCutoffAt = effectiveCutoffAt,
+                failure = LiveScheduledBoundaryFailure.WINDOW_EXPIRED,
+            )
+        }
+
+        val preservedOriginalSlot = liveSchedule.dueAt == original.schedule.dueAt &&
+            liveSchedule.cutoffAt == original.cutoffAt &&
+            liveSchedule.windowStartAt == original.schedule.windowStartAt
+        if (liveSchedule.dueAt.isAfter(now) && !preservedOriginalSlot) {
+            return LiveScheduledBoundaryCheck(
+                allowed = false,
+                effectiveWindowStartAt = effectiveWindowStartAt,
+                effectiveCutoffAt = effectiveCutoffAt,
+                failure = LiveScheduledBoundaryFailure.RESCHEDULED_FUTURE,
+            )
+        }
+
+        return LiveScheduledBoundaryCheck(
+            allowed = true,
+            effectiveWindowStartAt = effectiveWindowStartAt,
+            effectiveCutoffAt = effectiveCutoffAt,
         )
     }
 
@@ -206,6 +331,7 @@ object DailySchedulePlanner {
                 target.deletedAt == null &&
                 (validTemplateIds == null || target.templateId?.trim()?.takeIf { it.isNotEmpty() } in validTemplateIds)
         }
+        val activeWindowTargetCount = activeTargets.count { isWindowTarget(account, it) }
 
         val candidates = mutableListOf<ScheduledTarget>()
         val expiredTargets = mutableListOf<ScheduledTarget>()
@@ -221,7 +347,7 @@ object DailySchedulePlanner {
                 continue
             }
 
-            val baseSchedule = computeTargetDueTime(today, account, target, zoneId)
+            val baseSchedule = computeTargetDueTime(today, account, target, zoneId, activeWindowTargetCount)
             val cutoffAt = baseSchedule.cutoffAt
             val dailyJob = targetJobsToday.firstOrNull { it.messageSlotId == SendGuard.DAILY_SLOT_ID }
 
@@ -248,14 +374,23 @@ object DailySchedulePlanner {
             ),
         )
 
-        val hasAnyDueNow = sortedCandidates.any { !it.effectiveDueAt.isAfter(now) }
+        val hasAnyDueNow = sortedCandidates.any { candidate ->
+            !candidate.effectiveDueAt.isAfter(now) &&
+                (candidate.schedule.windowStartAt == null || !now.isBefore(candidate.schedule.windowStartAt))
+        }
         val dueTargets: List<ScheduledTarget>
         val pendingTargets: List<ScheduledTarget>
 
         if (hasAnyDueNow) {
             val coalesceLimit = now.plus(Duration.ofMinutes(BATCH_COALESCE_WINDOW_MINUTES))
-            dueTargets = sortedCandidates.filter { !it.effectiveDueAt.isAfter(coalesceLimit) }
-            pendingTargets = sortedCandidates.filter { it.effectiveDueAt.isAfter(coalesceLimit) }
+            fun isDueOrCoalescable(candidate: ScheduledTarget): Boolean {
+                val winStart = candidate.schedule.windowStartAt
+                if (winStart != null && now.isBefore(winStart)) return false
+                if (!candidate.effectiveDueAt.isAfter(now)) return true
+                return !candidate.effectiveDueAt.isAfter(coalesceLimit)
+            }
+            dueTargets = sortedCandidates.filter(::isDueOrCoalescable)
+            pendingTargets = sortedCandidates.filterNot(::isDueOrCoalescable)
         } else {
             dueTargets = emptyList()
             pendingTargets = sortedCandidates
@@ -269,6 +404,7 @@ object DailySchedulePlanner {
                 account = account,
                 activeTargets = activeTargets,
                 zoneId = zoneId,
+                windowBatchTargetCount = activeWindowTargetCount,
             )
         }
 
@@ -283,11 +419,17 @@ object DailySchedulePlanner {
             nextWakeAt = nextWakeAt,
             earliestDueCutoffAt = dueTargets.minOfOrNull { it.cutoffAt },
             nextWakeCutoffAt = if (pendingTargets.isNotEmpty()) {
-                pendingTargets.filter { !it.effectiveDueAt.isAfter(nextWakeAt!!.plusSeconds(BATCH_COALESCE_WINDOW_MINUTES * 60)) }
-                    .minOfOrNull { it.cutoffAt }
+                val wake = nextWakeAt!!
+                pendingTargets.filter { candidate ->
+                    !candidate.effectiveDueAt.isAfter(wake.plusSeconds(BATCH_COALESCE_WINDOW_MINUTES * 60)) &&
+                        (candidate.schedule.windowStartAt == null || !wake.isBefore(candidate.schedule.windowStartAt))
+                }.minOfOrNull { it.cutoffAt }
             } else if (nextWakeAt != null) {
-                activeTargets.map { computeTargetDueTime(today.plusDays(1), account, it, zoneId) }
-                    .filter { !it.dueAt.isAfter(nextWakeAt.plusSeconds(BATCH_COALESCE_WINDOW_MINUTES * 60)) }
+                activeTargets.map { computeTargetDueTime(today.plusDays(1), account, it, zoneId, activeWindowTargetCount) }
+                    .filter { schedule ->
+                        !schedule.dueAt.isAfter(nextWakeAt.plusSeconds(BATCH_COALESCE_WINDOW_MINUTES * 60)) &&
+                            (schedule.windowStartAt == null || !nextWakeAt.isBefore(schedule.windowStartAt))
+                    }
                     .minOfOrNull { it.cutoffAt }
             } else null,
         )
@@ -299,13 +441,18 @@ object DailySchedulePlanner {
         dailyJob: SendJobEntity?,
         networkDeferCountToday: Int,
     ): ScheduledTarget? {
+        fun clampAfterWindowStart(candidateAt: Instant): Instant =
+            baseSchedule.windowStartAt?.let { winStart -> maxOf(candidateAt, winStart) } ?: candidateAt
+
         if (dailyJob != null && dailyJob.status == JobStatus.FAILED_RETRYABLE) {
             if (dailyJob.failureClass == FailureClass.NETWORK) {
                 if (networkDeferCountToday >= NETWORK_DEFER_MAX_COUNT) {
                     return null
                 }
-                val retryAt = Instant.ofEpochMilli(dailyJob.updatedAt)
-                    .plus(Duration.ofMinutes(NETWORK_DEFER_INTERVAL_MINUTES))
+                val retryAt = clampAfterWindowStart(
+                    Instant.ofEpochMilli(dailyJob.updatedAt)
+                        .plus(Duration.ofMinutes(NETWORK_DEFER_INTERVAL_MINUTES)),
+                )
                 return ScheduledTarget(
                     target = target,
                     schedule = baseSchedule,
@@ -322,8 +469,10 @@ object DailySchedulePlanner {
             }
             val backoffIndex = (dailyJob.attemptCount - 1).coerceIn(0, RETRY_BACKOFF_MINUTES.lastIndex)
             val backoffMinutes = RETRY_BACKOFF_MINUTES[backoffIndex]
-            val retryAt = Instant.ofEpochMilli(dailyJob.updatedAt)
-                .plus(Duration.ofMinutes(backoffMinutes))
+            val retryAt = clampAfterWindowStart(
+                Instant.ofEpochMilli(dailyJob.updatedAt)
+                    .plus(Duration.ofMinutes(backoffMinutes)),
+            )
             return ScheduledTarget(
                 target = target,
                 schedule = baseSchedule,
@@ -351,10 +500,11 @@ object DailySchedulePlanner {
         account: AccountEntity,
         activeTargets: List<ContractTargetEntity>,
         zoneId: ZoneId,
+        windowBatchTargetCount: Int,
     ): Instant? {
         if (activeTargets.isEmpty()) return null
         return activeTargets
-            .map { computeTargetDueTime(tomorrow, account, it, zoneId) }
+            .map { computeTargetDueTime(tomorrow, account, it, zoneId, windowBatchTargetCount) }
             .filter { it.dueAt.isBefore(it.cutoffAt) }
             .minOfOrNull { it.dueAt }
     }

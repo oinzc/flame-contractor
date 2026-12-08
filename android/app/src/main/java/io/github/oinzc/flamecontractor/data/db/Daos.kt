@@ -787,6 +787,47 @@ interface SendJobDao {
         )
     }
 
+    /**
+     * 不可逆发送点击前因窗口推迟或计划顺延而取消本次尝试时，事务性将 `daily` 槽位恢复到本次分配前的
+     * 可调度状态与重试计数，避免写入终态 `CANCELLED` 导致当天新窗口到来时被 SendGuard 永久跳过。
+     */
+    @Transaction
+    suspend fun deferJobAndAttemptCas(
+        accountId: String,
+        jobId: String,
+        attemptNo: Int,
+        expectedStatuses: List<JobStatus>,
+        restoreStatus: JobStatus,
+        restoreAttemptCount: Int,
+        restoreFailureClass: FailureClass?,
+        restoreUpdatedAt: Long,
+        summaryDetail: String?,
+        errorCode: String?,
+        finishedAt: Long,
+    ): Boolean {
+        require(restoreStatus == JobStatus.SCHEDULED || restoreStatus == JobStatus.FAILED_RETRYABLE)
+        val job = matchingJob(accountId, jobId, expectedStatuses) ?: return false
+        val attempt = latestRunningAttempt(jobId, attemptNo) ?: return false
+        updateJob(
+            job.copy(
+                status = restoreStatus,
+                attemptCount = restoreAttemptCount,
+                failureClass = restoreFailureClass,
+                summaryDetail = summaryDetail,
+                updatedAt = restoreUpdatedAt,
+            ),
+        )
+        updateAttempt(
+            attempt.copy(
+                status = AttemptStatus.FAILED,
+                failureClass = null,
+                errorCode = errorCode,
+                finishedAt = finishedAt,
+            ),
+        )
+        return true
+    }
+
     /** `targetDao` must come from the same FlameDatabase instance as this DAO. */
     @Transaction
     suspend fun finalizeConfirmedSuccessCas(
