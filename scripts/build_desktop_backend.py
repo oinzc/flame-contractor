@@ -85,8 +85,10 @@ def main() -> None:
         "--collect-data",
         "certifi",
     ]
-    if os.name == "nt":
-        cmd.append("--noconsole")
+    # CREATE_NO_WINDOW in Tauri hides the console while keeping Python's
+    # inherited stderr available for bootloader and early import failures.
+    for mod in ("watchfiles", "websockets", "yaml"):
+        cmd.extend(["--exclude-module", mod])
 
     for mod in hidden_imports:
         cmd.extend(["--hidden-import", mod])
@@ -101,6 +103,14 @@ def main() -> None:
     built_dir = dist_parent / "flame-backend"
     if not built_dir.is_dir():
         raise RuntimeError(f"PyInstaller 未产出目录: {built_dir}")
+
+    # Remove only the browser-side tooling and TypeScript declarations. Keep
+    # the driver's executable, transport, injected scripts and browser metadata.
+    driver_package = built_dir / "_internal" / "playwright" / "driver" / "package"
+    for relative in ("lib/vite", "types"):
+        unused = driver_package / relative
+        if unused.is_dir() and unused.resolve().is_relative_to(built_dir.resolve()):
+            shutil.rmtree(unused)
 
     if OUTPUT_DIR.exists():
         shutil.rmtree(OUTPUT_DIR)

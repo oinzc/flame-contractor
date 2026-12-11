@@ -8,10 +8,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, TryLockError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use url::Url;
 
@@ -787,7 +787,8 @@ pub fn stream_reader_to_verified_file_with_part<R: Read, C: Fn() -> bool, F: FnM
     }
     let _ = fs::remove_file(part_path);
 
-    let mut file = File::create(part_path).map_err(|e| format!("无法创建临时文件：{e}"))?;
+    let file = File::create(part_path).map_err(|e| format!("无法创建临时文件：{e}"))?;
+    let mut file = BufWriter::with_capacity(256 * 1024, file);
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 32 * 1024];
     let mut written: u64 = 0;
@@ -885,6 +886,49 @@ struct ReadyAssetRecord {
     path: PathBuf,
 }
 
+fn try_download_sources<T>(
+    primary: &str,
+    fallback: Option<&str>,
+    is_active: impl Fn() -> bool,
+    mut download: impl FnMut(&str) -> Result<T, String>,
+) -> Result<T, String> {
+    if !is_active() {
+        return Err("下载已取消".to_string());
+    }
+    match download(primary) {
+        Ok(result) => Ok(result),
+        Err(primary_error) => {
+            let Some(fallback) = fallback.filter(|url| *url != primary && is_active()) else {
+                return Err(primary_error);
+            };
+            download(fallback).map_err(|error| format!("主下载通道：{primary_error}；备用下载通道：{error}"))
+        }
+    }
+}
+
+fn cleanup_old_update_packages(data_dir: &Path, current_version: &str) {
+    let Ok(data_dir) = fs::canonicalize(data_dir) else { return };
+    let updates = data_dir.join("updates");
+    if fs::canonicalize(&updates).ok().as_ref() != Some(&updates) {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(updates) else { return };
+    for entry in entries.flatten() {
+        let filename = entry.file_name();
+        let Some(filename) = filename.to_str() else { continue };
+        let old_version = filename
+            .strip_prefix("Flame.Contractor_")
+            .and_then(|name| name.strip_suffix("_x64-setup.exe"))
+            .or_else(|| filename.strip_prefix("FlameContractor-")
+                .and_then(|name| name.strip_suffix("-windows-x64-portable.zip")));
+        if old_version.and_then(|version| compare_semver(version, current_version)) == Some(Ordering::Less)
+            && entry.file_type().is_ok_and(|kind| kind.is_file())
+        {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
 pub struct DesktopUpdateCoordinator {
     manifest_url: Option<String>,
     public_key_b64: Option<String>,
@@ -915,13 +959,15 @@ impl DesktopUpdateCoordinator {
             .filter(|s| !s.is_empty());
         let prefs_path = data_dir.join("desktop_update_state.json");
         let mut prefs = Self::load_prefs(&prefs_path);
-        if let Some(prev) = prefs.last_seen_installed_version.as_deref() {
-            if compare_semver(&current_version, prev) == Some(Ordering::Greater) {
+        if prefs.last_seen_installed_version.as_deref() != Some(current_version.as_str()) {
+            if prefs.last_seen_installed_version.as_deref()
+                .and_then(|prev| compare_semver(&current_version, prev)) == Some(Ordering::Greater)
+            {
                 prefs.pending_upgrade_notice_version = Some(current_version.clone());
             }
+            prefs.last_seen_installed_version = Some(current_version.clone());
+            Self::save_prefs(&prefs_path, &prefs);
         }
-        prefs.last_seen_installed_version = Some(current_version.clone());
-        Self::save_prefs(&prefs_path, &prefs);
 
         let initial_release = prefs
             .cached_manifest_json
@@ -983,7 +1029,7 @@ impl DesktopUpdateCoordinator {
             .map(|ord| ord == Ordering::Greater)
             .unwrap_or(false);
 
-        let mut ready_guard = self.ready_asset.lock().unwrap();
+        let mut ready_guard = self.ready_asset.lock().unwrap_or_else(|e| e.into_inner());
         let ready_still_matches = ready_guard.as_ref().map(|rec| {
             if !available {
                 return false;
@@ -1003,7 +1049,7 @@ impl DesktopUpdateCoordinator {
         }
         let keep_ready = ready_still_matches == Some(true);
 
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if checked_iso.is_some() {
             st.last_checked_at = checked_iso;
         }
@@ -1033,8 +1079,8 @@ impl DesktopUpdateCoordinator {
     }
 
     pub fn invalidate_ready_state(&self) -> DesktopUpdateState {
-        *self.ready_asset.lock().unwrap() = None;
-        let mut st = self.state.lock().unwrap();
+        *self.ready_asset.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.downloaded_bytes = 0;
         st.total_bytes = 0;
         st.downloaded_file_path = None;
@@ -1059,25 +1105,26 @@ impl DesktopUpdateCoordinator {
             return None;
         }
         let pending = {
-            let prefs = self.prefs.lock().unwrap();
+            let prefs = self.prefs.lock().unwrap_or_else(|e| e.into_inner());
             prefs.pending_upgrade_notice_version.clone()
         };
         let target = pending?;
         if target.trim().trim_start_matches(['v', 'V']) != clean_shell {
             return None;
         }
-        let mut st = self.state.lock().unwrap();
+        cleanup_old_update_packages(&self.data_dir, &self.current_version);
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.post_upgrade_notice_version = Some(target);
         Some(st.clone())
     }
 
     pub fn dismiss_post_upgrade_notice(&self) -> DesktopUpdateState {
         {
-            let mut prefs = self.prefs.lock().unwrap();
+            let mut prefs = self.prefs.lock().unwrap_or_else(|e| e.into_inner());
             prefs.pending_upgrade_notice_version = None;
             Self::save_prefs(&self.prefs_path, &prefs);
         }
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.post_upgrade_notice_version = None;
         st.clone()
     }
@@ -1087,7 +1134,7 @@ impl DesktopUpdateCoordinator {
     }
 
     pub fn snapshot(&self) -> DesktopUpdateState {
-        self.state.lock().unwrap().clone()
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub fn set_settings(
@@ -1096,7 +1143,7 @@ impl DesktopUpdateCoordinator {
         ignored_version: Option<String>,
         clear_ignored_version: bool,
     ) -> DesktopUpdateState {
-        let mut prefs = self.prefs.lock().unwrap();
+        let mut prefs = self.prefs.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(enabled) = auto_check {
             prefs.auto_check_enabled = enabled;
         }
@@ -1111,32 +1158,40 @@ impl DesktopUpdateCoordinator {
         let ignored = prefs.ignored_version.clone();
         drop(prefs);
 
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.auto_check_enabled = auto_enabled;
         st.ignored_version = ignored;
         st.clone()
     }
 
     pub fn check_for_updates(&self, manual: bool) -> DesktopUpdateState {
-        let Some(ref manifest_url) = self.manifest_url else {
-            return self.snapshot();
-        };
-        let Ok(_guard) = self.check_lock.try_lock() else {
-            return self.snapshot();
+        self.run_update_check(manual).unwrap_or_else(|| self.snapshot())
+    }
+
+    pub fn check_for_updates_automatically(&self) -> Option<DesktopUpdateState> {
+        self.run_update_check(false)
+    }
+
+    fn run_update_check(&self, manual: bool) -> Option<DesktopUpdateState> {
+        let manifest_url = self.manifest_url.as_deref()?;
+        let _guard = match self.check_lock.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::Poisoned(err)) => err.into_inner(),
+            Err(TryLockError::WouldBlock) => return None,
         };
 
         let now_ms = now_epoch_ms();
         {
-            let prefs = self.prefs.lock().unwrap();
+            let prefs = self.prefs.lock().unwrap_or_else(|e| e.into_inner());
             if !manual && !prefs.should_run_auto_check(now_ms, DEFAULT_AUTO_CHECK_INTERVAL_MS) {
-                return self.snapshot();
+                return None;
             }
         }
 
         let prev_status = {
-            let mut st = self.state.lock().unwrap();
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if st.status == "downloading" || st.status == "verifying" {
-                return st.clone();
+                return None;
             }
             let prev = st.status.clone();
             if manual {
@@ -1146,13 +1201,13 @@ impl DesktopUpdateCoordinator {
             prev
         };
 
-        let etag = self.prefs.lock().unwrap().etag.clone();
-        let cached_json = self.prefs.lock().unwrap().cached_manifest_json.clone();
+        let etag = self.prefs.lock().unwrap_or_else(|e| e.into_inner()).etag.clone();
+        let cached_json = self.prefs.lock().unwrap_or_else(|e| e.into_inner()).cached_manifest_json.clone();
 
         let fetch_outcome = self.fetch_manifest_http(manifest_url, etag.as_deref(), cached_json.as_deref());
-        match fetch_outcome {
+        Some(match fetch_outcome {
             Ok((release, new_etag, raw_json)) => {
-                let mut prefs = self.prefs.lock().unwrap();
+                let mut prefs = self.prefs.lock().unwrap_or_else(|e| e.into_inner());
                 prefs.record_success(now_epoch_ms());
                 if let Some(et) = new_etag {
                     prefs.etag = Some(et);
@@ -1167,12 +1222,12 @@ impl DesktopUpdateCoordinator {
                 self.apply_discovered_release(release, checked_iso)
             }
             Err((msg, retryable)) => {
-                let mut prefs = self.prefs.lock().unwrap();
+                let mut prefs = self.prefs.lock().unwrap_or_else(|e| e.into_inner());
                 prefs.record_failure(now_epoch_ms(), retryable);
                 Self::save_prefs(&self.prefs_path, &prefs);
                 drop(prefs);
 
-                let mut st = self.state.lock().unwrap();
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 if manual {
                     st.status = "error".to_string();
                     st.error_message = Some(msg);
@@ -1185,7 +1240,7 @@ impl DesktopUpdateCoordinator {
                 }
                 st.clone()
             }
-        }
+        })
     }
 
     pub fn start_download<F: Fn(DesktopUpdateState) + Send + 'static>(
@@ -1194,7 +1249,7 @@ impl DesktopUpdateCoordinator {
         on_emit: F,
     ) -> DesktopUpdateState {
         let (release, asset_kind, asset) = {
-            let st = self.state.lock().unwrap();
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if st.status == "downloading" || st.status == "verifying" {
                 return st.clone();
             }
@@ -1222,7 +1277,7 @@ impl DesktopUpdateCoordinator {
 
         let cancel_flag = Arc::new(AtomicBool::new(false));
         let (run_id, initial_state) = {
-            let mut ctrl = self.download_control.lock().unwrap();
+            let mut ctrl = self.download_control.lock().unwrap_or_else(|e| e.into_inner());
             ctrl.next_run_id = ctrl.next_run_id.saturating_add(1).max(1);
             let run_id = ctrl.next_run_id;
             ctrl.active_run_id = run_id;
@@ -1230,7 +1285,7 @@ impl DesktopUpdateCoordinator {
                 old.store(true, AtomicOrdering::SeqCst);
             }
 
-            let mut st = self.state.lock().unwrap();
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.status = "downloading".to_string();
             st.downloaded_bytes = 0;
             st.total_bytes = asset.file_size;
@@ -1248,7 +1303,7 @@ impl DesktopUpdateCoordinator {
             let updates_dir = this.data_dir.join("updates");
             let target_path = updates_dir.join(&asset.filename);
             let part_path = updates_dir.join(format!("{}.{}.part", asset.filename, run_id));
-            let client = match Self::build_https_client(Duration::from_secs(30), None) {
+            let client = match Self::https_client() {
                 Ok(c) => c,
                 Err(e) => {
                     if let Some(next) = this.finish_download_error_for_run(run_id, format!("初始化下载客户端失败：{e}")) {
@@ -1258,65 +1313,16 @@ impl DesktopUpdateCoordinator {
                 }
             };
 
-            let resp = match client.get(&asset.download_url).send() {
-                Ok(r) => r,
-                Err(e) => {
-                    if let Some(next) = this.finish_download_error_for_run(run_id, format!("连接下载通道失败：{e}")) {
-                        on_emit(next);
-                    }
-                    return;
-                }
+            let is_active = || {
+                !cancel_flag.load(AtomicOrdering::SeqCst) && this.is_active_download_run(run_id)
             };
-            if !this.is_active_download_run(run_id) || cancel_flag.load(AtomicOrdering::SeqCst) {
-                return;
-            }
-            if resp.url().scheme() != "https" {
-                if let Some(next) = this.finish_download_error_for_run(
-                    run_id,
-                    "安装包下载被重定向到非 HTTPS 地址，已拦截".to_string(),
-                ) {
-                    on_emit(next);
-                }
-                return;
-            }
-            if !resp.status().is_success() {
-                if let Some(next) = this.finish_download_error_for_run(
-                    run_id,
-                    format!("安装包下载失败（HTTP {}）", resp.status().as_u16()),
-                ) {
-                    on_emit(next);
-                }
-                return;
-            }
-            let total = resp.content_length().unwrap_or(asset.file_size);
-            if total > MAX_INSTALLER_BYTES {
-                if let Some(next) = this.finish_download_error_for_run(
-                    run_id,
-                    "安装包体积超过 512 MB 安全上限，已拦截".to_string(),
-                ) {
-                    on_emit(next);
-                }
-                return;
-            }
-
-            let progress_this = Arc::clone(&this);
-            let commit_this = Arc::clone(&this);
-            let res = stream_reader_to_verified_file_with_part(
-                resp,
-                &target_path,
-                &part_path,
-                &asset.sha256,
-                total,
-                MAX_INSTALLER_BYTES,
-                &cancel_flag,
-                move || commit_this.is_active_download_run(run_id),
-                |done, expected_total| {
+            let report_progress = |done, expected_total| {
                     let snap = {
-                        let ctrl = progress_this.download_control.lock().unwrap();
+                        let ctrl = this.download_control.lock().unwrap_or_else(|e| e.into_inner());
                         if ctrl.active_run_id != run_id {
                             return;
                         }
-                        let mut st = progress_this.state.lock().unwrap();
+                        let mut st = this.state.lock().unwrap_or_else(|e| e.into_inner());
                         st.status = if done >= expected_total && expected_total > 0 {
                             "verifying".to_string()
                         } else {
@@ -1327,6 +1333,32 @@ impl DesktopUpdateCoordinator {
                         st.clone()
                     };
                     on_emit(snap);
+            };
+            let res = try_download_sources(
+                &asset.download_url,
+                asset.fallback_url.as_deref(),
+                is_active,
+                |url| {
+                    let resp = client.get(url).send()
+                        .map_err(|e| format!("连接下载通道失败：{e}"))?;
+                    if !is_active() {
+                        return Err("下载已取消".to_string());
+                    }
+                    if resp.url().scheme() != "https" {
+                        return Err("安装包下载被重定向到非 HTTPS 地址，已拦截".to_string());
+                    }
+                    if !resp.status().is_success() {
+                        return Err(format!("安装包下载失败（HTTP {}）", resp.status().as_u16()));
+                    }
+                    let total = resp.content_length().unwrap_or(asset.file_size);
+                    if total > MAX_INSTALLER_BYTES {
+                        return Err("安装包体积超过 512 MB 安全上限，已拦截".to_string());
+                    }
+                    report_progress(0, total);
+                    stream_reader_to_verified_file_with_part(
+                        resp, &target_path, &part_path, &asset.sha256, total,
+                        MAX_INSTALLER_BYTES, &cancel_flag, is_active, report_progress,
+                    )
                 },
             );
 
@@ -1358,13 +1390,13 @@ impl DesktopUpdateCoordinator {
                             )
                         }
                         Ok(sig_verified) => {
-                            let mut ctrl = this.download_control.lock().unwrap();
+                            let mut ctrl = this.download_control.lock().unwrap_or_else(|e| e.into_inner());
                             if ctrl.active_run_id != run_id {
                                 None
                             } else {
                                 ctrl.active_run_id = 0;
                                 ctrl.cancel_flag = None;
-                                *this.ready_asset.lock().unwrap() = Some(ReadyAssetRecord {
+                                *this.ready_asset.lock().unwrap_or_else(|e| e.into_inner()) = Some(ReadyAssetRecord {
                                     version_name: release.version_name.clone(),
                                     asset_kind: asset_kind.clone(),
                                     filename: asset.filename.clone(),
@@ -1372,7 +1404,7 @@ impl DesktopUpdateCoordinator {
                                     signature: asset.signature.clone(),
                                     path: target_path.clone(),
                                 });
-                                let mut st = this.state.lock().unwrap();
+                                let mut st = this.state.lock().unwrap_or_else(|e| e.into_inner());
                                 st.status = "ready".to_string();
                                 st.downloaded_bytes = written;
                                 st.total_bytes = written;
@@ -1393,13 +1425,13 @@ impl DesktopUpdateCoordinator {
                 }
                 Err(err_msg) => {
                     if cancel_flag.load(AtomicOrdering::SeqCst) {
-                        let mut ctrl = this.download_control.lock().unwrap();
+                        let mut ctrl = this.download_control.lock().unwrap_or_else(|e| e.into_inner());
                         if ctrl.active_run_id != run_id {
                             None
                         } else {
                             ctrl.active_run_id = 0;
                             ctrl.cancel_flag = None;
-                            let mut st = this.state.lock().unwrap();
+                            let mut st = this.state.lock().unwrap_or_else(|e| e.into_inner());
                             st.status = if st.update_available {
                                 "update_available".to_string()
                             } else {
@@ -1425,12 +1457,12 @@ impl DesktopUpdateCoordinator {
     }
 
     pub fn cancel_download(&self) -> DesktopUpdateState {
-        let mut ctrl = self.download_control.lock().unwrap();
+        let mut ctrl = self.download_control.lock().unwrap_or_else(|e| e.into_inner());
         ctrl.active_run_id = 0;
         if let Some(flag) = ctrl.cancel_flag.take() {
             flag.store(true, AtomicOrdering::SeqCst);
         }
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if st.status == "downloading" || st.status == "verifying" {
             st.status = if st.update_available {
                 "update_available".to_string()
@@ -1447,7 +1479,7 @@ impl DesktopUpdateCoordinator {
     pub fn downloaded_file_path(&self) -> Option<PathBuf> {
         self.state
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .downloaded_file_path
             .as_deref()
             .map(PathBuf::from)
@@ -1467,8 +1499,8 @@ impl DesktopUpdateCoordinator {
             .as_deref()
             .ok_or_else(|| "当前构建未内置更新验签公钥，请通过文件夹手动运行安装程序".to_string())?;
         let record = {
-            let ready_guard = self.ready_asset.lock().unwrap();
-            let st = self.state.lock().unwrap();
+            let ready_guard = self.ready_asset.lock().unwrap_or_else(|e| e.into_inner());
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if st.status != "ready"
                 || !st.can_auto_install
                 || !st.signature_verified
@@ -1543,19 +1575,19 @@ impl DesktopUpdateCoordinator {
     }
 
     fn is_active_download_run(&self, run_id: u64) -> bool {
-        let ctrl = self.download_control.lock().unwrap();
+        let ctrl = self.download_control.lock().unwrap_or_else(|e| e.into_inner());
         ctrl.active_run_id == run_id
     }
 
     fn finish_download_error_for_run(&self, run_id: u64, message: String) -> Option<DesktopUpdateState> {
-        let mut ctrl = self.download_control.lock().unwrap();
+        let mut ctrl = self.download_control.lock().unwrap_or_else(|e| e.into_inner());
         if ctrl.active_run_id != run_id {
             return None;
         }
         ctrl.active_run_id = 0;
         ctrl.cancel_flag = None;
-        let mut st = self.state.lock().unwrap();
-        *self.ready_asset.lock().unwrap() = None;
+        *self.ready_asset.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.status = "error".to_string();
         st.error_message = Some(message);
         st.downloaded_file_path = None;
@@ -1564,12 +1596,13 @@ impl DesktopUpdateCoordinator {
         Some(st.clone())
     }
 
-    fn build_https_client(
-        connect_timeout: Duration,
-        overall_timeout: Option<Duration>,
-    ) -> Result<Client, reqwest::Error> {
-        let mut builder = Client::builder()
-            .connect_timeout(connect_timeout)
+    fn https_client() -> Result<&'static Client, &'static reqwest::Error> {
+        static CLIENT: OnceLock<Result<Client, reqwest::Error>> = OnceLock::new();
+        CLIENT.get_or_init(|| {
+            // blocking::ClientBuilder 暴露普通超时，底层异步 builder 可设逐次读取的空闲超时。
+            let builder = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .read_timeout(Duration::from_secs(30))
             .redirect(Policy::custom(|attempt| {
                 if attempt.previous().len() >= 5 {
                     attempt.error("too many redirects")
@@ -1579,10 +1612,8 @@ impl DesktopUpdateCoordinator {
                     attempt.follow()
                 }
             }));
-        if let Some(t) = overall_timeout {
-            builder = builder.timeout(t);
-        }
-        builder.build()
+            reqwest::blocking::ClientBuilder::from(builder).build()
+        }).as_ref()
     }
 
     fn fetch_manifest_http(
@@ -1591,10 +1622,11 @@ impl DesktopUpdateCoordinator {
         etag: Option<&str>,
         cached_json: Option<&str>,
     ) -> Result<(DesktopUpdateReleaseInfo, Option<String>, Option<String>), (String, bool)> {
-        let client = Self::build_https_client(Duration::from_secs(10), Some(Duration::from_secs(20)))
+        let client = Self::https_client()
             .map_err(|e| (format!("初始化更新请求失败：{e}"), true))?;
         let mut req = client
             .get(manifest_url)
+            .timeout(Duration::from_secs(20))
             .header(ACCEPT, "application/json")
             .header(CACHE_CONTROL, "no-cache");
         if let (Some(et), Some(_)) = (etag, cached_json) {
@@ -1691,39 +1723,57 @@ struct HealthResponse {
 }
 
 /// 轮询内置 Sidecar `/health`，就绪时返回后端声明的 `version`。
-pub fn wait_backend_health(api_base_url: &str, max_wait: Duration) -> Option<String> {
-    let client = Client::builder()
-        .connect_timeout(Duration::from_secs(1))
-        .timeout(Duration::from_secs(2))
-        .build()
-        .ok()?;
+pub fn wait_backend_health(
+    api_base_url: &str,
+    max_wait: Duration,
+    mut child_is_running: impl FnMut() -> bool,
+) -> Option<String> {
+    if !child_is_running() {
+        return None;
+    }
+    let client = local_backend_client()?;
     let url = format!("{}/health", api_base_url.trim_end_matches('/'));
     let deadline = Instant::now() + max_wait;
-    while Instant::now() < deadline {
-        if let Ok(resp) = client.get(&url).send() {
+    let poll_timeout = Duration::from_millis(70);
+    while Instant::now() < deadline && child_is_running() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if let Ok(resp) = client.get(&url).timeout(remaining.min(poll_timeout)).send() {
+            if !child_is_running() {
+                return None;
+            }
             if resp.status().is_success() {
                 if let Ok(body) = resp.json::<HealthResponse>() {
                     if body.status.as_deref() == Some("ok")
                         && body.database.as_deref() == Some("ready")
+                        && child_is_running()
                     {
                         return body.version;
                     }
                 }
             }
         }
-        std::thread::sleep(Duration::from_millis(300));
+        std::thread::sleep(Duration::from_millis(50).min(deadline.saturating_duration_since(Instant::now())));
     }
     None
+}
+
+fn local_backend_client() -> Option<&'static Client> {
+    static CLIENT: OnceLock<Option<Client>> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        Client::builder()
+            .no_proxy()
+            .redirect(Policy::none())
+            .connect_timeout(Duration::from_secs(2))
+            .build()
+            .ok()
+    }).as_ref()
 }
 
 pub fn resume_maintenance_backend_checked(
     api_base_url: &str,
     desktop_token: &str,
 ) -> ResumeMaintenanceState {
-    let Ok(client) = Client::builder()
-        .connect_timeout(Duration::from_secs(2))
-        .timeout(Duration::from_secs(3))
-        .build()
+    let Some(client) = local_backend_client()
     else {
         return ResumeMaintenanceState::Unreachable;
     };
@@ -1731,6 +1781,7 @@ pub fn resume_maintenance_backend_checked(
     let auth_header = format!("Bearer {desktop_token}");
     let Ok(resp) = client
         .post(format!("{base}/api/system/maintenance/resume"))
+        .timeout(Duration::from_secs(3))
         .header("Authorization", &auth_header)
         .send()
     else {
@@ -1758,7 +1809,27 @@ pub fn drain_and_shutdown_backend_detailed(
     max_wait: Duration,
     sidecar_running: bool,
 ) -> DrainShutdownDetailed {
-    if !sidecar_running {
+    let base = api_base_url.trim_end_matches('/');
+    let auth_header = format!("Bearer {desktop_token}");
+    if force && sidecar_running {
+        if let Some(client) = local_backend_client() {
+            let deadline = Instant::now() + Duration::from_millis(1750);
+            let _ = client
+                .post(format!("{base}/api/system/maintenance/enter"))
+                .header("Authorization", &auth_header)
+                .timeout(Duration::from_millis(750))
+                .send();
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if !remaining.is_zero() {
+                let _ = client
+                    .post(format!("{base}/api/system/maintenance/shutdown"))
+                    .header("Authorization", &auth_header)
+                    .timeout(remaining)
+                    .send();
+            }
+        }
+    }
+    if force || !sidecar_running {
         return DrainShutdownDetailed {
             result: DesktopSafeQuitResult {
                 exiting: true,
@@ -1769,21 +1840,7 @@ pub fn drain_and_shutdown_backend_detailed(
         };
     }
 
-    let Ok(client) = Client::builder()
-        .connect_timeout(Duration::from_secs(2))
-        .timeout(Duration::from_secs(5))
-        .build()
-    else {
-        if force {
-            return DrainShutdownDetailed {
-                result: DesktopSafeQuitResult {
-                    exiting: true,
-                    active_tasks_count: 0,
-                    message: None,
-                },
-                shutdown_indeterminate: false,
-            };
-        }
+    let Some(client) = local_backend_client() else {
         return DrainShutdownDetailed {
             result: DesktopSafeQuitResult {
                 exiting: false,
@@ -1797,37 +1854,9 @@ pub fn drain_and_shutdown_backend_detailed(
         };
     };
 
-    // shutdown 端点需等待调度与 Playwright 完整收尾，给予 25 秒超时避免正常关停误判失败。
-    let shutdown_client = Client::builder()
-        .connect_timeout(Duration::from_secs(2))
-        .timeout(Duration::from_secs(25))
-        .build()
-        .unwrap_or_else(|_| client.clone());
-
-    let base = api_base_url.trim_end_matches('/');
-    let auth_header = format!("Bearer {desktop_token}");
-
-    if force {
-        let _ = client
-            .post(format!("{base}/api/system/maintenance/enter"))
-            .header("Authorization", &auth_header)
-            .send();
-        let _ = shutdown_client
-            .post(format!("{base}/api/system/maintenance/shutdown"))
-            .header("Authorization", &auth_header)
-            .send();
-        return DrainShutdownDetailed {
-            result: DesktopSafeQuitResult {
-                exiting: true,
-                active_tasks_count: 0,
-                message: None,
-            },
-            shutdown_indeterminate: false,
-        };
-    }
-
     let enter_resp = client
         .post(format!("{base}/api/system/maintenance/enter"))
+        .timeout(Duration::from_secs(5))
         .header("Authorization", &auth_header)
         .send();
 
@@ -1835,6 +1864,7 @@ pub fn drain_and_shutdown_backend_detailed(
         Ok(r) if r.status().is_success() => match r.json::<MaintenanceResponse>() {
             Ok(m) => m.active_tasks_count,
             Err(_) => {
+                resume_maintenance_backend(api_base_url, desktop_token);
                 return DrainShutdownDetailed {
                     result: DesktopSafeQuitResult {
                         exiting: false,
@@ -1849,6 +1879,7 @@ pub fn drain_and_shutdown_backend_detailed(
             }
         },
         _ => {
+            resume_maintenance_backend(api_base_url, desktop_token);
             return DrainShutdownDetailed {
                 result: DesktopSafeQuitResult {
                     exiting: false,
@@ -1868,6 +1899,7 @@ pub fn drain_and_shutdown_backend_detailed(
         std::thread::sleep(Duration::from_millis(500));
         if let Ok(r) = client
             .post(format!("{base}/api/system/maintenance/enter"))
+            .timeout(Duration::from_secs(5))
             .header("Authorization", &auth_header)
             .send()
         {
@@ -1893,8 +1925,10 @@ pub fn drain_and_shutdown_backend_detailed(
         };
     }
 
-    let shutdown_resp = shutdown_client
+    // shutdown 需要等待调度与 Playwright 完整收尾。
+    let shutdown_resp = client
         .post(format!("{base}/api/system/maintenance/shutdown"))
+        .timeout(Duration::from_secs(25))
         .header("Authorization", &auth_header)
         .send();
 
@@ -1967,6 +2001,55 @@ pub fn drain_and_shutdown_backend(
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn health_wait_returns_promptly_when_sidecar_exits() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let started = Instant::now();
+        let version = wait_backend_health(&url, Duration::from_secs(30), || {
+            started.elapsed() < Duration::from_millis(25)
+        });
+        assert!(version.is_none());
+        assert!(started.elapsed() < Duration::from_millis(200));
+    }
+
+    #[test]
+    fn unchanged_startup_preferences_are_not_written() {
+        let root = temp_dir("stable-prefs");
+        let raw = r#"{"lastSeenInstalledVersion":"0.11.1"}"#;
+        let path = root.join("desktop_update_state.json");
+        fs::write(&path, raw).unwrap();
+        let coord = DesktopUpdateCoordinator::new(
+            None, None, "0.11.1".to_string(), DistributionKind::Installed, root.clone(),
+        );
+        assert_eq!(fs::read_to_string(path).unwrap(), raw);
+        assert!(coord.check_for_updates_automatically().is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn download_tries_fallback_after_failure_unless_cancelled() {
+        use std::cell::Cell;
+
+        let primary = "https://dl.20190415.cloud/windows/releases/package.exe";
+        let fallback = "https://github.com/oinzc/flame-contractor/releases/download/v0.11.1/package.exe";
+        let mut attempts = Vec::new();
+        let written = try_download_sources(primary, Some(fallback), || true, |url| {
+            attempts.push(url.to_string());
+            if url == primary { Err("primary disconnected".to_string()) } else { Ok(128) }
+        });
+        assert_eq!(written, Ok(128));
+        assert_eq!(attempts, [primary, fallback]);
+
+        let active = Cell::new(true);
+        let result = try_download_sources(primary, Some(fallback), || active.get(), |url| {
+            assert_eq!(url, primary);
+            active.set(false);
+            Err::<u64, _>("cancelled".to_string())
+        });
+        assert!(result.is_err());
+    }
 
     fn temp_dir(name: &str) -> PathBuf {
         let p = std::env::temp_dir().join(format!(
@@ -2223,7 +2306,7 @@ mod tests {
             root.clone(),
         );
         {
-            let mut ctrl = coord.download_control.lock().unwrap();
+            let mut ctrl = coord.download_control.lock().unwrap_or_else(|e| e.into_inner());
             ctrl.next_run_id = 2;
             ctrl.active_run_id = 2;
         }
@@ -2348,7 +2431,7 @@ mod tests {
             },
         };
         {
-            *upgraded.ready_asset.lock().unwrap() = Some(ReadyAssetRecord {
+            *upgraded.ready_asset.lock().unwrap_or_else(|e| e.into_inner()) = Some(ReadyAssetRecord {
                 version_name: "0.9.11".to_string(),
                 asset_kind: "installer".to_string(),
                 filename: "Flame.Contractor_0.9.11_x64-setup.exe".to_string(),
@@ -2356,7 +2439,7 @@ mod tests {
                 signature: Some(sig_b64.clone()),
                 path: file_path.clone(),
             });
-            let mut st = upgraded.state.lock().unwrap();
+            let mut st = upgraded.state.lock().unwrap_or_else(|e| e.into_inner());
             st.status = "ready".to_string();
             st.update_available = true;
             st.signature_verified = true;
@@ -2389,7 +2472,7 @@ mod tests {
 
         // Restore ready_asset for tamper test -> tampering triggers rejection, deletes file, and clears ready UI state
         {
-            *upgraded.ready_asset.lock().unwrap() = Some(ReadyAssetRecord {
+            *upgraded.ready_asset.lock().unwrap_or_else(|e| e.into_inner()) = Some(ReadyAssetRecord {
                 version_name: "0.9.11".to_string(),
                 asset_kind: "installer".to_string(),
                 filename: "Flame.Contractor_0.9.11_x64-setup.exe".to_string(),
@@ -2397,7 +2480,7 @@ mod tests {
                 signature: Some(sig_b64.clone()),
                 path: file_path.clone(),
             });
-            let mut st = upgraded.state.lock().unwrap();
+            let mut st = upgraded.state.lock().unwrap_or_else(|e| e.into_inner());
             st.status = "ready".to_string();
             st.signature_verified = true;
             st.can_auto_install = true;

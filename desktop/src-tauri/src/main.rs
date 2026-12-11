@@ -4,13 +4,16 @@ mod updater;
 
 use rand::RngCore;
 use serde::Serialize;
+use std::collections::VecDeque;
 use std::env;
 use std::fs;
+use std::io::{self, Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, RwLock, TryLockError};
+use std::time::{Duration, Instant};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Manager, RunEvent, State, WindowEvent};
@@ -30,6 +33,92 @@ use std::os::windows::process::CommandExt;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 const TRAY_ID: &str = "flame-main-tray";
+const RESTART_WINDOW: Duration = Duration::from_secs(600);
+const RESTART_LIMIT: usize = 5;
+const SIDECAR_LOG_BYTES: u64 = 1024 * 1024;
+
+const LIFECYCLE_IDLE: u8 = 0;
+const LIFECYCLE_BUSY: u8 = 1;
+const LIFECYCLE_EXITING: u8 = 2;
+
+#[derive(Default)]
+struct SidecarLifecycle(AtomicU8);
+
+impl SidecarLifecycle {
+    fn try_begin(&self) -> Option<SidecarOperation<'_>> {
+        self.0
+            .compare_exchange(LIFECYCLE_IDLE, LIFECYCLE_BUSY, Ordering::AcqRel, Ordering::Acquire)
+            .ok()?;
+        Some(SidecarOperation(self))
+    }
+
+    fn mark_exiting(&self) {
+        self.0.store(LIFECYCLE_EXITING, Ordering::Release);
+    }
+
+    fn is_exiting(&self) -> bool {
+        self.0.load(Ordering::Acquire) == LIFECYCLE_EXITING
+    }
+}
+
+struct SidecarOperation<'a>(&'a SidecarLifecycle);
+
+impl Drop for SidecarOperation<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.0.compare_exchange(
+            LIFECYCLE_BUSY, LIFECYCLE_IDLE, Ordering::AcqRel, Ordering::Acquire,
+        );
+    }
+}
+
+#[derive(Default)]
+struct SidecarRestartBudget {
+    recent_attempts: VecDeque<Instant>,
+}
+
+impl SidecarRestartBudget {
+    fn retry_delay(&mut self, now: Instant) -> Duration {
+        while self.recent_attempts.front().is_some_and(|at| now.duration_since(*at) >= RESTART_WINDOW) {
+            self.recent_attempts.pop_front();
+        }
+        if self.recent_attempts.len() == RESTART_LIMIT {
+            return RESTART_WINDOW.saturating_sub(now.duration_since(self.recent_attempts[0]));
+        }
+        Duration::from_secs(1 << self.recent_attempts.len())
+    }
+}
+
+struct SidecarLog {
+    path: PathBuf,
+    write_lock: Mutex<()>,
+}
+
+impl SidecarLog {
+    fn new(data_dir: &Path) -> Self {
+        Self { path: data_dir.join("logs/sidecar-stderr.log"), write_lock: Mutex::new(()) }
+    }
+
+    fn write(&self, bytes: &[u8]) -> io::Result<()> {
+        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(parent) = self.path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let limit = SIDECAR_LOG_BYTES as usize;
+        let bytes = &bytes[bytes.len().saturating_sub(limit)..];
+        if fs::metadata(&self.path).is_ok_and(|meta| meta.len() + bytes.len() as u64 > SIDECAR_LOG_BYTES) {
+            let previous = self.path.with_extension("log.1");
+            if fs::rename(&self.path, previous).is_err() {
+                // 若日志查看器锁住旧副本，仍将当前日志的大小限制在上限内。
+                fs::File::create(&self.path)?;
+            }
+        }
+        fs::OpenOptions::new().create(true).append(true).open(&self.path)?.write_all(bytes)
+    }
+
+    fn diagnostic(&self, message: &str) {
+        let _ = self.write(format!("[desktop] {message}\n").as_bytes());
+    }
+}
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -67,6 +156,14 @@ struct BackendProcess {
 }
 
 impl BackendProcess {
+    fn empty() -> Self {
+        Self {
+            child: None,
+            #[cfg(windows)]
+            _job: None,
+        }
+    }
+
     fn is_running(&mut self) -> bool {
         let Some(child) = self.child.as_mut() else {
             return false;
@@ -119,10 +216,18 @@ impl BackendProcess {
     }
 }
 
+impl Drop for BackendProcess {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 struct DesktopState {
     bootstrap: RwLock<DesktopBootstrap>,
     data_dir: PathBuf,
     backend: Mutex<BackendProcess>,
+    lifecycle: SidecarLifecycle,
+    sidecar_log: Arc<SidecarLog>,
     updater: Arc<DesktopUpdateCoordinator>,
     tray_update_item: Mutex<Option<MenuItem<tauri::Wry>>>,
 }
@@ -261,7 +366,7 @@ fn resolve_backend_executable(app: &AppHandle) -> Option<PathBuf> {
 }
 
 #[cfg(windows)]
-fn attach_kill_on_close_job(child: &Child) -> Option<WindowsJob> {
+fn attach_kill_on_close_job(child: &Child) -> io::Result<WindowsJob> {
     use std::mem::{size_of, zeroed};
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
@@ -270,28 +375,27 @@ fn attach_kill_on_close_job(child: &Child) -> Option<WindowsJob> {
     };
 
     unsafe {
-        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
-        if job.is_null() {
-            return None;
+        let handle = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if handle.is_null() {
+            return Err(io::Error::last_os_error());
         }
+        let job = WindowsJob(handle);
         let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = zeroed();
         info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
         let ok_info = SetInformationJobObject(
-            job,
+            job.0,
             JobObjectExtendedLimitInformation,
             &info as *const _ as *const _,
             size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
         );
         if ok_info == 0 {
-            windows_sys::Win32::Foundation::CloseHandle(job);
-            return None;
+            return Err(io::Error::last_os_error());
         }
-        let ok_assign = AssignProcessToJobObject(job, child.as_raw_handle() as _);
+        let ok_assign = AssignProcessToJobObject(job.0, child.as_raw_handle() as _);
         if ok_assign == 0 {
-            windows_sys::Win32::Foundation::CloseHandle(job);
-            return None;
+            return Err(io::Error::last_os_error());
         }
-        Some(WindowsJob(job))
+        Ok(job)
     }
 }
 
@@ -300,6 +404,7 @@ fn spawn_backend(
     port: u16,
     data_dir: &Path,
     desktop_token: &str,
+    stderr_log: &Arc<SidecarLog>,
 ) -> std::io::Result<BackendProcess> {
     let mut cmd = Command::new(backend_exe);
     cmd.env("FLAME_PORT", port.to_string())
@@ -309,22 +414,50 @@ fn spawn_backend(
         .env("FLAME_SERVE_FRONTEND", "false")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
 
     #[cfg(windows)]
     {
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
 
-    let child = cmd.spawn()?;
+    let mut child = cmd.spawn()?;
     #[cfg(windows)]
-    let job = attach_kill_on_close_job(&child);
+    let job = match attach_kill_on_close_job(&child) {
+        Ok(job) => Some(job),
+        Err(error) => {
+            stderr_log.diagnostic(&format!("Windows Job Object 挂载失败：{error}"));
+            None
+        }
+    };
 
-    Ok(BackendProcess {
+    let stderr = child.stderr.take();
+    let backend = BackendProcess {
         child: Some(child),
         #[cfg(windows)]
         _job: job,
-    })
+    };
+    if let Some(mut stderr) = stderr {
+        let stderr_log = Arc::clone(stderr_log);
+        std::thread::Builder::new().name("sidecar-stderr".to_string()).spawn(move || {
+            let mut buf = [0; 8192];
+            loop {
+                match stderr.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        // 写盘失败时继续排空管道，避免让 Sidecar 被 stderr 背压挂起。
+                        let _ = stderr_log.write(&buf[..n]);
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(error) => {
+                        stderr_log.diagnostic(&format!("读取 Sidecar stderr 失败：{error}"));
+                        break;
+                    }
+                }
+            }
+        })?;
+    }
+    Ok(backend)
 }
 
 fn focus_main_window(app: &AppHandle) {
@@ -451,7 +584,7 @@ fn parse_port_from_url(url: &str) -> Option<u16> {
     url::Url::parse(url).ok().and_then(|u| u.port())
 }
 
-fn recover_sidecar_after_install_failure(
+fn recover_sidecar(
     app: &AppHandle,
     preferred_port: Option<u16>,
 ) -> Result<DesktopBootstrap, String> {
@@ -462,26 +595,81 @@ fn recover_sidecar_after_install_failure(
         .ok_or_else(|| "未找到内置后端可执行文件，无法恢复服务".to_string())?;
     let port = pick_free_loopback_port_preferring(preferred_port);
     let token = generate_handshake_token();
-    let new_proc = spawn_backend(&exe, port, &state.data_dir, &token)
+    let mut new_proc = spawn_backend(&exe, port, &state.data_dir, &token, &state.sidecar_log)
         .map_err(|e| format!("重启本地后端失败：{e}"))?;
     let new_url = format!("http://127.0.0.1:{port}");
-    if wait_backend_health(&new_url, Duration::from_secs(20)).is_none() {
-        let mut proc_mut = new_proc;
-        proc_mut.stop();
-        return Err("恢复的本地后端在 20 秒内未就绪".to_string());
-    }
-
-    if let Ok(mut guard) = state.backend.lock() {
+    let Some(version) = wait_backend_health(&new_url, Duration::from_secs(20), || {
+        !state.lifecycle.is_exiting() && new_proc.is_running()
+    }) else {
+        return Err("恢复的本地后端提前退出或在 20 秒内未就绪".to_string());
+    };
+    {
+        let mut guard = state.backend.lock().unwrap_or_else(|e| e.into_inner());
+        if state.lifecycle.is_exiting() {
+            return Err("桌面应用正在退出".to_string());
+        }
         *guard = new_proc;
     }
     let updated_bootstrap = {
-        let mut guard = state.bootstrap.write().unwrap();
+        let mut guard = state.bootstrap.write().unwrap_or_else(|e| e.into_inner());
         guard.api_base_url = new_url;
         guard.desktop_token = token;
         guard.clone()
     };
     emit_frontend_event(app, "backend-reconnected", &updated_bootstrap);
+    if let Some(snap) = state.updater.confirm_backend_health_version(&version) {
+        emit_frontend_event(app, "update-state", &snap);
+    }
     Ok(updated_bootstrap)
+}
+
+fn monitor_sidecar(app: &AppHandle, initial_url: &str) {
+    let state = app.state::<DesktopState>();
+    let version = wait_backend_health(initial_url, Duration::from_secs(30), || {
+        !state.lifecycle.is_exiting() && match state.backend.try_lock() {
+            Ok(mut backend) => backend.is_running(),
+            Err(TryLockError::Poisoned(error)) => error.into_inner().is_running(),
+            Err(TryLockError::WouldBlock) => true,
+        }
+    });
+    if let Some(snap) = version.as_deref().and_then(|version| state.updater.confirm_backend_health_version(version)) {
+        emit_frontend_event(app, "update-state", &snap);
+    }
+
+    let mut budget = SidecarRestartBudget::default();
+    let mut next_attempt = None;
+    while !state.lifecycle.is_exiting() {
+        std::thread::sleep(Duration::from_millis(500));
+        let Some(_operation) = state.lifecycle.try_begin() else { continue };
+        if state.backend.lock().unwrap_or_else(|e| e.into_inner()).is_running() {
+            next_attempt = None;
+            continue;
+        }
+
+        let now = Instant::now();
+        let due = next_attempt.get_or_insert_with(|| {
+            state.sidecar_log.diagnostic("内置后端未运行，进入退避恢复");
+            now + budget.retry_delay(now)
+        });
+        if now < *due {
+            continue;
+        }
+        // 尝试前清理窗口边界处过期的记录。
+        budget.retry_delay(now);
+        budget.recent_attempts.push_back(now);
+        if let Err(error) = recover_sidecar(app, None) {
+            state.sidecar_log.diagnostic(&error);
+        }
+        next_attempt = None;
+    }
+}
+
+fn maintenance_busy() -> DesktopSafeQuitResult {
+    DesktopSafeQuitResult {
+        exiting: false,
+        active_tasks_count: 0,
+        message: Some("桌面应用正在处理退出、更新或服务恢复，请稍后重试。".to_string()),
+    }
 }
 
 /// 拉起独立于待覆盖 EXE 的 Windows 轻监控进程：
@@ -535,6 +723,9 @@ fn execute_in_place_install(app: &AppHandle, force: bool) -> DesktopSafeQuitResu
             message: Some("桌面应用状态异常，无法执行安装".to_string()),
         };
     };
+    let Some(_operation) = state.lifecycle.try_begin() else {
+        return maintenance_busy();
+    };
 
     // 排空前即通过受控路径校验并持锁验签（FILE_SHARE_READ），在排空与 spawn 完成前禁止任何进程篡改/替换文件。
     let verified_lock = match state.updater.acquire_verified_installer_lock() {
@@ -553,14 +744,14 @@ fn execute_in_place_install(app: &AppHandle, force: bool) -> DesktopSafeQuitResu
 
     let (api_base_url, token, sidecar_running) = {
         let (url, tok) = {
-            let guard = state.bootstrap.read().unwrap();
+            let guard = state.bootstrap.read().unwrap_or_else(|e| e.into_inner());
             (guard.api_base_url.clone(), guard.desktop_token.clone())
         };
         let running = state
             .backend
             .lock()
-            .map(|mut g| g.is_running())
-            .unwrap_or(true);
+            .unwrap_or_else(|e| e.into_inner())
+            .is_running();
         (url, tok, running)
     };
     let prev_port = parse_port_from_url(&api_base_url);
@@ -581,7 +772,7 @@ fn execute_in_place_install(app: &AppHandle, force: bool) -> DesktopSafeQuitResu
                 .map(|mut g| g.wait_exit_briefly(Duration::from_secs(12)))
                 .unwrap_or(false);
             if exited {
-                let recovery_note = match recover_sidecar_after_install_failure(app, prev_port) {
+                let recovery_note = match recover_sidecar(app, prev_port) {
                     Ok(_) => "内置服务在关闭超时后已退出，系统已自动重启服务并恢复页面连接，请重新点击安装。".to_string(),
                     Err(rec_err) => format!("内置服务关闭超时后自动恢复失败（{rec_err}），请重新启动应用。"),
                 };
@@ -611,7 +802,7 @@ fn execute_in_place_install(app: &AppHandle, force: bool) -> DesktopSafeQuitResu
                         .map(|mut g| g.wait_exit_briefly(Duration::from_secs(8)))
                         .unwrap_or(false);
                     if exited_late {
-                        let recovery_note = match recover_sidecar_after_install_failure(app, prev_port) {
+                        let recovery_note = match recover_sidecar(app, prev_port) {
                             Ok(_) => "后台进程延迟退出后已自动重建内置服务并恢复连接，请稍后重试安装。".to_string(),
                             Err(rec_err) => format!("后台进程延迟退出且自动恢复失败（{rec_err}），请重启应用。"),
                         };
@@ -641,6 +832,7 @@ fn execute_in_place_install(app: &AppHandle, force: bool) -> DesktopSafeQuitResu
         Ok(child) => {
             let installer_pid = child.id();
             drop(verified_lock);
+            state.lifecycle.mark_exiting();
             spawn_install_failure_watchdog(installer_pid);
             let exit_handle = app.clone();
             std::thread::spawn(move || {
@@ -655,7 +847,7 @@ fn execute_in_place_install(app: &AppHandle, force: bool) -> DesktopSafeQuitResu
         }
         Err(spawn_err) => {
             drop(verified_lock);
-            let recovery_note = match recover_sidecar_after_install_failure(app, prev_port) {
+            let recovery_note = match recover_sidecar(app, prev_port) {
                 Ok(_) => "已自动重启内置服务并恢复页面连接，可重试或打开文件夹手动安装。".to_string(),
                 Err(rec_err) => format!("内置服务自动恢复失败（{rec_err}），请重新启动应用。"),
             };
@@ -669,24 +861,27 @@ fn execute_in_place_install(app: &AppHandle, force: bool) -> DesktopSafeQuitResu
 }
 
 fn execute_safe_quit(app: &AppHandle, force: bool) -> DesktopSafeQuitResult {
-    let (api_base_url, token, sidecar_running) = {
-        let Some(state) = app.try_state::<DesktopState>() else {
-            app.exit(0);
-            return DesktopSafeQuitResult {
-                exiting: true,
-                active_tasks_count: 0,
-                message: None,
-            };
+    let Some(state) = app.try_state::<DesktopState>() else {
+        app.exit(0);
+        return DesktopSafeQuitResult {
+            exiting: true,
+            active_tasks_count: 0,
+            message: None,
         };
+    };
+    let Some(_operation) = state.lifecycle.try_begin() else {
+        return maintenance_busy();
+    };
+    let (api_base_url, token, sidecar_running) = {
         let (url, tok) = {
-            let guard = state.bootstrap.read().unwrap();
+            let guard = state.bootstrap.read().unwrap_or_else(|e| e.into_inner());
             (guard.api_base_url.clone(), guard.desktop_token.clone())
         };
         let running = state
             .backend
             .lock()
-            .map(|mut g| g.is_running())
-            .unwrap_or(true);
+            .unwrap_or_else(|e| e.into_inner())
+            .is_running();
         (url, tok, running)
     };
     let prev_port = parse_port_from_url(&api_base_url);
@@ -707,6 +902,7 @@ fn execute_safe_quit(app: &AppHandle, force: bool) -> DesktopSafeQuitResult {
                     .map(|mut g| g.wait_exit_briefly(Duration::from_secs(12)))
                     .unwrap_or(false);
                 if exited {
+                    state.lifecycle.mark_exiting();
                     let exit_handle = app.clone();
                     std::thread::spawn(move || {
                         std::thread::sleep(Duration::from_millis(80));
@@ -740,7 +936,7 @@ fn execute_safe_quit(app: &AppHandle, force: bool) -> DesktopSafeQuitResult {
                             .map(|mut g| g.wait_exit_briefly(Duration::from_secs(8)))
                             .unwrap_or(false);
                         if exited_late {
-                            let _ = recover_sidecar_after_install_failure(app, prev_port);
+                            let _ = recover_sidecar(app, prev_port);
                         }
                     }
                     return DesktopSafeQuitResult {
@@ -755,6 +951,7 @@ fn execute_safe_quit(app: &AppHandle, force: bool) -> DesktopSafeQuitResult {
             }
         }
     }
+    state.lifecycle.mark_exiting();
     let exit_handle = app.clone();
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(80));
@@ -960,25 +1157,22 @@ fn main() {
                 data_dir.clone(),
             ));
 
+            let sidecar_log = Arc::new(SidecarLog::new(&data_dir));
             let backend_proc = match resolve_backend_executable(&handle) {
-                Some(exe) => match spawn_backend(&exe, port, &data_dir, &token) {
+                Some(exe) => match spawn_backend(&exe, port, &data_dir, &token, &sidecar_log) {
                     Ok(proc) => proc,
                     Err(err) => {
-                        eprintln!("启动内置后端失败 ({}): {}", exe.display(), err);
-                        BackendProcess {
-                            child: None,
-                            #[cfg(windows)]
-                            _job: None,
-                        }
+                        let msg = format!("启动内置后端失败 ({}): {}", exe.display(), err);
+                        eprintln!("{msg}");
+                        sidecar_log.diagnostic(&msg);
+                        BackendProcess::empty()
                     }
                 },
                 None => {
-                    eprintln!("未找到打包后的 flame-backend 可执行文件");
-                    BackendProcess {
-                        child: None,
-                        #[cfg(windows)]
-                        _job: None,
-                    }
+                    let msg = "未找到打包后的 flame-backend 可执行文件";
+                    eprintln!("{msg}");
+                    sidecar_log.diagnostic(msg);
+                    BackendProcess::empty()
                 }
             };
 
@@ -1006,6 +1200,8 @@ fn main() {
                 bootstrap: RwLock::new(bootstrap),
                 data_dir: data_dir.clone(),
                 backend: Mutex::new(backend_proc),
+                lifecycle: SidecarLifecycle::default(),
+                sidecar_log,
                 updater: Arc::clone(&updater),
                 tray_update_item: Mutex::new(Some(update_item)),
             });
@@ -1057,17 +1253,11 @@ fn main() {
             }
             tray_builder.build(app)?;
 
-            // 重启验活线程：等待内置后端 `/health` 就绪并比对版本号，升级完成时点亮一次性轻提示
+            // 侧车健康验活与运行时崩溃看门狗线程
             let verify_handle = handle.clone();
-            let verify_updater = Arc::clone(&updater);
             let verify_url = format!("http://127.0.0.1:{port}");
             std::thread::spawn(move || {
-                if let Some(backend_ver) = wait_backend_health(&verify_url, Duration::from_secs(30))
-                {
-                    if let Some(snap) = verify_updater.confirm_backend_health_version(&backend_ver) {
-                        emit_frontend_event(&verify_handle, "update-state", &snap);
-                    }
-                }
+                monitor_sidecar(&verify_handle, &verify_url);
             });
 
             // 启动后台常驻静默检查线程：5 秒后首查，此后每 1 小时评估 6 小时成功节流与失败退避
@@ -1097,9 +1287,12 @@ fn main() {
     app.run(|app_handle, event| {
         if let RunEvent::Exit = event {
             if let Some(state) = app_handle.try_state::<DesktopState>() {
-                if let Ok(mut guard) = state.backend.lock() {
-                    guard.stop();
-                }
+                state.lifecycle.mark_exiting();
+                state
+                    .backend
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .stop();
             }
         }
     });
