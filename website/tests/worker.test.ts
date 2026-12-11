@@ -299,7 +299,7 @@ test('download header timeout redirects a stalled GitHub request and leaves a li
   assert.equal(await streaming.text(), 'stream bytes')
 })
 
-test('GET /api/release falls back cleanly to baseline v0.11.1 when upstream is unreachable', async () => {
+test('GET /api/release falls back cleanly to baseline v0.11.2 when upstream is unreachable', async () => {
   const { cache } = createMemoryCache()
   const { ctx, pending } = createCtx()
 
@@ -317,7 +317,7 @@ test('GET /api/release falls back cleanly to baseline v0.11.1 when upstream is u
   assert.equal(res.headers.get('Cache-Control'), 'public, max-age=120, stale-while-revalidate=600')
   const data = (await res.json()) as any
   assert.equal(data.tag, BASELINE_TAG)
-  assert.equal(data.tag, 'v0.11.1')
+  assert.equal(data.tag, 'v0.11.2')
   assert.equal(data.source, 'fallback')
   assert.equal(isAllowedDownloadUrl(data.assets.android.githubUrl), true)
 })
