@@ -37,6 +37,12 @@ function createCtx(): { ctx: ExecutionContextLike; pending: Promise<unknown>[] }
   }
 }
 
+function deferred<T = void>() {
+  let resolve!: (value: T) => void
+  const promise = new Promise<T>((done) => { resolve = done })
+  return { promise, resolve }
+}
+
 function createBaseEnv(assetsFetch?: (req: Request) => Promise<Response>): ReleaseEnv {
   return {
     GITHUB_REPO: 'oinzc/flame-contractor',
@@ -116,7 +122,7 @@ test('GET /api/release parses GitHub REST API and populates all 5 allowlisted as
   await Promise.all(pending)
 
   assert.equal(res.status, 200)
-  assert.equal(res.headers.get('Cache-Control'), 'public, max-age=900')
+  assert.equal(res.headers.get('Cache-Control'), 'public, max-age=900, stale-while-revalidate=600')
   const data = (await res.json()) as any
   assert.equal(data.tag, 'v0.9.6')
   assert.equal(data.version, '0.9.6')
@@ -127,7 +133,11 @@ test('GET /api/release parses GitHub REST API and populates all 5 allowlisted as
   assert.equal(data.assets['windows-portable'].proxyUrl, '/download/windows-portable')
   assert.equal(data.assets['sha256-android'].proxyUrl, '/download/sha256-android')
   assert.equal(data.assets['sha256-windows'].proxyUrl, '/download/sha256-windows')
-  assert.equal(store.size, 1)
+  assert.equal(store.size, 2)
+  assert.deepEqual(
+    [...store.values()].map((entry) => entry.headers.get('Cache-Control')).sort(),
+    ['public, max-age=1500', 'public, max-age=3600'],
+  )
 
   // Second request hits edge cache without calling upstream fetchFn again
   const callsBeforeCacheHit = calls
@@ -167,7 +177,7 @@ test('GET /api/release falls back to HEAD releases/latest redirect on GitHub 403
   await Promise.all(pending)
 
   assert.equal(res.status, 200)
-  assert.equal(res.headers.get('Cache-Control'), 'public, max-age=900')
+  assert.equal(res.headers.get('Cache-Control'), 'public, max-age=900, stale-while-revalidate=600')
   const data = (await res.json()) as any
   assert.equal(data.tag, 'v0.9.5')
   assert.equal(data.version, '0.9.5')
@@ -175,6 +185,118 @@ test('GET /api/release falls back to HEAD releases/latest redirect on GitHub 403
   assert.equal(data.stars, null)
   assert.equal(data.assets.windows.name, 'Flame.Contractor_0.9.5_x64-setup.exe')
   assert.equal(data.assets['windows-portable'].name, 'FlameContractor-0.9.5-windows-x64-portable.zip')
+})
+
+test('release cache serves stale while one isolate refresh runs and reuses the independent Stars entry', { timeout: 2000 }, async () => {
+  const { cache } = createMemoryCache()
+  const env = createBaseEnv()
+  const req = new Request('https://flame.20190415.cloud/api/release')
+  let now = 1_000
+  let tag = 'v0.11.2'
+  let releaseCalls = 0
+  let starsCalls = 0
+  const gate = deferred()
+  const fetchFn: typeof fetch = async (input) => {
+    if (String(input).endsWith('/releases/latest')) {
+      releaseCalls += 1
+      if (releaseCalls === 2) await gate.promise
+      return Response.json({ tag_name: tag })
+    }
+    starsCalls += 1
+    return Response.json({ stargazers_count: 64 })
+  }
+  const deps = { cache, fetchFn, nowMs: () => now }
+  const initial = createCtx()
+  assert.equal((await (await handleWebsiteRequest(req, env, initial.ctx, deps)).json() as { tag: string }).tag, tag)
+  await Promise.all(initial.pending)
+
+  const freshAt90Seconds = await handleWebsiteRequest(req, env, initial.ctx, { ...deps, nowMs: () => now + 90_000 })
+  assert.equal(freshAt90Seconds.headers.get('Cache-Control'), 'public, max-age=810, stale-while-revalidate=600')
+  now += 901_000
+  tag = 'v0.11.3'
+  const first = createCtx()
+  const second = createCtx()
+  try {
+    const results = await Promise.all([
+      handleWebsiteRequest(req, env, first.ctx, deps),
+      handleWebsiteRequest(req, env, second.ctx, deps),
+    ])
+    for (const res of results) {
+      assert.equal(res.headers.get('X-Cache-Status'), 'STALE')
+      assert.equal(res.headers.get('Cache-Control'), 'public, max-age=0, stale-while-revalidate=600')
+      assert.equal((await res.json() as { tag: string }).tag, 'v0.11.2')
+    }
+    assert.equal(releaseCalls, 2)
+    assert.equal(first.pending.length + second.pending.length, 1)
+  } finally {
+    gate.resolve()
+  }
+  await Promise.all([...first.pending, ...second.pending])
+
+  const refreshed = await handleWebsiteRequest(req, env, initial.ctx, deps)
+  const next = await refreshed.json() as { tag: string; stars: number }
+  assert.equal(refreshed.headers.get('X-Cache-Status'), 'HIT')
+  assert.equal(next.tag, tag)
+  assert.equal(next.stars, 64)
+  assert.equal(starsCalls, 1)
+
+  // A cooled-down edge entry and its Stars entry may both expire after a quiet period.
+  now += 3600_000
+  const expired = await handleWebsiteRequest(req, env, initial.ctx, deps)
+  assert.equal(expired.headers.get('X-Cache-Status'), 'MISS')
+  assert.equal(releaseCalls, 3)
+  assert.equal(starsCalls, 2)
+})
+
+test('download header timeout redirects a stalled GitHub request and leaves a live response stream alone', { timeout: 2000 }, async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { cache } = createMemoryCache()
+  const env = createBaseEnv()
+  const ctx = createCtx().ctx
+  const req = new Request('https://flame.20190415.cloud/download/windows')
+  const waiting = deferred()
+  let signal: AbortSignal | undefined
+  const deps = {
+    cache,
+    fetchFn: (async (input, init) => {
+      if (String(input).endsWith('/releases/latest')) return Response.json({ tag_name: 'v0.11.2' })
+      if (String(input).startsWith('https://api.github.com/')) return Response.json({ stargazers_count: 42 })
+      signal = init?.signal ?? undefined
+      waiting.resolve()
+      return new Promise<Response>((_resolve, reject) => {
+        signal?.addEventListener('abort', () => reject(signal?.reason), { once: true })
+      })
+    }) satisfies typeof fetch,
+  }
+
+  const stalled = handleWebsiteRequest(req, env, ctx, deps)
+  await waiting.promise
+  assert.ok(signal)
+  t.mock.timers.tick(8000)
+  const redirected = await stalled
+  assert.equal(redirected.status, 302)
+  assert.equal(redirected.headers.get('Location'), 'https://github.com/oinzc/flame-contractor/releases/tag/v0.11.2')
+
+  const body = deferred<string>()
+  const streaming = await handleWebsiteRequest(req, env, ctx, {
+    ...deps,
+    fetchFn: async (input, init) => {
+      if (!String(input).includes('/releases/download/')) return deps.fetchFn(input, init)
+      signal = init?.signal ?? undefined
+      return new Response(new ReadableStream<Uint8Array>({
+        async start(controller) {
+          controller.enqueue(new TextEncoder().encode(await body.promise))
+          controller.close()
+        },
+      }))
+    },
+  })
+  assert.equal(streaming.status, 200)
+  assert.ok(signal)
+  t.mock.timers.tick(8000)
+  assert.equal(signal.aborted, false)
+  body.resolve('stream bytes')
+  assert.equal(await streaming.text(), 'stream bytes')
 })
 
 test('GET /api/release falls back cleanly to baseline v0.11.1 when upstream is unreachable', async () => {
@@ -192,7 +314,7 @@ test('GET /api/release falls back cleanly to baseline v0.11.1 when upstream is u
   await Promise.all(pending)
 
   assert.equal(res.status, 200)
-  assert.equal(res.headers.get('Cache-Control'), 'public, max-age=120')
+  assert.equal(res.headers.get('Cache-Control'), 'public, max-age=120, stale-while-revalidate=600')
   const data = (await res.json()) as any
   assert.equal(data.tag, BASELINE_TAG)
   assert.equal(data.tag, 'v0.11.1')
@@ -326,7 +448,7 @@ test('non-API paths delegate cleanly to static ASSETS binding', async () => {
   assert.equal(assetHitUrl, 'https://flame.20190415.cloud/')
 })
 
-test('GET /api/release prefers R2 per-platform manifests and keeps platform versions isolated when Windows lags Android', async () => {
+test('GET /api/release loads Stars alongside R2 manifests and keeps platform versions isolated when Windows lags Android', { timeout: 2000 }, async () => {
   const { cache } = createMemoryCache()
   const { ctx, pending } = createCtx()
   const env: ReleaseEnv = {
@@ -337,10 +459,15 @@ test('GET /api/release prefers R2 per-platform manifests and keeps platform vers
   const androidSha = 'a'.repeat(64)
   const winInstallerSha = 'b'.repeat(64)
   const winPortableSha = 'c'.repeat(64)
+  const androidStarted = deferred()
+  const windowsStarted = deferred()
+  const starsStarted = deferred()
 
   const fetchFn: typeof fetch = async (input) => {
     const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
     if (url === 'https://dl.20190415.cloud/android/latest.json') {
+      androidStarted.resolve()
+      await starsStarted.promise
       return Response.json({
         schemaVersion: 1,
         platform: 'android',
@@ -356,6 +483,8 @@ test('GET /api/release prefers R2 per-platform manifests and keeps platform vers
       })
     }
     if (url === 'https://dl.20190415.cloud/windows/latest.json') {
+      windowsStarted.resolve()
+      await starsStarted.promise
       return Response.json({
         schemaVersion: 1,
         platform: 'windows',
@@ -387,6 +516,8 @@ test('GET /api/release prefers R2 per-platform manifests and keeps platform vers
       })
     }
     if (url === 'https://api.github.com/repos/oinzc/flame-contractor') {
+      starsStarted.resolve()
+      await Promise.all([androidStarted.promise, windowsStarted.promise])
       return Response.json({ stargazers_count: 88 })
     }
     throw new Error(`unexpected fetch url: ${url}`)
@@ -399,7 +530,7 @@ test('GET /api/release prefers R2 per-platform manifests and keeps platform vers
   await Promise.all(pending)
 
   assert.equal(res.status, 200)
-  assert.equal(res.headers.get('Cache-Control'), 'public, max-age=120')
+  assert.equal(res.headers.get('Cache-Control'), 'public, max-age=120, stale-while-revalidate=600')
   const data = (await res.json()) as any
   assert.equal(data.source, 'r2')
   assert.equal(data.tag, 'v0.9.11')

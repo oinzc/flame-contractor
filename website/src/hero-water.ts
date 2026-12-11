@@ -9,6 +9,8 @@ export interface HeroWaterHandle {
   mode: 'half-float' | 'packed-rgba8'
   setTheme(isLight: boolean): void
   drop(nx: number, ny: number, strength?: number): void
+  pause(): void
+  resume(): void
 }
 
 interface RenderTarget {
@@ -36,13 +38,14 @@ export function initHeroWater(): HeroWaterHandle | null {
       antialias: false,
       depth: false,
       stencil: false,
-      powerPreference: 'high-performance',
+      powerPreference: 'default',
     }) ||
     canvas.getContext('webgl', {
       alpha: false,
       antialias: false,
       depth: false,
       stencil: false,
+      powerPreference: 'default',
     })
 
   if (!gl) return null
@@ -50,6 +53,8 @@ export function initHeroWater(): HeroWaterHandle | null {
   const isWebGL2 =
     typeof WebGL2RenderingContext !== 'undefined' && gl instanceof WebGL2RenderingContext
   const SIM_RES = 256
+  const STEP_MS = 1000 / 60
+  const STEP_SECONDS = STEP_MS / 1000
 
   function createTarget(
     internalFormat: number,
@@ -58,9 +63,10 @@ export function initHeroWater(): HeroWaterHandle | null {
     filter: number,
   ): RenderTarget | null {
     if (!gl) return null
-    while (gl.getError() !== gl.NO_ERROR) {
+    while (!gl.isContextLost() && gl.getError() !== gl.NO_ERROR) {
       // drain prior GL errors
     }
+    if (gl.isContextLost()) return null
     const tex = gl.createTexture()
     if (!tex) return null
     gl.bindTexture(gl.TEXTURE_2D, tex)
@@ -111,53 +117,60 @@ export function initHeroWater(): HeroWaterHandle | null {
   let ping: RenderTarget | null = null
   let pong: RenderTarget | null = null
 
-  if (isWebGL2) {
-    const extColorFloat = gl.getExtension('EXT_color_buffer_float')
-    const extColorHalf = gl.getExtension('EXT_color_buffer_half_float')
-    gl.getExtension('OES_texture_half_float_linear')
-    if (extColorFloat || extColorHalf) {
-      const p1 = createTarget((gl as WebGL2RenderingContext).RGBA16F, gl.RGBA, (gl as WebGL2RenderingContext).HALF_FLOAT, gl.LINEAR)
-      const p2 = p1
-        ? createTarget((gl as WebGL2RenderingContext).RGBA16F, gl.RGBA, (gl as WebGL2RenderingContext).HALF_FLOAT, gl.LINEAR)
-        : null
-      if (p1 && p2) {
-        useHalfFloat = true
-        ping = p1
-        pong = p2
-      } else {
-        destroyTarget(p1)
-        destroyTarget(p2)
+  function createTargets(): boolean {
+    if (!gl || gl.isContextLost()) return false
+    useHalfFloat = false
+    if (isWebGL2) {
+      const extColorFloat = gl.getExtension('EXT_color_buffer_float')
+      const extColorHalf = gl.getExtension('EXT_color_buffer_half_float')
+      gl.getExtension('OES_texture_half_float_linear')
+      if (extColorFloat || extColorHalf) {
+        const p1 = createTarget((gl as WebGL2RenderingContext).RGBA16F, gl.RGBA, (gl as WebGL2RenderingContext).HALF_FLOAT, gl.LINEAR)
+        const p2 = p1
+          ? createTarget((gl as WebGL2RenderingContext).RGBA16F, gl.RGBA, (gl as WebGL2RenderingContext).HALF_FLOAT, gl.LINEAR)
+          : null
+        if (p1 && p2) {
+          useHalfFloat = true
+          ping = p1
+          pong = p2
+        } else {
+          destroyTarget(p1)
+          destroyTarget(p2)
+        }
+      }
+    } else {
+      const extHalf = gl.getExtension('OES_texture_half_float')
+      const extHalfLinear = gl.getExtension('OES_texture_half_float_linear')
+      const extColorHalf = gl.getExtension('EXT_color_buffer_half_float')
+      if (extHalf && extHalfLinear && extColorHalf) {
+        const p1 = createTarget(gl.RGBA, gl.RGBA, extHalf.HALF_FLOAT_OES, gl.LINEAR)
+        const p2 = p1 ? createTarget(gl.RGBA, gl.RGBA, extHalf.HALF_FLOAT_OES, gl.LINEAR) : null
+        if (p1 && p2) {
+          useHalfFloat = true
+          ping = p1
+          pong = p2
+        } else {
+          destroyTarget(p1)
+          destroyTarget(p2)
+        }
       }
     }
-  } else {
-    const extHalf = gl.getExtension('OES_texture_half_float')
-    const extHalfLinear = gl.getExtension('OES_texture_half_float_linear')
-    const extColorHalf = gl.getExtension('EXT_color_buffer_half_float')
-    if (extHalf && extHalfLinear && extColorHalf) {
-      const p1 = createTarget(gl.RGBA, gl.RGBA, extHalf.HALF_FLOAT_OES, gl.LINEAR)
-      const p2 = p1 ? createTarget(gl.RGBA, gl.RGBA, extHalf.HALF_FLOAT_OES, gl.LINEAR) : null
-      if (p1 && p2) {
-        useHalfFloat = true
-        ping = p1
-        pong = p2
-      } else {
-        destroyTarget(p1)
-        destroyTarget(p2)
+
+    if (!useHalfFloat) {
+      ping = createTarget(gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, gl.NEAREST)
+      pong = createTarget(gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, gl.NEAREST)
+      if (!ping || !pong) {
+        destroyTarget(ping)
+        destroyTarget(pong)
+        return false
       }
     }
+    return true
   }
 
-  if (!useHalfFloat) {
-    ping = createTarget(gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, gl.NEAREST)
-    pong = createTarget(gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, gl.NEAREST)
-    if (!ping || !pong) {
-      destroyTarget(ping)
-      destroyTarget(pong)
-      return null
-    }
-  }
+  if (!createTargets()) return null
 
-  const PACK_GLSL = useHalfFloat
+  const PACK_GLSL = (halfFloat: boolean) => halfFloat
     ? `
       vec2 decodeState(vec4 c) { return c.rg; }
       vec4 encodeState(float h, float v) { return vec4(h, v, 0.0, 1.0); }
@@ -203,7 +216,7 @@ export function initHeroWater(): HeroWaterHandle | null {
     }
   `
 
-  const DROP_FRAG = `
+  const DROP_FRAG = (pack: string) => `
     precision highp float;
     uniform sampler2D u_state;
     uniform vec2 u_from;
@@ -212,7 +225,7 @@ export function initHeroWater(): HeroWaterHandle | null {
     uniform float u_strength;
     uniform float u_aspect;
     varying vec2 v_uv;
-    ${PACK_GLSL}
+    ${pack}
 
     float distToSegment(vec2 p, vec2 a, vec2 b) {
       vec2 pa = p - a;
@@ -235,13 +248,13 @@ export function initHeroWater(): HeroWaterHandle | null {
     }
   `
 
-  const SIM_FRAG = `
+  const SIM_FRAG = (pack: string) => `
     precision highp float;
     uniform sampler2D u_state;
     uniform vec2 u_texel;
     uniform float u_damping;
     varying vec2 v_uv;
-    ${PACK_GLSL}
+    ${pack}
 
     float readH(vec2 uv) {
       return decodeState(texture2D(u_state, clamp(uv, u_texel, 1.0 - u_texel))).x;
@@ -272,7 +285,7 @@ export function initHeroWater(): HeroWaterHandle | null {
     }
   `
 
-  const RENDER_FRAG = `
+  const RENDER_FRAG = (pack: string) => `
     precision highp float;
     uniform sampler2D u_state;
     uniform vec2 u_texel;
@@ -283,7 +296,7 @@ export function initHeroWater(): HeroWaterHandle | null {
     uniform vec2 u_pointer;
     uniform float u_pointerAct;
     varying vec2 v_uv;
-    ${PACK_GLSL}
+    ${pack}
 
     float readH(vec2 uv) {
       return sampleHeightBilinear(u_state, uv, u_texel);
@@ -426,6 +439,8 @@ export function initHeroWater(): HeroWaterHandle | null {
     gl.attachShader(prog, vs)
     gl.attachShader(prog, fs)
     gl.linkProgram(prog)
+    gl.deleteShader(vs)
+    gl.deleteShader(fs)
     if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
       console.warn('HeroWater link error:', gl.getProgramInfoLog(prog))
       gl.deleteProgram(prog)
@@ -434,54 +449,64 @@ export function initHeroWater(): HeroWaterHandle | null {
     return prog
   }
 
-  const dropProg = link(VERT_SRC, DROP_FRAG)
-  const simProg = link(VERT_SRC, SIM_FRAG)
-  const renderProg = link(VERT_SRC, RENDER_FRAG)
-  if (!dropProg || !simProg || !renderProg) {
-    destroyTarget(ping)
-    destroyTarget(pong)
-    return null
+  function createPrograms() {
+    if (!gl || gl.isContextLost()) return null
+    const pack = PACK_GLSL(useHalfFloat)
+    const dropProg = link(VERT_SRC, DROP_FRAG(pack))
+    const simProg = link(VERT_SRC, SIM_FRAG(pack))
+    const renderProg = link(VERT_SRC, RENDER_FRAG(pack))
+    if (!dropProg || !simProg || !renderProg) {
+      destroyTarget(ping)
+      destroyTarget(pong)
+      return null
+    }
+
+    const quadBuf = gl.createBuffer()
+    gl.bindBuffer(gl.ARRAY_BUFFER, quadBuf)
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW)
+
+    const dropLoc = {
+      pos: gl.getAttribLocation(dropProg, 'a_pos'),
+      state: gl.getUniformLocation(dropProg, 'u_state'),
+      from: gl.getUniformLocation(dropProg, 'u_from'),
+      to: gl.getUniformLocation(dropProg, 'u_to'),
+      radius: gl.getUniformLocation(dropProg, 'u_radius'),
+      strength: gl.getUniformLocation(dropProg, 'u_strength'),
+      aspect: gl.getUniformLocation(dropProg, 'u_aspect'),
+    }
+    const simLoc = {
+      pos: gl.getAttribLocation(simProg, 'a_pos'),
+      state: gl.getUniformLocation(simProg, 'u_state'),
+      texel: gl.getUniformLocation(simProg, 'u_texel'),
+      damping: gl.getUniformLocation(simProg, 'u_damping'),
+    }
+    const renderLoc = {
+      pos: gl.getAttribLocation(renderProg, 'a_pos'),
+      state: gl.getUniformLocation(renderProg, 'u_state'),
+      texel: gl.getUniformLocation(renderProg, 'u_texel'),
+      resolution: gl.getUniformLocation(renderProg, 'u_resolution'),
+      time: gl.getUniformLocation(renderProg, 'u_time'),
+      theme: gl.getUniformLocation(renderProg, 'u_theme'),
+      reduce: gl.getUniformLocation(renderProg, 'u_reduce'),
+      pointer: gl.getUniformLocation(renderProg, 'u_pointer'),
+      pointerAct: gl.getUniformLocation(renderProg, 'u_pointerAct'),
+    }
+    return { dropProg, simProg, renderProg, quadBuf, dropLoc, simLoc, renderLoc }
   }
 
-  const quadBuf = gl.createBuffer()
-  gl.bindBuffer(gl.ARRAY_BUFFER, quadBuf)
-  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW)
-
-  const dropLoc = {
-    pos: gl.getAttribLocation(dropProg, 'a_pos'),
-    state: gl.getUniformLocation(dropProg, 'u_state'),
-    from: gl.getUniformLocation(dropProg, 'u_from'),
-    to: gl.getUniformLocation(dropProg, 'u_to'),
-    radius: gl.getUniformLocation(dropProg, 'u_radius'),
-    strength: gl.getUniformLocation(dropProg, 'u_strength'),
-    aspect: gl.getUniformLocation(dropProg, 'u_aspect'),
-  }
-  const simLoc = {
-    pos: gl.getAttribLocation(simProg, 'a_pos'),
-    state: gl.getUniformLocation(simProg, 'u_state'),
-    texel: gl.getUniformLocation(simProg, 'u_texel'),
-    damping: gl.getUniformLocation(simProg, 'u_damping'),
-  }
-  const renderLoc = {
-    pos: gl.getAttribLocation(renderProg, 'a_pos'),
-    state: gl.getUniformLocation(renderProg, 'u_state'),
-    texel: gl.getUniformLocation(renderProg, 'u_texel'),
-    resolution: gl.getUniformLocation(renderProg, 'u_resolution'),
-    time: gl.getUniformLocation(renderProg, 'u_time'),
-    theme: gl.getUniformLocation(renderProg, 'u_theme'),
-    reduce: gl.getUniformLocation(renderProg, 'u_reduce'),
-    pointer: gl.getUniformLocation(renderProg, 'u_pointer'),
-    pointerAct: gl.getUniformLocation(renderProg, 'u_pointerAct'),
-  }
+  let programs = createPrograms()
+  if (!programs) return null
 
   const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)')
   let width = 1
   let height = 1
   let aspect = 1.6
   let visible = true
+  let paused = false
   let rafId = 0
   let sceneTime = 0
-  let lastTs = 0
+  let lastTs: number | null = null
+  let stepBudgetMs = 0
   let nextAmbientDrop = 1.6
   let targetTheme = document.documentElement.dataset.theme === 'light' ? 1 : 0
   let currentTheme = targetTheme
@@ -490,8 +515,8 @@ export function initHeroWater(): HeroWaterHandle | null {
   const pendingDrops: PendingDrop[] = []
 
   function bindQuad(loc: number): void {
-    if (!gl) return
-    gl.bindBuffer(gl.ARRAY_BUFFER, quadBuf)
+    if (!gl || !programs) return
+    gl.bindBuffer(gl.ARRAY_BUFFER, programs.quadBuf)
     gl.enableVertexAttribArray(loc)
     gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0)
   }
@@ -503,9 +528,10 @@ export function initHeroWater(): HeroWaterHandle | null {
   }
 
   function applyDrop(fromX: number, fromY: number, toX: number, toY: number, radius: number, strength: number): void {
-    if (!gl || !ping || !pong) return
+    if (!gl || !ping || !pong || !programs) return
     gl.viewport(0, 0, SIM_RES, SIM_RES)
     gl.bindFramebuffer(gl.FRAMEBUFFER, pong.fbo)
+    const { dropProg, dropLoc } = programs
     gl.useProgram(dropProg)
     bindQuad(dropLoc.pos)
     gl.activeTexture(gl.TEXTURE0)
@@ -521,9 +547,10 @@ export function initHeroWater(): HeroWaterHandle | null {
   }
 
   function stepSim(): void {
-    if (!gl || !ping || !pong) return
+    if (!gl || !ping || !pong || !programs) return
     gl.viewport(0, 0, SIM_RES, SIM_RES)
     gl.bindFramebuffer(gl.FRAMEBUFFER, pong.fbo)
+    const { simProg, simLoc } = programs
     gl.useProgram(simProg)
     bindQuad(simLoc.pos)
     gl.activeTexture(gl.TEXTURE0)
@@ -536,9 +563,10 @@ export function initHeroWater(): HeroWaterHandle | null {
   }
 
   function renderFrame(): void {
-    if (!gl || !canvas || !ping) return
+    if (!gl || !canvas || !ping || !programs) return
     gl.viewport(0, 0, canvas.width, canvas.height)
     gl.bindFramebuffer(gl.FRAMEBUFFER, null)
+    const { renderProg, renderLoc } = programs
     gl.useProgram(renderProg)
     bindQuad(renderLoc.pos)
     gl.activeTexture(gl.TEXTURE0)
@@ -571,17 +599,12 @@ export function initHeroWater(): HeroWaterHandle | null {
   }
 
   function queueDrop(fromX: number, fromY: number, toX: number, toY: number, radius: number, strength: number): void {
-    if (reduceMotion.matches) return
+    if (!programs || paused || reduceMotion.matches) return
     pendingDrops.push({ fromX, fromY, toX, toY, radius, strength })
     if (pendingDrops.length > 14) pendingDrops.shift()
   }
 
-  function tick(now: number): void {
-    rafId = 0
-    if (!visible || document.hidden || reduceMotion.matches) return
-
-    const dt = lastTs ? Math.min((now - lastTs) / 1000, 0.05) : 0.016
-    lastTs = now
+  function advanceSimulation(dt: number): void {
     sceneTime += dt
 
     currentTheme += (targetTheme - currentTheme) * Math.min(1, dt * 8)
@@ -601,19 +624,35 @@ export function initHeroWater(): HeroWaterHandle | null {
     }
 
     stepSim()
-    renderFrame()
+  }
+
+  function tick(now: number): void {
+    rafId = 0
+    if (!programs || paused || !visible || document.hidden || reduceMotion.matches) return
+
+    stepBudgetMs += lastTs === null ? STEP_MS : Math.min(now - lastTs, 50)
+    lastTs = now
+    if (stepBudgetMs + 0.000001 >= STEP_MS) {
+      do {
+        advanceSimulation(STEP_SECONDS)
+        stepBudgetMs = Math.max(0, stepBudgetMs - STEP_MS)
+      } while (stepBudgetMs + 0.000001 >= STEP_MS)
+      renderFrame()
+    }
 
     rafId = window.requestAnimationFrame(tick)
   }
 
   function start(): void {
+    if (!programs || paused) return
     if (reduceMotion.matches) {
       currentTheme = targetTheme
       renderFrame()
       return
     }
     if (!rafId && visible && !document.hidden) {
-      lastTs = 0
+      lastTs = null
+      stepBudgetMs = 0
       rafId = window.requestAnimationFrame(tick)
     }
   }
@@ -636,7 +675,7 @@ export function initHeroWater(): HeroWaterHandle | null {
   hero.addEventListener(
     'pointermove',
     (e) => {
-      if (reduceMotion.matches) return
+      if (!programs || paused || reduceMotion.matches) return
       const { x, y } = eventToUV(e)
       if (pointer.hasPrev) {
         const dist = Math.hypot((x - pointer.prevX) * aspect, y - pointer.prevY)
@@ -661,7 +700,7 @@ export function initHeroWater(): HeroWaterHandle | null {
   hero.addEventListener(
     'pointerdown',
     (e) => {
-      if (reduceMotion.matches) return
+      if (!programs || paused || reduceMotion.matches) return
       if (e.target instanceof Element && e.target.closest('button, a, input, textarea')) return
       const { x, y } = eventToUV(e)
       pointer.x = x
@@ -718,12 +757,43 @@ export function initHeroWater(): HeroWaterHandle | null {
     ).observe(hero)
   }
 
+  canvas.addEventListener('webglcontextlost', (event) => {
+    event.preventDefault()
+    stop()
+    programs = null
+    ping = null
+    pong = null
+    pendingDrops.length = 0
+    pointer.hasPrev = false
+  })
+  canvas.addEventListener('webglcontextrestored', () => {
+    if (!createTargets()) return
+    programs = createPrograms()
+    if (programs) {
+      resize()
+      start()
+    }
+  })
+
   resize()
   queueDrop(0.36, 0.56, 0.36, 0.56, 0.052, 0.24)
   start()
 
   return {
-    mode: useHalfFloat ? 'half-float' : 'packed-rgba8',
+    get mode() {
+      return useHalfFloat ? 'half-float' : 'packed-rgba8'
+    },
+    pause() {
+      paused = true
+      pointer.active = false
+      pointer.hasPrev = false
+      stop()
+    },
+    resume() {
+      if (!paused) return
+      paused = false
+      start()
+    },
     setTheme(isLight: boolean) {
       targetTheme = isLight ? 1 : 0
       if (reduceMotion.matches) {

@@ -103,11 +103,22 @@ export const DEFAULT_REPO = 'oinzc/flame-contractor'
 export const BASELINE_TAG = 'v0.11.1'
 export const BASELINE_PUBLISHED_AT = '2026-12-08T01:00:00Z'
 
-const RELEASE_CACHE_KEY = 'https://internal.flame.cache/v2/release'
+const CACHE_PREFIX = '/__flame_cache/v3'
 const RELEASE_CACHE_TTL_SEC = 900
 const R2_CACHE_TTL_SEC = 120
 const FALLBACK_CACHE_TTL_SEC = 120
+const STALE_TTL_SEC = 600
+const STARS_CACHE_TTL_SEC = 3600
+const STARS_FAILURE_TTL_SEC = 1800
 const UPSTREAM_TIMEOUT_MS = 8000
+
+interface CachedRelease {
+  payload: ReleasePayload
+  freshUntil: number
+}
+
+// Each refresh runs in its triggering request's context. Other requests only read the snapshot.
+const inFlightRefresh = new Map<string, CachedRelease>()
 
 const TAG_REGEX = /^v[0-9A-Za-z._-]+$/
 const SEMVER_REGEX = /^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z.-]+))?$/
@@ -396,7 +407,15 @@ export function buildBaselinePayload(repo: string = DEFAULT_REPO): ReleasePayloa
   }
 }
 
-async function fetchWithTimeout(
+function fetchMetadata(
+  fetchFn: typeof fetch,
+  input: string,
+  init: RequestInit,
+): Promise<Response> {
+  return fetchFn(input, { ...init, signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS) })
+}
+
+async function fetchDownloadWithHeaderTimeout(
   fetchFn: typeof fetch,
   input: string,
   init: RequestInit = {},
@@ -439,7 +458,7 @@ async function fetchR2AndroidGroup(
   fetchFn: typeof fetch,
 ): Promise<ParsedPlatformGroup | null> {
   try {
-    const res = await fetchWithTimeout(fetchFn, `${updateBaseUrl}/android/latest.json`, {
+    const res = await fetchMetadata(fetchFn, `${updateBaseUrl}/android/latest.json`, {
       headers: { Accept: 'application/json', 'User-Agent': 'flame-contractor-website' },
     })
     if (!res.ok) return null
@@ -490,7 +509,7 @@ async function fetchR2WindowsGroup(
   fetchFn: typeof fetch,
 ): Promise<ParsedPlatformGroup | null> {
   try {
-    const res = await fetchWithTimeout(fetchFn, `${updateBaseUrl}/windows/latest.json`, {
+    const res = await fetchMetadata(fetchFn, `${updateBaseUrl}/windows/latest.json`, {
       headers: { Accept: 'application/json', 'User-Agent': 'flame-contractor-website' },
     })
     if (!res.ok) return null
@@ -559,7 +578,7 @@ async function fetchGithubStars(
   fetchFn: typeof fetch,
 ): Promise<number | null> {
   try {
-    const repoRes = await fetchWithTimeout(fetchFn, `https://api.github.com/repos/${repo}`, {
+    const repoRes = await fetchMetadata(fetchFn, `https://api.github.com/repos/${repo}`, {
       headers: apiHeaders,
     })
     if (!repoRes.ok) return null
@@ -581,14 +600,11 @@ async function resolveGithubRelease(
 ): Promise<ReleasePayload | null> {
   const apiHeaders = buildGithubApiHeaders(env)
 
-  // Tier 1: GitHub REST API (/releases/latest + /repos/:repo)
+  // Tier 1: GitHub REST API (/releases/latest)
   try {
-    const [releaseRes, stars] = await Promise.all([
-      fetchWithTimeout(fetchFn, `https://api.github.com/repos/${repo}/releases/latest`, {
-        headers: apiHeaders,
-      }),
-      fetchGithubStars(repo, apiHeaders, fetchFn),
-    ])
+    const releaseRes = await fetchMetadata(fetchFn, `https://api.github.com/repos/${repo}/releases/latest`, {
+      headers: apiHeaders,
+    })
 
     if (releaseRes.ok) {
       const releaseJson = (await releaseRes.json()) as GitHubReleaseRaw
@@ -604,7 +620,7 @@ async function resolveGithubRelease(
           version: stripLeadingV(tag),
           publishedAt,
           releaseUrl: buildGithubReleaseUrl(repo, tag),
-          stars,
+          stars: null,
           source: 'github-api',
           assets: buildAssetsForTag(repo, tag, rawAssets, {
             strictExistingOnly,
@@ -628,7 +644,7 @@ async function resolveGithubRelease(
 
   // Tier 2: Rate-limit fallback via HEAD releases/latest 302 Location redirect
   try {
-    const headRes = await fetchWithTimeout(fetchFn, `https://github.com/${repo}/releases/latest`, {
+    const headRes = await fetchMetadata(fetchFn, `https://github.com/${repo}/releases/latest`, {
       method: 'HEAD',
       redirect: 'manual',
       headers: {
@@ -685,11 +701,19 @@ function selectHighestVersionMeta(
 export async function resolveLatestRelease(
   env: ReleaseEnv,
   fetchFn: typeof fetch = globalThis.fetch,
+  loadStars = () => fetchGithubStars(normalizeRepo(env.GITHUB_REPO), buildGithubApiHeaders(env), fetchFn),
 ): Promise<ReleasePayload> {
+  const [payload, stars] = await Promise.all([
+    resolveReleaseMetadata(env, fetchFn),
+    loadStars(),
+  ])
+  return { ...payload, stars }
+}
+
+async function resolveReleaseMetadata(env: ReleaseEnv, fetchFn: typeof fetch): Promise<ReleasePayload> {
   const repo = normalizeRepo(env.GITHUB_REPO)
   const baseline = buildBaselinePayload(repo)
   const updateBaseUrl = normalizeUpdateBaseUrl(env.UPDATE_BASE_URL)
-  const apiHeaders = buildGithubApiHeaders(env)
 
   if (updateBaseUrl) {
     const [androidGroup, windowsGroup] = await Promise.all([
@@ -698,14 +722,13 @@ export async function resolveLatestRelease(
     ])
 
     if (androidGroup && windowsGroup) {
-      const stars = await fetchGithubStars(repo, apiHeaders, fetchFn)
       const top = selectHighestVersionMeta([androidGroup, windowsGroup], baseline)
       return {
         tag: top.tag,
         version: top.version,
         publishedAt: top.publishedAt,
         releaseUrl: top.releaseUrl,
-        stars,
+        stars: null,
         source: 'r2',
         assets: {
           android: androidGroup.assets.android!,
@@ -748,7 +771,7 @@ export async function resolveLatestRelease(
         version: top.version,
         publishedAt: top.publishedAt,
         releaseUrl: top.releaseUrl,
-        stars: githubFallback?.stars ?? null,
+        stars: null,
         source: 'r2-partial',
         assets: mergedAssets,
       }
@@ -770,44 +793,84 @@ function resolveCacheTtl(source: ReleasePayload['source']): number {
   return RELEASE_CACHE_TTL_SEC
 }
 
+async function readCache<T>(cache: CacheLike | undefined, key: string): Promise<T | undefined> {
+  try {
+    const hit = await cache?.match(key)
+    return hit ? await hit.json() as T : undefined
+  } catch {
+    return undefined
+  }
+}
+
+async function writeCache(cache: CacheLike | undefined, key: string, data: unknown, ttl: number): Promise<void> {
+  try {
+    await cache?.put(key, Response.json(data, {
+      headers: { 'Cache-Control': `public, max-age=${ttl}` },
+    }))
+  } catch {
+    // Serving release metadata should still work when the edge cache is unavailable.
+  }
+}
+
+async function getCachedStars(
+  key: string,
+  env: ReleaseEnv,
+  repo: string,
+  deps: WorkerDeps,
+): Promise<number | null> {
+  const nowMs = deps.nowMs ?? Date.now
+  const cached = await readCache<{ stars: number | null; freshUntil: number }>(deps.cache, key)
+  if (cached && cached.freshUntil > nowMs() && (cached.stars === null || Number.isFinite(cached.stars))) {
+    return cached.stars
+  }
+
+  const stars = await fetchGithubStars(repo, buildGithubApiHeaders(env), deps.fetchFn ?? globalThis.fetch)
+  const ttl = stars === null ? STARS_FAILURE_TTL_SEC : STARS_CACHE_TTL_SEC
+  await writeCache(deps.cache, key, { stars, freshUntil: nowMs() + ttl * 1000 }, ttl)
+  return stars
+}
+
 async function getCachedOrResolveRelease(
+  origin: string,
   env: ReleaseEnv,
   ctx: ExecutionContextLike,
   deps: WorkerDeps,
-): Promise<{ payload: ReleasePayload; cacheHit: boolean }> {
+): Promise<CachedRelease & { cacheStatus: 'HIT' | 'STALE' | 'MISS' }> {
   const cache = deps.cache
   const fetchFn = deps.fetchFn ?? globalThis.fetch
-  const cacheKey = new Request(RELEASE_CACHE_KEY, { method: 'GET' })
+  const nowMs = deps.nowMs ?? Date.now
+  const repo = normalizeRepo(env.GITHUB_REPO)
+  const updateBaseKey = encodeURIComponent(normalizeUpdateBaseUrl(env.UPDATE_BASE_URL) ?? 'github')
+  const cacheKey = `${origin}${CACHE_PREFIX}/release/${repo}/${updateBaseKey}`
+  const starsKey = `${origin}${CACHE_PREFIX}/stars/${repo}`
 
-  if (cache) {
-    const hit = await cache.match(cacheKey)
-    if (hit) {
-      try {
-        const parsed = (await hit.json()) as ReleasePayload
-        if (parsed && typeof parsed.tag === 'string' && parsed.assets) {
-          return { payload: parsed, cacheHit: true }
-        }
-      } catch {
-        // Ignore malformed cache item and re-resolve
+  async function refresh(): Promise<CachedRelease> {
+    const payload = await resolveLatestRelease(env, fetchFn, () => getCachedStars(starsKey, env, repo, deps))
+    const ttl = resolveCacheTtl(payload.source)
+    const fresh = { payload, freshUntil: nowMs() + ttl * 1000 }
+    await writeCache(cache, cacheKey, fresh, ttl + STALE_TTL_SEC)
+    return fresh
+  }
+
+  const refreshing = inFlightRefresh.get(cacheKey)
+  if (refreshing) return { ...refreshing, cacheStatus: 'STALE' }
+
+  const cached = await readCache<CachedRelease>(cache, cacheKey)
+  if (cached?.payload?.assets && typeof cached.payload.tag === 'string' && Number.isFinite(cached.freshUntil)) {
+    const now = nowMs()
+    if (cached.freshUntil > now) return { ...cached, cacheStatus: 'HIT' }
+    if (cached.freshUntil + STALE_TTL_SEC * 1000 > now) {
+      if (!inFlightRefresh.has(cacheKey)) {
+        inFlightRefresh.set(cacheKey, cached)
+        ctx.waitUntil(refresh()
+          .catch((err: unknown) => console.warn('release cache refresh failed', err))
+          .finally(() => inFlightRefresh.delete(cacheKey)))
       }
+      return { ...cached, cacheStatus: 'STALE' }
     }
   }
 
-  const payload = await resolveLatestRelease(env, fetchFn)
-  const ttl = resolveCacheTtl(payload.source)
-
-  if (cache) {
-    const cacheable = new Response(JSON.stringify(payload), {
-      status: 200,
-      headers: {
-        'Content-Type': 'application/json; charset=utf-8',
-        'Cache-Control': `public, max-age=${ttl}`,
-      },
-    })
-    ctx.waitUntil(cache.put(cacheKey, cacheable))
-  }
-
-  return { payload, cacheHit: false }
+  return { ...(await refresh()), cacheStatus: 'MISS' }
 }
 
 function isSupportedPlatform(value: string): value is DownloadPlatform {
@@ -827,15 +890,16 @@ export async function handleWebsiteRequest(
       if (request.method !== 'GET' && request.method !== 'HEAD') {
         return Response.json({ error: 'Method Not Allowed' }, { status: 405 })
       }
-      const { payload, cacheHit } = await getCachedOrResolveRelease(env, ctx, deps)
-      const ttl = resolveCacheTtl(payload.source)
+      const { payload, cacheStatus, freshUntil } = await getCachedOrResolveRelease(url.origin, env, ctx, deps)
+      const ttl = Math.max(0, Math.ceil((freshUntil - (deps.nowMs ?? Date.now)()) / 1000))
       return new Response(request.method === 'HEAD' ? null : JSON.stringify(payload), {
         status: 200,
         headers: {
           'Content-Type': 'application/json; charset=utf-8',
-          'Cache-Control': `public, max-age=${ttl}`,
+          'Cache-Control': `public, max-age=${ttl}, stale-while-revalidate=${STALE_TTL_SEC}`,
+          'X-Content-Type-Options': 'nosniff',
           'X-Release-Source': payload.source,
-          'X-Cache-Status': cacheHit ? 'HIT' : 'MISS',
+          'X-Cache-Status': cacheStatus,
         },
       })
     }
@@ -850,7 +914,7 @@ export async function handleWebsiteRequest(
       }
 
       const repo = normalizeRepo(env.GITHUB_REPO)
-      const { payload } = await getCachedOrResolveRelease(env, ctx, deps)
+      const { payload } = await getCachedOrResolveRelease(url.origin, env, ctx, deps)
       const asset = payload.assets[platform]
 
       if (!asset) {
@@ -894,7 +958,7 @@ export async function handleWebsiteRequest(
       }
 
       try {
-        const upstream = await fetchFn(asset.githubUrl, {
+        const upstream = await fetchDownloadWithHeaderTimeout(fetchFn, asset.githubUrl, {
           method: request.method,
           redirect: 'follow',
           headers: upstreamHeaders,

@@ -9,6 +9,8 @@ export interface HeroParticlesHandle {
   pointCount: number
   setTheme(isLight: boolean): void
   pulse(clientX: number, clientY: number): void
+  pause(): void
+  resume(): void
 }
 
 interface FlamePoint {
@@ -142,31 +144,26 @@ export function initHeroParticles(): HeroParticlesHandle | null {
   let height = 1
   let dpr = 1
   let visible = true
+  let paused = false
+  let heroPageX = 0
+  let heroPageY = 0
   let rafId = 0
   let sceneTime = 0
   let lastTs = 0
   let targetTheme = document.documentElement.dataset.theme === 'light' ? 1 : 0
   let currentTheme = targetTheme
+  const idleLayer = document.createElement('canvas')
+  const idleCtx = idleLayer.getContext('2d')
+  let idleSpan = 0
+  let idleTheme = -1
+  let idleCompact = false
 
   const pointer = { x: 0, y: 0, active: false }
   let pointerStrength = 0
   const clickRings: ClickRing[] = []
 
   function getTransformState(time: number): TransformState {
-    if (!hero) {
-      return {
-        isCompact: false,
-        silhouetteSize: 540,
-        pointStep: 540 / SAMPLE_SIZE,
-        centerX: 300,
-        centerY: 360,
-        groupScale: 0.97,
-        scaleY: 0.97,
-        rotation: 0,
-      }
-    }
-    const heroRect = hero.getBoundingClientRect()
-    const scroll = clamp(-heroRect.top / Math.max(1, height * 0.65), 0, 1)
+    const scroll = clamp((window.scrollY - heroPageY) / Math.max(1, height * 0.65), 0, 1)
     const isCompact = compact.matches
     const silhouetteSize = isCompact
       ? Math.min(340, width * 0.84, height * 0.44)
@@ -192,10 +189,8 @@ export function initHeroParticles(): HeroParticlesHandle | null {
   }
 
   function clientToLocal(clientX: number, clientY: number, state: TransformState): { localX: number; localY: number } {
-    if (!hero) return { localX: 0, localY: 0 }
-    const rect = hero.getBoundingClientRect()
-    const px = clientX - rect.left
-    const py = clientY - rect.top
+    const px = clientX + window.scrollX - heroPageX
+    const py = clientY + window.scrollY - heroPageY
     const dx = px - state.centerX
     const dy = py - state.centerY
     const cosR = Math.cos(-state.rotation)
@@ -206,6 +201,34 @@ export function initHeroParticles(): HeroParticlesHandle | null {
       localX: rx / Math.max(0.001, state.groupScale),
       localY: ry / Math.max(0.001, state.scaleY),
     }
+  }
+
+  function pointColor(point: FlamePoint, baseAlpha: number, energy: number): string {
+    const darkR = mix(214, 245, point.coreProximity * 0.22)
+    const darkG = 222
+    const darkB = mix(236, 202, point.coreProximity * 0.22)
+
+    const lightR = mix(56, 218, point.coreProximity * 0.48)
+    const lightG = mix(74, 92, point.coreProximity * 0.48)
+    const lightB = mix(108, 24, point.coreProximity * 0.48)
+
+    const baseR = mix(darkR, lightR, currentTheme)
+    const baseG = mix(darkG, lightG, currentTheme)
+    const baseB = mix(darkB, lightB, currentTheme)
+
+    const hotR = mix(251, 234, currentTheme)
+    const hotG = mix(168, 88, currentTheme)
+    const hotB = mix(92, 12, currentTheme)
+
+    const r = Math.round(mix(baseR, hotR, energy))
+    const g = Math.round(mix(baseG, hotG, energy))
+    const b = Math.round(mix(baseB, hotB, energy))
+
+    const maxAlpha = mix(0.64, 0.66, currentTheme)
+    const alphaBoost = mix(0.42, 0.40, currentTheme)
+    const alpha = Math.min(maxAlpha, baseAlpha + energy * alphaBoost)
+
+    return `rgba(${r}, ${g}, ${b}, ${alpha.toFixed(3)})`
   }
 
   function renderFrame(): void {
@@ -239,7 +262,39 @@ export function initHeroParticles(): HeroParticlesHandle | null {
     ctx.rotate(rotation)
     ctx.scale(groupScale, scaleY)
 
-    if (pointerStrength > 0.01 && !reduceMotion.matches) {
+    const darkBaseAlpha = isCompact ? 0.14 : 0.19
+    const lightBaseAlpha = isCompact ? 0.17 : 0.23
+    const baseAlpha = mix(darkBaseAlpha, lightBaseAlpha, currentTheme)
+    const interactive = !reduceMotion.matches && pointerStrength > 0.01
+    const hasRings = !reduceMotion.matches && clickRings.length > 0
+    if (idleCtx && !interactive && !hasRings && Math.abs(currentTheme - targetTheme) < 0.000001) {
+      // Composite the local dot grid with the original drift, rotation and scroll transform.
+      const span = silhouetteSize + pointSize + 2
+      const pixels = Math.max(1, Math.ceil(span * dpr * 2))
+      if (idleLayer.width !== pixels || idleSpan !== span || idleTheme !== targetTheme || idleCompact !== isCompact) {
+        idleLayer.width = pixels
+        idleLayer.height = pixels
+        idleSpan = span
+        idleTheme = targetTheme
+        idleCompact = isCompact
+        const scale = pixels / span
+        idleCtx.setTransform(scale, 0, 0, scale, pixels / 2, pixels / 2)
+        for (const point of points) {
+          idleCtx.fillStyle = pointColor(point, baseAlpha, 0)
+          idleCtx.fillRect(
+            (point.x - halfGrid) * pointStep - pointSize / 2,
+            (point.y - halfGrid) * pointStep - pointSize / 2,
+            pointSize,
+            pointSize,
+          )
+        }
+      }
+      ctx.drawImage(idleLayer, -span / 2, -span / 2, span, span)
+      ctx.restore()
+      return
+    }
+
+    if (interactive) {
       const glow = ctx.createRadialGradient(mouseX, mouseY, 0, mouseX, mouseY, mouseRadius)
       if (currentTheme < 0.5) {
         glow.addColorStop(0, `rgba(251, 184, 128, ${(0.14 * pointerStrength).toFixed(3)})`)
@@ -256,9 +311,6 @@ export function initHeroParticles(): HeroParticlesHandle | null {
       ctx.fill()
     }
 
-    const darkBaseAlpha = isCompact ? 0.14 : 0.19
-    const lightBaseAlpha = isCompact ? 0.17 : 0.23
-    const baseAlpha = mix(darkBaseAlpha, lightBaseAlpha, currentTheme)
     const ringSpeed = silhouetteSize * 0.58
     const ringSigma = Math.max(1, pointStep * 3.6)
 
@@ -270,7 +322,7 @@ export function initHeroParticles(): HeroParticlesHandle | null {
       let y = targetY
 
       let mouseInfluence = 0
-      if (pointerStrength > 0.01 && !reduceMotion.matches) {
+      if (interactive) {
         const mouseDx = targetX - mouseX
         const mouseDy = targetY - mouseY
         const mouseDistance = Math.hypot(mouseDx, mouseDy)
@@ -294,7 +346,7 @@ export function initHeroParticles(): HeroParticlesHandle | null {
       }
 
       let ringEnergy = 0
-      if (clickRings.length && !reduceMotion.matches) {
+      if (hasRings) {
         for (let rIdx = 0; rIdx < clickRings.length; rIdx += 1) {
           const ring = clickRings[rIdx]
           const age = sceneTime - ring.bornAt
@@ -318,31 +370,7 @@ export function initHeroParticles(): HeroParticlesHandle | null {
 
       const energy = clamp(mouseInfluence * pointerStrength + ringEnergy, 0, 1)
 
-      const darkR = mix(214, 245, point.coreProximity * 0.22)
-      const darkG = 222
-      const darkB = mix(236, 202, point.coreProximity * 0.22)
-
-      const lightR = mix(56, 218, point.coreProximity * 0.48)
-      const lightG = mix(74, 92, point.coreProximity * 0.48)
-      const lightB = mix(108, 24, point.coreProximity * 0.48)
-
-      const baseR = mix(darkR, lightR, currentTheme)
-      const baseG = mix(darkG, lightG, currentTheme)
-      const baseB = mix(darkB, lightB, currentTheme)
-
-      const hotR = mix(251, 234, currentTheme)
-      const hotG = mix(168, 88, currentTheme)
-      const hotB = mix(92, 12, currentTheme)
-
-      const r = Math.round(mix(baseR, hotR, energy))
-      const g = Math.round(mix(baseG, hotG, energy))
-      const b = Math.round(mix(baseB, hotB, energy))
-
-      const maxAlpha = mix(0.64, 0.66, currentTheme)
-      const alphaBoost = mix(0.42, 0.40, currentTheme)
-      const alpha = Math.min(maxAlpha, baseAlpha + energy * alphaBoost)
-
-      ctx.fillStyle = `rgba(${r}, ${g}, ${b}, ${alpha.toFixed(3)})`
+      ctx.fillStyle = pointColor(point, baseAlpha, energy)
       ctx.fillRect(x - pointSize / 2, y - pointSize / 2, pointSize, pointSize)
     }
 
@@ -352,6 +380,8 @@ export function initHeroParticles(): HeroParticlesHandle | null {
   function resize(): void {
     if (!hero || !canvas) return
     const rect = hero.getBoundingClientRect()
+    heroPageX = rect.left + window.scrollX
+    heroPageY = rect.top + window.scrollY
     width = Math.max(1, Math.round(rect.width))
     height = Math.max(1, Math.round(rect.height))
     dpr = Math.min(window.devicePixelRatio || 1, 2)
@@ -366,7 +396,7 @@ export function initHeroParticles(): HeroParticlesHandle | null {
 
   function tick(now: number): void {
     rafId = 0
-    if (!visible || document.hidden || reduceMotion.matches) return
+    if (paused || !visible || document.hidden || reduceMotion.matches) return
 
     const dt = lastTs ? Math.min((now - lastTs) / 1000, 0.05) : 0.016
     lastTs = now
@@ -382,6 +412,7 @@ export function initHeroParticles(): HeroParticlesHandle | null {
   }
 
   function start(): void {
+    if (paused) return
     if (reduceMotion.matches) {
       currentTheme = targetTheme
       renderFrame()
@@ -401,7 +432,7 @@ export function initHeroParticles(): HeroParticlesHandle | null {
   }
 
   function addClickRing(clientX: number, clientY: number): void {
-    if (reduceMotion.matches) return
+    if (paused || reduceMotion.matches) return
     const state = getTransformState(sceneTime)
     const pos = clientToLocal(clientX, clientY, state)
     clickRings.push({ x: pos.localX, y: pos.localY, bornAt: sceneTime })
@@ -412,10 +443,9 @@ export function initHeroParticles(): HeroParticlesHandle | null {
   hero.addEventListener(
     'pointermove',
     (e) => {
-      if (reduceMotion.matches) return
-      const rect = hero.getBoundingClientRect()
-      pointer.x = e.clientX - rect.left
-      pointer.y = e.clientY - rect.top
+      if (paused || reduceMotion.matches) return
+      pointer.x = e.clientX + window.scrollX - heroPageX
+      pointer.y = e.clientY + window.scrollY - heroPageY
       pointer.active = true
       start()
     },
@@ -425,11 +455,10 @@ export function initHeroParticles(): HeroParticlesHandle | null {
   hero.addEventListener(
     'pointerdown',
     (e) => {
-      if (reduceMotion.matches) return
+      if (paused || reduceMotion.matches) return
       if (e.target instanceof Element && e.target.closest('button, a, input, textarea')) return
-      const rect = hero.getBoundingClientRect()
-      pointer.x = e.clientX - rect.left
-      pointer.y = e.clientY - rect.top
+      pointer.x = e.clientX + window.scrollX - heroPageX
+      pointer.y = e.clientY + window.scrollY - heroPageY
       pointer.active = true
       addClickRing(e.clientX, e.clientY)
     },
@@ -463,9 +492,8 @@ export function initHeroParticles(): HeroParticlesHandle | null {
 
   if (window.ResizeObserver) {
     new ResizeObserver(resize).observe(hero)
-  } else {
-    window.addEventListener('resize', resize, { passive: true })
   }
+  window.addEventListener('resize', resize, { passive: true })
 
   if (window.IntersectionObserver) {
     new IntersectionObserver(
@@ -483,6 +511,17 @@ export function initHeroParticles(): HeroParticlesHandle | null {
 
   return {
     pointCount: points.length,
+    pause() {
+      paused = true
+      pointer.active = false
+      stop()
+    },
+    resume() {
+      if (!paused) return
+      paused = false
+      resize()
+      start()
+    },
     setTheme(isLight: boolean) {
       targetTheme = isLight ? 1 : 0
       if (reduceMotion.matches) {

@@ -244,6 +244,8 @@ function openModal(el: HTMLElement | null, trigger?: HTMLElement | null): void {
   lastTrigger = trigger ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null)
   el.hidden = false
   document.body.style.overflow = 'hidden'
+  heroWater?.pause()
+  heroParticles?.pause()
   const closeBtn = el.querySelector<HTMLElement>('[data-close-modal]')
   closeBtn?.focus()
 }
@@ -253,6 +255,8 @@ function closeAllModals(): void {
     m.hidden = true
   })
   document.body.style.overflow = ''
+  heroWater?.resume()
+  heroParticles?.resume()
   if (lastTrigger && typeof lastTrigger.focus === 'function') {
     lastTrigger.focus()
   }
@@ -437,7 +441,13 @@ let activeDetailData: FeedbackThreadDetail | null = null
 let replyImages: FeedbackImagePayload[] = []
 let syncingThreads = false
 let submittingReply = false
-let lastAutoSyncAtMs = 0
+const nowAtLoadMs = Date.now()
+let lastAutoSyncAtMs = localThreads.reduce(
+  (latest, thread) => thread.lastSyncedAtEpochMs <= nowAtLoadMs
+    ? Math.max(latest, thread.lastSyncedAtEpochMs)
+    : latest,
+  0,
+)
 
 function formatFeedbackTime(iso: string | null | undefined): string {
   if (!iso) return ''
@@ -950,6 +960,7 @@ document.querySelectorAll<HTMLElement>('[data-open-feedback]').forEach((btn) => 
     const defaultTab: FeedbackModalTab = getUnreadThreadCount(localThreads) > 0 ? 'threads' : 'compose'
     switchFeedbackTab(defaultTab)
     openModal(fbModal, e.currentTarget as HTMLElement)
+    void maybeAutoSyncThreads(false)
   })
 })
 
@@ -1098,8 +1109,8 @@ updateCharHint()
 renderThumbs()
 renderReplyThumbs()
 renderThreadsList()
-if (localThreads.some((t) => Boolean(t.threadToken))) {
-  void maybeAutoSyncThreads(false)
+if (localThreads.some((t) => Boolean(t.threadToken)) && typeof window.requestIdleCallback === 'function') {
+  window.requestIdleCallback(() => void maybeAutoSyncThreads(false))
 }
 
 fbDropzone?.addEventListener('click', () => fbFileInput?.click())

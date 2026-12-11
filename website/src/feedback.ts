@@ -242,12 +242,17 @@ export async function prepareFeedbackImage(file: File): Promise<FeedbackImagePay
     }
     ctx.drawImage(img, 0, 0, width, height)
 
-    const outputMime: 'image/jpeg' | 'image/webp' =
+    let outputMime: 'image/jpeg' | 'image/webp' =
       file.type === 'image/png' || file.type === 'image/webp' ? 'image/webp' : 'image/jpeg'
 
     const qualities = [0.88, 0.76, 0.62, 0.48]
     for (const quality of qualities) {
-      const dataUrl = canvas.toDataURL(outputMime, quality)
+      let dataUrl = canvas.toDataURL(outputMime, quality)
+      if (outputMime === 'image/webp' && !dataUrl.startsWith('data:image/webp;base64,')) {
+        // Older Safari silently returns PNG for an unsupported encoder.
+        outputMime = 'image/jpeg'
+        dataUrl = canvas.toDataURL(outputMime, quality)
+      }
       const decodedBytes = estimateBase64Bytes(dataUrl)
       if (decodedBytes <= FEEDBACK_LIMITS.maxImageBytes && dataUrl.startsWith(`data:${outputMime};base64,`)) {
         const cleanName = file.name.replace(/\.[^.]+$/, '') || 'screenshot'
