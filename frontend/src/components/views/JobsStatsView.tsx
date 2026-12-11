@@ -55,9 +55,18 @@ export function JobsStatsView({
 }: JobsStatsViewProps) {
   const [scope, setScope] = useState<ScopeKey>(selectedAccount ? 'current' : 'all')
   const [statusFilter, setStatusFilter] = useState<StatusFilterKey>('')
-  const [page, setPage] = useState(1)
+  const effectiveAccountId =
+    scope === 'current' && selectedAccount ? selectedAccount.id : undefined
+  const [pagination, setPagination] = useState({ accountId: effectiveAccountId, page: 1 })
+  const page = pagination.accountId === effectiveAccountId ? pagination.page : 1
 
-  const [jobsData, setJobsData] = useState<JobsPageData | null>(null)
+  const [jobsResult, setJobsResult] = useState<{
+    accountId: string | undefined
+    status: StatusFilterKey
+    data: JobsPageData
+  } | null>(null)
+  const accountResult = jobsResult?.accountId === effectiveAccountId ? jobsResult : null
+  const jobsData = accountResult?.status === statusFilter ? accountResult.data : null
   const [stats, setStats] = useState<StatsSummary | null>(null)
   const [loading, setLoading] = useState(true)
   const [exporting, setExporting] = useState(false)
@@ -72,9 +81,6 @@ export function JobsStatsView({
     }
   }, [externalNotice])
 
-  const effectiveAccountId =
-    scope === 'current' && selectedAccount ? selectedAccount.id : undefined
-
   const { cardRef, pageSize, showPagination, measured } = useCardPaginationCapacity(
     jobsData?.total ?? null,
     {
@@ -87,16 +93,16 @@ export function JobsStatsView({
   )
 
   useEffect(() => {
-    setPage(1)
-  }, [effectiveAccountId, statusFilter])
-
-  useEffect(() => {
+    const controller = new AbortController()
     api
-      .statsSummary()
-      .then(setStats)
+      .statsSummary({ signal: controller.signal })
+      .then((next) => {
+        if (!controller.signal.aborted) setStats(next)
+      })
       .catch(() => {
         /* non-fatal */
       })
+    return () => controller.abort()
   }, [refreshRevision])
 
   const totalItems = jobsData?.total ?? 0
@@ -105,14 +111,14 @@ export function JobsStatsView({
   const offset = (safePage - 1) * pageSize
 
   useEffect(() => {
-    if (jobsData && page !== safePage) {
-      setPage(safePage)
+    if (pagination.accountId !== effectiveAccountId || (jobsData && page !== safePage)) {
+      setPagination({ accountId: effectiveAccountId, page: safePage })
     }
-  }, [jobsData, page, safePage])
+  }, [effectiveAccountId, jobsData, page, pagination.accountId, safePage])
 
   useEffect(() => {
     if (!measured) return undefined
-    let cancelled = false
+    const controller = new AbortController()
     setLoading(true)
     setError(null)
     api
@@ -121,22 +127,21 @@ export function JobsStatsView({
         offset,
         accountId: effectiveAccountId,
         status: statusFilter || undefined,
-      })
-      .then((pageData) => {
-        if (cancelled) return
-        setJobsData(pageData)
+      }, { signal: controller.signal })
+      .then((data) => {
+        if (!controller.signal.aborted) {
+          setJobsResult({ accountId: effectiveAccountId, status: statusFilter, data })
+        }
       })
       .catch((err) => {
-        if (!cancelled) {
+        if (!controller.signal.aborted) {
           setError(err instanceof ApiError ? err.message : '加载任务记录失败')
         }
       })
       .finally(() => {
-        if (!cancelled) setLoading(false)
+        if (!controller.signal.aborted) setLoading(false)
       })
-    return () => {
-      cancelled = true
-    }
+    return () => controller.abort()
   }, [effectiveAccountId, measured, offset, pageSize, refreshRevision, statusFilter])
 
   const accountsById = useMemo(() => new Map(accounts.map((a) => [a.id, a])), [accounts])
@@ -153,7 +158,7 @@ export function JobsStatsView({
     [selectedAccount?.timezone, refreshRevision],
   )
 
-  const statusCounts = jobsData?.statusCounts ?? {}
+  const statusCounts = accountResult?.data.statusCounts ?? {}
   const failedCount =
     (statusCounts.failed_retryable ?? 0) + (statusCounts.failed_terminal ?? 0)
   const allCount = Object.values(statusCounts).reduce((sum, n) => sum + n, 0)
@@ -262,7 +267,10 @@ export function JobsStatsView({
           <PillTabs<StatusFilterKey>
             items={statusTabs}
             value={statusFilter}
-            onChange={setStatusFilter}
+            onChange={(next) => {
+              setStatusFilter(next)
+              setPagination({ accountId: effectiveAccountId, page: 1 })
+            }}
             ariaLabel="按任务状态筛选"
           />
         </div>
@@ -473,7 +481,7 @@ export function JobsStatsView({
                   totalItems={jobsData.total}
                   rangeStart={offset + 1}
                   rangeEnd={offset + Math.min(jobsData.items.length, pageSize)}
-                  onPageChange={setPage}
+                  onPageChange={(next) => setPagination({ accountId: effectiveAccountId, page: next })}
                 />
               )}
             </>

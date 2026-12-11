@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { api, ApiError } from '../../api.ts'
+import { useDrawerLifetime } from '../../hooks/useDrawerLifetime.ts'
 import {
   buildInitialOverridesDraft,
   parseSelectorOverridesDraft,
@@ -41,13 +42,18 @@ function probeStatusPresentation(status: SelectorProbeItem['status']): {
   }
 }
 
-export function DryRunDrawer({
-  open,
+export function DryRunDrawer(props: DryRunDrawerProps) {
+  if (!props.open || !props.account) return null
+  return <DryRunContent {...props} key={props.account.id} account={props.account} />
+}
+
+function DryRunContent({
   account,
   canManageSelectors = false,
   onClose,
   onChanged,
-}: DryRunDrawerProps) {
+}: Omit<DryRunDrawerProps, 'account'> & { account: Account }) {
+  const lifetime = useDrawerLifetime()
   const [tab, setTab] = useState<DryRunTab>('targets')
 
   // Tab 1: Dry Run target check
@@ -68,38 +74,24 @@ export function DryRunDrawer({
   const [overrideError, setOverrideError] = useState<string | null>(null)
 
   useEffect(() => {
-    setResult(null)
-    setError(null)
-    setProbeResult(null)
-    setProbeError(null)
-    setOverrideNotice(null)
-    setOverrideError(null)
-    setEditorOpen(false)
-    if (!open) {
-      setTab('targets')
-    }
-  }, [account?.id, open])
-
-  useEffect(() => {
-    if (!open || tab !== 'probe') return
+    if (tab !== 'probe') return
+    const signal = lifetime.current
     let cancelled = false
     api
       .selectorsBundle()
       .then((data) => {
-        if (cancelled) return
+        if (cancelled || signal?.aborted) return
         setBundle(data)
         setDraftJson(buildInitialOverridesDraft(data.base_selectors, data.overrides))
       })
       .catch((err) => {
-        if (cancelled) return
+        if (cancelled || signal?.aborted) return
         setOverrideError(err instanceof ApiError ? err.message : '读取当前定位词配置失败')
       })
     return () => {
       cancelled = true
     }
-  }, [open, tab])
-
-  if (!open || !account) return null
+  }, [lifetime, tab])
 
   const tabItems: PillTabItem<DryRunTab>[] = [
     { key: 'targets', label: '好友定位演练' },
@@ -111,38 +103,43 @@ export function DryRunDrawer({
   ]
 
   async function handleRunTargets() {
-    if (!account || running) return
+    const signal = lifetime.current
+    if (!signal || signal.aborted || running) return
     setRunning(true)
     setError(null)
     try {
       const res = await api.dryRun(account.id)
+      if (signal.aborted) return
       setResult(res)
       await onChanged()
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : '演练检查执行失败')
+      if (!signal.aborted) setError(err instanceof ApiError ? err.message : '演练检查执行失败')
     } finally {
-      setRunning(false)
+      if (!signal.aborted) setRunning(false)
     }
   }
 
   async function handleRunProbe() {
-    if (!account || probing) return
+    const signal = lifetime.current
+    if (!signal || signal.aborted || probing) return
     setProbing(true)
     setProbeError(null)
     setOverrideNotice(null)
     try {
       const res = await api.probeSelectors(account.id)
+      if (signal.aborted) return
       setProbeResult(res)
       await onChanged()
     } catch (err) {
-      setProbeError(err instanceof ApiError ? err.message : '页面结构体检执行失败')
+      if (!signal.aborted) setProbeError(err instanceof ApiError ? err.message : '页面结构体检执行失败')
     } finally {
-      setProbing(false)
+      if (!signal.aborted) setProbing(false)
     }
   }
 
   async function handleSaveOverrides() {
-    if (!bundle || savingOverrides) return
+    const signal = lifetime.current
+    if (!signal || signal.aborted || !bundle || savingOverrides) return
     setOverrideError(null)
     setOverrideNotice(null)
     const parsed = parseSelectorOverridesDraft(
@@ -157,6 +154,7 @@ export function DryRunDrawer({
     setSavingOverrides(true)
     try {
       const updated = await api.saveSelectorOverrides(parsed.overrides)
+      if (signal.aborted) return
       setBundle(updated)
       setDraftJson(buildInitialOverridesDraft(updated.base_selectors, updated.overrides))
       const count = Object.keys(updated.overrides).length
@@ -166,32 +164,34 @@ export function DryRunDrawer({
           : '所填内容与内置默认一致，已保持内置默认配置',
       )
     } catch (err) {
-      setOverrideError(err instanceof ApiError ? err.message : '保存定位词覆盖失败')
+      if (!signal.aborted) setOverrideError(err instanceof ApiError ? err.message : '保存定位词覆盖失败')
     } finally {
-      setSavingOverrides(false)
+      if (!signal.aborted) setSavingOverrides(false)
     }
   }
 
   async function handleResetOverrides() {
-    if (!bundle || savingOverrides) return
+    const signal = lifetime.current
+    if (!signal || signal.aborted || !bundle || savingOverrides) return
     setSavingOverrides(true)
     setOverrideError(null)
     setOverrideNotice(null)
     try {
       const updated = await api.clearSelectorOverrides()
+      if (signal.aborted) return
       setBundle(updated)
       setDraftJson(buildInitialOverridesDraft(updated.base_selectors, updated.overrides))
       setOverrideNotice('已清空自定义覆盖项，恢复为镜像内置默认定位词')
     } catch (err) {
-      setOverrideError(err instanceof ApiError ? err.message : '恢复默认定位词失败')
+      if (!signal.aborted) setOverrideError(err instanceof ApiError ? err.message : '恢复默认定位词失败')
     } finally {
-      setSavingOverrides(false)
+      if (!signal.aborted) setSavingOverrides(false)
     }
   }
 
   return (
     <DrawerShell
-      open={open}
+      open
       title={`${account.displayName} · 演练与页面体检`}
       subtitle={
         tab === 'targets'

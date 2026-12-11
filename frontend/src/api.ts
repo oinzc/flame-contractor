@@ -2,13 +2,24 @@ const TOKEN_STORAGE_KEY = 'flame_auth_token'
 
 let runtimeApiBaseUrl = ''
 let runtimeDesktopToken: string | null = null
+let authGeneration = 0
+const unauthorizedListeners = new Set<() => void>()
+
+export function onUnauthorized(listener: () => void): () => void {
+  unauthorizedListeners.add(listener)
+  return () => { unauthorizedListeners.delete(listener) }
+}
 
 export function setApiRuntime(config: { apiBaseUrl?: string; desktopToken?: string | null }): void {
   if (typeof config.apiBaseUrl === 'string') {
-    runtimeApiBaseUrl = config.apiBaseUrl.replace(/\/+$/, '')
+    const next = config.apiBaseUrl.replace(/\/+$/, '')
+    if (next !== runtimeApiBaseUrl) authGeneration += 1
+    runtimeApiBaseUrl = next
   }
   if ('desktopToken' in config) {
-    runtimeDesktopToken = config.desktopToken ?? null
+    const next = config.desktopToken ?? null
+    if (next !== runtimeDesktopToken) authGeneration += 1
+    runtimeDesktopToken = next
   }
 }
 
@@ -23,6 +34,7 @@ export function getToken(): string | null {
 }
 
 export function setToken(token: string | null): void {
+  authGeneration += 1
   if (runtimeDesktopToken) return
   if (token) {
     localStorage.setItem(TOKEN_STORAGE_KEY, token)
@@ -80,26 +92,80 @@ async function readErrorPayload(response: Response): Promise<{
   return { message: `请求失败（HTTP ${response.status}）` }
 }
 
-function authHeaders(): Record<string, string> {
-  const token = getToken()
-  return token ? { Authorization: `Bearer ${token}` } : {}
+interface RequestOptions {
+  signal?: AbortSignal
+  /** null leaves the deadline to the server for long-running operations. */
+  timeoutMs?: number | null
+  acceptNotModified?: boolean
 }
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const headers: Record<string, string> = { 'Content-Type': 'application/json', ...authHeaders() }
-  const response = await fetch(apiUrl(path), {
-    headers,
-    ...init,
-  })
-  if (!response.ok) {
-    const err = await readErrorPayload(response)
-    throw new ApiError(response.status, err.message, err.code, err.payload)
+const DEFAULT_TIMEOUT_MS = 30_000
+const DOWNLOAD_URL_LIFETIME_MS = 15_000
+
+async function requestResponse<T>(
+  path: string,
+  read: (response: Response) => Promise<T> | T,
+  init: RequestInit & RequestOptions = {},
+  errorMessage?: string,
+): Promise<T> {
+  const { signal, timeoutMs = DEFAULT_TIMEOUT_MS, acceptNotModified = false, ...fetchInit } = init
+  const controller = new AbortController()
+  const abort = () => controller.abort(signal?.reason)
+  if (signal?.aborted) abort()
+  else signal?.addEventListener('abort', abort, { once: true })
+  const timeout = timeoutMs === null ? undefined : setTimeout(() => {
+    controller.abort(new DOMException('请求超时，请检查本机服务后重试。', 'TimeoutError'))
+  }, timeoutMs)
+  const generation = authGeneration
+
+  try {
+    controller.signal.throwIfAborted()
+    const token = getToken()
+    const headers = new Headers(fetchInit.headers)
+    if (token) headers.set('Authorization', `Bearer ${token}`)
+    const response = await fetch(apiUrl(path), { ...fetchInit, headers, signal: controller.signal })
+    controller.signal.throwIfAborted()
+    if (!response.ok && !(acceptNotModified && response.status === 304)) {
+      if (response.status === 401 && token && generation === authGeneration && getToken() === token &&
+          path !== '/api/auth/login' && path !== '/api/auth/logout') {
+        for (const listener of unauthorizedListeners) listener()
+      }
+      const err = await readErrorPayload(response)
+      controller.signal.throwIfAborted()
+      throw new ApiError(response.status, errorMessage ?? err.message, err.code, err.payload)
+    }
+    const result = await read(response)
+    controller.signal.throwIfAborted()
+    return result
+  } catch (err) {
+    if (controller.signal.aborted) throw controller.signal.reason
+    throw err
+  } finally {
+    clearTimeout(timeout)
+    signal?.removeEventListener('abort', abort)
   }
-  // 204 No Content 无响应体，json() 会抛解析错误——删除接口依赖此分支
-  if (response.status === 204) {
-    return undefined as T
+}
+
+function request<T>(path: string, init: RequestInit & RequestOptions = {}): Promise<T> {
+  const headers = new Headers(init.headers)
+  if (!headers.has('Content-Type')) headers.set('Content-Type', 'application/json')
+  return requestResponse(path, (response) => {
+    // 删除接口的 204 无响应体。
+    if (response.status === 204) return undefined as T
+    return response.json() as Promise<T>
+  }, { ...init, headers })
+}
+
+function downloadBlob(blob: Blob, filename: string) {
+  const url = URL.createObjectURL(blob)
+  try {
+    const anchor = document.createElement('a')
+    anchor.href = url
+    anchor.download = filename
+    anchor.click()
+  } finally {
+    setTimeout(() => URL.revokeObjectURL(url), DOWNLOAD_URL_LIFETIME_MS)
   }
-  return (await response.json()) as T
 }
 
 export function normalizeStatsSummary(raw: Record<string, unknown>): import('./types').StatsSummary {
@@ -133,7 +199,7 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(input),
     }),
-  authMe: () => request<import('./types').User>('/api/auth/me'),
+  authMe: (options?: RequestOptions) => request<import('./types').User>('/api/auth/me', options),
   authUpdateMe: (input: { displayName?: string | null; email?: string | null }) =>
     request<import('./types').User>('/api/auth/me', {
       method: 'PATCH',
@@ -171,7 +237,7 @@ export const api = {
       body: JSON.stringify(input),
     }),
   dashboard: () => request<import('./types').DashboardSummary>('/api/dashboard'),
-  accounts: () => request<import('./types').Account[]>('/api/accounts'),
+  accounts: (options?: RequestOptions) => request<import('./types').Account[]>('/api/accounts', options),
   createAccount: (input: import('./types').AccountCreateInput) =>
     request<import('./types').Account>('/api/accounts', {
       method: 'POST',
@@ -187,7 +253,7 @@ export const api = {
     }),
   deleteAccount: (id: string) =>
     request<void>(`/api/accounts/${id}`, { method: 'DELETE' }),
-  targets: () => request<import('./types').ContractTarget[]>('/api/targets'),
+  targets: (options?: RequestOptions) => request<import('./types').ContractTarget[]>('/api/targets', options),
   createTarget: (input: import('./types').TargetCreateInput) =>
     request<import('./types').ContractTarget>('/api/targets', {
       method: 'POST',
@@ -229,25 +295,27 @@ export const api = {
       overall: 'ok' | 'auth_expired' | 'error'
       detail: string | null
       entries: import('./types').ScanChatEntry[]
-    }>(`/api/accounts/${accountId}/scan-chats`, { method: 'POST' }),
+    }>(`/api/accounts/${accountId}/scan-chats`, { method: 'POST', timeoutMs: null }),
   startScanChats: (accountId: string) =>
     request<import('./types').ScanProgress>(`/api/accounts/${accountId}/scan-chats/start`, {
       method: 'POST',
     }),
-  scanChatsProgress: (accountId: string, taskId: string) =>
+  scanChatsProgress: (accountId: string, taskId: string, options?: RequestOptions) =>
     request<import('./types').ScanProgress>(
       `/api/accounts/${accountId}/scan-chats/progress?taskId=${encodeURIComponent(taskId)}`,
+      options,
     ),
   cancelScanChats: (accountId: string, taskId: string) =>
     request<import('./types').ScanProgress>(
       `/api/accounts/${accountId}/scan-chats/cancel?taskId=${encodeURIComponent(taskId)}`,
       { method: 'POST' },
     ),
-  latestScanChats: (accountId: string) =>
-    request<import('./types').ScanProgress | null>(`/api/accounts/${accountId}/scan-chats/latest`),
-  scanChatsHistory: (accountId: string, limit = 10) =>
+  latestScanChats: (accountId: string, options?: RequestOptions) =>
+    request<import('./types').ScanProgress | null>(`/api/accounts/${accountId}/scan-chats/latest`, options),
+  scanChatsHistory: (accountId: string, limit = 10, options?: RequestOptions) =>
     request<import('./types').ScanHistoryItem[]>(
       `/api/accounts/${accountId}/scan-chats/history?limit=${encodeURIComponent(limit)}`,
+      options,
     ),
   startIdentityHydration: (accountId: string, targetIds: string[]) =>
     request<import('./types').IdentityHydrationProgress>(
@@ -257,27 +325,29 @@ export const api = {
         body: JSON.stringify({ targetIds }),
       },
     ),
-  identityHydrationProgress: (accountId: string, taskId: string) =>
+  identityHydrationProgress: (accountId: string, taskId: string, options?: RequestOptions) =>
     request<import('./types').IdentityHydrationProgress>(
       `/api/accounts/${accountId}/identity-hydration/progress?taskId=${encodeURIComponent(taskId)}`,
+      options,
     ),
   cancelIdentityHydration: (accountId: string, taskId: string) =>
     request<import('./types').IdentityHydrationProgress>(
       `/api/accounts/${accountId}/identity-hydration/cancel?taskId=${encodeURIComponent(taskId)}`,
       { method: 'POST' },
     ),
-  latestIdentityHydration: (accountId: string) =>
+  latestIdentityHydration: (accountId: string, options?: RequestOptions) =>
     request<import('./types').IdentityHydrationProgress | null>(
       `/api/accounts/${accountId}/identity-hydration/latest`,
+      options,
     ),
-  sendPreview: (id: string) =>
-    request<import('./types').SendPreviewRead>(`/api/accounts/${id}/send/preview`),
-  sendProgress: (id: string) =>
-    request<import('./types').SendProgress>(`/api/accounts/${id}/send/progress`),
+  sendPreview: (id: string, options?: RequestOptions) =>
+    request<import('./types').SendPreviewRead>(`/api/accounts/${id}/send/preview`, options),
+  sendProgress: (id: string, options?: RequestOptions) =>
+    request<import('./types').SendProgress>(`/api/accounts/${id}/send/progress`, options),
   sendNow: (id: string, options: { force?: boolean } = {}) =>
     request<import('./types').SendRead>(
       `/api/accounts/${id}/send${options.force ? '?force=true' : ''}`,
-      { method: 'POST' },
+      { method: 'POST', timeoutMs: null },
     ),
   sendTarget: (
     accountId: string,
@@ -286,9 +356,9 @@ export const api = {
   ) =>
     request<import('./types').SendRead>(
       `/api/accounts/${accountId}/targets/${targetId}/send`,
-      { method: 'POST', body: JSON.stringify(body) },
+      { method: 'POST', timeoutMs: null, body: JSON.stringify(body) },
     ),
-  templates: () => request<import('./types').MessageTemplate[]>('/api/templates'),
+  templates: (options?: RequestOptions) => request<import('./types').MessageTemplate[]>('/api/templates', options),
   createTemplate: (input: import('./types').TemplateCreateInput) =>
     request<import('./types').MessageTemplate>('/api/templates', {
       method: 'POST',
@@ -315,10 +385,11 @@ export const api = {
       method: 'DELETE',
     }),
   deleteJob: (id: string) => request<void>(`/api/jobs/${id}`, { method: 'DELETE' }),
-  cleanupJobs: (input: import('./types').JobsCleanupInput) =>
+  cleanupJobs: (input: import('./types').JobsCleanupInput, options?: RequestOptions) =>
     request<import('./types').JobsCleanupResult>('/api/jobs/cleanup', {
       method: 'POST',
       body: JSON.stringify(input),
+      ...options,
     }),
   confirmJobSent: (id: string) =>
     request<import('./types').SendJob>(`/api/jobs/${id}/confirm-sent`, { method: 'POST' }),
@@ -327,41 +398,40 @@ export const api = {
   jobDetail: (id: string) =>
     request<import('./types').SendJobDetail>(`/api/jobs/${id}`),
   jobAttemptScreenshot: async (jobId: string, attemptNo: number): Promise<Blob> => {
-    const response = await fetch(apiUrl(`/api/jobs/${jobId}/attempts/${attemptNo}/screenshot`), {
-      headers: authHeaders(),
-    })
-    if (!response.ok) {
-      const err = await readErrorPayload(response)
-      throw new ApiError(response.status, err.message, err.code, err.payload)
-    }
-    return response.blob()
+    return requestResponse(
+      `/api/jobs/${jobId}/attempts/${attemptNo}/screenshot`,
+      (response) => response.blob(),
+    )
   },
-  listJobs: (params: { limit?: number; offset?: number; accountId?: string; status?: string }) => {
+  listJobs: (
+    params: { limit?: number; offset?: number; accountId?: string; status?: string },
+    options?: RequestOptions,
+  ) => {
     const query = new URLSearchParams()
     if (params.limit != null) query.set('limit', String(params.limit))
     if (params.offset != null) query.set('offset', String(params.offset))
     if (params.accountId) query.set('accountId', params.accountId)
     if (params.status) query.set('status', params.status)
     const qs = query.toString()
-    return request<import('./types').JobsPageData>(`/api/jobs${qs ? `?${qs}` : ''}`)
+    return request<import('./types').JobsPageData>(`/api/jobs${qs ? `?${qs}` : ''}`, options)
   },
   startLogin: (id: string) =>
     request<import('./types').LoginStatus>(`/api/accounts/${id}/login`, {
-      method: 'POST',
+      method: 'POST', timeoutMs: null,
     }),
-  loginStatus: (id: string) =>
-    request<import('./types').LoginStatus>(`/api/accounts/${id}/login`),
+  loginStatus: (id: string, options?: RequestOptions) =>
+    request<import('./types').LoginStatus>(`/api/accounts/${id}/login`, options),
   cancelLogin: (id: string) =>
     request<import('./types').LoginStatus>(`/api/accounts/${id}/login/cancel`, {
       method: 'POST',
     }),
   dryRun: (id: string) =>
     request<import('./types').DryRunRead>(`/api/accounts/${id}/dry-run`, {
-      method: 'POST',
+      method: 'POST', timeoutMs: null,
     }),
   probeSelectors: (id: string) =>
     request<import('./types').SelectorProbeRead>(`/api/accounts/${id}/probe-selectors`, {
-      method: 'POST',
+      method: 'POST', timeoutMs: null,
     }),
   selectorsBundle: () =>
     request<import('./types').SelectorBundleRead>('/api/selectors'),
@@ -374,8 +444,8 @@ export const api = {
     request<import('./types').SelectorBundleRead>('/api/selectors/override', {
       method: 'DELETE',
     }),
-  schedulerStatus: () =>
-    request<import('./types').SchedulerStatus>('/api/scheduler'),
+  schedulerStatus: (options?: RequestOptions) =>
+    request<import('./types').SchedulerStatus>('/api/scheduler', options),
   schedulerUpdateSettings: (patch: import('./types').SchedulerSettingsPatch) =>
     request<import('./types').SchedulerStatus>('/api/scheduler/settings', {
       method: 'PATCH',
@@ -391,30 +461,25 @@ export const api = {
     }),
   schedulerTestNotification: () =>
     request<import('./types').NotificationTestResult>('/api/scheduler/test-notification', {
-      method: 'POST',
+      method: 'POST', timeoutMs: null,
     }),
-  statsSummary: () =>
-    request<Record<string, unknown>>('/api/stats/summary').then(normalizeStatsSummary),
+  statsSummary: (options?: RequestOptions) =>
+    request<Record<string, unknown>>('/api/stats/summary', options).then(normalizeStatsSummary),
   downloadStatsCsv: async () => {
-    const response = await fetch(apiUrl('/api/stats/export.csv'), { headers: authHeaders() })
-    if (!response.ok) throw new ApiError(response.status, '统计 CSV 导出失败')
-    const blob = await response.blob()
-    const url = URL.createObjectURL(blob)
-    const anchor = document.createElement('a')
-    anchor.href = url
-    anchor.download = `flame-jobs-${new Date().toISOString().slice(0, 10)}.csv`
-    anchor.click()
-    URL.revokeObjectURL(url)
+    const blob = await requestResponse('/api/stats/export.csv', (response) => response.blob(),
+      { timeoutMs: null }, '统计 CSV 导出失败')
+    downloadBlob(blob, `flame-jobs-${new Date().toISOString().slice(0, 10)}.csv`)
   },
   startQrLogin: (id: string) =>
     request<import('./types').LoginStatus>(`/api/accounts/${id}/login/qr`, {
-      method: 'POST',
+      method: 'POST', timeoutMs: null,
     }),
-  qrLoginStatus: (id: string) =>
-    request<import('./types').LoginStatus>(`/api/accounts/${id}/login/qr`),
-  loginVerificationOptions: (id: string) =>
+  qrLoginStatus: (id: string, options?: RequestOptions) =>
+    request<import('./types').LoginStatus>(`/api/accounts/${id}/login/qr`, options),
+  loginVerificationOptions: (id: string, options?: RequestOptions) =>
     request<import('./types').LoginVerificationOptions>(
       `/api/accounts/${id}/login/verify/options`,
+      options,
     ),
   selectVerificationOption: (id: string, option: string) =>
     request<import('./types').LoginVerificationAction>(
@@ -432,61 +497,44 @@ export const api = {
       { method: 'POST' },
     ),
   /** 二维码截图端点需要 Authorization 头，`<img src>` 无法携带，必须走 fetch + blob */
-  qrImage: async (id: string): Promise<Blob> => {
-    const response = await fetch(apiUrl(`/api/accounts/${id}/login/qr/image`), {
-      headers: authHeaders(),
-    })
-    if (!response.ok) throw new ApiError(response.status, '二维码截图获取失败')
-    return response.blob()
+  qrImage: (id: string, options?: RequestOptions) =>
+    requestResponse(`/api/accounts/${id}/login/qr/image`, (response) => response.blob(),
+      options, '二维码截图获取失败'),
+  /** 条件拉取二维码截图：携带 If-None-Match 时 304 返回 null，内容刷新时返回最新 blob 与 etag */
+  qrImageSnapshot: (id: string, options?: RequestOptions & { ifNoneMatch?: string | null }) => {
+    const { ifNoneMatch, ...requestOptions } = options ?? {}
+    const headers = ifNoneMatch ? { 'If-None-Match': ifNoneMatch } : undefined
+    return requestResponse<{ blob: Blob; etag: string | null } | null>(
+      `/api/accounts/${id}/login/qr/image`,
+      async (response) => {
+        if (response.status === 304) return null
+        return { blob: await response.blob(), etag: response.headers.get('etag') }
+      },
+      { ...requestOptions, headers, acceptNotModified: true },
+      '二维码截图获取失败',
+    )
   },
   downloadBackup: async () => {
-    const response = await fetch(apiUrl('/api/backup'), { headers: authHeaders() })
-    if (!response.ok) {
-      const err = await readErrorPayload(response)
-      throw new ApiError(response.status, err.message, err.code, err.payload)
-    }
-    const blob = await response.blob()
-    const url = URL.createObjectURL(blob)
-    const anchor = document.createElement('a')
-    anchor.href = url
-    anchor.download = `flame-backup-${new Date().toISOString().slice(0, 10)}.json`
-    anchor.click()
-    URL.revokeObjectURL(url)
+    const blob = await requestResponse('/api/backup', (response) => response.blob(), { timeoutMs: null })
+    downloadBlob(blob, `flame-backup-${new Date().toISOString().slice(0, 10)}.json`)
   },
   downloadBackupArchive: async () => {
-    const response = await fetch(apiUrl('/api/backup/archive'), { headers: authHeaders() })
-    if (!response.ok) {
-      const err = await readErrorPayload(response)
-      throw new ApiError(response.status, err.message, err.code, err.payload)
-    }
-    const blob = await response.blob()
-    const url = URL.createObjectURL(blob)
-    const anchor = document.createElement('a')
-    anchor.href = url
-    anchor.download = `flame-backup-${new Date().toISOString().slice(0, 10)}.zip`
-    anchor.click()
-    URL.revokeObjectURL(url)
+    const blob = await requestResponse('/api/backup/archive', (response) => response.blob(), { timeoutMs: null })
+    downloadBlob(blob, `flame-backup-${new Date().toISOString().slice(0, 10)}.zip`)
   },
-  importBackupArchive: async (file: File): Promise<import('./types').BackupImportResult> => {
-    const isJson = file.name.toLowerCase().endsWith('.json')
-    const response = await fetch(apiUrl('/api/backup/import-archive'), {
+  importBackupArchive: (file: File) =>
+    request<import('./types').BackupImportResult>('/api/backup/import-archive', {
       method: 'POST',
       headers: {
-        'Content-Type': isJson ? 'application/json' : 'application/octet-stream',
-        ...authHeaders(),
+        'Content-Type': file.name.toLowerCase().endsWith('.json') ? 'application/json' : 'application/octet-stream',
       },
       body: file,
-    })
-    if (!response.ok) {
-      const err = await readErrorPayload(response)
-      throw new ApiError(response.status, err.message, err.code, err.payload)
-    }
-    return (await response.json()) as import('./types').BackupImportResult
-  },
-  systemUpdate: () => request<import('./types').SystemUpdateSnapshot>('/api/system/update'),
+      timeoutMs: null,
+    }),
+  systemUpdate: (options?: RequestOptions) => request<import('./types').SystemUpdateSnapshot>('/api/system/update', options),
   systemUpdateCheck: () =>
     request<import('./types').SystemUpdateSnapshot>('/api/system/update/check', {
-      method: 'POST',
+      method: 'POST', timeoutMs: null,
     }),
   systemUpdatePatchSettings: (payload: {
     autoCheckEnabled?: boolean

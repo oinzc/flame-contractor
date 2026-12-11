@@ -1,6 +1,8 @@
-import { useEffect, useMemo, useState, type FormEvent } from 'react'
+import { useEffect, useEffectEvent, useMemo, useRef, useState, type FormEvent } from 'react'
 import { api, ApiError } from '../../api.ts'
+import { useDrawerLifetime } from '../../hooks/useDrawerLifetime.ts'
 import { WEEKDAY_POOL_LABELS } from '../../lib/date.ts'
+import { shouldSyncDrawerDraft } from '../../lib/drawerState.ts'
 import { previewTemplateForTarget } from '../../lib/preview.ts'
 import type { ContractTarget, MessageTemplate } from '../../types.ts'
 import { DrawerShell } from '../ui/DrawerShell.tsx'
@@ -22,19 +24,32 @@ interface PoolDraftRow {
   enabled: boolean
 }
 
-export function TemplateEditorDrawer({
-  open,
-  templateId,
-  templates,
+export function TemplateEditorDrawer(props: TemplateEditorDrawerProps) {
+  if (!props.open) return null
+  const editingTemplate = props.templateId
+    ? props.templates.find((template) => template.id === props.templateId) ?? null
+    : null
+  if (props.templateId && !editingTemplate) return null
+  return (
+    <TemplateEditorForm
+      key={props.templateId === null ? 'new' : `edit:${props.templateId}`}
+      editingTemplate={editingTemplate}
+      sampleTargets={props.sampleTargets}
+      onClose={props.onClose}
+      onSaved={props.onSaved}
+    />
+  )
+}
+
+function TemplateEditorForm({
+  editingTemplate,
   sampleTargets,
   onClose,
   onSaved,
-}: TemplateEditorDrawerProps) {
-  const editingTemplate = useMemo(
-    () => (templateId ? templates.find((t) => t.id === templateId) ?? null : null),
-    [templateId, templates],
-  )
-
+}: Pick<TemplateEditorDrawerProps, 'sampleTargets' | 'onClose' | 'onSaved'> & {
+  editingTemplate: MessageTemplate | null
+}) {
+  const lifetime = useDrawerLifetime()
   const [name, setName] = useState('')
   const [type, setType] = useState<MessageTemplate['type']>('text')
   const [content, setContent] = useState('')
@@ -48,9 +63,25 @@ export function TemplateEditorDrawer({
   const [sampleTargetId, setSampleTargetId] = useState('')
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const appliedRevision = useRef<string | null>(null)
+  const revision = editingTemplate
+    ? JSON.stringify([editingTemplate.id, editingTemplate.version, editingTemplate.updatedAt])
+    : 'new'
 
-  useEffect(() => {
-    if (!open) return
+  const currentSnapshot = JSON.stringify({
+    name,
+    type,
+    content,
+    imagePath,
+    stickerName,
+    stickerCategory,
+    poolItems,
+  })
+  const isDirty = initialSnapshot !== '' && currentSnapshot !== initialSnapshot
+
+  const syncDraft = useEffectEvent((incomingRevision: string) => {
+    if (!shouldSyncDrawerDraft(appliedRevision.current, incomingRevision, isDirty)) return
+    appliedRevision.current = incomingRevision
     setError(null)
     if (editingTemplate) {
       const nextPool =
@@ -99,24 +130,17 @@ export function TemplateEditorDrawer({
       setPoolItems(emptyPool)
       setInitialSnapshot(JSON.stringify(emptyState))
     }
-  }, [open, editingTemplate])
+  })
+
+  useEffect(() => {
+    syncDraft(revision)
+  }, [revision, isDirty])
 
   useEffect(() => {
     if (sampleTargets.length > 0 && !sampleTargets.some((t) => t.id === sampleTargetId)) {
       setSampleTargetId(sampleTargets[0].id)
     }
   }, [sampleTargetId, sampleTargets])
-
-  const currentSnapshot = JSON.stringify({
-    name,
-    type,
-    content,
-    imagePath,
-    stickerName,
-    stickerCategory,
-    poolItems,
-  })
-  const isDirty = open && currentSnapshot !== initialSnapshot
 
   const previewTarget = useMemo(
     () => sampleTargets.find((t) => t.id === sampleTargetId) ?? sampleTargets[0] ?? null,
@@ -154,8 +178,6 @@ export function TemplateEditorDrawer({
     [previewTarget, syntheticTemplate],
   )
 
-  if (!open) return null
-
   function handleRequestClose() {
     if (isDirty && !window.confirm('当前模板有未保存的改动，确定放弃并关闭吗？')) {
       return
@@ -166,6 +188,8 @@ export function TemplateEditorDrawer({
   async function handleSubmit(e: FormEvent) {
     e.preventDefault()
     if (submitting || !name.trim()) return
+    const signal = lifetime.current
+    if (!signal || signal.aborted) return
     setSubmitting(true)
     setError(null)
     try {
@@ -200,17 +224,17 @@ export function TemplateEditorDrawer({
               type === 'sticker' && stickerCategory.trim() ? stickerCategory.trim() : undefined,
             poolItems: cleanedPool,
           })
-      await onSaved(saved)
+      if (!signal.aborted) await onSaved(saved)
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : '保存模板失败')
+      if (!signal.aborted) setError(err instanceof ApiError ? err.message : '保存模板失败')
     } finally {
-      setSubmitting(false)
+      if (!signal.aborted) setSubmitting(false)
     }
   }
 
   return (
     <DrawerShell
-      open={open}
+      open
       wide
       title={editingTemplate ? `编辑模板 · ${editingTemplate.name}` : '新建消息模板'}
       subtitle="键入 / 或点击变量胶囊插入动态字段，下方即时渲染今日真实效果"

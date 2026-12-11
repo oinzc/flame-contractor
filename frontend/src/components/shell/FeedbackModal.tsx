@@ -64,6 +64,7 @@ export function FeedbackModal({
 
     function handleKeyDown(event: KeyboardEvent) {
       if (event.key === 'Escape') {
+        if (dialogRef.current?.querySelector('[data-feedback-lightbox]')) return
         event.preventDefault()
         event.stopPropagation()
         onCloseRef.current()

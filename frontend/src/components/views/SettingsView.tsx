@@ -28,6 +28,7 @@ import {
 } from '../../lib/links.ts'
 import { getConfiguredFeedbackEndpoint } from '../../lib/feedback.ts'
 import { paginateItems } from '../../lib/pagination.ts'
+import { schedulerDraftFromStatus, syncSchedulerDraft } from '../../lib/schedulerDraft.ts'
 import type { ResolvedTheme, ThemePreference } from '../../lib/theme.ts'
 import {
   MAX_BACKUP_UPLOAD_BYTES,
@@ -130,10 +131,19 @@ export function SettingsView({
   }
 
   // Scheduler form
-  const [scanInterval, setScanInterval] = useState('6')
-  const [graceMinutes, setGraceMinutes] = useState('30')
-  const [alwaysSend, setAlwaysSend] = useState(false)
-  const [skipOfficialLitToday, setSkipOfficialLitToday] = useState(false)
+  const serverDraft = schedulerDraftFromStatus(schedulerStatus)
+  const [schedulerDraft, setSchedulerDraft] = useState(() => ({
+    server: serverDraft,
+    values: serverDraft,
+  }))
+  const { scanInterval, graceMinutes, alwaysSend, skipOfficialLitToday } = schedulerDraft.values
+  const hasSchedulerStatus = schedulerStatus !== null
+  const {
+    scanInterval: serverScanInterval,
+    graceMinutes: serverGraceMinutes,
+    alwaysSend: serverAlwaysSend,
+    skipOfficialLitToday: serverSkipOfficialLitToday,
+  } = serverDraft
   const [savingScheduler, setSavingScheduler] = useState(false)
   const [togglingPause, setTogglingPause] = useState(false)
   const [barkUrlInput, setBarkUrlInput] = useState('')
@@ -172,12 +182,27 @@ export function SettingsView({
   const backupFileInputRef = useRef<HTMLInputElement | null>(null)
 
   useEffect(() => {
-    if (!schedulerStatus) return
-    setScanInterval(String(schedulerStatus.autoScanIntervalHours))
-    setGraceMinutes(String(schedulerStatus.fixedTimeGraceMinutes))
-    setAlwaysSend(schedulerStatus.scheduledAlwaysSend)
-    setSkipOfficialLitToday(Boolean(schedulerStatus.scheduledSkipOfficialLitToday))
-  }, [schedulerStatus])
+    if (!hasSchedulerStatus) return
+    setSchedulerDraft((current) => syncSchedulerDraft(current, {
+      scanInterval: serverScanInterval,
+      graceMinutes: serverGraceMinutes,
+      alwaysSend: serverAlwaysSend,
+      skipOfficialLitToday: serverSkipOfficialLitToday,
+    }))
+  }, [
+    hasSchedulerStatus,
+    serverScanInterval,
+    serverGraceMinutes,
+    serverAlwaysSend,
+    serverSkipOfficialLitToday,
+  ])
+
+  function editSchedulerDraft(patch: Partial<typeof serverDraft>) {
+    setSchedulerDraft((current) => ({
+      ...current,
+      values: { ...current.values, ...patch },
+    }))
+  }
 
   const loadSessions = () => {
     api
@@ -245,7 +270,10 @@ export function SettingsView({
     setError(null)
     setNotice(null)
     try {
-      await api.schedulerUpdateSettings(parsed.patch)
+      const updated = await api.schedulerUpdateSettings(parsed.patch)
+      setSchedulerDraft((current) =>
+        syncSchedulerDraft(current, schedulerDraftFromStatus(updated), schedulerDraft.values),
+      )
       setNotice('全局调度设置已更新')
       await onChanged()
     } catch (err) {
@@ -556,7 +584,7 @@ export function SettingsView({
                         max={168}
                         className="fc-input fc-mono"
                         value={scanInterval}
-                        onChange={(e) => setScanInterval(e.target.value)}
+                        onChange={(e) => editSchedulerDraft({ scanInterval: e.target.value })}
                       />
                       <span className="fc-hint">
                         每隔几小时后台静默核对一次好友火花状态；数值越小越及时，越大越省资源。
@@ -574,7 +602,7 @@ export function SettingsView({
                         max={1440}
                         className="fc-input fc-mono"
                         value={graceMinutes}
-                        onChange={(e) => setGraceMinutes(e.target.value)}
+                        onChange={(e) => editSchedulerDraft({ graceMinutes: e.target.value })}
                       />
                       <span className="fc-hint">
                         若账号设置了固定发送时刻但到点时服务未在线，上线后在该分钟数内仍会自动补发；填 0 表示超时不补。
@@ -594,7 +622,7 @@ export function SettingsView({
                     <Switch
                       checked={skipOfficialLitToday}
                       label="定时跳过今日抖音已亮火花"
-                      onChange={setSkipOfficialLitToday}
+                      onChange={(next) => editSchedulerDraft({ skipOfficialLitToday: next })}
                     />
                   </div>
 
@@ -606,7 +634,7 @@ export function SettingsView({
                     <Switch
                       checked={alwaysSend}
                       label="到点强制再发一遍"
-                      onChange={setAlwaysSend}
+                      onChange={(next) => editSchedulerDraft({ alwaysSend: next })}
                     />
                   </div>
 
@@ -691,7 +719,7 @@ export function SettingsView({
                     <button
                       type="button"
                       className="fc-btn fc-btn-secondary fc-btn-sm"
-                      onClick={() => void openDesktopDataDir()}
+                      onClick={() => void openDesktopDataDir().catch(() => setError('打开本机数据目录失败'))}
                     >
                       打开目录
                     </button>
@@ -1270,7 +1298,9 @@ export function SettingsView({
                             type="button"
                             className="fc-btn fc-btn-secondary fc-btn-sm"
                             onClick={() =>
-                              void api.authRevokeSession(s.id).then(loadSessions)
+                              void api.authRevokeSession(s.id).then(loadSessions).catch((err) => {
+                                setError(err instanceof ApiError ? err.message : '吊销会话失败')
+                              })
                             }
                           >
                             吊销

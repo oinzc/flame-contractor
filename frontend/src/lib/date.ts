@@ -1,5 +1,7 @@
 export const WEEKDAY_POOL_LABELS = ['一', '二', '三', '四', '五', '六', '日'] as const
 
+const businessDateFormatters = new Map<string, Intl.DateTimeFormat>()
+
 const JS_WEEKDAY_ZH = ['星期日', '星期一', '星期二', '星期三', '星期四', '星期五', '星期六'] as const
 
 /**
@@ -20,12 +22,18 @@ export function formatWeekdayZh(now: Date): string {
  */
 export function dateInAccountTimezone(now: Date, timeZone: string): string {
   try {
-    const parts = new Intl.DateTimeFormat('en-CA', {
-      timeZone: timeZone || 'Asia/Shanghai',
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-    }).formatToParts(now)
+    const zone = timeZone || 'Asia/Shanghai'
+    let formatter = businessDateFormatters.get(zone)
+    if (!formatter) {
+      formatter = new Intl.DateTimeFormat('en-CA', {
+        timeZone: zone,
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+      })
+      businessDateFormatters.set(zone, formatter)
+    }
+    const parts = formatter.formatToParts(now)
     const year = parts.find((p) => p.type === 'year')?.value
     const month = parts.find((p) => p.type === 'month')?.value
     const day = parts.find((p) => p.type === 'day')?.value

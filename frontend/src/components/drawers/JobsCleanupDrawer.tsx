@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import { api, ApiError } from '../../api.ts'
+import { useDrawerLifetime } from '../../hooks/useDrawerLifetime.ts'
 import { dateInAccountTimezone } from '../../lib/date.ts'
 import {
   DELETABLE_HISTORY_JOB_STATUSES,
@@ -10,6 +11,7 @@ import {
 import type {
   Account,
   DeletableHistoryJobStatus,
+  JobsCleanupInput,
   JobsCleanupResult,
 } from '../../types.ts'
 import { DrawerShell } from '../ui/DrawerShell.tsx'
@@ -38,108 +40,77 @@ const PRESET_TABS: PillTabItem<HistoryCleanupPreset>[] = [
   { key: 'custom', label: '自定义日期' },
 ]
 
-export function JobsCleanupDrawer({
-  open,
+export function JobsCleanupDrawer(props: JobsCleanupDrawerProps) {
+  if (!props.open) return null
+  return <JobsCleanupForm {...props} key={props.selectedAccount?.id ?? ''} />
+}
+
+function JobsCleanupForm({
   accounts,
   selectedAccount,
   defaultScope,
   onClose,
   onCleaned,
 }: JobsCleanupDrawerProps) {
+  const lifetime = useDrawerLifetime()
   const [scope, setScope] = useState<'current' | 'all'>(
     selectedAccount ? defaultScope : 'all',
   )
   const [preset, setPreset] = useState<HistoryCleanupPreset>('all_before_today')
-  const [customDate, setCustomDate] = useState('')
+  const referenceTimeZone = selectedAccount?.timezone ?? accounts[0]?.timezone ?? 'Asia/Shanghai'
+  const todayIso = useMemo(
+    () => dateInAccountTimezone(new Date(), referenceTimeZone),
+    [referenceTimeZone],
+  )
+  const yesterdayIso = shiftIsoDateDays(todayIso, -1) ?? todayIso
+  const [customDate, setCustomDate] = useState(() => shiftIsoDateDays(todayIso, -7) ?? yesterdayIso)
   const [selectedStatuses, setSelectedStatuses] = useState<DeletableHistoryJobStatus[]>([
     ...DELETABLE_HISTORY_JOB_STATUSES,
   ])
-  const [preview, setPreview] = useState<JobsCleanupResult | null>(null)
-  const [loadingPreview, setLoadingPreview] = useState(false)
+  const [previewOutcome, setPreviewOutcome] = useState<{
+    query: JobsCleanupInput
+    result: JobsCleanupResult | null
+  } | null>(null)
   const [executing, setExecuting] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
   const selectedAccountId = selectedAccount?.id ?? null
-  const wasOpenRef = useRef(false)
-  const lastAccountIdRef = useRef<string | null>(selectedAccountId)
-
-  const referenceTimeZone =
-    (scope === 'current' && selectedAccount?.timezone) ||
-    selectedAccount?.timezone ||
-    accounts[0]?.timezone ||
-    'Asia/Shanghai'
-
-  const todayIso = useMemo(
-    () => dateInAccountTimezone(new Date(), referenceTimeZone),
-    [referenceTimeZone, open],
-  )
-  const yesterdayIso = useMemo(
-    () => shiftIsoDateDays(todayIso, -1) ?? todayIso,
-    [todayIso],
-  )
-
-  useEffect(() => {
-    if (!open) {
-      wasOpenRef.current = false
-      lastAccountIdRef.current = selectedAccountId
-      return
-    }
-    const openedNow = !wasOpenRef.current
-    const accountChanged = lastAccountIdRef.current !== selectedAccountId
-    wasOpenRef.current = true
-    lastAccountIdRef.current = selectedAccountId
-
-    if (!openedNow && !accountChanged) {
-      return
-    }
-
-    setScope(selectedAccountId ? defaultScope : 'all')
-    setPreset('all_before_today')
-    setCustomDate(shiftIsoDateDays(todayIso, -7) ?? yesterdayIso)
-    setSelectedStatuses([...DELETABLE_HISTORY_JOB_STATUSES])
-    setError(null)
-    setPreview(null)
-  }, [defaultScope, open, selectedAccountId, todayIso, yesterdayIso])
-
   const effectiveAccountId =
     scope === 'current' && selectedAccountId ? selectedAccountId : null
   const beforeDate = resolveCleanupBeforeDate(todayIso, preset, customDate)
   const customDateInvalid =
     preset === 'custom' && (!beforeDate || beforeDate >= todayIso)
+  const previewQuery = useMemo<JobsCleanupInput | null>(
+    () => selectedStatuses.length > 0 && !customDateInvalid
+      ? { accountId: effectiveAccountId, beforeDate, statuses: selectedStatuses, dryRun: true }
+      : null,
+    [beforeDate, customDateInvalid, effectiveAccountId, selectedStatuses],
+  )
+  const preview = previewOutcome?.query === previewQuery ? previewOutcome.result : null
+  const loadingPreview = Boolean(previewQuery && previewOutcome?.query !== previewQuery)
 
   useEffect(() => {
-    if (!open) return undefined
-    if (selectedStatuses.length === 0 || customDateInvalid) {
-      setPreview(null)
-      setLoadingPreview(false)
-      return undefined
-    }
-    let cancelled = false
-    setLoadingPreview(true)
+    if (!previewQuery) return
+    const controller = new AbortController()
+    const signal = controller.signal
+    const drawerSignal = lifetime.current
     setError(null)
-    api
-      .cleanupJobs({
-        accountId: effectiveAccountId,
-        beforeDate,
-        statuses: selectedStatuses,
-        dryRun: true,
-      })
-      .then((res) => {
-        if (!cancelled) setPreview(res)
-      })
-      .catch((err) => {
-        if (!cancelled) {
-          setPreview(null)
-          setError(err instanceof ApiError ? err.message : '预览可清理历史数量失败')
-        }
-      })
-      .finally(() => {
-        if (!cancelled) setLoadingPreview(false)
-      })
+    const timer = window.setTimeout(async () => {
+      try {
+        const result = await api.cleanupJobs(previewQuery, { signal })
+        if (signal.aborted || drawerSignal?.aborted) return
+        setPreviewOutcome({ query: previewQuery, result })
+      } catch (err) {
+        if (signal.aborted || drawerSignal?.aborted) return
+        setPreviewOutcome({ query: previewQuery, result: null })
+        setError(err instanceof ApiError ? err.message : '预览可清理历史数量失败')
+      }
+    }, 200)
     return () => {
-      cancelled = true
+      window.clearTimeout(timer)
+      controller.abort()
     }
-  }, [beforeDate, customDateInvalid, effectiveAccountId, open, selectedStatuses])
+  }, [lifetime, previewQuery])
 
   function toggleStatus(status: DeletableHistoryJobStatus) {
     if (executing) return
@@ -154,26 +125,26 @@ export function JobsCleanupDrawer({
   }, [executing, onClose])
 
   async function handleConfirmCleanup() {
-    if (!preview || preview.matchedCount <= 0 || executing || customDateInvalid) return
+    const signal = lifetime.current
+    if (!signal || signal.aborted || !previewQuery || !canExecute) return
     setExecuting(true)
     setError(null)
     try {
       const result = await api.cleanupJobs({
-        accountId: effectiveAccountId,
-        beforeDate,
-        statuses: selectedStatuses,
+        ...previewQuery,
         dryRun: false,
       })
+      if (signal.aborted) return
       const parts = [`已清理 ${result.deletedCount} 条历史记录`]
       if (result.cleanedScreenshots > 0) {
         parts.push(`释放 ${result.cleanedScreenshots} 张关联诊断截图`)
       }
       await onCleaned(parts.join('，'))
-      onClose()
+      if (!signal.aborted) onClose()
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : '批量清理历史记录失败')
+      if (!signal.aborted) setError(err instanceof ApiError ? err.message : '批量清理历史记录失败')
     } finally {
-      setExecuting(false)
+      if (!signal.aborted) setExecuting(false)
     }
   }
 
@@ -218,7 +189,7 @@ export function JobsCleanupDrawer({
 
   return (
     <DrawerShell
-      open={open}
+      open
       title="批量清理历史记录"
       subtitle="只清理早于账号今日的终态历史，严格保护当日防重发与待人工复核记录"
       footer={footer}

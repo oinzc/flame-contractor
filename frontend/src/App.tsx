@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import packageMeta from '../package.json'
-import { api, ApiError, getToken, setApiRuntime, setToken } from './api.ts'
-import { loadDesktopBootstrap, type DesktopBootstrap } from './lib/desktop.ts'
+import { api, ApiError, getToken, onUnauthorized, setApiRuntime, setToken } from './api.ts'
+import { loadDesktopBootstrap, subscribeDesktopEvents, type DesktopBootstrap } from './lib/desktop.ts'
 import {
   FEEDBACK_SYNC_THROTTLE_MS,
   FEEDBACK_THREADS_SYNC_EVENT,
@@ -14,52 +14,241 @@ import {
   syncFeedbackThreads,
 } from './lib/feedback.ts'
 import { formatProjectVersion } from './lib/links.ts'
-import { AccountManageDrawer } from './components/drawers/AccountManageDrawer.tsx'
-import { AppUpdateDrawer } from './components/drawers/AppUpdateDrawer.tsx'
-import { CreateEntityDrawer } from './components/drawers/CreateEntityDrawer.tsx'
-import { DryRunDrawer } from './components/drawers/DryRunDrawer.tsx'
-import { JobDetailDrawer } from './components/drawers/JobDetailDrawer.tsx'
-import { JobsCleanupDrawer } from './components/drawers/JobsCleanupDrawer.tsx'
-import { ScanReconcileDrawer } from './components/drawers/ScanReconcileDrawer.tsx'
-import { SendAccountDrawer } from './components/drawers/SendAccountDrawer.tsx'
-import { TargetDetailDrawer } from './components/drawers/TargetDetailDrawer.tsx'
-import { TemplateEditorDrawer } from './components/drawers/TemplateEditorDrawer.tsx'
-import { FeedbackModal } from './components/shell/FeedbackModal.tsx'
 import { Sidebar } from './components/shell/Sidebar.tsx'
 import { CheckIcon, CloseIcon, FeedbackIcon, MenuIcon } from './components/ui/Icons.tsx'
-import { JobsStatsView } from './components/views/JobsStatsView.tsx'
 import { LoginView } from './components/views/LoginView.tsx'
-import { SettingsView } from './components/views/SettingsView.tsx'
 import { TargetsWorkspaceView } from './components/views/TargetsWorkspaceView.tsx'
-import { TemplatesView } from './components/views/TemplatesView.tsx'
 import { useAppUpdate } from './hooks/useAppUpdate.ts'
 import { useBackgroundTasks } from './hooks/useBackgroundTasks.ts'
 import { useThemePreference } from './hooks/useThemePreference.ts'
 import { useWorkspaceUrlState } from './hooks/useWorkspaceUrlState.ts'
 import { dateInAccountTimezone } from './lib/date.ts'
 import { collectAccountReviewItems, deriveTargetDayMap } from './lib/workspace.ts'
-import type {
-  Account,
-  ContractTarget,
-  MessageTemplate,
-  SchedulerStatus,
-  SendJob,
-  User,
-} from './types.ts'
+import { ErrorBoundary } from './components/ui/ErrorBoundary.tsx'
+import {
+  createRequestSequence, createWorkspaceSnapshot, getAccountJobs,
+  getWorkspacePollIntervals, mergeWorkspaceSnapshot,
+} from './lib/workspaceRefresh.ts'
+import type { DrawerState, User } from './types.ts'
+
+const AccountManageDrawer = lazy(() => import('./components/drawers/AccountManageDrawer.tsx').then((module) => ({ default: module.AccountManageDrawer })))
+const AppUpdateDrawer = lazy(() => import('./components/drawers/AppUpdateDrawer.tsx').then((module) => ({ default: module.AppUpdateDrawer })))
+const CreateEntityDrawer = lazy(() => import('./components/drawers/CreateEntityDrawer.tsx').then((module) => ({ default: module.CreateEntityDrawer })))
+const DryRunDrawer = lazy(() => import('./components/drawers/DryRunDrawer.tsx').then((module) => ({ default: module.DryRunDrawer })))
+const JobDetailDrawer = lazy(() => import('./components/drawers/JobDetailDrawer.tsx').then((module) => ({ default: module.JobDetailDrawer })))
+const JobsCleanupDrawer = lazy(() => import('./components/drawers/JobsCleanupDrawer.tsx').then((module) => ({ default: module.JobsCleanupDrawer })))
+const ScanReconcileDrawer = lazy(() => import('./components/drawers/ScanReconcileDrawer.tsx').then((module) => ({ default: module.ScanReconcileDrawer })))
+const SendAccountDrawer = lazy(() => import('./components/drawers/SendAccountDrawer.tsx').then((module) => ({ default: module.SendAccountDrawer })))
+const TargetDetailDrawer = lazy(() => import('./components/drawers/TargetDetailDrawer.tsx').then((module) => ({ default: module.TargetDetailDrawer })))
+const TemplateEditorDrawer = lazy(() => import('./components/drawers/TemplateEditorDrawer.tsx').then((module) => ({ default: module.TemplateEditorDrawer })))
+const FeedbackModal = lazy(() => import('./components/shell/FeedbackModal.tsx').then((module) => ({ default: module.FeedbackModal })))
+const JobsStatsView = lazy(() => import('./components/views/JobsStatsView.tsx').then((module) => ({ default: module.JobsStatsView })))
+const SettingsView = lazy(() => import('./components/views/SettingsView.tsx').then((module) => ({ default: module.SettingsView })))
+const TemplatesView = lazy(() => import('./components/views/TemplatesView.tsx').then((module) => ({ default: module.TemplatesView })))
+
+function waitForDesktopRetry(signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal.aborted) {
+      resolve()
+      return
+    }
+    const timer = window.setTimeout(finish, 400)
+    function finish() {
+      window.clearTimeout(timer)
+      signal.removeEventListener('abort', finish)
+      resolve()
+    }
+    signal.addEventListener('abort', finish, { once: true })
+  })
+}
 
 export default function App() {
   const [currentUser, setCurrentUser] = useState<User | null>(null)
   const [authInitializing, setAuthInitializing] = useState(true)
   const [desktopBootstrap, setDesktopBootstrap] = useState<DesktopBootstrap | null>(null)
   const [bootError, setBootError] = useState<string | null>(null)
+  const authRequest = useRef<AbortController | null>(null)
+  const currentUserRef = useRef<User | null>(null)
+  const theme = useThemePreference()
 
-  const [accounts, setAccounts] = useState<Account[]>([])
-  const [targets, setTargets] = useState<ContractTarget[]>([])
-  const [templates, setTemplates] = useState<MessageTemplate[]>([])
-  const [schedulerStatus, setSchedulerStatus] = useState<SchedulerStatus | null>(null)
-  const [accountJobs, setAccountJobs] = useState<SendJob[]>([])
-  const [unresolvedReviewJobs, setUnresolvedReviewJobs] = useState<SendJob[]>([])
-  const [refreshRevision, setRefreshRevision] = useState(0)
+  useLayoutEffect(() => {
+    currentUserRef.current = currentUser
+  }, [currentUser])
+
+  const checkAuth = useCallback(async () => {
+    authRequest.current?.abort()
+    const controller = new AbortController()
+    authRequest.current = controller
+    const { signal } = controller
+    const cancelled = () => signal.aborted
+    setAuthInitializing(true)
+    setBootError(null)
+    try {
+      const desktop = await loadDesktopBootstrap()
+      if (cancelled()) return
+      if (desktop?.desktopMode && desktop.desktopToken) {
+        setDesktopBootstrap(desktop)
+        setApiRuntime({ apiBaseUrl: desktop.apiBaseUrl, desktopToken: desktop.desktopToken })
+        let lastErr: unknown = null
+        for (let attempt = 0; attempt < 25 && !cancelled(); attempt += 1) {
+          if (attempt > 0) {
+            const refreshed = await loadDesktopBootstrap().catch(() => null)
+            if (cancelled()) return
+            if (refreshed?.desktopMode && refreshed.desktopToken) {
+              setDesktopBootstrap(refreshed)
+              setApiRuntime({ apiBaseUrl: refreshed.apiBaseUrl, desktopToken: refreshed.desktopToken })
+            }
+          }
+          try {
+            const user = await api.authMe({ signal, timeoutMs: 2_000 })
+            if (!cancelled()) setCurrentUser(user)
+            return
+          } catch (err) {
+            lastErr = err
+            if (attempt < 24) await waitForDesktopRetry(signal)
+          }
+        }
+        if (cancelled()) return
+        setCurrentUser(null)
+        setBootError(
+          lastErr instanceof ApiError
+            ? `连接本机引擎失败：${lastErr.message}`
+            : '本机续火引擎尚未就绪，请重试或查看数据目录日志。',
+        )
+        return
+      }
+      if (!getToken()) {
+        setCurrentUser(null)
+        return
+      }
+      try {
+        const user = await api.authMe({ signal })
+        if (!cancelled()) setCurrentUser(user)
+      } catch (err) {
+        if (cancelled()) return
+        if (err instanceof ApiError && err.status === 401) setToken(null)
+        setCurrentUser(null)
+      }
+    } catch (err) {
+      if (cancelled()) return
+      setCurrentUser(null)
+      setBootError(err instanceof Error ? err.message : '初始化本机控制面失败')
+    } finally {
+      if (!cancelled()) setAuthInitializing(false)
+    }
+  }, [])
+
+  useEffect(() => {
+    void checkAuth()
+    return () => authRequest.current?.abort()
+  }, [checkAuth])
+
+  useEffect(() => {
+    return subscribeDesktopEvents((evt) => {
+      if (evt.type === 'backend-reconnected' && evt.payload?.apiBaseUrl) {
+        setApiRuntime({
+          apiBaseUrl: evt.payload.apiBaseUrl,
+          desktopToken: evt.payload.desktopToken,
+        })
+        setDesktopBootstrap((previous) =>
+          previous ? { ...previous, ...evt.payload } : previous,
+        )
+        if (!currentUserRef.current) {
+          void checkAuth()
+        }
+      }
+    })
+  }, [checkAuth])
+
+  const resetSession = useCallback(() => {
+    authRequest.current?.abort()
+    setToken(null)
+    setCurrentUser(null)
+    setAuthInitializing(false)
+  }, [])
+
+  useLayoutEffect(() => {
+    if (currentUser) return onUnauthorized(resetSession)
+  }, [currentUser, resetSession])
+
+  const handleLogout = useCallback(() => {
+    void api.authLogout().catch(() => { /* 本地会话立即失效 */ })
+    resetSession()
+  }, [resetSession])
+
+  const handleDesktopReconnect = useCallback((payload: { apiBaseUrl: string; desktopToken: string }) => {
+    setDesktopBootstrap((previous) => previous ? { ...previous, ...payload } : previous)
+  }, [])
+
+  if (authInitializing) {
+    return (
+      <main className="fc-auth-shell">
+        <div className="fc-hint">
+          {desktopBootstrap ? '正在启动本机续火引擎…' : '正在连接本机控制面…'}
+        </div>
+      </main>
+    )
+  }
+
+  if (bootError) {
+    return (
+      <main className="fc-auth-shell">
+        <div className="fc-card" style={{ maxWidth: 420, width: '100%' }}>
+          <h2 style={{ fontSize: 16, fontWeight: 600 }}>无法连接本机引擎</h2>
+          <p className="fc-hint">{bootError}</p>
+          <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 8 }}>
+            <button
+              type="button"
+              className="fc-btn fc-btn-primary fc-btn-sm"
+              onClick={() => void checkAuth()}
+            >
+              重新连接
+            </button>
+          </div>
+        </div>
+      </main>
+    )
+  }
+
+  if (!currentUser) {
+    return (
+      <LoginView
+        themePreference={theme.preference}
+        onChangeTheme={theme.setPreference}
+        onAuthed={() => void checkAuth()}
+      />
+    )
+  }
+
+  return (
+    <AuthenticatedWorkspace
+      key={currentUser.id}
+      currentUser={currentUser}
+      desktopBootstrap={desktopBootstrap}
+      theme={theme}
+      onLogout={handleLogout}
+      onDesktopReconnect={handleDesktopReconnect}
+    />
+  )
+}
+
+interface AuthenticatedWorkspaceProps {
+  currentUser: User
+  desktopBootstrap: DesktopBootstrap | null
+  theme: ReturnType<typeof useThemePreference>
+  onLogout: () => void
+  onDesktopReconnect: (payload: { apiBaseUrl: string; desktopToken: string }) => void
+}
+
+function AuthenticatedWorkspace({
+  currentUser,
+  desktopBootstrap,
+  theme: { preference: themePreference, resolvedTheme, setPreference: setThemePreference },
+  onLogout,
+  onDesktopReconnect,
+}: AuthenticatedWorkspaceProps) {
+  const [snapshot, setSnapshot] = useState(createWorkspaceSnapshot)
+  const { accounts, targets, templates, schedulerStatus, refreshRevision } = snapshot
   const [globalError, setGlobalError] = useState<string | null>(null)
   const [jobsCleanupNotice, setJobsCleanupNotice] = useState<{ id: number; text: string } | null>(
     null,
@@ -111,12 +300,6 @@ export default function App() {
   const appVersionLabel = formatProjectVersion(desktopBootstrap?.version ?? packageMeta.version)
 
   const {
-    preference: themePreference,
-    resolvedTheme,
-    setPreference: setThemePreference,
-  } = useThemePreference()
-
-  const {
     selectedAccountId,
     setSelectedAccountId,
     view,
@@ -124,167 +307,162 @@ export default function App() {
     drawer,
     setDrawer,
     closeDrawer,
-  } = useWorkspaceUrlState(accounts, Boolean(currentUser))
+  } = useWorkspaceUrlState(accounts, snapshot.jobsAccountId !== null)
 
-  const checkAuth = useCallback(async () => {
-    setAuthInitializing(true)
-    setBootError(null)
-    try {
-      const desktop = await loadDesktopBootstrap()
-      if (desktop?.desktopMode && desktop.desktopToken) {
-        setDesktopBootstrap(desktop)
-        setApiRuntime({
-          apiBaseUrl: desktop.apiBaseUrl,
-          desktopToken: desktop.desktopToken,
-        })
-        // 桌面版冷启动时 Sidecar 可能仍在执行迁移；最多温和重试 25 次（约 10 秒）。
-        let lastErr: unknown = null
-        for (let attempt = 0; attempt < 25; attempt += 1) {
-          try {
-            const user = await api.authMe()
-            setCurrentUser(user)
-            return
-          } catch (err) {
-            lastErr = err
-            await new Promise((resolve) => window.setTimeout(resolve, 400))
-          }
-        }
-        setCurrentUser(null)
-        setBootError(
-          lastErr instanceof ApiError
-            ? `连接本机引擎失败：${lastErr.message}`
-            : '本机续火引擎尚未就绪，请重试或查看数据目录日志。',
-        )
-        return
-      }
+  const selectedAccount = useMemo(
+    () => accounts.find((account) => account.id === selectedAccountId) ?? accounts[0] ?? null,
+    [accounts, selectedAccountId],
+  )
+  const activeAccountId = selectedAccount?.id ?? ''
+  const { accountJobs, unresolvedReviewJobs } = getAccountJobs(snapshot, activeAccountId)
+  const requestSeqRef = useRef(createRequestSequence())
+  const activeRef = useRef(false)
+  const selectionRef = useRef({ requested: selectedAccountId, active: activeAccountId })
+  const drawerRef = useRef(drawer)
+  const lastActivityRef = useRef<number | null>(null)
+  const lastRefreshRef = useRef({ workspace: 0, scheduler: 0, foreground: 0 })
+  const wakePollRef = useRef<() => void>(() => {})
 
-      const token = getToken()
-      if (!token) {
-        setCurrentUser(null)
-        return
-      }
-      try {
-        const user = await api.authMe()
-        setCurrentUser(user)
-      } catch (err) {
-        if (err instanceof ApiError && err.status === 401) {
-          setToken(null)
-        }
-        setCurrentUser(null)
-      }
-    } catch (err) {
-      setCurrentUser(null)
-      setBootError(err instanceof Error ? err.message : '初始化本机控制面失败')
-    } finally {
-      setAuthInitializing(false)
+  useLayoutEffect(() => {
+    activeRef.current = true
+    return () => {
+      activeRef.current = false
+      requestSeqRef.current.cancel()
     }
   }, [])
 
-  useEffect(() => {
-    void checkAuth()
-  }, [checkAuth])
+  useLayoutEffect(() => {
+    selectionRef.current = { requested: selectedAccountId, active: activeAccountId }
+    drawerRef.current = drawer
+  }, [selectedAccountId, activeAccountId, drawer])
 
-  const refresh = useCallback(async () => {
-    if (!currentUser) return
+  const markActivity = useCallback(() => {
+    lastActivityRef.current = Date.now()
+    wakePollRef.current()
+  }, [])
+
+  const loadData = useCallback(async (
+    scope: 'full' | 'incremental' | 'scheduler',
+    invalidateJobs = false,
+  ) => {
+    if (!activeRef.current) return
+    const request = requestSeqRef.current.start()
+    const options = { signal: request.signal }
+    const now = Date.now()
+    lastRefreshRef.current.scheduler = now
+    if (scope === 'full') lastRefreshRef.current.workspace = now
+    if (scope !== 'scheduler') lastRefreshRef.current.foreground = now
+
     try {
-      const [acctList, targetList, templateList, sched] = await Promise.all([
-        api.accounts(),
-        api.targets(),
-        api.templates(),
-        api.schedulerStatus().catch(() => null),
-      ])
-      setAccounts(acctList)
-      setTargets(targetList)
-      setTemplates(templateList)
-      if (sched) setSchedulerStatus(sched)
-      setGlobalError(null)
-
-      const activeId =
-        acctList.find((a) => a.id === selectedAccountId)?.id ?? acctList[0]?.id ?? ''
-      if (activeId) {
-        const [recentPage, reviewPage] = await Promise.all([
-          api.listJobs({ accountId: activeId, limit: 100 }),
-          api.listJobs({
-            accountId: activeId,
-            status: 'unknown_requires_review',
-            limit: 100,
-          }),
-        ])
-        setAccountJobs(recentPage.items)
-        setUnresolvedReviewJobs(reviewPage.items)
-      } else {
-        setAccountJobs([])
-        setUnresolvedReviewJobs([])
-      }
-      setRefreshRevision((n) => n + 1)
-    } catch (err) {
-      if (err instanceof ApiError && err.status === 401) {
-        setToken(null)
-        setCurrentUser(null)
+      const scheduler = api.schedulerStatus(options)
+      if (scope === 'scheduler') {
+        const next = await scheduler
+        if (request.isCurrent()) {
+          setSnapshot((previous) => mergeWorkspaceSnapshot(previous, { schedulerStatus: next }))
+        }
         return
       }
-      setGlobalError(err instanceof ApiError ? err.message : '同步本机控制台状态失败')
+
+      const fetchJobs = (accountId: string) => accountId
+        ? Promise.all([
+            api.listJobs({ accountId, limit: 100 }, options),
+            api.listJobs({ accountId, status: 'unknown_requires_review', limit: 100 }, options),
+          ])
+        : Promise.resolve(null)
+      const schedulerSnapshot = scheduler.catch((err: unknown) => {
+        if (err instanceof ApiError && err.status === 401) throw err
+        return undefined
+      })
+      let patch
+      if (scope === 'full') {
+        const accountsRequest = api.accounts(options)
+        const accountSelection = selectionRef.current
+        const jobs = accountsRequest.then(async (nextAccounts) => {
+          const accountId = nextAccounts.find((account) => account.id === accountSelection.requested)?.id
+            ?? nextAccounts[0]?.id ?? ''
+          return { accountId, pages: await fetchJobs(accountId) }
+        })
+        const [nextAccounts, nextTargets, nextTemplates, { accountId, pages }, nextScheduler] =
+          await Promise.all([accountsRequest, api.targets(options), api.templates(options), jobs, schedulerSnapshot])
+        patch = {
+          accounts: nextAccounts,
+          targets: nextTargets,
+          templates: nextTemplates,
+          schedulerStatus: nextScheduler,
+          jobsAccountId: accountId,
+          accountJobs: pages?.[0].items ?? [],
+          unresolvedReviewJobs: pages?.[1].items ?? [],
+        }
+      } else {
+        const accountId = selectionRef.current.active
+        const [pages, nextScheduler] = await Promise.all([fetchJobs(accountId), schedulerSnapshot])
+        patch = {
+          schedulerStatus: nextScheduler,
+          jobsAccountId: accountId,
+          accountJobs: pages?.[0].items ?? [],
+          unresolvedReviewJobs: pages?.[1].items ?? [],
+        }
+      }
+
+      if (request.isCurrent()) {
+        setSnapshot((previous) => mergeWorkspaceSnapshot(previous, patch, invalidateJobs))
+        setGlobalError(null)
+      }
+    } catch (err) {
+      if (request.isCurrent()) {
+        requestSeqRef.current.cancel()
+        if (scope !== 'scheduler' && !(err instanceof ApiError && err.status === 401)) {
+          setGlobalError(err instanceof Error ? err.message : '同步本机控制台状态失败')
+        }
+      }
+    } finally {
+      request.finish()
     }
-  }, [currentUser, selectedAccountId])
+  }, [])
 
-  useEffect(() => {
-    if (!currentUser) return
-    void refresh()
-  }, [currentUser, refresh])
+  const refresh = useCallback(async () => {
+    if (!activeRef.current) return
+    markActivity()
+    await loadData('full', true)
+  }, [loadData, markActivity])
 
-  // 15s foreground workspace refresh
+  // Schedule the initial load after the StrictMode setup/cleanup probe.
   useEffect(() => {
-    if (!currentUser) return undefined
-    const timer = window.setInterval(() => {
-      if (!document.hidden) void refresh()
-    }, 15000)
-    return () => window.clearInterval(timer)
-  }, [currentUser, refresh])
-
-  // 3s lightweight scheduler status poll when enabled
-  useEffect(() => {
-    if (!currentUser || !schedulerStatus?.enabled) return undefined
     let cancelled = false
-    const timer = window.setInterval(() => {
-      if (document.hidden) return
-      api
-        .schedulerStatus()
-        .then((next) => {
-          if (!cancelled) setSchedulerStatus(next)
-        })
-        .catch(() => {
-          /* silent background poll */
-        })
-    }, 3000)
-    return () => {
-      cancelled = true
-      window.clearInterval(timer)
+    queueMicrotask(() => {
+      if (!cancelled) void loadData('full')
+    })
+    return () => { cancelled = true }
+  }, [loadData])
+
+  const changeAccount = useCallback((id: string) => {
+    if (id !== selectionRef.current.active) {
+      requestSeqRef.current.cancel()
+      setSnapshot((previous) => mergeWorkspaceSnapshot(previous, {
+        jobsAccountId: null, accountJobs: [], unresolvedReviewJobs: [],
+      }))
+      markActivity()
     }
-  }, [currentUser, schedulerStatus?.enabled])
+    setSelectedAccountId(id)
+  }, [markActivity, setSelectedAccountId])
+
+  useEffect(() => {
+    if (activeAccountId && snapshot.jobsAccountId !== activeAccountId && !requestSeqRef.current.pending) {
+      void loadData('incremental')
+    }
+  }, [activeAccountId, loadData, snapshot.jobsAccountId])
 
   const handleOpenUpdateDrawer = useCallback(() => {
+    markActivity()
     setDrawer({ kind: 'app-update' })
-  }, [setDrawer])
+  }, [markActivity, setDrawer])
 
   const handleBackendReconnected = useCallback(
     (payload: { apiBaseUrl: string; desktopToken: string }) => {
-      setDesktopBootstrap((prev) =>
-        prev
-          ? {
-              ...prev,
-              apiBaseUrl: payload.apiBaseUrl,
-              desktopToken: payload.desktopToken,
-            }
-          : prev,
-      )
-      setGlobalError(null)
-      if (currentUser) {
-        void refresh()
-      } else {
-        void checkAuth()
-      }
+      onDesktopReconnect(payload)
+      void refresh()
     },
-    [checkAuth, currentUser, refresh],
+    [onDesktopReconnect, refresh],
   )
 
   const appUpdate = useAppUpdate({
@@ -302,10 +480,79 @@ export default function App() {
     onDataChanged: refresh,
   })
 
-  const selectedAccount = useMemo(
-    () => accounts.find((a) => a.id === selectedAccountId) ?? accounts[0] ?? null,
-    [accounts, selectedAccountId],
+  const running = Boolean(
+    schedulerStatus?.runningAccounts.length ||
+    schedulerStatus?.autoScans.some((scan) => scan.status === 'running') ||
+    tasks.scanTask?.status === 'running' ||
+    tasks.autoScanTask?.status === 'running' ||
+    tasks.identityTask?.status === 'running' ||
+    tasks.sendTask?.status === 'running',
   )
+
+  useEffect(() => {
+    let timer: number | undefined
+    let disposed = false
+    const canPoll = () => !disposed && !document.hidden
+    const deadlines = () => {
+      const intervals = getWorkspacePollIntervals(running, lastActivityRef.current, Date.now())
+      const last = lastRefreshRef.current
+      return {
+        full: last.workspace + intervals.workspace,
+        scheduler: last.scheduler + intervals.scheduler,
+      }
+    }
+
+    function schedule() {
+      window.clearTimeout(timer)
+      if (!canPoll()) return
+      const due = deadlines()
+      const delay = Math.max(0, Math.min(due.full, due.scheduler) - Date.now())
+      timer = window.setTimeout(tick, requestSeqRef.current.pending ? Math.max(delay, 1_000) : delay)
+    }
+
+    async function tick() {
+      if (!canPoll()) return
+      if (!requestSeqRef.current.pending) {
+        const now = Date.now()
+        const due = deadlines()
+        if (due.full <= now) await loadData('full')
+        else if (due.scheduler <= now) await loadData('scheduler')
+      }
+      schedule()
+    }
+
+    function resume(force: boolean) {
+      if (!canPoll()) return
+      if (!requestSeqRef.current.pending &&
+          (force || Date.now() - lastRefreshRef.current.foreground > 5_000)) {
+        const loaded = lastRefreshRef.current.workspace > 0 && selectionRef.current.active
+        void loadData(loaded ? 'incremental' : 'full').then(schedule)
+      }
+      schedule()
+    }
+
+    const onVisibility = () => {
+      if (document.hidden) window.clearTimeout(timer)
+      else resume(false)
+    }
+    const onOnline = () => resume(true)
+
+    wakePollRef.current = schedule
+    document.addEventListener('visibilitychange', onVisibility)
+    window.addEventListener('online', onOnline)
+    schedule()
+    return () => {
+      disposed = true
+      window.clearTimeout(timer)
+      document.removeEventListener('visibilitychange', onVisibility)
+      window.removeEventListener('online', onOnline)
+    }
+  }, [loadData, running])
+
+  const openDrawer = useCallback((next: DrawerState) => {
+    markActivity()
+    setDrawer(next)
+  }, [markActivity, setDrawer])
 
   const accountTargets = useMemo(
     () =>
@@ -360,56 +607,6 @@ export default function App() {
     [accountTargets, drawer],
   )
 
-  async function handleLogout() {
-    try {
-      await api.authLogout()
-    } catch {
-      /* ignore */
-    }
-    setToken(null)
-    setCurrentUser(null)
-  }
-
-  if (authInitializing) {
-    return (
-      <main className="fc-auth-shell">
-        <div className="fc-hint">
-          {desktopBootstrap ? '正在启动本机续火引擎…' : '正在连接本机控制面…'}
-        </div>
-      </main>
-    )
-  }
-
-  if (bootError) {
-    return (
-      <main className="fc-auth-shell">
-        <div className="fc-card" style={{ maxWidth: 420, width: '100%' }}>
-          <h2 style={{ fontSize: 16, fontWeight: 600 }}>无法连接本机引擎</h2>
-          <p className="fc-hint">{bootError}</p>
-          <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 8 }}>
-            <button
-              type="button"
-              className="fc-btn fc-btn-primary fc-btn-sm"
-              onClick={() => void checkAuth()}
-            >
-              重新连接
-            </button>
-          </div>
-        </div>
-      </main>
-    )
-  }
-
-  if (!currentUser) {
-    return (
-      <LoginView
-        themePreference={themePreference}
-        onChangeTheme={setThemePreference}
-        onAuthed={() => void checkAuth()}
-      />
-    )
-  }
-
   return (
     <div className="fc-app">
       {/* Mobile Header (< 768px) */}
@@ -458,17 +655,17 @@ export default function App() {
           tasks={tasks}
           onCloseMobile={() => setMobileNavOpen(false)}
           onSelectAccount={(id) => {
-            setSelectedAccountId(id)
+            changeAccount(id)
             if (view === 'templates' || view === 'settings') {
               setView('targets')
             }
           }}
           onSelectView={setView}
           onChangeTheme={setThemePreference}
-          onCreateAccount={() => setDrawer({ kind: 'create-account' })}
+          onCreateAccount={() => openDrawer({ kind: 'create-account' })}
           onInspectScan={() => {
             setView('targets')
-            setDrawer({ kind: 'scan-reconcile' })
+            openDrawer({ kind: 'scan-reconcile' })
           }}
           onOpenFeedback={handleOpenFeedbackModal}
           onOpenUpdate={handleOpenUpdateDrawer}
@@ -504,7 +701,7 @@ export default function App() {
                   type="button"
                   className="fc-btn fc-btn-ghost fc-btn-icon"
                   aria-label="关闭升级完成提示"
-                  onClick={() => void appUpdate.dismissPostUpgradeNotice()}
+                  onClick={() => void appUpdate.dismissPostUpgradeNotice().catch(() => setGlobalError('关闭升级提示失败'))}
                 >
                   <CloseIcon width={14} height={14} />
                 </button>
@@ -518,202 +715,228 @@ export default function App() {
             </div>
           )}
 
-          {view === 'targets' && (
-            <TargetsWorkspaceView
-              account={selectedAccount}
-              targets={targets}
-              templates={templates}
-              dayMap={dayMap}
-              attentionItems={attentionItems}
-              todaySchedule={todaySchedule}
-              browserRuntime={schedulerStatus?.browserRuntime ?? null}
-              drawer={drawer}
-              onOpenDrawer={setDrawer}
-              onChanged={refresh}
-            />
-          )}
+          <ErrorBoundary key={view}>
+            <Suspense fallback={<div className="fc-hint" role="status">正在加载页面…</div>}>
+              {view === 'targets' && (
+                <TargetsWorkspaceView
+                  account={selectedAccount}
+                  targets={targets}
+                  templates={templates}
+                  dayMap={dayMap}
+                  attentionItems={attentionItems}
+                  todaySchedule={todaySchedule}
+                  browserRuntime={schedulerStatus?.browserRuntime ?? null}
+                  drawer={drawer}
+                  onOpenDrawer={openDrawer}
+                  onChanged={refresh}
+                />
+              )}
 
-          {view === 'jobs' && (
-            <JobsStatsView
-              accounts={accounts}
-              selectedAccount={selectedAccount}
-              targets={targets}
-              templates={templates}
-              selectedJobId={drawer.kind === 'job-detail' ? drawer.jobId : null}
-              refreshRevision={refreshRevision}
-              externalNotice={jobsCleanupNotice}
-              onInspectJob={(jobId) => setDrawer({ kind: 'job-detail', jobId })}
-              onOpenCleanup={(defaultScope) => setDrawer({ kind: 'jobs-cleanup', defaultScope })}
-              onJobDeleted={(jobId) => {
-                if (drawer.kind === 'job-detail' && drawer.jobId === jobId) {
-                  closeDrawer()
-                }
-              }}
-              onChanged={refresh}
-            />
-          )}
+              {view === 'jobs' && (
+                <JobsStatsView
+                  accounts={accounts}
+                  selectedAccount={selectedAccount}
+                  targets={targets}
+                  templates={templates}
+                  selectedJobId={drawer.kind === 'job-detail' ? drawer.jobId : null}
+                  refreshRevision={refreshRevision}
+                  externalNotice={jobsCleanupNotice}
+                  onInspectJob={(jobId) => setDrawer({ kind: 'job-detail', jobId })}
+                  onOpenCleanup={(defaultScope) => setDrawer({ kind: 'jobs-cleanup', defaultScope })}
+                  onJobDeleted={(jobId) => {
+                    if (drawer.kind === 'job-detail' && drawer.jobId === jobId) {
+                      closeDrawer()
+                    }
+                  }}
+                  onChanged={refresh}
+                />
+              )}
 
-          {view === 'templates' && (
-            <TemplatesView
-              templates={templates}
-              drawer={drawer}
-              onOpenDrawer={setDrawer}
-              onChanged={refresh}
-            />
-          )}
+              {view === 'templates' && (
+                <TemplatesView
+                  templates={templates}
+                  drawer={drawer}
+                  onOpenDrawer={openDrawer}
+                  onChanged={refresh}
+                />
+              )}
 
-          {view === 'settings' && (
-            <SettingsView
-              user={currentUser}
-              accounts={accounts}
-              schedulerStatus={schedulerStatus}
-              desktopBootstrap={desktopBootstrap}
-              themePreference={themePreference}
-              resolvedTheme={resolvedTheme}
-              unreadFeedbackCount={unreadFeedbackCount}
-              appUpdate={appUpdate}
-              onOpenUpdateDrawer={handleOpenUpdateDrawer}
-              onChangeTheme={setThemePreference}
-              onChanged={refresh}
-              onLogout={() => void handleLogout()}
-            />
-          )}
+              {view === 'settings' && (
+                <SettingsView
+                  user={currentUser}
+                  accounts={accounts}
+                  schedulerStatus={schedulerStatus}
+                  desktopBootstrap={desktopBootstrap}
+                  themePreference={themePreference}
+                  resolvedTheme={resolvedTheme}
+                  unreadFeedbackCount={unreadFeedbackCount}
+                  appUpdate={appUpdate}
+                  onOpenUpdateDrawer={handleOpenUpdateDrawer}
+                  onChangeTheme={setThemePreference}
+                  onChanged={refresh}
+                  onLogout={onLogout}
+                />
+              )}
+            </Suspense>
+          </ErrorBoundary>
         </main>
 
-        {/* Unified Right Context Drawer */}
-        {selectedAccount && drawer.kind === 'target-detail' && (
-          <TargetDetailDrawer
-            open
-            account={selectedAccount}
-            target={activeTargetForDrawer}
-            templates={templates}
-            daySummary={activeTargetForDrawer ? dayMap.get(activeTargetForDrawer.id) : undefined}
-            accountJobs={accountJobs}
-            unresolvedReviewJobs={unresolvedReviewJobs}
-            activeTab={drawer.tab}
-            tasks={tasks}
-            onTabChange={(tab) =>
-              setDrawer({ kind: 'target-detail', targetId: drawer.targetId, tab })
-            }
-            onInspectJob={(jobId) => setDrawer({ kind: 'job-detail', jobId })}
-            onClose={closeDrawer}
-            onChanged={refresh}
-          />
-        )}
+        <ErrorBoundary key={drawer.kind} onDismiss={closeDrawer}>
+          <Suspense fallback={null}>
+            {/* Unified Right Context Drawer */}
+            {selectedAccount && drawer.kind === 'target-detail' && (
+              <TargetDetailDrawer
+                open
+                account={selectedAccount}
+                target={activeTargetForDrawer}
+                templates={templates}
+                daySummary={activeTargetForDrawer ? dayMap.get(activeTargetForDrawer.id) : undefined}
+                accountJobs={accountJobs}
+                unresolvedReviewJobs={unresolvedReviewJobs}
+                activeTab={drawer.tab}
+                tasks={tasks}
+                onTabChange={(tab) =>
+                  setDrawer({ kind: 'target-detail', targetId: drawer.targetId, tab })
+                }
+                onInspectJob={(jobId) => setDrawer({ kind: 'job-detail', jobId })}
+                onClose={closeDrawer}
+                onChanged={refresh}
+              />
+            )}
 
-        <JobDetailDrawer
-          open={drawer.kind === 'job-detail'}
-          jobId={drawer.kind === 'job-detail' ? drawer.jobId : null}
-          externalJobSnapshot={
-            drawer.kind === 'job-detail'
-              ? ([...unresolvedReviewJobs, ...accountJobs].find((j) => j.id === drawer.jobId) ??
-                null)
-              : null
-          }
-          accounts={accounts}
-          targets={targets}
-          templates={templates}
-          onClose={closeDrawer}
-          onChanged={refresh}
-        />
+            {drawer.kind === 'job-detail' && (
+              <JobDetailDrawer
+                open
+                jobId={drawer.jobId}
+                externalJobSnapshot={
+                  unresolvedReviewJobs.find((job) => job.id === drawer.jobId) ??
+                  accountJobs.find((job) => job.id === drawer.jobId) ?? null
+                }
+                accounts={accounts}
+                targets={targets}
+                templates={templates}
+                onClose={closeDrawer}
+                onChanged={refresh}
+              />
+            )}
 
-        <JobsCleanupDrawer
-          open={drawer.kind === 'jobs-cleanup'}
-          accounts={accounts}
-          selectedAccount={selectedAccount}
-          defaultScope={
-            drawer.kind === 'jobs-cleanup'
-              ? (drawer.defaultScope ?? (selectedAccount ? 'current' : 'all'))
-              : (selectedAccount ? 'current' : 'all')
-          }
-          onClose={closeDrawer}
-          onCleaned={async (summary) => {
-            setJobsCleanupNotice({ id: Date.now(), text: summary })
-            await refresh()
-          }}
-        />
+            {drawer.kind === 'jobs-cleanup' && (
+              <JobsCleanupDrawer
+                open
+                accounts={accounts}
+                selectedAccount={selectedAccount}
+                defaultScope={drawer.defaultScope ?? (selectedAccount ? 'current' : 'all')}
+                onClose={closeDrawer}
+                onCleaned={async (summary) => {
+                  setJobsCleanupNotice({ id: Date.now(), text: summary })
+                  await refresh()
+                }}
+              />
+            )}
 
-        <SendAccountDrawer
-          open={drawer.kind === 'send-account'}
-          account={selectedAccount}
-          targets={targets}
-          dayMap={dayMap}
-          tasks={tasks}
-          onClose={closeDrawer}
-        />
+            {drawer.kind === 'send-account' && (
+              <SendAccountDrawer
+                open
+                account={selectedAccount}
+                targets={targets}
+                dayMap={dayMap}
+                tasks={tasks}
+                onClose={closeDrawer}
+              />
+            )}
 
-        <ScanReconcileDrawer
-          open={drawer.kind === 'scan-reconcile'}
-          account={selectedAccount}
-          targets={targets}
-          templates={templates}
-          tasks={tasks}
-          onClose={closeDrawer}
-          onChanged={refresh}
-        />
+            {drawer.kind === 'scan-reconcile' && (
+              <ScanReconcileDrawer
+                open
+                account={selectedAccount}
+                targets={targets}
+                templates={templates}
+                tasks={tasks}
+                onClose={closeDrawer}
+                onChanged={refresh}
+              />
+            )}
 
-        <AccountManageDrawer
-          open={drawer.kind === 'account-manage'}
-          account={selectedAccount}
-          onClose={closeDrawer}
-          onChanged={refresh}
-          onDeleted={refresh}
-        />
+            {drawer.kind === 'account-manage' && (
+              <AccountManageDrawer
+                open
+                account={selectedAccount}
+                onClose={closeDrawer}
+                onChanged={refresh}
+                onDeleted={refresh}
+              />
+            )}
 
-        <DryRunDrawer
-          open={drawer.kind === 'dry-run'}
-          account={selectedAccount}
-          canManageSelectors={currentUser.isSuperuser}
-          onClose={closeDrawer}
-          onChanged={refresh}
-        />
+            {drawer.kind === 'dry-run' && (
+              <DryRunDrawer
+                open
+                account={selectedAccount}
+                canManageSelectors={currentUser.isSuperuser}
+                onClose={closeDrawer}
+                onChanged={refresh}
+              />
+            )}
 
-        <CreateEntityDrawer
-          mode={
-            drawer.kind === 'create-account' || drawer.kind === 'create-target'
-              ? drawer.kind
-              : null
-          }
-          selectedAccount={selectedAccount}
-          templates={templates}
-          onClose={closeDrawer}
-          onAccountCreated={async (created) => {
-            await refresh()
-            setSelectedAccountId(created.id)
-            setView('targets')
-            setDrawer({ kind: 'account-manage' })
-          }}
-          onTargetCreated={refresh}
-        />
+            {(drawer.kind === 'create-account' || drawer.kind === 'create-target') && (
+              <CreateEntityDrawer
+                mode={drawer.kind}
+                selectedAccount={selectedAccount}
+                templates={templates}
+                onClose={closeDrawer}
+                onAccountCreated={async (created) => {
+                  const opened = drawerRef.current
+                  await refresh()
+                  if (!activeRef.current || drawerRef.current !== opened) return
+                  changeAccount(created.id)
+                  setView('targets')
+                  setDrawer({ kind: 'account-manage' })
+                }}
+                onTargetCreated={refresh}
+              />
+            )}
 
-        <TemplateEditorDrawer
-          open={drawer.kind === 'template-editor'}
-          templateId={drawer.kind === 'template-editor' ? drawer.templateId : null}
-          templates={templates}
-          sampleTargets={accountTargets.length > 0 ? accountTargets : targets.filter((t) => t.deletedAt === null)}
-          onClose={closeDrawer}
-          onSaved={async (saved) => {
-            await refresh()
-            setDrawer({ kind: 'template-editor', templateId: saved.id })
-          }}
-        />
+            {drawer.kind === 'template-editor' && (
+              <TemplateEditorDrawer
+                open
+                templateId={drawer.templateId}
+                templates={templates}
+                sampleTargets={accountTargets.length > 0 ? accountTargets : targets.filter((t) => t.deletedAt === null)}
+                onClose={closeDrawer}
+                onSaved={async (saved) => {
+                  const opened = drawerRef.current
+                  await refresh()
+                  if (!activeRef.current || drawerRef.current !== opened) return
+                  setDrawer({ kind: 'template-editor', templateId: saved.id })
+                }}
+              />
+            )}
 
-        <AppUpdateDrawer
-          open={drawer.kind === 'app-update'}
-          canManageWebSettings={Boolean(currentUser.isSuperuser)}
-          update={appUpdate}
-          onClose={closeDrawer}
-        />
+            {drawer.kind === 'app-update' && (
+              <AppUpdateDrawer
+                open
+                canManageWebSettings={Boolean(currentUser.isSuperuser)}
+                update={appUpdate}
+                onClose={closeDrawer}
+              />
+            )}
+          </Suspense>
+        </ErrorBoundary>
       </div>
 
-      <FeedbackModal
-        open={feedbackModalOpen}
-        isDesktop={isDesktop}
-        appVersionLabel={appVersionLabel}
-        browserRuntimeLabel={schedulerStatus?.browserRuntime?.label ?? null}
-        unreadFeedbackCount={unreadFeedbackCount}
-        onClose={handleCloseFeedbackModal}
-      />
+      {feedbackModalOpen && (
+        <ErrorBoundary onDismiss={handleCloseFeedbackModal}>
+          <Suspense fallback={null}>
+            <FeedbackModal
+              open
+              isDesktop={isDesktop}
+              appVersionLabel={appVersionLabel}
+              browserRuntimeLabel={schedulerStatus?.browserRuntime?.label ?? null}
+              unreadFeedbackCount={unreadFeedbackCount}
+              onClose={handleCloseFeedbackModal}
+            />
+          </Suspense>
+        </ErrorBoundary>
+      )}
     </div>
   )
 }

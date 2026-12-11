@@ -1,5 +1,21 @@
 import type { AccountStatus, FailureClass, JobStatus, ScheduleStatus } from '../types.ts'
 
+const LOCAL_DATE_TIME_FORMATTER = new Intl.DateTimeFormat('zh-CN', {
+  year: 'numeric',
+  month: 'numeric',
+  day: 'numeric',
+  hour: 'numeric',
+  minute: 'numeric',
+  second: 'numeric',
+  hour12: false,
+})
+const LOCAL_TIME_FORMATTER = new Intl.DateTimeFormat('zh-CN', {
+  hour: 'numeric',
+  minute: 'numeric',
+  second: 'numeric',
+  hour12: false,
+})
+
 export type StatusTone = 'neutral' | 'ok' | 'warn' | 'err' | 'spark'
 
 export const ACCOUNT_STATUS_LABELS: Record<AccountStatus, string> = {
@@ -118,14 +134,14 @@ export function formatDateTime(value: string | null): string {
   if (!value) return '—'
   const date = parseBackendTime(value)
   if (Number.isNaN(date.getTime())) return value
-  return date.toLocaleString('zh-CN', { hour12: false })
+  return LOCAL_DATE_TIME_FORMATTER.format(date)
 }
 
 export function formatTimeHM(value: string | null): string {
   if (!value) return '—'
   const date = parseBackendTime(value)
   if (Number.isNaN(date.getTime())) return value
-  return date.toLocaleTimeString('zh-CN', { hour12: false })
+  return LOCAL_TIME_FORMATTER.format(date)
 }
 
 export function formatDateOnly(value: string | null): string {

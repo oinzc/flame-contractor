@@ -1,6 +1,8 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useEffectEvent, useMemo, useState } from 'react'
 import { api, ApiError } from '../../api.ts'
 import type { BackgroundTasksController } from '../../hooks/useBackgroundTasks.ts'
+import { useDrawerLifetime } from '../../hooks/useDrawerLifetime.ts'
+import { shouldSyncDrawerDraft } from '../../lib/drawerState.ts'
 import {
   FAILURE_CLASS_LABELS,
   JOB_STATUS_LABELS,
@@ -38,8 +40,18 @@ export interface TargetDetailDrawerProps {
 
 const HHMM_RE = /^([01]\d|2[0-3]):[0-5]\d$/
 
-export function TargetDetailDrawer({
-  open,
+export function TargetDetailDrawer(props: TargetDetailDrawerProps) {
+  if (!props.open || !props.target) return null
+  return (
+    <TargetDetailForm
+      {...props}
+      key={JSON.stringify([props.account.id, props.target.id])}
+      target={props.target}
+    />
+  )
+}
+
+function TargetDetailForm({
   account,
   target,
   templates,
@@ -52,13 +64,19 @@ export function TargetDetailDrawer({
   onInspectJob,
   onClose,
   onChanged,
-}: TargetDetailDrawerProps) {
-  const [templateId, setTemplateId] = useState('')
-  const [sendTimeHhmm, setSendTimeHhmm] = useState('')
+}: Omit<TargetDetailDrawerProps, 'target'> & { target: ContractTarget }) {
+  const lifetime = useDrawerLifetime()
+  const serverTemplateId = target.templateId ?? ''
+  const serverSendTime = target.sendTimeHhmm ?? ''
+  const [templateId, setTemplateId] = useState(serverTemplateId)
+  const [sendTimeHhmm, setSendTimeHhmm] = useState(serverSendTime)
+  const [savedRule, setSavedRule] = useState(() =>
+    JSON.stringify([serverTemplateId, serverSendTime]),
+  )
   const [savingRule, setSavingRule] = useState(false)
 
   const [sendMode, setSendMode] = useState<'template' | 'text'>('template')
-  const [sendTemplateId, setSendTemplateId] = useState('')
+  const [selectedSendTemplateId, setSendTemplateId] = useState<string | null>(null)
   const [customText, setCustomText] = useState('')
   const [sendingNow, setSendingNow] = useState(false)
   const [busyJobId, setBusyJobId] = useState<string | null>(null)
@@ -66,31 +84,34 @@ export function TargetDetailDrawer({
   const [notice, setNotice] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
 
+  const syncRule = useEffectEvent((nextTemplateId: string, nextSendTime: string) => {
+    const current = JSON.stringify([templateId, sendTimeHhmm])
+    const incoming = JSON.stringify([nextTemplateId, nextSendTime])
+    if (!shouldSyncDrawerDraft(savedRule, incoming, current !== savedRule)) return
+    setTemplateId(nextTemplateId)
+    setSendTimeHhmm(nextSendTime)
+    setSavedRule(incoming)
+  })
   useEffect(() => {
-    if (!target) return
-    setTemplateId(target.templateId ?? '')
-    setSendTimeHhmm(target.sendTimeHhmm ?? '')
-    setSendTemplateId(target.templateId ?? templates.find((t) => t.enabled)?.id ?? '')
-    setHistoryPage(1)
-    setNotice(null)
-    setError(null)
-  }, [target?.id, target?.templateId, target?.sendTimeHhmm, templates])
+    syncRule(serverTemplateId, serverSendTime)
+  }, [serverTemplateId, serverSendTime])
 
+  const targetId = target.id
   const targetJobs = useMemo(() => {
-    if (!target) return []
     const byId = new Map<string, SendJob>()
     for (const j of [...unresolvedReviewJobs, ...accountJobs]) {
-      if (j.targetId === target.id) byId.set(j.id, j)
+      if (j.targetId === targetId) byId.set(j.id, j)
     }
     return Array.from(byId.values()).sort((a, b) => {
       const ta = Date.parse(a.updatedAt || a.createdAt) || 0
       const tb = Date.parse(b.updatedAt || b.createdAt) || 0
       return tb - ta
     })
-  }, [accountJobs, unresolvedReviewJobs, target])
+  }, [accountJobs, unresolvedReviewJobs, targetId])
+  const history = useMemo(() => paginateItems(targetJobs, historyPage, 6), [targetJobs, historyPage])
 
-  if (!open || !target) return null
-
+  const sendTemplateId =
+    selectedSendTemplateId ?? target.templateId ?? templates.find((t) => t.enabled)?.id ?? ''
   const templatesById = new Map(templates.map((t) => [t.id, t]))
   const previewTpl = sendTemplateId ? templatesById.get(sendTemplateId) ?? null : null
   const preview =
@@ -116,10 +137,11 @@ export function TargetDetailDrawer({
     !pausedBlocked &&
     !reviewBlocked &&
     !sendingNow &&
-    (sendMode === 'template' ? Boolean(sendTemplateId) : customText.trim().length > 0)
+    (sendMode === 'template' ? Boolean(previewTpl) : customText.trim().length > 0)
 
   async function handleSaveRule() {
-    if (!target) return
+    const signal = lifetime.current
+    if (!signal || signal.aborted || savingRule) return
     const cleanTime = sendTimeHhmm.trim()
     if (cleanTime !== '' && !HHMM_RE.test(cleanTime)) {
       setError('精确发送时刻格式需为 HH:MM（例如 20:30）')
@@ -129,22 +151,25 @@ export function TargetDetailDrawer({
     setError(null)
     setNotice(null)
     try {
-      await api.patchTarget(target.id, {
+      await api.patchTarget(targetId, {
         templateId: templateId || null,
         sendTimeHhmm: cleanTime === '' ? null : cleanTime,
       })
-      setSendTemplateId(templateId)
+      if (signal.aborted) return
+      setSavedRule(JSON.stringify([templateId, cleanTime]))
+      setSendTimeHhmm((draft) => draft === sendTimeHhmm ? cleanTime : draft)
       setNotice('好友规则已保存')
       await onChanged()
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : '保存规则失败')
+      if (!signal.aborted) setError(err instanceof ApiError ? err.message : '保存规则失败')
     } finally {
-      setSavingRule(false)
+      if (!signal.aborted) setSavingRule(false)
     }
   }
 
   async function handleDeleteTarget() {
-    if (!target) return
+    const signal = lifetime.current
+    if (!signal || signal.aborted) return
     if (
       !window.confirm(
         `确定移除好友「${target.nicknameSnapshot}」？\n移除后停止自动续火并隐藏该好友，历史发送记录仍保留备查。`,
@@ -153,16 +178,18 @@ export function TargetDetailDrawer({
       return
     }
     try {
-      await api.deleteTarget(target.id)
+      await api.deleteTarget(targetId)
+      if (signal.aborted) return
       onClose()
       await onChanged()
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : '删除好友失败')
+      if (!signal.aborted) setError(err instanceof ApiError ? err.message : '删除好友失败')
     }
   }
 
   async function handleSingleSend() {
-    if (!target || !canSend) return
+    const signal = lifetime.current
+    if (!signal || signal.aborted || !canSend) return
     if (
       repeatToday &&
       !window.confirm(
@@ -178,26 +205,34 @@ export function TargetDetailDrawer({
       sendMode === 'template'
         ? { templateId: sendTemplateId }
         : { content: customText.trim() }
-    const res = await tasks.runTargetSend(account.id, target, payload)
-    setSendingNow(false)
-    if (res?.overall === 'ok') {
-      setNotice('单人消息已投递完成')
-    } else if (res) {
-      setError(res.detail ?? '投递结束，部分状态需在发送记录中人工核对')
+    try {
+      const res = await tasks.runTargetSend(account.id, target, payload)
+      if (signal.aborted) return
+      if (res?.overall === 'ok') {
+        setNotice('单人消息已投递完成')
+      } else if (res) {
+        setError(res.detail ?? '投递结束，部分状态需在发送记录中人工核对')
+      }
+    } catch (err) {
+      if (!signal.aborted) setError(err instanceof ApiError ? err.message : '投递失败')
+    } finally {
+      if (!signal.aborted) setSendingNow(false)
     }
   }
 
   async function handleJobAction(jobId: string, action: 'confirm' | 'release') {
+    const signal = lifetime.current
+    if (!signal || signal.aborted || busyJobId) return
     setBusyJobId(jobId)
     setError(null)
     try {
       if (action === 'confirm') await api.confirmJobSent(jobId)
       else await api.releaseJob(jobId)
-      await onChanged()
+      if (!signal.aborted) await onChanged()
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : '任务状态更新失败')
+      if (!signal.aborted) setError(err instanceof ApiError ? err.message : '任务状态更新失败')
     } finally {
-      setBusyJobId(null)
+      if (!signal.aborted) setBusyJobId(null)
     }
   }
 
@@ -226,7 +261,7 @@ export function TargetDetailDrawer({
 
   return (
     <DrawerShell
-      open={open}
+      open
       title={target.nicknameSnapshot}
       subtitle={`${target.platformHandle ? `@${target.platformHandle} · ` : ''}本地累计 ${target.streakDays} 天`}
       headerActions={
@@ -374,7 +409,7 @@ export function TargetDetailDrawer({
       ) : (
         <>
           <div className="fc-kv-list">
-            {paginateItems(targetJobs, historyPage, 6).pageItems.map((job) => {
+            {history.pageItems.map((job) => {
               const tplName = formatJobTemplateLabel(job, templatesById)
               const isReview = job.status === 'unknown_requires_review'
               const busy = busyJobId === job.id
@@ -436,11 +471,11 @@ export function TargetDetailDrawer({
           {targetJobs.length > 6 && (
             <PaginationBar
               compact
-              page={paginateItems(targetJobs, historyPage, 6).safePage}
-              totalPages={paginateItems(targetJobs, historyPage, 6).totalPages}
+              page={history.safePage}
+              totalPages={history.totalPages}
               totalItems={targetJobs.length}
-              rangeStart={paginateItems(targetJobs, historyPage, 6).rangeStart}
-              rangeEnd={paginateItems(targetJobs, historyPage, 6).rangeEnd}
+              rangeStart={history.rangeStart}
+              rangeEnd={history.rangeEnd}
               onPageChange={setHistoryPage}
             />
           )}

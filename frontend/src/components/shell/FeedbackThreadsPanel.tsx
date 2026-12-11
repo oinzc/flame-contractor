@@ -1,6 +1,6 @@
 import {
-  useCallback,
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
   type ChangeEvent,
@@ -96,7 +96,12 @@ export function FeedbackThreadsPanel({
   const [replyBusy, setReplyBusy] = useState(false)
   const [isDragOver, setIsDragOver] = useState(false)
 
-  const replyImagesRef = useRef<PreparedFeedbackImage[]>([])
+  const replyImagesRef = useRef(replyImages)
+  const imageBatchRef = useRef<number | null>(null)
+  const replyRequestRef = useRef<number | null>(null)
+  const issueGenerationRef = useRef(0)
+  const detailGenerationRef = useRef(0)
+  const lookupRequestRef = useRef<AbortController | null>(null)
   const fileInputRef = useRef<HTMLInputElement | null>(null)
   const mountedRef = useRef(true)
 
@@ -104,7 +109,6 @@ export function FeedbackThreadsPanel({
     mountedRef.current = true
     return () => {
       mountedRef.current = false
-      revokeFeedbackImagePreviews(replyImagesRef.current)
     }
   }, [])
 
@@ -114,42 +118,86 @@ export function FeedbackThreadsPanel({
     return () => window.removeEventListener('flame-feedback-threads-changed', syncLocal)
   }, [])
 
-  const loadDetail = useCallback(
-    async (issueNum: number) => {
-      setDetailLoading(true)
-      setDetailError(null)
-      const currentList = loadLocalFeedbackThreads()
-      const local = currentList.find((t) => t.issueNumber === issueNum)
-      const outcome = await fetchFeedbackThread(issueNum, {
-        endpoint,
-        threadToken: local?.threadToken ?? null,
-        readonly: !local?.threadToken,
-      })
-      if (!mountedRef.current) return
-      setDetailLoading(false)
-      if (!outcome.ok) {
-        setDetailError(outcome.error)
-        return
+  useLayoutEffect(() => {
+    setDetail((previous) => previous?.issue.issueNumber === selectedIssueNumber ? previous : null)
+    setDetailError(null)
+    setDetailLoading(selectedIssueNumber !== null)
+    setLightboxUrl(null)
+    setReplyText('')
+    setReplyImages(replyImagesRef.current)
+    setReplyError(null)
+    setReplyBusy(false)
+    setProcessingImages(false)
+    setIsDragOver(false)
+    setLookupBusy(false)
+    return () => {
+      issueGenerationRef.current += 1
+      lookupRequestRef.current?.abort()
+      lookupRequestRef.current = null
+      imageBatchRef.current = null
+      replyRequestRef.current = null
+      if (replyImagesRef.current.length > 0) {
+        revokeFeedbackImagePreviews(replyImagesRef.current)
+        replyImagesRef.current = []
       }
-      setDetail(outcome.detail)
-      const next = applyFeedbackThreadDetailToStore(outcome.detail, {
-        markAsRead: true,
-        followIfMissing: true,
-      })
-      setThreads(next)
-      markLocalFeedbackThreadRead(issueNum)
-    },
-    [endpoint],
-  )
+    }
+  }, [selectedIssueNumber])
 
   useEffect(() => {
-    if (selectedIssueNumber === null) {
-      setDetail(null)
+    if (selectedIssueNumber === null) return undefined
+    const issueNum = selectedIssueNumber
+    const controller = new AbortController()
+    const generation = ++detailGenerationRef.current
+    const issueGeneration = issueGenerationRef.current
+    const isCurrent = () =>
+      !controller.signal.aborted &&
+      generation === detailGenerationRef.current &&
+      issueGeneration === issueGenerationRef.current
+
+    async function loadDetail() {
+      setDetailLoading(true)
       setDetailError(null)
-      return
+      try {
+        const local = loadLocalFeedbackThreads().find((t) => t.issueNumber === issueNum)
+        const outcome = await fetchFeedbackThread(issueNum, {
+          endpoint,
+          threadToken: local?.threadToken ?? null,
+          readonly: !local?.threadToken,
+          signal: controller.signal,
+        })
+        if (!isCurrent()) return
+        if (!outcome.ok) {
+          setDetailError(outcome.error)
+          return
+        }
+        setDetail(outcome.detail)
+        setThreads(applyFeedbackThreadDetailToStore(outcome.detail, {
+          markAsRead: true,
+          followIfMissing: true,
+        }))
+        markLocalFeedbackThreadRead(issueNum)
+      } catch {
+        if (isCurrent()) setDetailError('加载反馈详情失败，请稍后重试')
+      } finally {
+        if (isCurrent()) setDetailLoading(false)
+      }
     }
-    void loadDetail(selectedIssueNumber)
-  }, [selectedIssueNumber, refreshTick, loadDetail])
+
+    void loadDetail()
+    return () => controller.abort()
+  }, [endpoint, selectedIssueNumber, refreshTick])
+
+  useEffect(() => {
+    if (!lightboxUrl) return undefined
+    function closeLightboxOnEscape(event: KeyboardEvent) {
+      if (event.key !== 'Escape') return
+      event.preventDefault()
+      event.stopImmediatePropagation()
+      setLightboxUrl(null)
+    }
+    document.addEventListener('keydown', closeLightboxOnEscape, true)
+    return () => document.removeEventListener('keydown', closeLightboxOnEscape, true)
+  }, [lightboxUrl])
 
   async function handleManualSync() {
     if (syncing) return
@@ -179,61 +227,79 @@ export function FeedbackThreadsPanel({
 
   async function handleLookupSubmit(event: FormEvent) {
     event.preventDefault()
-    if (lookupBusy) return
+    if (lookupRequestRef.current) return
     const num = Number.parseInt(lookupInput.trim().replace(/^#/, ''), 10)
     if (!Number.isInteger(num) || num <= 0) {
       setLookupError('请输入有效的正整数工单编号（如 29）')
       return
     }
+    const controller = new AbortController()
+    lookupRequestRef.current = controller
     setLookupBusy(true)
     setLookupError(null)
-    const local = loadLocalFeedbackThreads().find((t) => t.issueNumber === num)
-    const outcome = await fetchFeedbackThread(num, {
-      endpoint,
-      threadToken: local?.threadToken ?? null,
-      readonly: !local?.threadToken,
-    })
-    if (!mountedRef.current) return
-    setLookupBusy(false)
-    if (!outcome.ok) {
-      setLookupError(outcome.error)
-      return
+    try {
+      const local = loadLocalFeedbackThreads().find((t) => t.issueNumber === num)
+      const outcome = await fetchFeedbackThread(num, {
+        endpoint,
+        threadToken: local?.threadToken ?? null,
+        readonly: !local?.threadToken,
+        signal: controller.signal,
+      })
+      if (controller.signal.aborted) return
+      if (!outcome.ok) {
+        setLookupError(outcome.error)
+        return
+      }
+      applyFeedbackThreadDetailToStore(outcome.detail, {
+        markAsRead: true,
+        followIfMissing: true,
+      })
+      setShowLookup(false)
+      setLookupInput('')
+      setDetail(outcome.detail)
+      onSelectIssueNumber(num)
+    } catch {
+      if (!controller.signal.aborted) setLookupError('查询反馈工单失败，请稍后重试')
+    } finally {
+      if (lookupRequestRef.current === controller) {
+        lookupRequestRef.current = null
+        setLookupBusy(false)
+      }
     }
-    applyFeedbackThreadDetailToStore(outcome.detail, {
-      markAsRead: true,
-      followIfMissing: true,
-    })
-    setShowLookup(false)
-    setLookupInput('')
-    setDetail(outcome.detail)
-    onSelectIssueNumber(num)
   }
 
   async function handleAddReplyFiles(files: File[]) {
-    if (files.length === 0 || processingImages || replyBusy) return
-    const current = replyImagesRef.current
-    if (current.length >= FEEDBACK_LIMITS.maxImages) {
+    if (files.length === 0 || imageBatchRef.current !== null || replyRequestRef.current !== null) return
+    const currentCount = replyImagesRef.current.length
+    if (currentCount >= FEEDBACK_LIMITS.maxImages) {
       setReplyError(`最多只能附带 ${FEEDBACK_LIMITS.maxImages} 张截图`)
       return
     }
+    const generation = issueGenerationRef.current
+    imageBatchRef.current = generation
     setProcessingImages(true)
     setReplyError(null)
     try {
-      const { added, errors } = await prepareFeedbackImageBatch(files, current.length)
-      if (!mountedRef.current) {
+      const { added, errors } = await prepareFeedbackImageBatch(files, currentCount)
+      if (imageBatchRef.current !== generation) {
         revokeFeedbackImagePreviews(added)
         return
       }
       if (added.length > 0) {
-        const next = [...current, ...added].slice(0, FEEDBACK_LIMITS.maxImages)
+        const next = [...replyImagesRef.current, ...added]
         replyImagesRef.current = next
         setReplyImages(next)
       }
       if (errors.length > 0) {
         setReplyError(errors.join('；'))
       }
+    } catch {
+      if (imageBatchRef.current === generation) setReplyError('处理追评截图失败，请重试')
     } finally {
-      if (mountedRef.current) setProcessingImages(false)
+      if (imageBatchRef.current === generation) {
+        imageBatchRef.current = null
+        setProcessingImages(false)
+      }
     }
   }
 
@@ -269,7 +335,7 @@ export function FeedbackThreadsPanel({
 
   async function handlePostReply(event: FormEvent) {
     event.preventDefault()
-    if (replyBusy || processingImages || selectedIssueNumber === null) return
+    if (replyRequestRef.current !== null || imageBatchRef.current !== null || selectedIssueNumber === null) return
     const local = threads.find((t) => t.issueNumber === selectedIssueNumber)
     const token = local?.threadToken?.trim() ?? ''
     if (!token) {
@@ -281,32 +347,42 @@ export function FeedbackThreadsPanel({
       setReplyError('追评内容请至少填写 2 个字')
       return
     }
+    const generation = issueGenerationRef.current
+    replyRequestRef.current = generation
     setReplyBusy(true)
     setReplyError(null)
-    const outcome = await postFeedbackComment(selectedIssueNumber, {
-      endpoint,
-      threadToken: token,
-      content: clean,
-      version: appVersionLabel,
-      client: isDesktop ? 'desktop' : 'web',
-      images: replyImagesRef.current.map((img) => ({
-        name: img.name,
-        mimeType: img.mimeType,
-        dataBase64: img.dataBase64,
-      })),
-    })
-    if (!mountedRef.current) return
-    setReplyBusy(false)
-    if (!outcome.ok) {
-      setReplyError(outcome.error)
-      return
+    try {
+      const outcome = await postFeedbackComment(selectedIssueNumber, {
+        endpoint,
+        threadToken: token,
+        content: clean,
+        version: appVersionLabel,
+        client: isDesktop ? 'desktop' : 'web',
+        images: replyImagesRef.current.map((img) => ({
+          name: img.name,
+          mimeType: img.mimeType,
+          dataBase64: img.dataBase64,
+        })),
+      })
+      if (replyRequestRef.current !== generation) return
+      if (!outcome.ok) {
+        setReplyError(outcome.error)
+        return
+      }
+      setReplyText('')
+      revokeFeedbackImagePreviews(replyImagesRef.current)
+      replyImagesRef.current = []
+      setReplyImages(replyImagesRef.current)
+      onNotice?.('追评已发送')
+      setRefreshTick((n) => n + 1)
+    } catch {
+      if (replyRequestRef.current === generation) setReplyError('发送追评失败，请稍后重试')
+    } finally {
+      if (replyRequestRef.current === generation) {
+        replyRequestRef.current = null
+        setReplyBusy(false)
+      }
     }
-    setReplyText('')
-    revokeFeedbackImagePreviews(replyImagesRef.current)
-    replyImagesRef.current = []
-    setReplyImages([])
-    onNotice?.('追评已发送')
-    setRefreshTick((n) => n + 1)
   }
 
   function handleExternalClick(event: MouseEvent<HTMLAnchorElement>, url: string) {
@@ -709,6 +785,7 @@ export function FeedbackThreadsPanel({
       {lightboxUrl && (
         <div
           className="fc-thread-lightbox"
+          data-feedback-lightbox
           role="dialog"
           aria-modal="true"
           aria-label="图片大图预览"

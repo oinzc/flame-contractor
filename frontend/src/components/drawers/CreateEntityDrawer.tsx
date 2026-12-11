@@ -1,5 +1,6 @@
 import { useState, type FormEvent } from 'react'
 import { api, ApiError } from '../../api.ts'
+import { useDrawerLifetime } from '../../hooks/useDrawerLifetime.ts'
 import type { AccountScheduleMode } from '../../lib/workspace.ts'
 import type { Account, MessageTemplate } from '../../types.ts'
 import { DrawerShell } from '../ui/DrawerShell.tsx'
@@ -17,7 +18,13 @@ export interface CreateEntityDrawerProps {
 const DEFAULT_TZ =
   Intl.DateTimeFormat().resolvedOptions().timeZone || 'Asia/Shanghai'
 
-export function CreateEntityDrawer({
+export function CreateEntityDrawer(props: CreateEntityDrawerProps) {
+  if (!props.mode) return null
+  const accountId = props.mode === 'create-target' ? props.selectedAccount?.id ?? '' : ''
+  return <CreateEntityForm {...props} key={JSON.stringify([props.mode, accountId])} />
+}
+
+function CreateEntityForm({
   mode,
   selectedAccount,
   templates,
@@ -25,6 +32,7 @@ export function CreateEntityDrawer({
   onAccountCreated,
   onTargetCreated,
 }: CreateEntityDrawerProps) {
+  const lifetime = useDrawerLifetime()
   // Account form state
   const [displayName, setDisplayName] = useState('')
   const [timezone, setTimezone] = useState(DEFAULT_TZ)
@@ -48,6 +56,8 @@ export function CreateEntityDrawer({
   async function handleCreateAccount(e: FormEvent) {
     e.preventDefault()
     if (!displayName.trim() || submitting) return
+    const signal = lifetime.current
+    if (!signal || signal.aborted) return
     setSubmitting(true)
     setError(null)
     try {
@@ -58,18 +68,20 @@ export function CreateEntityDrawer({
         sendWindowEnd: windowEnd,
         sendTimeHhmm: scheduleMode === 'fixed' ? (fixedTimeDraft.trim() || '20:30') : null,
       })
-      setDisplayName('')
+      if (signal.aborted) return
       await onAccountCreated(created)
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : '创建抖音账号失败')
+      if (!signal.aborted) setError(err instanceof ApiError ? err.message : '创建抖音账号失败')
     } finally {
-      setSubmitting(false)
+      if (!signal.aborted) setSubmitting(false)
     }
   }
 
   async function handleCreateTarget(e: FormEvent) {
     e.preventDefault()
     if (!selectedAccount || !nickname.trim() || submitting) return
+    const signal = lifetime.current
+    if (!signal || signal.aborted) return
     setSubmitting(true)
     setError(null)
     try {
@@ -81,15 +93,13 @@ export function CreateEntityDrawer({
         templateId: templateId || undefined,
         streakDays: Math.max(0, Number.parseInt(streakDays || '0', 10) || 0),
       })
-      setNickname('')
-      setPlatformHandle('')
-      setStreakDays('0')
+      if (signal.aborted) return
       onClose()
       await onTargetCreated()
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : '手动添加好友失败')
+      if (!signal.aborted) setError(err instanceof ApiError ? err.message : '手动添加好友失败')
     } finally {
-      setSubmitting(false)
+      if (!signal.aborted) setSubmitting(false)
     }
   }
 

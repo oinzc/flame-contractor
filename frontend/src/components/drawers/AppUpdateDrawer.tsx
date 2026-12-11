@@ -1,5 +1,6 @@
-import { useMemo, useState, type MouseEvent } from 'react'
+import { useLayoutEffect, useMemo, useRef, useState, type MouseEvent } from 'react'
 import type { AppUpdateController } from '../../hooks/useAppUpdate.ts'
+import { useDrawerLifetime } from '../../hooks/useDrawerLifetime.ts'
 import { isTauriDesktop, openDesktopExternalUrl } from '../../lib/desktop.ts'
 import { formatDateTime } from '../../lib/format.ts'
 import { PROJECT_LINKS, formatProjectVersion } from '../../lib/links.ts'
@@ -31,16 +32,24 @@ function environmentBadgeText(update: AppUpdateController): string {
   return '源码自托管环境'
 }
 
-export function AppUpdateDrawer({
-  open,
+export function AppUpdateDrawer(props: AppUpdateDrawerProps) {
+  return props.open ? <AppUpdateContent {...props} /> : null
+}
+
+function AppUpdateContent({
   canManageWebSettings,
   update,
   onClose,
 }: AppUpdateDrawerProps) {
+  const lifetime = useDrawerLifetime()
+  const copyTimer = useRef<number | undefined>(undefined)
   const [copiedKey, setCopiedKey] = useState<'primary' | 'pinned' | null>(null)
   const [showEarlier, setShowEarlier] = useState(false)
   const [confirmForceQuit, setConfirmForceQuit] = useState(false)
   const [confirmForceInstall, setConfirmForceInstall] = useState(false)
+  const [actionError, setActionError] = useState<string | null>(null)
+
+  useLayoutEffect(() => () => window.clearTimeout(copyTimer.current), [])
 
   const currentLabel = formatProjectVersion(update.currentVersion)
   const targetLabel = update.targetVersion ? formatProjectVersion(update.targetVersion) : null
@@ -90,22 +99,32 @@ export function AppUpdateDrawer({
   function handleExternalClick(event: MouseEvent<HTMLAnchorElement>, url: string) {
     if (!isTauriDesktop()) return
     event.preventDefault()
-    void openDesktopExternalUrl(url)
+    const signal = lifetime.current
+    setActionError(null)
+    void openDesktopExternalUrl(url).catch(() => {
+      if (!signal?.aborted) setActionError('无法打开外部链接，请重试。')
+    })
   }
 
   async function copyCommand(text: string, key: 'primary' | 'pinned') {
     if (!text) return
+    const signal = lifetime.current
+    if (!signal || signal.aborted) return
     try {
       await navigator.clipboard.writeText(text)
+      if (signal.aborted) return
+      window.clearTimeout(copyTimer.current)
       setCopiedKey(key)
-      window.setTimeout(() => setCopiedKey((prev) => (prev === key ? null : prev)), 1800)
+      copyTimer.current = window.setTimeout(() => setCopiedKey(null), 1800)
     } catch {
       // ignore clipboard restriction
     }
   }
 
   async function handleSafeQuit(force = false) {
+    const signal = lifetime.current
     const res = await update.safeQuitForUpdate(force)
+    if (signal?.aborted) return
     if (!res.exiting && res.activeTasksCount > 0) {
       setConfirmForceQuit(true)
     } else if (res.exiting) {
@@ -114,7 +133,9 @@ export function AppUpdateDrawer({
   }
 
   async function handleInPlaceInstall(force = false) {
+    const signal = lifetime.current
     const res = await update.installDesktopUpdateNow(force)
+    if (signal?.aborted) return
     if (!res.exiting && res.activeTasksCount > 0) {
       setConfirmForceInstall(true)
     } else if (res.exiting) {
@@ -128,7 +149,7 @@ export function AppUpdateDrawer({
 
   return (
     <DrawerShell
-      open={open}
+      open
       wide
       title="应用版本与更新"
       subtitle={`当前版本 ${currentLabel} · ${environmentBadgeText(update)}`}
@@ -226,9 +247,9 @@ export function AppUpdateDrawer({
           </div>
         )}
 
-        {update.errorMessage && (
+        {(actionError || update.errorMessage) && (
           <div className="fc-feedback-status is-err" role="alert">
-            {update.errorMessage}
+            {actionError || update.errorMessage}
           </div>
         )}
 

@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { api, ApiError } from '../../api.ts'
 import type { BackgroundTasksController } from '../../hooks/useBackgroundTasks.ts'
+import { useDrawerLifetime } from '../../hooks/useDrawerLifetime.ts'
 import { formatDateTime } from '../../lib/format.ts'
 import { paginateItems } from '../../lib/pagination.ts'
 import { sparkLabelForSnapshot } from '../../lib/spark.ts'
@@ -36,15 +37,20 @@ export interface ScanReconcileDrawerProps {
   onChanged: () => Promise<void> | void
 }
 
-export function ScanReconcileDrawer({
-  open,
+export function ScanReconcileDrawer(props: ScanReconcileDrawerProps) {
+  if (!props.open || !props.account) return null
+  return <ScanReconcileContent {...props} key={props.account.id} account={props.account} />
+}
+
+function ScanReconcileContent({
   account,
   targets,
   templates,
   tasks,
   onClose,
   onChanged,
-}: ScanReconcileDrawerProps) {
+}: Omit<ScanReconcileDrawerProps, 'account'> & { account: Account }) {
+  const lifetime = useDrawerLifetime()
   const [history, setHistory] = useState<ScanHistoryItem[]>([])
   const [accountLatestScan, setAccountLatestScan] = useState<ScanProgress | null>(null)
   const [selectedTaskId, setSelectedTaskId] = useState<string>('latest')
@@ -59,35 +65,27 @@ export function ScanReconcileDrawer({
   const [error, setError] = useState<string | null>(null)
   const autoSelectedKeyRef = useRef<string | null>(null)
 
-  useEffect(() => {
-    setSearch('')
-    setPage(1)
-    setSelectedTaskId('latest')
-    setError(null)
-    setBatchResult(null)
-    setSelectedNewTitles(new Set())
-    autoSelectedKeyRef.current = null
-  }, [open, account?.id])
+  const accountId = account.id
+  const liveTask = tasks.scanTask?.accountId === accountId ? tasks.scanTask : null
 
   useEffect(() => {
-    if (!open || !account) return undefined
-    let active = true
-    Promise.all([
-      api.scanChatsHistory(account.id, 10).catch(() => []),
-      api.latestScanChats(account.id).catch(() => null),
+    const controller = new AbortController()
+    const signal = controller.signal
+    const drawerSignal = lifetime.current
+    void Promise.all([
+      api.scanChatsHistory(accountId, 10, { signal }).catch(() => []),
+      api.latestScanChats(accountId, { signal }).catch(() => null),
     ]).then(([items, latest]) => {
-      if (!active) return
+      if (signal.aborted || drawerSignal?.aborted) return
       setHistory(items)
       setAccountLatestScan(latest)
     })
-    return () => {
-      active = false
-    }
-  }, [open, account?.id, tasks.scanTask?.status])
+    return () => controller.abort()
+  }, [accountId, lifetime, liveTask?.status, liveTask?.taskId])
 
   const accountTargets = useMemo(
-    () => (account ? targets.filter((t) => t.accountId === account.id && t.deletedAt === null) : []),
-    [account, targets],
+    () => targets.filter((t) => t.accountId === accountId && t.deletedAt === null),
+    [accountId, targets],
   )
 
   const existingTitleSet = useMemo(
@@ -104,11 +102,7 @@ export function ScanReconcileDrawer({
   )
 
   const currentLiveTask =
-    account && tasks.scanTask?.accountId === account.id
-      ? tasks.scanTask
-      : accountLatestScan?.accountId === account?.id
-        ? accountLatestScan
-        : null
+    liveTask ?? (accountLatestScan?.accountId === accountId ? accountLatestScan : null)
 
   const viewedSnapshot = useMemo(() => {
     if (selectedTaskId === 'latest' && currentLiveTask) return currentLiveTask
@@ -166,7 +160,6 @@ export function ScanReconcileDrawer({
   ])
 
   const autoSelectSnapshotKey =
-    open &&
     isViewingLatestLive &&
     currentLiveTask?.status === 'completed' &&
     recon?.schemaVersion === 1
@@ -195,8 +188,6 @@ export function ScanReconcileDrawer({
     [entriesByTitle, search, sortedItems],
   )
 
-  if (!open || !account) return null
-
   const scanRunning = tasks.scanTask?.status === 'running'
   const canStartScan = account.status === 'healthy' && !scanRunning
 
@@ -219,22 +210,35 @@ export function ScanReconcileDrawer({
   }
 
   async function handleStartScan() {
-    if (!account) return
+    const signal = lifetime.current
+    if (!signal || signal.aborted) return
     setError(null)
     setBatchResult(null)
     setSelectedNewTitles(new Set())
     autoSelectedKeyRef.current = null
     try {
       await tasks.startManualScan(account.id)
+      if (signal.aborted) return
       setSelectedTaskId('latest')
       setPage(1)
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : '发起扫描失败')
+      if (!signal.aborted) setError(err instanceof ApiError ? err.message : '发起扫描失败')
+    }
+  }
+
+  async function handleCancelScan() {
+    const signal = lifetime.current
+    if (!signal || signal.aborted) return
+    try {
+      await tasks.cancelManualScan()
+    } catch (err) {
+      if (!signal.aborted) setError(err instanceof ApiError ? err.message : '取消扫描失败')
     }
   }
 
   async function handleBatchImport() {
-    if (!account || !isViewingLatestLive || selectedNewTitles.size === 0) return
+    const signal = lifetime.current
+    if (!signal || signal.aborted || !isViewingLatestLive || !selectedNewTitles.size || batchSubmitting) return
     const picked = (currentLiveTask?.entries ?? []).filter(
       (e) =>
         selectedNewTitles.has(e.title) &&
@@ -263,18 +267,20 @@ export function ScanReconcileDrawer({
           sparkLabel: sparkLabelForSnapshot(entry),
         })),
       })
+      if (signal.aborted) return
       setBatchResult(res)
       setSelectedNewTitles(new Set())
       await onChanged()
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : '批量导入失败')
+      if (!signal.aborted) setError(err instanceof ApiError ? err.message : '批量导入失败')
     } finally {
-      setBatchSubmitting(false)
+      if (!signal.aborted) setBatchSubmitting(false)
     }
   }
 
   async function handleDeleteNoSpark() {
-    if (noSparkTargets.length === 0 || deletingNoSpark) return
+    const signal = lifetime.current
+    if (!signal || signal.aborted || noSparkTargets.length === 0 || deletingNoSpark) return
     const names = noSparkTargets.map((t) => t.nicknameSnapshot).join('、')
     if (
       !window.confirm(
@@ -285,19 +291,26 @@ export function ScanReconcileDrawer({
     }
     setDeletingNoSpark(true)
     setError(null)
-    const results = await Promise.allSettled(
-      noSparkTargets.map((t) => api.deleteTarget(t.id)),
-    )
-    const failed = noSparkTargets.filter((_, idx) => results[idx].status === 'rejected')
-    setDeletingNoSpark(false)
-    await onChanged()
-    if (failed.length > 0) {
-      setError(`部分好友移除失败：${failed.map((f) => f.nicknameSnapshot).join('、')}`)
+    try {
+      const results = await Promise.allSettled(
+        noSparkTargets.map((t) => api.deleteTarget(t.id)),
+      )
+      if (signal.aborted) return
+      const failed = noSparkTargets.filter((_, idx) => results[idx].status === 'rejected')
+      await onChanged()
+      if (!signal.aborted && failed.length > 0) {
+        setError(`部分好友移除失败：${failed.map((f) => f.nicknameSnapshot).join('、')}`)
+      }
+    } catch (err) {
+      if (!signal.aborted) setError(err instanceof ApiError ? err.message : '移除无火花好友失败')
+    } finally {
+      if (!signal.aborted) setDeletingNoSpark(false)
     }
   }
 
   async function handleStartHydration() {
-    if (!account || unboundUserTargetIds.length === 0) return
+    const signal = lifetime.current
+    if (!signal || signal.aborted || unboundUserTargetIds.length === 0) return
     if (
       !window.confirm(
         `将逐个打开 ${unboundUserTargetIds.length} 个尚未绑定稳定 ID 的单人会话以补采官方身份（只读不发消息，可能标记会话已读）。是否继续？`,
@@ -309,7 +322,7 @@ export function ScanReconcileDrawer({
     try {
       await tasks.startIdentityHydration(account.id, unboundUserTargetIds)
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : '启动身份补采失败')
+      if (!signal.aborted) setError(err instanceof ApiError ? err.message : '启动身份补采失败')
     }
   }
 
@@ -323,7 +336,7 @@ export function ScanReconcileDrawer({
 
   return (
     <DrawerShell
-      open={open}
+      open
       wide
       title={`${account.displayName} · 会话扫描与对账`}
       subtitle="只读扫描抖音会话列表，刷新官方火花快照并勾选导入新会话"
@@ -340,8 +353,8 @@ export function ScanReconcileDrawer({
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
           <div>
             <div style={{ fontWeight: 600, fontSize: 13.5 }}>
-              {scanRunning
-                ? `正在扫描：${tasks.scanTask?.stage ?? '读取中'}`
+              {liveTask?.status === 'running'
+                ? `正在扫描：${liveTask.stage ?? '读取中'}`
                 : viewedSnapshot
                   ? `快照时间：${formatDateTime(viewedSnapshot.finishedAt ?? viewedSnapshot.startedAt)}`
                   : '尚无扫描快照'}
@@ -368,7 +381,7 @@ export function ScanReconcileDrawer({
               <button
                 type="button"
                 className="fc-btn fc-btn-secondary fc-btn-sm"
-                onClick={() => void tasks.cancelManualScan()}
+                onClick={() => void handleCancelScan()}
               >
                 取消扫描
               </button>

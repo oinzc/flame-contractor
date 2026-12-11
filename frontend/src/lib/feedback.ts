@@ -1218,6 +1218,7 @@ export async function fetchFeedbackThread(
     threadToken?: string | null
     readonly?: boolean
     fetchImpl?: typeof fetch
+    signal?: AbortSignal
   },
 ): Promise<FeedbackThreadFetchOutcome> {
   const baseUrl = resolveFeedbackBaseUrl(options?.endpoint ?? getConfiguredFeedbackEndpoint())
@@ -1236,8 +1237,13 @@ export async function fetchFeedbackThread(
   }
 
   const controller = new AbortController()
+  const signal = options?.signal
+  const abortRequest = () => controller.abort(signal?.reason)
+  if (signal?.aborted) abortRequest()
+  else signal?.addEventListener('abort', abortRequest, { once: true })
   const timer = setTimeout(() => controller.abort(), FEEDBACK_LIMITS.submitTimeoutMs)
   try {
+    controller.signal.throwIfAborted()
     const response = await fetchImpl(url, {
       method: 'GET',
       headers,
@@ -1249,6 +1255,7 @@ export async function fetchFeedbackThread(
     } catch {
       parsed = {}
     }
+    controller.signal.throwIfAborted()
     if (!response.ok) {
       const serverErr = typeof parsed.error === 'string' && parsed.error.trim() ? parsed.error : null
       const fallbackErr =
@@ -1287,13 +1294,16 @@ export async function fetchFeedbackThread(
     }
     return { ok: true, detail: { issue, comments } }
   } catch (err) {
-    const aborted = err instanceof Error && err.name === 'AbortError'
+    const aborted = controller.signal.aborted || (err instanceof Error && err.name === 'AbortError')
     return {
       ok: false,
-      error: aborted ? '加载超时，请稍后重试' : '网络连接失败，请稍后重试',
+      error: signal?.aborted
+        ? '已取消加载'
+        : aborted ? '加载超时，请稍后重试' : '网络连接失败，请稍后重试',
     }
   } finally {
     clearTimeout(timer)
+    signal?.removeEventListener('abort', abortRequest)
   }
 }
 
