@@ -18,6 +18,20 @@ def _as_naive_utc(value: datetime) -> datetime:
     return value
 
 
+def choose_pool_item(
+    items: list[TemplatePoolItem], weekday_index: int
+) -> TemplatePoolItem | None:
+    def sort_key(item: TemplatePoolItem):
+        last_used = _as_naive_utc(item.last_used_at) if item.last_used_at else None
+        return (last_used is not None, last_used or datetime.min, item.id)
+
+    candidates = (
+        item for item in items
+        if item.enabled and (item.weekday_mask == 0 or (item.weekday_mask >> weekday_index) & 1)
+    )
+    return min(candidates, key=sort_key, default=None)
+
+
 def pick_pool_item(
     session: Session,
     template_id: str,
@@ -38,21 +52,8 @@ def pick_pool_item(
             TemplatePoolItem.enabled,
         )
     ).all()
-    candidates = [
-        item
-        for item in items
-        if item.weekday_mask == 0 or (item.weekday_mask >> weekday_index) & 1
-    ]
-    if not candidates:
-        return None
-
-    def sort_key(item: TemplatePoolItem):
-        last_used = _as_naive_utc(item.last_used_at) if item.last_used_at else None
-        # 从未用过的排最前（False < True），其后按 last_used_at 最早优先，再按 id 稳定排序
-        return (last_used is not None, last_used or datetime.min, item.id)
-
-    chosen = min(candidates, key=sort_key)
-    if consume:
+    chosen = choose_pool_item(items, weekday_index)
+    if chosen is not None and consume:
         chosen.last_used_at = utc_now()
         chosen.updated_at = utc_now()
         session.add(chosen)

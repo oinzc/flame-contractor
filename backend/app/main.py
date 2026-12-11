@@ -1,5 +1,7 @@
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
+import logging
 import secrets
+from threading import Lock
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -20,6 +22,9 @@ from .models import Account, MessageTemplate, User
 from .notifications import BarkNotifier
 from .scheduler import Scheduler
 from .update_checker import UpdateChecker
+
+logger = logging.getLogger(__name__)
+_default_app_lock = Lock()
 
 
 def claim_legacy_data(settings: Settings, engine) -> None:
@@ -94,6 +99,16 @@ def ensure_desktop_user(engine) -> User:
         return local_user
 
 
+def _optimize_sqlite(engine) -> None:
+    if engine.dialect.name != "sqlite":
+        return
+    try:
+        with engine.connect() as connection:
+            connection.exec_driver_sql("PRAGMA optimize")
+    except Exception:
+        logger.exception("SQLite 优雅退出优化失败")
+
+
 def create_app(
     settings: Settings | None = None,
     browser_manager=None,
@@ -120,75 +135,82 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        app.state.engine = engine
-        app.state.browser_manager = browser_manager
-        app.state.operation_lock = getattr(browser_manager, "_operation_lock", None)
-        app.state.settings = settings
-        maintenance_controller = MaintenanceController(browser_manager=browser_manager)
-        attach_bm_maint = getattr(browser_manager, "attach_maintenance_controller", None)
-        if callable(attach_bm_maint):
-            attach_bm_maint(maintenance_controller)
-        app.state.maintenance_controller = maintenance_controller
-        run_migrations(settings.database_url)
-        claim_legacy_data(app.state.settings, engine)
-        if settings.desktop_mode and settings.desktop_token:
-            ensure_desktop_user(engine)
-        # 扫描进度写入 SQLite；进程重启后只收束遗留任务，不自动重开浏览器或重复扫描。
-        recover_scan_tasks = getattr(browser_manager, "recover_persisted_scan_tasks", None)
-        if callable(recover_scan_tasks):
-            recover_scan_tasks()
-        # 启动时清理过期诊断产物（保守策略：仅删文件，失败不阻断启动）
-        try:
-            with Session(engine) as session:
-                protected_refs = collect_review_artifact_refs(session)
-            prune_old_artifacts(
-                settings.artifacts_dir, settings.artifact_retention_days,
-                protected_refs=protected_refs,
-            )
-        except Exception:
-            pass
-        # 调度器：发送执行器复用 run_send；会话状态同步复用后台扫描并只回写已有对象
-        sched = scheduler
-        if sched is None:
-            sched = Scheduler(
-                engine,
-                settings,
-                send_account=browser_manager.run_send,
-                send_targets=browser_manager.run_send_for_targets,
-                scan_account=browser_manager.run_auto_scan,
-                auto_scan_interval_hours=settings.auto_scan_interval_hours,
-                notifier=notifier,
-                window_expiry_policy=settings.window_expiry_policy,
-                notify_on_success=settings.notify_on_success,
-                failure_streak_limit=settings.failure_streak_limit,
-                scheduled_always_send=settings.scheduled_always_send,
-                scheduled_skip_official_lit_today=settings.scheduled_skip_official_lit_today,
-                fixed_time_grace_minutes=settings.fixed_time_grace_minutes,
-                auto_scan_timeout=settings.scan_timeout_seconds + 120.0,
-                max_concurrent_sends=settings.max_concurrent_sends,
-            )
-            sched.start()
-        else:
-            # 注入测试/自定义调度器时也恢复数据库中的全局暂停状态。
-            sched.load_persisted_state()
-        attach_sched_maint = getattr(sched, "attach_maintenance_controller", None)
-        if callable(attach_sched_maint):
-            attach_sched_maint(maintenance_controller)
-        maintenance_controller.attach(scheduler=sched)
-        app.state.scheduler = sched
-
-        update_checker = UpdateChecker(engine=engine, settings=settings, notifier=notifier)
-        update_checker.start()
-        app.state.update_checker = update_checker
-        yield
-        await update_checker.stop()
-        if sched is not None:
-            if maintenance_controller.is_shutting_down:
-                await sched.stop_after_drain()
+        async with AsyncExitStack() as cleanup:
+            cleanup.callback(engine.dispose)
+            app.state.engine = engine
+            app.state.browser_manager = browser_manager
+            app.state.operation_lock = getattr(browser_manager, "_operation_lock", None)
+            app.state.settings = settings
+            maintenance_controller = MaintenanceController(browser_manager=browser_manager)
+            attach_bm_maint = getattr(browser_manager, "attach_maintenance_controller", None)
+            if callable(attach_bm_maint):
+                attach_bm_maint(maintenance_controller)
+            app.state.maintenance_controller = maintenance_controller
+            run_migrations(settings.database_url)
+            cleanup.callback(_optimize_sqlite, engine)
+            cleanup.push_async_callback(notifier.aclose)
+            cleanup.push_async_callback(browser_manager.aclose)
+            claim_legacy_data(app.state.settings, engine)
+            if settings.desktop_mode and settings.desktop_token:
+                ensure_desktop_user(engine)
+            # 扫描进度写入 SQLite；进程重启后只收束遗留任务，不自动重开浏览器或重复扫描。
+            recover_scan_tasks = getattr(browser_manager, "recover_persisted_scan_tasks", None)
+            if callable(recover_scan_tasks):
+                recover_scan_tasks()
+            # 启动时清理过期诊断产物（保守策略：仅删文件，失败不阻断启动）
+            try:
+                with Session(engine) as session:
+                    protected_refs = collect_review_artifact_refs(session)
+                prune_old_artifacts(
+                    settings.artifacts_dir, settings.artifact_retention_days,
+                    protected_refs=protected_refs,
+                )
+            except Exception:
+                pass
+            # 调度器：发送执行器复用 run_send；会话状态同步复用后台扫描并只回写已有对象
+            sched = scheduler
+            if sched is None:
+                sched = Scheduler(
+                    engine,
+                    settings,
+                    send_account=browser_manager.run_send,
+                    send_targets=browser_manager.run_send_for_targets,
+                    scan_account=browser_manager.run_auto_scan,
+                    auto_scan_interval_hours=settings.auto_scan_interval_hours,
+                    notifier=notifier,
+                    window_expiry_policy=settings.window_expiry_policy,
+                    notify_on_success=settings.notify_on_success,
+                    failure_streak_limit=settings.failure_streak_limit,
+                    scheduled_always_send=settings.scheduled_always_send,
+                    scheduled_skip_official_lit_today=settings.scheduled_skip_official_lit_today,
+                    fixed_time_grace_minutes=settings.fixed_time_grace_minutes,
+                    auto_scan_timeout=settings.scan_timeout_seconds + 120.0,
+                    max_concurrent_sends=settings.max_concurrent_sends,
+                )
             else:
-                await sched.stop()
-        await browser_manager.aclose()
-        engine.dispose()
+                # 注入测试/自定义调度器时也恢复数据库中的全局暂停状态。
+                sched.load_persisted_state()
+            attach_sched_maint = getattr(sched, "attach_maintenance_controller", None)
+            if callable(attach_sched_maint):
+                attach_sched_maint(maintenance_controller)
+            maintenance_controller.attach(scheduler=sched)
+            app.state.scheduler = sched
+
+            async def stop_scheduler() -> None:
+                if maintenance_controller.is_shutting_down:
+                    await sched.stop_after_drain()
+                else:
+                    await sched.stop()
+
+            cleanup.push_async_callback(stop_scheduler)
+            if scheduler is None:
+                sched.start()
+
+            update_checker = UpdateChecker(engine=engine, settings=settings, notifier=notifier)
+            cleanup.push_async_callback(update_checker.stop)
+            update_checker.start()
+            app.state.update_checker = update_checker
+            yield
 
     app = FastAPI(
         title=settings.app_name,
@@ -226,4 +248,10 @@ def create_app(
     return app
 
 
-app = create_app()
+def __getattr__(name: str) -> FastAPI:
+    if name != "app":
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    with _default_app_lock:
+        if "app" not in globals():
+            globals()["app"] = create_app()
+        return globals()["app"]

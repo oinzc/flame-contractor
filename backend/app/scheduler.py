@@ -17,12 +17,16 @@ BrowserManager.run_send（SendJob 幂等键兜底、终态确认已实机验证�
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import random
+from collections.abc import Collection
 from datetime import date, datetime, time, timedelta
 from typing import Awaitable, Callable
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
+from sqlalchemy import or_, update
 from sqlmodel import Session, select
 
 from .core.artifacts import collect_review_artifact_refs, prune_old_artifacts
@@ -36,12 +40,15 @@ from .models import (
     Account,
     AccountStatus,
     AppSetting,
+    AttemptStatus,
     ContractTarget,
+    FailureClass,
+    JobStatus,
     ScheduleStatus,
     ScanTask,
+    SendAttempt,
     SendJob,
     SendSchedule,
-    JobStatus,
     utc_now,
 )
 from .notifications import Notifier, NullNotifier, mask_bark_url, validate_bark_url
@@ -96,10 +103,9 @@ SCHEDULER_SKIP_OFFICIAL_LIT_SETTING_KEY = "scheduler.skip_official_lit_today"
 SCHEDULER_FIXED_GRACE_SETTING_KEY = "scheduler.fixed_time_grace_minutes"
 NOTIFICATIONS_BARK_URL_SETTING_KEY = "notifications.bark_url"
 
-# 可继续调度/重排的状态
-_RECOVERABLE = {ScheduleStatus.PENDING, ScheduleStatus.FAILED}
-# 人工接管（绝不自动重发）
-_TERMINAL = {ScheduleStatus.SUCCEEDED, ScheduleStatus.UNKNOWN_REQUIRES_REVIEW}
+_RECOVERABLE = (ScheduleStatus.PENDING, ScheduleStatus.FAILED)
+_ACTIVE_SCHEDULES = (ScheduleStatus.LEASED, ScheduleStatus.SENDING)
+_ACTIVE_JOBS = (JobStatus.LEASED, JobStatus.OPENING_CHAT, JobStatus.SENDING, JobStatus.CONFIRMING)
 
 # 视为「已办妥」的发送终态：succeeded 与 duplicate_succeeded（今日已发，幂等命中）。
 _SEND_OK_STATUSES = frozenset({"succeeded", "duplicate_succeeded"})
@@ -152,6 +158,7 @@ class Scheduler:
         *,
         send_targets: Callable[[str, list[str]], Awaitable[dict]] | None = None,
         scan_account: Callable[[str], Awaitable[dict]] | None = None,
+        active_send_accounts: Callable[[], Collection[str]] | None = None,
         auto_scan_interval_hours: int = DEFAULT_AUTO_SCAN_INTERVAL_HOURS,
         auto_scan_initial_delay: float = DEFAULT_AUTO_SCAN_INITIAL_DELAY,
         auto_scan_guard_minutes: int = DEFAULT_AUTO_SCAN_GUARD_MINUTES,
@@ -182,6 +189,7 @@ class Scheduler:
         self._send_account = send_account
         self._send_targets = send_targets
         self._scan_account = scan_account
+        self._active_send_accounts = active_send_accounts
         self._auto_scan_interval_hours = min(
             AUTO_SCAN_INTERVAL_MAX_HOURS,
             max(AUTO_SCAN_INTERVAL_MIN_HOURS, int(auto_scan_interval_hours)),
@@ -203,6 +211,9 @@ class Scheduler:
         self._loop_interval = loop_interval
         self._lease_seconds = lease_seconds
         self._run_timeout = run_timeout
+        self._lease_owner = f"scheduler:{uuid4().hex}"
+        self._heartbeat_interval = min(30.0, max(0.01, self._run_timeout / 3))
+        self._active_lease_seconds = max(self._lease_seconds, self._heartbeat_interval * 3)
         self._retry_max_count = retry_max_count
         self._retry_backoff_base = retry_backoff_base
         self._network_max_deferrals = network_max_deferrals
@@ -213,9 +224,7 @@ class Scheduler:
         self._scheduled_always_send = scheduled_always_send
         self._scheduled_skip_official_lit_today = scheduled_skip_official_lit_today
         self._fixed_time_grace_minutes = max(0, int(fixed_time_grace_minutes))
-        # 全局发送并发上限：多账号同时到点时未派发的计划保持 pending，由下一轮
-        # tick 重试形成错峰，避免同一出口 IP / 设备同一时刻并行多个浏览器会话。
-        # 好友级准点派发（_dispatch_due_targets）不受此限——准点语义优先。
+        # 准点与批量共享全局发送并发名额；同账号一次只运行一批。
         self._max_concurrent_sends = max(1, int(max_concurrent_sends))
         self._rng = rng or random.Random()
         self._sleep = sleep
@@ -224,6 +233,7 @@ class Scheduler:
         self._running: set[str] = set()  # 当前正在发送的 account_id（进程内防并发的第二道闸）
         self._paused = False
         self._task: asyncio.Task | None = None
+        self._wake = asyncio.Event()
         self._send_tasks: set[asyncio.Task] = set()
         self._auto_scan_tasks: set[asyncio.Task] = set()
         self._auto_scan_running: set[str] = set()
@@ -235,15 +245,13 @@ class Scheduler:
         self._last_artifact_prune_at: datetime | None = None
         self._stopping = False
         self._maintenance_controller = None
-        # M6-2 重试/延迟状态（进程内）：重启即清零，重新计数；
-        # 发送幂等由 SendJob 唯一键兜底，重复派发不会导致重复发送。
-        self._retries: dict[str, int] = {}
+        # 重试次数持久化在 SendSchedule；短暂退避时间只在本进程使用。
         self._next_attempt_at: dict[str, datetime] = {}
         self._network_deferrals: dict[str, int] = {}
-        self._gave_up: set[str] = set()
-        # 好友级准点失败推送去重：(target_ids, 业务日)。派发每 tick 重试，
+        self._next_target_attempt_at: dict[tuple[str, str], datetime] = {}
+        # 好友级准点失败推送去重：(account_id, target_ids, 业务日)。派发每 tick 重试，
         # 条件一直不解除时会重复撞同一堵墙，非要把手机刷成通知墙没有意义。
-        self._target_failure_notices: set[tuple[str, str]] = set()
+        self._target_failure_notices: set[tuple[str, str, date]] = set()
         # 好友级准点因「今日抖音已亮火花」跳过后的当日记忆：(account_id, target_id, business_date)，
         # 防止开启跳过开关后同一好友在宽限期内每 60 秒被重复派发并反复启动浏览器预检。
         self._official_lit_skipped_today: set[tuple[str, str, date]] = set()
@@ -553,29 +561,28 @@ class Scheduler:
         hour, minute = value.split(":")
         return time(int(hour), int(minute))
 
-    def _window_for(self, account: Account) -> tuple[datetime, datetime]:
-        """返回账号本地时区窗口起点/终点（今天）；跨午夜窗口时 end 取次日合并处理。"""
+    def _window_for(self, account: Account, business_date: date) -> tuple[datetime, datetime]:
+        """返回该业务日的账号本地窗口；跨午夜时终点落在次日。"""
         tz = ZoneInfo(account.timezone)
-        local_now = self._clock().astimezone(tz)
         start = self._parse_hhmm(account.send_window_start)
         end = self._parse_hhmm(account.send_window_end)
-        start_dt = datetime.combine(local_now.date(), start, tzinfo=tz)
-        end_dt = datetime.combine(local_now.date(), end, tzinfo=tz)
+        start_dt = datetime.combine(business_date, start, tzinfo=tz)
+        end_dt = datetime.combine(business_date, end, tzinfo=tz)
         if end < start:  # 跨午夜窗口（如 22:00-02:00）：end 移到次日
             end_dt = end_dt + timedelta(days=1)
         return start_dt, end_dt
 
-    def _pick_scheduled_at(self, account: Account) -> datetime:
+    def _pick_scheduled_at(self, account: Account, business_date: date) -> datetime:
         # 账号设置了精确发送时刻：不再窗口随机，固定在该时刻（按账号时区换算到 UTC）
         tz = ZoneInfo(account.timezone)
         if account.send_time_hhmm:
             chosen = datetime.combine(
-                self._clock().astimezone(tz).date(),
+                business_date,
                 self._parse_hhmm(account.send_time_hhmm),
                 tzinfo=tz,
             )
             return chosen.astimezone(ZoneInfo("UTC"))
-        start_dt, end_dt = self._window_for(account)
+        start_dt, end_dt = self._window_for(account, business_date)
         if end_dt <= start_dt:
             return start_dt
         chosen = start_dt + timedelta(
@@ -583,8 +590,12 @@ class Scheduler:
         )
         return chosen.astimezone(ZoneInfo("UTC"))
 
-    def _local_date(self, account: Account) -> date:
-        return self._clock().astimezone(ZoneInfo(account.timezone)).date()
+    def _local_date(self, account: Account, now: datetime) -> date:
+        return self._as_utc(now).astimezone(ZoneInfo(account.timezone)).date()
+
+    @staticmethod
+    def _as_utc(dt: datetime) -> datetime:
+        return dt.replace(tzinfo=ZoneInfo("UTC")) if dt.tzinfo is None else dt.astimezone(ZoneInfo("UTC"))
 
     @staticmethod
     def _utc_naive(dt: datetime | None) -> datetime | None:
@@ -606,7 +617,7 @@ class Scheduler:
                 select(Account).where(Account.enabled)
             ).all()
             for account in accounts:
-                local_date = self._local_date(account)
+                local_date = self._local_date(account, now)
                 existing = session.exec(
                     select(SendSchedule).where(
                         SendSchedule.account_id == account.id,
@@ -618,7 +629,7 @@ class Scheduler:
                 schedule = SendSchedule(
                     account_id=account.id,
                     business_date=local_date,
-                    scheduled_at=self._pick_scheduled_at(account),
+                    scheduled_at=self._pick_scheduled_at(account, local_date),
                     status=ScheduleStatus.PENDING,
                 )
                 session.add(schedule)
@@ -672,20 +683,14 @@ class Scheduler:
             )
         self.generate_due_schedules(now)
 
-        # 好友级精确时刻先派发，并等它跑完再发账号批量：设了独立时刻的好友（例如「要准点
-        # 最先发」的那一个）在整点第一个真正发出，其余好友紧接着在同一分钟内开跑；否则
-        # 账号批量会先抢走同一个浏览器，把准点好友挤到下一轮（60 秒后）。
-        pending_targets = await self._dispatch_due_targets(now)
-        if pending_targets:
-            await asyncio.gather(*pending_targets, return_exceptions=True)
+        # 好友级精确时刻先派发但不阻塞其他账号；同账号若有准点任务则在其结束后紧接着发账号批量。
+        exact_target_tasks = await self._dispatch_due_targets(now)
 
         # 到点且可派发的计划（pending + failed 重试）
         with Session(self._engine) as session:
             due = session.exec(
                 select(SendSchedule).where(
-                    SendSchedule.status.in_(
-                        [ScheduleStatus.PENDING, ScheduleStatus.FAILED]
-                    )
+                    SendSchedule.status.in_(_RECOVERABLE)
                 )
             ).all()
 
@@ -693,42 +698,49 @@ class Scheduler:
         for schedule in due:
             if self._stopping or self._is_maintenance_draining():
                 break
-            if schedule.id in self._gave_up:
-                continue  # 重试已耗尽，保持终态
-            if len(self._running) >= self._max_concurrent_sends:
-                # 全局发送并发已满：本轮不抢租约、不派发，计划保持 pending 留到
-                # 下一轮（60 秒后）重试——错峰即排队。窗口过期 / 宽限检查仍发生
-                # 在真正派发那一刻，不会因此引入深夜补发。
-                continue
+            if (
+                schedule.status == ScheduleStatus.FAILED
+                and schedule.attempt_count >= self._retry_max_count
+            ):
+                continue  # 重试已耗尽，保持持久终态
             next_at = self._next_attempt_at.get(schedule.id)
             if next_at is not None and now < next_at:
                 continue  # 退避窗口内，未到下次尝试时间
             scheduled_at = self._utc_naive(schedule.scheduled_at)
             if scheduled_at is None or scheduled_at - now > self._due_tolerance:
                 continue
-            if not self._try_lease(schedule.id, now):
-                continue  # 已被另一 worker 抢走或正在跑
             account = self._load_account(schedule.account_id)
             if account is None or not account.enabled:
-                self._finalize(schedule.id, ScheduleStatus.SKIPPED)
+                if self._try_lease(schedule.id, now):
+                    self._finalize(schedule.id, ScheduleStatus.SKIPPED, "账号已停用或不存在")
                 continue
             if not self._account_ready(account):
                 # 账号状态不允许（未登录/失效/风控）：不派发，留待人工/后续轮次
-                self._release(schedule.id)
                 continue
-            if self._window_expiry_policy == "skip" and self._window_expired(account):
-                self._finalize(schedule.id, ScheduleStatus.SKIPPED, "窗口已结束，未派发")
-                self._clear_retry_state(schedule.id)
-                await self._notify(
-                    "今日发送窗口已结束",
-                    f"账号「{self._account_name(account.id)}」原定 {self._local_hhmm(account, scheduled_at)} "
-                    "的自动发送未能在窗口内执行，已跳过（错过不深夜补发）；"
-                    "如需补发请在控制台手动发送。",
-                    "timeSensitive",
-                )
+            if self._window_expiry_policy == "skip" and self._window_expired(
+                account, schedule.business_date, now
+            ):
+                if self._try_lease(schedule.id, now):
+                    self._finalize(schedule.id, ScheduleStatus.SKIPPED, "窗口已结束，未派发")
+                    self._clear_retry_state(schedule.id)
+                    await self._notify(
+                        "今日发送窗口已结束",
+                        f"账号「{self._account_name(account.id)}」原定 {self._local_hhmm(account, scheduled_at)} "
+                        "的自动发送未能在窗口内执行，已跳过（错过不深夜补发）；"
+                        "如需补发请在控制台手动发送。",
+                        "timeSensitive",
+                    )
                 continue
+            wait_for_target = exact_target_tasks.get(schedule.account_id)
+            if wait_for_target is None and (
+                schedule.account_id in self._running
+                or len(self._running) >= self._max_concurrent_sends
+            ):
+                continue
+            if not self._try_lease(schedule.id, now):
+                continue  # 已被另一 worker 抢走或正在跑
             dispatched += 1
-            self._spawn_send(schedule.id, schedule.account_id)
+            self._spawn_send(schedule.id, schedule.account_id, wait_for=wait_for_target)
         # 自动扫描最后检查账号租约，避免与发送同时抢同一浏览器。
         if not self._is_maintenance_draining():
             self._dispatch_auto_scans(now)
@@ -738,24 +750,22 @@ class Scheduler:
         # 只允许明确可发的健康账号；其余（含 auth_expired/verification/dom_broken）由人工接管
         return account.status == AccountStatus.HEALTHY
 
-    def _window_expired(self, account: Account) -> bool:
-        """当前账号本地时间是否已过发送窗口终点。
-
-        账号设置固定发送时刻时，该时刻本身即为「窗口终点」：过了宽限期仍未派发，
-        今天这个固定槽位即视为错过，不深夜补发（与窗口随机语义一致的 skip 策略）。
-
-        宽限期是必需的：`>=` 会让计划在到点那一刻就被判「窗口已结束」，于是固定时刻
-        账号在 skip 策略下永远发不出去（发送器从不被调用）。宽限期内仍按到点处理，
-        同时保留「错过就不补发」的原意——不会因为机器凌晨没开就在白天补发。
-        """
+    def _window_expired(
+        self,
+        account: Account,
+        business_date: date | None = None,
+        now: datetime | None = None,
+    ) -> bool:
+        """当前账号本地时间是否已过该计划对应业务日的发送窗口终点。"""
         tz = ZoneInfo(account.timezone)
-        local_now = self._clock().astimezone(tz)
+        local_now = self._as_utc(now or self._clock()).astimezone(tz)
+        plan_date = business_date or local_now.date()
         if account.send_time_hhmm:
             fixed = datetime.combine(
-                local_now.date(), self._parse_hhmm(account.send_time_hhmm), tzinfo=tz
+                plan_date, self._parse_hhmm(account.send_time_hhmm), tzinfo=tz
             )
             return local_now >= fixed + timedelta(minutes=self._fixed_time_grace_minutes)
-        _, end_dt = self._window_for(account)
+        _, end_dt = self._window_for(account, plan_date)
         return local_now >= end_dt
 
     def _load_account(self, account_id: str) -> Account | None:
@@ -765,57 +775,67 @@ class Scheduler:
     # ---------------------------------------------------------------- 租约
 
     def _try_lease(self, schedule_id: str, now: datetime) -> bool:
-        """条件更新抢占租约：仅当仍是 pending/failed（重试）且租约未过期时置为 leased。"""
+        """原子条件更新抢占租约：仅当仍是 pending/failed（重试）且租约未过期时置为 leased。"""
+        lease_expires_at = now + timedelta(seconds=self._active_lease_seconds)
         with Session(self._engine) as session:
-            row = session.get(SendSchedule, schedule_id)
-            if row is None:
-                return False
-            if row.status not in (ScheduleStatus.PENDING, ScheduleStatus.FAILED):
-                return False
-            lease_expires = self._utc_naive(row.lease_expires_at)
-            if lease_expires is not None and lease_expires > now:
-                return False  # 正被别的 worker 处理中
-            row.status = ScheduleStatus.LEASED
-            row.lease_owner = "scheduler"
-            row.lease_expires_at = now + timedelta(seconds=self._lease_seconds)
-            row.updated_at = now
-            session.add(row)
+            result = session.exec(
+                update(SendSchedule)
+                .where(
+                    SendSchedule.id == schedule_id,
+                    SendSchedule.status.in_(_RECOVERABLE),
+                    or_(
+                        SendSchedule.lease_expires_at.is_(None),
+                        SendSchedule.lease_expires_at <= now,
+                    ),
+                )
+                .values(
+                    status=ScheduleStatus.LEASED,
+                    lease_owner=self._lease_owner,
+                    lease_expires_at=lease_expires_at,
+                    updated_at=now,
+                )
+            )
             session.commit()
-            return True
+            return bool(result.rowcount)
 
-    def _release(self, schedule_id: str) -> None:
+    def _release(self, schedule_id: str, *, increment_attempt: bool = False) -> None:
         with Session(self._engine) as session:
             row = session.get(SendSchedule, schedule_id)
-            if row is not None and row.status in (
-                ScheduleStatus.LEASED,
-                ScheduleStatus.SENDING,
-            ):
+            if row is not None and row.status in _ACTIVE_SCHEDULES:
                 row.status = ScheduleStatus.PENDING
+                if increment_attempt:
+                    row.attempt_count += 1
                 row.lease_owner = None
                 row.lease_expires_at = None
                 row.updated_at = utc_now()
                 session.add(row)
                 session.commit()
 
-    def _recover_expired(self, now: datetime) -> set[str]:
-        """崩溃恢复：租约过期且仍停在 leased/sending → 转 unknown_requires_review（不自动重发）。
+    def _active_accounts_in_process(self) -> set[str]:
+        active = set(self._running)
+        if self._active_send_accounts is not None:
+            try:
+                active.update(self._active_send_accounts())
+            except Exception:
+                pass
+        return active
 
-        返回被恢复的账号 ID 集合（供调用方决定是否通知）。
-        """
+    def _recover_expired(self, now: datetime, *, startup: bool = False) -> set[str]:
+        """崩溃恢复：租约过期（或启动时旧进程遗留）的 leased/sending 计划、中间态 job 与 running attempt → unknown_requires_review。"""
         recovered_accounts: set[str] = set()
+        active_accounts = self._active_accounts_in_process()
         with Session(self._engine) as session:
             stale = session.exec(
                 select(SendSchedule).where(
-                    SendSchedule.status == ScheduleStatus.LEASED,
+                    SendSchedule.status.in_(_ACTIVE_SCHEDULES),
                 )
             ).all()
             for row in stale:
-                # 若对应账号仍在进程中发送，不做恢复
-                if row.account_id in self._running:
+                if row.account_id in active_accounts:
                     continue
                 lease_expires = self._utc_naive(row.lease_expires_at)
-                if lease_expires is not None and lease_expires > now:
-                    continue  # 租约未过期，仍在正常处理
+                if not startup and lease_expires is not None and lease_expires > now:
+                    continue
                 row.status = ScheduleStatus.UNKNOWN_REQUIRES_REVIEW
                 row.last_error = "调度租约丢失，结果未确认"
                 row.lease_owner = None
@@ -823,10 +843,42 @@ class Scheduler:
                 row.updated_at = now
                 session.add(row)
                 recovered_accounts.add(row.account_id)
+
+            job_query = select(SendJob).where(SendJob.status.in_(_ACTIVE_JOBS))
+            if startup:
+                if active_accounts:
+                    job_query = job_query.where(SendJob.account_id.not_in(active_accounts))
+            elif recovered_accounts:
+                job_query = job_query.where(SendJob.account_id.in_(recovered_accounts))
+            else:
+                job_query = None
+
+            stale_job_ids: list[str] = []
+            if job_query is not None:
+                stale_jobs = session.exec(job_query).all()
+                for job in stale_jobs:
+                    if job.account_id in active_accounts:
+                        continue
+                    job.status = JobStatus.UNKNOWN_REQUIRES_REVIEW
+                    job.updated_at = now
+                    session.add(job)
+                    stale_job_ids.append(job.id)
+                    recovered_accounts.add(job.account_id)
+
+            if stale_job_ids:
+                running_attempts = session.exec(
+                    select(SendAttempt).where(
+                        SendAttempt.job_id.in_(stale_job_ids),
+                        SendAttempt.status == AttemptStatus.RUNNING,
+                    )
+                ).all()
+                for attempt in running_attempts:
+                    attempt.status = AttemptStatus.FAILED
+                    attempt.failure_class = FailureClass.UNKNOWN_OUTCOME
+                    attempt.finished_at = now
+                    session.add(attempt)
+
             session.commit()
-            # 仅把这些「确实崩溃」的账号下，尚在中间态的 job 一并转待核（防重复再发）
-            if recovered_accounts:
-                self._recover_stale_jobs(now, recovered_accounts)
         return recovered_accounts
 
     def _recover_stale_jobs(self, now: datetime, account_ids: set[str]) -> None:
@@ -836,20 +888,27 @@ class Scheduler:
             stale_jobs = session.exec(
                 select(SendJob).where(
                     SendJob.account_id.in_(account_ids),
-                    SendJob.status.in_(
-                        [
-                            JobStatus.LEASED,
-                            JobStatus.OPENING_CHAT,
-                            JobStatus.SENDING,
-                            JobStatus.CONFIRMING,
-                        ]
-                    ),
+                    SendJob.status.in_(_ACTIVE_JOBS),
                 )
             ).all()
+            stale_job_ids: list[str] = []
             for job in stale_jobs:
                 job.status = JobStatus.UNKNOWN_REQUIRES_REVIEW
                 job.updated_at = now
                 session.add(job)
+                stale_job_ids.append(job.id)
+            if stale_job_ids:
+                running_attempts = session.exec(
+                    select(SendAttempt).where(
+                        SendAttempt.job_id.in_(stale_job_ids),
+                        SendAttempt.status == AttemptStatus.RUNNING,
+                    )
+                ).all()
+                for attempt in running_attempts:
+                    attempt.status = AttemptStatus.FAILED
+                    attempt.failure_class = FailureClass.UNKNOWN_OUTCOME
+                    attempt.finished_at = now
+                    session.add(attempt)
             session.commit()
 
     # ---------------------------------------------------------------- 发送
@@ -861,18 +920,11 @@ class Scheduler:
             now.replace(tzinfo=ZoneInfo("UTC")) if now.tzinfo is None else now
         ).astimezone(tz)
         target = datetime.combine(aware_now.date(), self._parse_hhmm(hhmm), tzinfo=tz)
-        # 若该时刻在今天稍后（尚未到），则仍是「今天」的计划；已过去则视为已过
         return target.astimezone(ZoneInfo("UTC")).replace(tzinfo=None)
 
-    async def _dispatch_due_targets(self, now: datetime) -> list[asyncio.Task]:
-        """好友级精确发送时刻到点派发：各自到点单独发，遵守同账号并发=1与每日幂等。
-
-        只处理启用 + 非软删 + 设置独立 send_time_hhmm 的好友，且账号 healthy。
-        到点后走 send_targets 执行器（内部复用 run_send 的 SendJob 幂等，绝不重复发送）。
-
-        返回已派发的任务，供 tick 等在同一个节拍内跑完再派发账号批量。
-        """
-        spawned: list[asyncio.Task] = []
+    async def _dispatch_due_targets(self, now: datetime) -> dict[str, asyncio.Task]:
+        """好友级精确发送时刻到点派发：各自到点单独发，遵守同账号并发=1、全局并发与每日幂等。"""
+        spawned: dict[str, asyncio.Task] = {}
         if self._send_targets is None:
             return spawned
         with Session(self._engine) as session:
@@ -889,8 +941,8 @@ class Scheduler:
         for target, account in rows:
             if self._stopping:
                 break
-            if account.id in self._running:
-                continue  # 同账号并发=1：正有发送/扫描占着浏览器
+            if account.id in self._running or len(self._running) >= self._max_concurrent_sends:
+                continue
             if not account.enabled or account.status != AccountStatus.HEALTHY:
                 continue
             due_at = self._target_time_aware(account, target.send_time_hhmm, now)
@@ -901,12 +953,14 @@ class Scheduler:
                 and now >= due_at + timedelta(minutes=self._fixed_time_grace_minutes)
             ):
                 continue
+            retry_at = self._next_target_attempt_at.get((account.id, target.id))
+            if retry_at is not None and now < retry_at:
+                continue
             resend_slot = (
                 f"sched{self._clock().astimezone(ZoneInfo(account.timezone)).date():%Y%m%d}"
                 if self._scheduled_always_send
                 else None
             )
-            # 幂等：本轮槽位已有发送记录的不重发（与账号批量逻辑一致）
             if self._target_done_today(account=account, target=target, resend_slot=resend_slot):
                 continue
             self._running.add(account.id)
@@ -914,8 +968,8 @@ class Scheduler:
                 self._run_target_send(account.id, [target.id], force_run_id=resend_slot)
             )
             self._send_tasks.add(task)
-            task.add_done_callback(self._send_tasks.discard)
-            spawned.append(task)
+            task.add_done_callback(self._on_send_task_done)
+            spawned[account.id] = task
         return spawned
 
     def _target_done_today(self, *, account, target, resend_slot: str | None = None) -> bool:
@@ -966,6 +1020,11 @@ class Scheduler:
             # 单好友精确派发失败：不自动重发，交由人工/下一轮（幂等键兜底）
             reason = describe_exception(exc)
             transient = getattr(exc, "status_code", None) == 409
+            if self._loop_interval > 0:
+                retry_now = self._utc_naive(self._clock()) or utc_now()
+                retry_until = retry_now + timedelta(seconds=self._loop_interval)
+                for tid in target_ids:
+                    self._next_target_attempt_at[(account_id, tid)] = retry_until
             logger.warning(
                 "账号 %s 准点发送「%s」未完成：%s（%s）",
                 account_id,
@@ -988,8 +1047,28 @@ class Scheduler:
                     )
                 await self._notify("准点发送未完成", message, "timeSensitive")
         else:
-            self._record_official_lit_skips(account_id, target_ids, result or {})
-            await self._notify_target_result(account_id, label, result or {})
+            payload = result or {}
+            items = payload.get("results") or []
+            overall_ok = payload.get("overall") == "ok"
+            retry_until = (
+                (self._utc_naive(self._clock()) or utc_now())
+                + timedelta(seconds=self._loop_interval)
+                if self._loop_interval > 0
+                else None
+            )
+            for idx, tid in enumerate(target_ids):
+                item = items[idx] if idx < len(items) and isinstance(items[idx], dict) else None
+                skipped_without_job = (
+                    item is not None
+                    and item.get("status") == "skipped"
+                    and item.get("skip_code") != "official_lit_today"
+                )
+                if overall_ok and item is not None and not skipped_without_job:
+                    self._next_target_attempt_at.pop((account_id, tid), None)
+                elif retry_until is not None:
+                    self._next_target_attempt_at[(account_id, tid)] = retry_until
+            self._record_official_lit_skips(account_id, target_ids, payload)
+            await self._notify_target_result(account_id, label, payload)
         finally:
             self._running.discard(account_id)
 
@@ -1115,48 +1194,140 @@ class Scheduler:
             return result
         return asyncio.ensure_future(result)  # type: ignore[return-value]
 
+    def _on_send_task_done(self, task: asyncio.Task) -> None:
+        self._send_tasks.discard(task)
+        self._wake.set()
+
     def _call_send_account(
-        self, account_id: str, *, exclude_scheduled: bool, force_run_id: str | None = None
+        self,
+        account_id: str,
+        *,
+        exclude_scheduled: bool,
+        force_run_id: str | None = None,
+        business_date: date | None = None,
     ) -> Awaitable[dict]:
-        """调用发送执行器，兼容旧签名（send_account(account_id)）与新签名（支持 exclude_scheduled）。"""
+        """调用发送执行器，按参数签名按需透传可选参数以兼容测试替身。"""
         if self._send_account is None:
             raise RuntimeError("未配置发送执行器")
         skip_lit = self._scheduled_skip_official_lit_today and not self._scheduled_always_send
-        kwargs: dict = {"exclude_scheduled": exclude_scheduled}
+        all_kwargs: dict[str, object] = {"exclude_scheduled": exclude_scheduled}
         if force_run_id is not None:
-            kwargs["force_run_id"] = force_run_id
+            all_kwargs["force_run_id"] = force_run_id
         if skip_lit:
-            kwargs["skip_official_lit_today"] = True
+            all_kwargs["skip_official_lit_today"] = True
+        if business_date is not None:
+            all_kwargs["business_date"] = business_date
         try:
-            # 新签名：browser_manager.run_send(account_id, exclude_scheduled=True)
+            sig = inspect.signature(self._send_account)
+            accepts_varkw = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+            kwargs = (
+                all_kwargs
+                if accepts_varkw
+                else {k: v for k, v in all_kwargs.items() if k in sig.parameters}
+            )
             result = self._send_account(account_id, **kwargs)
-        except TypeError:
-            if "skip_official_lit_today" in kwargs:
-                fallback_kwargs = {k: v for k, v in kwargs.items() if k != "skip_official_lit_today"}
-                try:
-                    result = self._send_account(account_id, **fallback_kwargs)
-                except TypeError:
-                    result = self._send_account(account_id)
-            else:
-                # 旧签名：send_account(account_id)（测试替身等），忽略该参数
-                result = self._send_account(account_id)
+        except (TypeError, ValueError):
+            result = self._send_account(account_id)
         if asyncio.iscoroutine(result):
             return result
         return asyncio.ensure_future(result)  # type: ignore[return-value]
 
-    def _spawn_send(self, schedule_id: str, account_id: str) -> None:
-        self._running.add(account_id)
-        task = asyncio.create_task(self._run_send(schedule_id, account_id))
+    def _spawn_send(
+        self,
+        schedule_id: str,
+        account_id: str,
+        *,
+        wait_for: asyncio.Task | None = None,
+    ) -> None:
+        if wait_for is None:
+            self._running.add(account_id)
+        task = asyncio.create_task(
+            self._run_send(schedule_id, account_id, wait_for=wait_for)
+        )
         self._send_tasks.add(task)
-        task.add_done_callback(self._send_tasks.discard)
+        task.add_done_callback(self._on_send_task_done)
 
-    async def _run_send(self, schedule_id: str, account_id: str) -> None:
+    async def _renew_schedule_lease(self, schedule_id: str) -> None:
+        while True:
+            await self._sleep(self._heartbeat_interval)
+            now = self._utc_naive(self._clock()) or utc_now()
+            with Session(self._engine) as session:
+                session.exec(
+                    update(SendSchedule)
+                    .where(
+                        SendSchedule.id == schedule_id,
+                        SendSchedule.status.in_(_ACTIVE_SCHEDULES),
+                        SendSchedule.lease_owner == self._lease_owner,
+                    )
+                    .values(
+                        lease_expires_at=now + timedelta(seconds=self._active_lease_seconds),
+                        updated_at=now,
+                    )
+                )
+                session.commit()
+
+    async def _run_send(
+        self,
+        schedule_id: str,
+        account_id: str,
+        *,
+        wait_for: asyncio.Task | None = None,
+    ) -> None:
+        heartbeat: asyncio.Task | None = None
+        owns_running = wait_for is None
         try:
+            if wait_for is not None:
+                try:
+                    await wait_for
+                except Exception:
+                    pass
+                if self._stopping or self._is_maintenance_draining() or self._paused:
+                    self._release(schedule_id)
+                    return
+                account = self._load_account(account_id)
+                if account is None or not account.enabled:
+                    self._finalize(schedule_id, ScheduleStatus.SKIPPED, "账号已停用或不存在")
+                    self._clear_retry_state(schedule_id)
+                    return
+                if not self._account_ready(account):
+                    self._release(schedule_id)
+                    return
+                now = self._utc_naive(self._clock()) or utc_now()
+                with Session(self._engine) as session:
+                    row = session.get(SendSchedule, schedule_id)
+                    row_business_date = row.business_date if row is not None else None
+                    row_scheduled_at = self._utc_naive(row.scheduled_at) if row is not None else None
+                if row_business_date is None:
+                    return
+                if self._window_expiry_policy == "skip" and self._window_expired(
+                    account, row_business_date, now
+                ):
+                    self._finalize(schedule_id, ScheduleStatus.SKIPPED, "窗口已结束，未派发")
+                    self._clear_retry_state(schedule_id)
+                    await self._notify(
+                        "今日发送窗口已结束",
+                        f"账号「{self._account_name(account.id)}」原定 {self._local_hhmm(account, row_scheduled_at)} "
+                        "的自动发送未能在窗口内执行，已跳过（错过不深夜补发）；"
+                        "如需补发请在控制台手动发送。",
+                        "timeSensitive",
+                    )
+                    return
+                if account_id in self._running or len(self._running) >= self._max_concurrent_sends:
+                    self._release(schedule_id)
+                    return
+                self._running.add(account_id)
+                owns_running = True
+
             business_date: date | None = None
+            now = self._utc_naive(self._clock()) or utc_now()
             with Session(self._engine) as session:
                 row = session.get(SendSchedule, schedule_id)
                 if row is not None:
                     row.status = ScheduleStatus.SENDING
+                    row.lease_owner = self._lease_owner
+                    row.lease_expires_at = now + timedelta(seconds=self._active_lease_seconds)
                     row.started_at = utc_now()
                     row.updated_at = utc_now()
                     business_date = row.business_date
@@ -1166,23 +1337,23 @@ class Scheduler:
             if self._send_account is None:
                 raise RuntimeError("未配置发送执行器")
 
-            # 开启 scheduled_always_send 时用「按业务日固定」的独立槽位发送：同一天
-            # 手动/自动发过也照发，而重试复用同一槽位，已成功的好友不会因重试重复发送。
+            heartbeat = asyncio.create_task(self._renew_schedule_lease(schedule_id))
             resend_slot = (
                 f"sched{business_date:%Y%m%d}"
                 if self._scheduled_always_send and business_date is not None
                 else None
             )
-            # 自动账号级批量只发「未设置独立精确时刻」的好友；独立时刻好友由 _dispatch_due_targets 单独派发。
             result = await asyncio.wait_for(
                 self._call_send_account(
-                    account_id, exclude_scheduled=True, force_run_id=resend_slot
+                    account_id,
+                    exclude_scheduled=True,
+                    force_run_id=resend_slot,
+                    business_date=business_date,
                 ),
                 timeout=self._run_timeout,
             )
             await self._handle_result(schedule_id, account_id, result)
         except asyncio.CancelledError:
-            # 进程内取消（如 stop()）：转 unknown_requires_review 待核
             self._finalize(schedule_id, ScheduleStatus.UNKNOWN_REQUIRES_REVIEW, "调度被取消")
             raise
         except Exception as exc:
@@ -1193,7 +1364,14 @@ class Scheduler:
                 detail=describe_exception(exc),
             )
         finally:
-            self._running.discard(account_id)
+            if heartbeat is not None:
+                heartbeat.cancel()
+                try:
+                    await heartbeat
+                except (asyncio.CancelledError, Exception):
+                    pass
+            if owns_running:
+                self._running.discard(account_id)
 
     async def _handle_result(self, schedule_id: str, account_id: str, result: dict) -> None:
         overall = result.get("overall")
@@ -1301,16 +1479,16 @@ class Scheduler:
             )
             overall = "error"
             detail = detail or "登录判定未通过（未确认失效，可能为瞬时抖动）"
-        retries = self._retries.get(schedule_id, 0)
+        with Session(self._engine) as session:
+            row = session.get(SendSchedule, schedule_id)
+            retries = row.attempt_count if row is not None else 0
         if retries < self._retry_max_count:
-            self._retries[schedule_id] = retries + 1
             backoff = self._retry_backoff_base * (2**retries)
             self._next_attempt_at[schedule_id] = self._utc_naive(
                 self._clock()
             ) + timedelta(seconds=backoff)
-            self._release(schedule_id)
+            self._release(schedule_id, increment_attempt=True)
             return
-        self._gave_up.add(schedule_id)
         self._clear_retry_state(schedule_id)
         name = self._account_name(account_id)
         if overall == "partial":
@@ -1329,7 +1507,7 @@ class Scheduler:
                 "timeSensitive",
             )
         else:
-            self._finalize(schedule_id, ScheduleStatus.FAILED, detail or overall)
+            self._finalize(schedule_id, ScheduleStatus.FAILED, detail or overall, exhausted=True)
             await self._register_failure(account_id)
             reason = detail or overall
             await self._notify(
@@ -1344,9 +1522,8 @@ class Scheduler:
         count = self._network_deferrals.get(schedule_id, 0) + 1
         self._network_deferrals[schedule_id] = count
         if count > self._network_max_deferrals:
-            self._gave_up.add(schedule_id)
             self._clear_retry_state(schedule_id)
-            self._finalize(schedule_id, ScheduleStatus.FAILED, "网络持续不可用")
+            self._finalize(schedule_id, ScheduleStatus.FAILED, "网络持续不可用", exhausted=True)
             await self._register_failure(account_id)
             rounds = self._network_max_deferrals + 1
             waited = int(self._network_deferral_backoff * rounds / 60)
@@ -1364,7 +1541,6 @@ class Scheduler:
         ) + timedelta(seconds=self._network_deferral_backoff)
 
     def _clear_retry_state(self, schedule_id: str) -> None:
-        self._retries.pop(schedule_id, None)
         self._next_attempt_at.pop(schedule_id, None)
         self._network_deferrals.pop(schedule_id, None)
 
@@ -1400,7 +1576,14 @@ class Scheduler:
         except Exception:  # noqa: BLE001 - 通知失败不影响调度主流程
             pass
 
-    def _finalize(self, schedule_id: str, status: ScheduleStatus, error: str | None) -> None:
+    def _finalize(
+        self,
+        schedule_id: str,
+        status: ScheduleStatus,
+        error: str | None = None,
+        *,
+        exhausted: bool = False,
+    ) -> None:
         with Session(self._engine) as session:
             row = session.get(SendSchedule, schedule_id)
             if row is None:
@@ -1410,7 +1593,10 @@ class Scheduler:
             row.updated_at = utc_now()
             row.last_error = error
             if status == ScheduleStatus.FAILED:
-                row.attempt_count += 1
+                row.attempt_count = max(
+                    row.attempt_count + 1,
+                    self._retry_max_count if exhausted else 0,
+                )
             row.lease_owner = None
             row.lease_expires_at = None
             session.add(row)
@@ -1653,11 +1839,18 @@ class Scheduler:
             # 失败详情已经落在 ScanTask；调度循环不能因单账号同步异常退出。
             return
 
-    def auto_scan_status(self) -> list[dict]:
+    def auto_scan_status(
+        self, *, account_ids: Collection[str] | None = None
+    ) -> list[dict]:
         """返回每个账号的自动同步状态，供总览说明「何时会更新」。"""
         now = self._utc_naive(self._clock()) or datetime.now()
         with Session(self._engine) as session:
-            accounts = session.exec(select(Account).order_by(Account.created_at)).all()
+            stmt = select(Account).order_by(Account.created_at)
+            if account_ids is not None:
+                if not account_ids:
+                    return []
+                stmt = stmt.where(Account.id.in_(list(account_ids)))
+            accounts = session.exec(stmt).all()
 
         statuses: list[dict] = []
         interval = timedelta(hours=self._auto_scan_interval_hours)
@@ -1733,12 +1926,20 @@ class Scheduler:
 
     async def _loop(self) -> None:
         while not self._stopping:
+            self._wake.clear()
             try:
                 await self.tick()
             except Exception:
-                # 调度循环自身绝不允许因单轮异常退出
-                pass
-            await self._sleep(self._seconds_until_next_tick())
+                # 调度循环自身绝不允许因单轮异常退出，但必须记录日志便于排查
+                logger.exception("调度循环单轮执行失败")
+            delay = self._seconds_until_next_tick()
+            if self._sleep is asyncio.sleep:
+                try:
+                    await asyncio.wait_for(self._wake.wait(), timeout=delay)
+                except asyncio.TimeoutError:
+                    pass
+            else:
+                await self._sleep(delay)
 
     def _seconds_until_next_tick(self) -> float:
         """距下一个节拍边界的秒数（醒来落在「边界 + 余量」）。
@@ -1761,7 +1962,7 @@ class Scheduler:
             return
         self.load_persisted_state()
         self._stopping = False
-        self._maintenance_controller = None
+        self._recover_expired(self._utc_naive(self._clock()) or utc_now(), startup=True)
         self._auto_scan_not_before = self._utc_naive(self._clock()) + timedelta(
             seconds=self._auto_scan_initial_delay
         )

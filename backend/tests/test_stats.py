@@ -83,3 +83,25 @@ def test_stats_export_csv(settings):
         assert body[0].startswith("business_date")
         assert len(body) == 2
         assert "unknown_requires_review" in body[1]
+
+
+
+def test_daily_rows_aggregates_in_sql(engine):
+    from sqlalchemy import event
+
+    from app.api.stats import _daily_rows
+
+    statements = []
+
+    def record(connection, cursor, statement, parameters, context, executemany):
+        statements.append(statement)
+
+    with Session(engine) as session:
+        event.listen(engine, "before_cursor_execute", record)
+        try:
+            assert _daily_rows(session, date.today(), ["account-test"]) == []
+        finally:
+            event.remove(engine, "before_cursor_execute", record)
+    assert len(statements) == 1
+    assert "GROUP BY send_job.business_date, send_job.status" in statements[0]
+    assert "count(" in statements[0]

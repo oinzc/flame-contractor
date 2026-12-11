@@ -88,8 +88,8 @@ def test_scheduler_exposes_bark_configured_and_test_endpoint_never_leaks_key(set
         async def __aenter__(self):
             return self
 
-        async def __aexit__(self, *_args):
-            return False
+        async def aclose(self):
+            pass
 
         async def post(self, url: str, json: dict):
             req = httpx.Request("POST", url)

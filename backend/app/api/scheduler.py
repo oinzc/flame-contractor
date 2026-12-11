@@ -20,23 +20,27 @@ router = APIRouter(prefix="/scheduler", tags=["scheduler"])
 
 
 def _today_schedules(
-    session: SessionDep, scheduler, user_id: str
+    session: SessionDep, scheduler, accounts: list[Account]
 ) -> list[SendScheduleRead]:
     """聚合当前用户各账号今日的调度计划（按账号本地时区的 business_date）。"""
-    records: list[SendScheduleRead] = []
-    accounts = session.exec(
-        select(Account).where(Account.user_id == user_id)
+    if not accounts:
+        return []
+    target_date_by_account = {
+        account.id: datetime.now(ZoneInfo(account.timezone)).date()
+        for account in accounts
+    }
+    dates = set(target_date_by_account.values())
+    rows = session.exec(
+        select(SendSchedule).where(
+            SendSchedule.account_id.in_(list(target_date_by_account.keys())),
+            SendSchedule.business_date.in_(dates),
+        )
     ).all()
-    for account in accounts:
-        business_date = datetime.now(ZoneInfo(account.timezone)).date()
-        schedule = session.exec(
-            select(SendSchedule).where(
-                SendSchedule.account_id == account.id,
-                SendSchedule.business_date == business_date,
-            )
-        ).first()
-        if schedule is not None:
-            records.append(SendScheduleRead.model_validate(schedule))
+    records = [
+        SendScheduleRead.model_validate(row)
+        for row in rows
+        if target_date_by_account.get(row.account_id) == row.business_date
+    ]
     records.sort(key=lambda r: (r.account_id, r.business_date))
     return records
 
@@ -47,12 +51,20 @@ def _scheduler_read(
     scheduler = request.app.state.scheduler
     settings = request.app.state.settings
     auto_scan_status = getattr(scheduler, "auto_scan_status", None)
+    accounts = list(session.exec(select(Account).where(Account.user_id == user_id)).all())
+    owned_ids = {account.id for account in accounts}
     runtime = detect_browser_runtime(explicit_executable=settings.browser_executable)
+    raw_scans = auto_scan_status(account_ids=owned_ids) if callable(auto_scan_status) else []
+    scoped_scans = [
+        item for item in raw_scans if item.get("account_id") in owned_ids
+    ]
     return SchedulerStatusRead(
         enabled=scheduler.enabled,
         paused=scheduler.paused,
-        running_accounts=sorted(scheduler.running_accounts),
-        today_schedules=_today_schedules(session, scheduler, user_id),
+        running_accounts=sorted(
+            account_id for account_id in scheduler.running_accounts if account_id in owned_ids
+        ),
+        today_schedules=_today_schedules(session, scheduler, accounts),
         auto_scan_interval_hours=getattr(scheduler, "auto_scan_interval_hours", 24),
         scheduled_always_send=getattr(scheduler, "scheduled_always_send", False),
         scheduled_skip_official_lit_today=getattr(
@@ -67,7 +79,7 @@ def _scheduler_read(
             kind=runtime.kind,
             label=runtime.label,
         ),
-        auto_scans=auto_scan_status() if callable(auto_scan_status) else [],
+        auto_scans=scoped_scans,
     )
 
 

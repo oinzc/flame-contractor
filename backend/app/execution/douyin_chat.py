@@ -739,6 +739,10 @@ class DouyinChat:
         self.search_timeout = search_timeout
         self._sleep = sleep
         self._warmed = False
+        self.send_dispatched = False
+        self.last_bubble_seen = False
+        self._text_before: tuple[str, list[tuple[str, str]]] | None = None
+        self._text_expected = ""
         # 抖音会话列表 DOM 当前不暴露用户 ID；页面加载/打开会话时的用户信息
         # 响应会带 sec_uid。一个显示名可能对应多人，因此保留集合，冲突时返回未知。
         self._identity_ids_by_label: dict[str, set[str]] = {}
@@ -1884,10 +1888,10 @@ class DouyinChat:
           return { inputs, searchClasses: Array.from(classes).slice(0, 60), textHits };
         }"""
         try:
-            if hasattr(page, "evaluate_js"):
-                result = await page.evaluate_js(script(name))
-            elif hasattr(page, "evaluate"):
+            if hasattr(page, "evaluate"):
                 result = await page.evaluate(script, name)
+            elif hasattr(page, "evaluate_js"):
+                result = await page.evaluate_js(f"({script})({json.dumps(name)})")
             else:
                 result = {}
         except Exception:
@@ -2331,18 +2335,25 @@ class DouyinChat:
             raise DomChangedError("页面对象不支持按键")
 
     async def _text_in_editor(self, content: str) -> bool:
-        """确认文字确实写入了编辑器（新版 Draft.js 对程序化输入可能不触发内部状态）。"""
-        page = self.page
-        if hasattr(page, "wait_for_function"):
+        """等待编辑器渲染完整文案，统一换行与空白的比较方式。"""
+        expected = _BLANK_RE.sub(" ", content).strip()
+        if not expected:
+            return False
+        if hasattr(self.page, "wait_for_function"):
             try:
-                await page.wait_for_function(
+                await self.page.wait_for_function(
                     """({expected, selectors}) => {
-                        const editors = selectors.flatMap((selector) => [
-                          ...document.querySelectorAll(selector),
-                        ]);
-                        return editors.some((e) => (e.innerText || '').includes(expected));
+                        const norm = (value) => (value || '')
+                            .replace(/[\\s\\u001c-\\u001f\\u0085\\u200b\\u200c\\u200d\\ufeff]+/g, ' ')
+                            .trim();
+                        return selectors.some((selector) =>
+                            [...document.querySelectorAll(selector)].some((editor) =>
+                                editor.getClientRects().length > 0 &&
+                                norm(editor.innerText) === expected
+                            )
+                        );
                     }""",
-                    arg={"expected": content, "selectors": list(_chat_editor_selectors())},
+                    arg={"expected": expected, "selectors": list(_chat_editor_selectors())},
                     timeout=5000,
                 )
                 return True
@@ -2351,76 +2362,114 @@ class DouyinChat:
         _selector, editor = await self._wait_for_chat_editor(timeout=0)
         if editor is None:
             return False
-        text = await editor.inner_text()
-        return content in (text or "")
+        return _BLANK_RE.sub(" ", (await editor.inner_text()) or "").strip() == expected
+
+    async def _dispatch_send(self, action, *args, **kwargs) -> None:
+        """点击或按键可能已送达浏览器，即使 Playwright 随后报错。"""
+        self.send_dispatched = True
+        try:
+            await action(*args, **kwargs)
+        except Exception as exc:
+            raise SendOutcomeUnknownError(
+                f"发送操作结果未确认（{type(exc).__name__}），已阻止自动重试"
+            ) from exc
 
     async def _trigger_send(self) -> None:
-        """新版编辑器按 Enter 不发送：优先点击发布按钮，Enter 仅兜底（同 unmev）。"""
-        page = self.page
-        if hasattr(page, "locator"):
-            for selector in _s.SEND_BUTTONS:
-                locator = page.locator(selector).first
-                try:
-                    if await locator.count() and await locator.is_visible():
-                        await locator.click()
-                        return
-                except Exception:
-                    continue
-        await self._press_key("Enter")
+        button = await self._first_visible_locator(_s.SEND_BUTTONS)
+        if button is not None:
+            await self._dispatch_send(button.click)
+        else:
+            await self._dispatch_send(self._press_key, "Enter")
 
     async def send_text(self, text: str) -> None:
+        self.send_dispatched = False
         self.last_bubble_seen = False
         editor_selector, editor = await self._wait_for_chat_editor()
         if editor is None:
             raise DomChangedError("未找到消息输入框")
+        if _BLANK_RE.sub("", (await editor.inner_text()) or ""):
+            raise DomChangedError("聊天输入框已有内容，已阻止覆盖草稿")
         await editor.click()
-        lines = text.split("\n")
+        lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
         for index, line in enumerate(lines):
             if line:
                 await self._type_text(line, editor_selector)
             if index < len(lines) - 1:
                 await self._press_key("Shift+Enter")
 
-        # 程序化输入必须验证文字确实进入编辑器
-        if not await self._text_in_editor(text.replace("\n", "")):
-            raise DomChangedError("文字未能写入聊天输入框")
+        if not await self._text_in_editor(text):
+            raise DomChangedError("文字未能完整写入聊天输入框")
+        self._text_expected = _BLANK_RE.sub(" ", text).strip()
+        self._text_before = await self._text_bubble_snapshot()
         await self._trigger_send()
 
-        # 权威成功信号：消息列表出现包含本条渲染文本的 outgoing 气泡。
-        # 仅真实 Playwright 页面具备 wait_for_function；测试假页面走不到该
-        # 路径，由 manager 以编辑器清空路径兜底判定。
-        content_key = _BLANK_RE.sub("", text)
-        if hasattr(self.page, "wait_for_function"):
+    async def _text_bubble_snapshot(self) -> tuple[str, list[tuple[str, str]]] | None:
+        if not hasattr(self.page, "evaluate"):
+            return None
+        result = await self.page.evaluate(
+            """({titleSelector, contentSelector}) => {
+                const header = document.querySelector(titleSelector);
+                if (!header) return null;
+                const state = window.__flameTextBubbleIds ??= {
+                    ids: new WeakMap(), next: 0, generation: crypto.randomUUID()
+                };
+                const nodeId = (node) => {
+                    if (!state.ids.has(node)) state.ids.set(node, ++state.next);
+                    return state.ids.get(node);
+                };
+                const messages = [...document.querySelectorAll(contentSelector)]
+                    .filter((node) => node.closest('[class*="isFromMe"], [class*="outgoing"]'))
+                    .map((node) => {
+                        const msg = node.closest('[data-message-id]');
+                        return [
+                            msg?.getAttribute('data-message-id') || 'node:' + nodeId(node),
+                            node.innerText || '',
+                        ];
+                    });
+                return {
+                    conversation: state.generation + ':' + nodeId(header) + ':' + header.innerText,
+                    messages,
+                };
+            }""",
+            {"titleSelector": _s.RIGHT_TITLE, "contentSelector": _s.MEDIA_MESSAGE_CONTENT},
+        )
+        if not isinstance(result, dict):
+            return None
+        conversation, messages = result.get("conversation"), result.get("messages")
+        if not isinstance(conversation, str) or not isinstance(messages, list):
+            return None
+        if any(not isinstance(row, (tuple, list)) or len(row) != 2 for row in messages):
+            return None
+        return conversation, [(str(key), _BLANK_RE.sub(" ", body).strip()) for key, body in messages]
+
+    async def text_bubble_confirmed(self) -> bool:
+        """只接受同一会话中追加到发送前尾部后的完整文本。"""
+        before = self._text_before
+        if not self.send_dispatched or before is None:
+            return False
+        current = await self._text_bubble_snapshot()
+        if current is None or current[0] != before[0]:
+            return False
+        old, new = before[1], current[1]
+        if old:
             try:
-                await self.page.wait_for_function(
-                    """(expected) => {
-                        const norm = (v) => (v || '').replace(/[\\s\\u200B\\u200C\\u200D\\uFEFF]+/g, ' ').trim();
-                        const expectedNorm = norm(expected);
-                        const boxes = document.querySelectorAll('.messageMessageBoxcontentBox');
-                        for (const box of boxes) {
-                            if (norm(box.innerText).includes(expectedNorm)) return true;
-                        }
-                        return false;
-                    }""",
-                    arg=content_key,
-                    timeout=10_000,
-                )
-                self.last_bubble_seen = True
-            except Exception:
-                self.last_bubble_seen = False
+                tail = new.index(old[-1])
+            except ValueError:
+                return False
+            new = new[tail + 1:]
+        old_ids = {key for key, _body in old}
+        return any(key not in old_ids and body == self._text_expected for key, body in new)
 
     async def editor_is_cleared(self) -> bool:
         _selector, element = await self._wait_for_chat_editor(timeout=0)
         if element is None:
-            return True
+            return False
         text = await element.inner_text()
         return not (_BLANK_RE.sub("", text or ""))
 
     async def failure_marker_visible(self) -> bool:
-        for selector in _s.SEND_FAILURE_MARKERS:
-            if await self.page.query_selector(selector) is not None:
-                return True
-        return False
+        marker = await self.page.query_selector(", ".join(_s.SEND_FAILURE_MARKERS))
+        return marker is not None and await self._is_visible(marker)
 
     # ------------------------------------------------------------ 图片发送
 
@@ -2436,6 +2485,7 @@ class DouyinChat:
         找不到附件图标时抛 DomChangedError（进入可重试而非半成功）。
         last_bubble_seen 记录"本次发出的图片气泡已出现"，供 _confirm_send 判定。
         """
+        self.send_dispatched = False
         self.last_bubble_seen = False
         self._image_before_count = await self._count_non_avatar_images()
         self._media_before_snapshot = await self._media_bubble_snapshot()
@@ -2454,7 +2504,10 @@ class DouyinChat:
         await self._sleep(2.0)
         # 上传后确认弹窗出现，点弹窗内「发送」
         await self._click_dialog_send()
-        await self._wait_image_bubble(timeout=15.0)
+        try:
+            await self._wait_image_bubble(timeout=15.0)
+        except Exception as exc:
+            raise SendOutcomeUnknownError("图片已触发发送，结果未确认") from exc
 
     async def _click_upload_trigger(self) -> None:
         if hasattr(self.page, "locator"):
@@ -2466,24 +2519,15 @@ class DouyinChat:
         raise DomChangedError("未找到图片上传按钮")
 
     async def _click_dialog_send(self) -> None:
-        """点击上传确认弹窗里的「发送」按钮。"""
-        if hasattr(self.page, "locator"):
-            for selector in _s.IMAGE_DIALOG_SEND:
-                locator = self.page.locator(selector).first
-                try:
-                    if await locator.count() and await locator.is_visible():
-                        await locator.click()
-                        return
-                except Exception:
-                    continue
-        # 兜底：找文本为「发送」的可点按钮
-        if hasattr(self.page, "get_by_text"):
-            try:
-                await self.page.get_by_text("发送", exact=True).first.click(timeout=3000)
-                return
-            except Exception:
-                pass
-        raise DomChangedError("未找到图片确认弹窗的发送按钮")
+        """仅触发一个已定位的图片确认按钮。"""
+        button = await self._first_visible_locator(_s.IMAGE_DIALOG_SEND)
+        if button is None and hasattr(self.page, "get_by_text"):
+            candidate = self.page.get_by_text("发送", exact=True).first
+            if await candidate.count() and await candidate.is_visible():
+                button = candidate
+        if button is None:
+            raise DomChangedError("未找到图片确认弹窗的发送按钮")
+        await self._dispatch_send(button.click)
 
     async def _count_non_avatar_images(self) -> int:
         """统计「从我的」消息里的非头像图片总数（锚定发送前后，防历史图片误判）。"""
@@ -2543,19 +2587,6 @@ class DouyinChat:
         except Exception:
             return None
         return None
-
-    async def _trigger_send(self) -> None:
-        """优先点发布按钮，Enter 兜底（与文本发送一致）。"""
-        if hasattr(self.page, "locator"):
-            for selector in _s.SEND_BUTTONS:
-                locator = self.page.locator(selector).first
-                try:
-                    if await locator.count() and await locator.is_visible():
-                        await locator.click()
-                        return
-                except Exception:
-                    continue
-        await self._press_key("Enter")
 
     async def _wait_image_bubble(self, timeout: float) -> None:
         """等待「本次发出的图片气泡」真实出现。
@@ -2632,12 +2663,13 @@ class DouyinChat:
 
         参考 unmev/douyin-auto-fire 的 send_douyin_sticker()：
         - 抖音原生表情通常一点即发出（无需再点发送按钮）；
-        - 若没有一点即发（发布按钮仍在），则点发布按钮兜底；
+        - 点击后只观察终态；无法确认时停止。
         - 终态确认 = 「从我的 + 非头像」新增图片气泡（复用图片数量锚定）：
           表情是图片贴纸，与图片一样锚定非头像增图，绝不把头像/旧图当成功；
         - 无论成败，finally 里关闭表情面板并把焦点点回输入框（unmev issue #4：
           面板不关会挡住后续消息的输入框与发送按钮）。
         """
+        self.send_dispatched = False
         self.last_bubble_seen = False
         self._image_before_count = await self._count_non_avatar_images()
         self._media_before_snapshot = await self._media_bubble_snapshot()
@@ -2712,36 +2744,13 @@ class DouyinChat:
         raise DomChangedError(f"表情面板中找不到表情: {sticker.name}")
 
     async def _click_sticker(self, candidate) -> None:
-        await candidate.click(force=True)
-        await self._sleep(0.8)
-        if await self._wait_sticker_bubble(timeout=15.0):
-            self.last_bubble_seen = True
-            return
-        # 少数页面版本会把表情暂存在编辑器，只有发送按钮明确可用时才兜底；
-        # 不再无条件按 Enter，避免「点击其实已发送但确认漏检」造成重复发送。
-        if await self._trigger_pending_send():
-            if await self._wait_sticker_bubble(timeout=15.0):
-                self.last_bubble_seen = True
-                return
-        raise SendOutcomeUnknownError("表情已点击，但未能确认进入会话；已阻止自动重试")
-
-    async def _trigger_pending_send(self) -> bool:
-        """仅在发布按钮明确可用时发送待发布表情，避免无条件重复触发。"""
-        if not hasattr(self.page, "locator"):
-            return False
-        for selector in _s.SEND_BUTTONS:
-            locator = self.page.locator(selector).first
-            try:
-                if not await locator.count() or not await locator.is_visible():
-                    continue
-                is_enabled = getattr(locator, "is_enabled", None)
-                if callable(is_enabled) and not await is_enabled():
-                    continue
-                await locator.click()
-                return True
-            except Exception:
-                continue
-        return False
+        await self._dispatch_send(candidate.click, force=True)
+        try:
+            self.last_bubble_seen = await self._wait_sticker_bubble(timeout=15.0)
+        except Exception as exc:
+            raise SendOutcomeUnknownError("表情已触发发送，结果未确认") from exc
+        if not self.last_bubble_seen:
+            raise SendOutcomeUnknownError("表情已点击，但未能确认进入会话；已阻止自动重试")
 
     async def _restore_composer(self) -> None:
         """关闭表情面板并把焦点点回聊天输入框（unmev issue #4 的经验）。"""

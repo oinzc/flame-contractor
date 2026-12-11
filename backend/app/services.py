@@ -1,5 +1,7 @@
 import re
+from collections import defaultdict
 from datetime import date, datetime, timezone
+from itertools import batched
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -10,6 +12,7 @@ from sqlmodel import Session, delete, func, select, update
 from .core.artifacts import ScreenshotState, resolve_shot_artifact
 from .core.config import Settings
 from .core.conflicts import DeletionConflict
+from .core.database import SQLITE_ID_BATCH_SIZE
 from .core.runtime import (
     collect_busy_account_ids,
     collect_busy_send_account_ids,
@@ -17,7 +20,7 @@ from .core.runtime import (
     runtime_operation_lock,
 )
 from .execution.message_renderer import render_message
-from .execution.pool import pick_pool_item
+from .execution.pool import choose_pool_item
 from .execution.profile_store import remove_profile_dir
 from .models import (
     Account,
@@ -538,17 +541,12 @@ def list_targets(
     statement = (
         select(ContractTarget)
         .join(Account, ContractTarget.account_id == Account.id)
-        .where(Account.user_id == user_id)
+        .where(Account.user_id == user_id, ContractTarget.deleted_at.is_(None))
         .order_by(ContractTarget.created_at)
     )
     if account_id:
         statement = statement.where(ContractTarget.account_id == account_id)
-    targets = session.exec(statement).all()
-    return [
-        TargetRead.model_validate(target)
-        for target in targets
-        if target.deleted_at is None
-    ]
+    return [TargetRead.model_validate(target) for target in session.exec(statement)]
 
 
 def _account_belongs_to_user(session: Session, account_id: str, user_id: str) -> bool:
@@ -673,6 +671,27 @@ def create_targets_batch(
         elif item.identity_status == "not_observed":
             identity_unresolved.append(nickname)
 
+    if payload.items:
+        conn = session.connection()
+        if conn.dialect.name == "sqlite":
+            raw_conn = conn.connection.dbapi_connection
+            if raw_conn is not None and not getattr(raw_conn, "in_transaction", False):
+                conn.exec_driver_sql("BEGIN IMMEDIATE")
+    existing_rows = session.exec(
+        select(ContractTarget).where(ContractTarget.account_id == payload.account_id)
+    ).all()
+    by_user_id: dict[str, ContractTarget] = {
+        row.platform_user_id: row for row in existing_rows if row.platform_user_id
+    }
+    by_conv_id: dict[str, ContractTarget] = {
+        row.platform_conversation_id: row
+        for row in existing_rows
+        if row.platform_conversation_id
+    }
+    by_nickname: dict[str, ContractTarget] = {
+        row.nickname_snapshot: row for row in existing_rows
+    }
+
     for item in payload.items:
         nickname = item.nickname
         platform_user_id = item.platform_user_id.strip() if item.platform_user_id else None
@@ -689,41 +708,13 @@ def create_targets_batch(
             field in item.model_fields_set
             for field in ("spark_days", "spark_kind", "spark_label")
         )
-        existing = (
-            session.exec(
-                select(ContractTarget).where(
-                    ContractTarget.account_id == payload.account_id,
-                    ContractTarget.platform_user_id == platform_user_id,
-                )
-            ).first()
-            if platform_user_id
-            else None
-        )
+        existing = by_user_id.get(platform_user_id) if platform_user_id else None
         if platform_conversation_id:
-            existing = session.exec(
-                select(ContractTarget).where(
-                    ContractTarget.account_id == payload.account_id,
-                    ContractTarget.platform_conversation_id == platform_conversation_id,
-                )
-            ).first()
-        nickname_existing = session.exec(
-            select(ContractTarget).where(
-                ContractTarget.account_id == payload.account_id,
-                ContractTarget.nickname_snapshot == nickname,
-            )
-        ).first()
+            existing = by_conv_id.get(platform_conversation_id)
         if existing is None:
-            existing = nickname_existing
+            existing = by_nickname.get(nickname)
+
         if existing is not None:
-            # 命中软删除行：删除后同名/同号再次导入应复活该好友，而非因唯一约束跳过。
-            revived = existing.deleted_at is not None
-            if revived:
-                existing.deleted_at = None
-                existing.enabled = True
-                existing.updated_at = utc_now()
-                session.add(existing)
-                session.commit()
-                refreshed.append(f"{nickname}（已恢复）")
             if (
                 platform_user_id
                 and existing.platform_user_id
@@ -744,100 +735,112 @@ def create_targets_batch(
             if platform_user_id and existing.platform_conversation_id:
                 failed.append(f"{nickname}：用户身份与已有群会话不一致")
                 continue
-            if platform_user_id and existing.platform_user_id is None:
-                existing.platform_user_id = platform_user_id
-            if platform_handle:
-                existing.platform_handle = platform_handle
-            if platform_conversation_id and existing.platform_conversation_id is None:
-                existing.platform_conversation_id = platform_conversation_id
-            if conversation_type:
-                existing.conversation_type = conversation_type
+
+            revived = existing.deleted_at is not None
             same_stable_identity = (
                 platform_user_id is not None
-                and existing.platform_user_id == platform_user_id
+                and (existing.platform_user_id == platform_user_id or existing.platform_user_id is None)
             ) or (
                 platform_conversation_id is not None
-                and existing.platform_conversation_id == platform_conversation_id
+                and (
+                    existing.platform_conversation_id == platform_conversation_id
+                    or existing.platform_conversation_id is None
+                )
             )
             if same_stable_identity and existing.nickname_snapshot != nickname:
-                nickname_conflict = session.exec(
-                    select(ContractTarget).where(
-                        ContractTarget.account_id == payload.account_id,
-                        ContractTarget.nickname_snapshot == nickname,
-                        ContractTarget.id != existing.id,
-                    )
-                ).first()
-                if nickname_conflict is not None:
+                nickname_owner = by_nickname.get(nickname)
+                if nickname_owner is not None and nickname_owner.id != existing.id:
                     failed.append(f"{nickname}：昵称已绑定其他好友")
-                    session.rollback()
                     continue
-                existing.nickname_snapshot = nickname
-            if revived:
-                track_identity(item, nickname, platform_user_id, platform_conversation_id)
-                if has_spark_snapshot:
-                    now = utc_now()
-                    existing.spark_days = item.spark_days
-                    existing.spark_kind = item.spark_kind
-                    existing.spark_label = item.spark_label
-                    existing.spark_scanned_at = now
-                    existing.updated_at = now
-                    session.add(existing)
-                    session.commit()
-                continue
-            # 扫描导入可以刷新已有好友的官方徽标快照；本地累计天数保持不变。
-            if (
+
+            mutated = revived or bool(
                 platform_user_id
                 or platform_handle
                 or platform_conversation_id
                 or has_spark_snapshot
-            ):
-                now = utc_now()
-                if has_spark_snapshot:
-                    existing.spark_days = item.spark_days
-                    existing.spark_kind = item.spark_kind
-                    existing.spark_label = item.spark_label
-                    existing.spark_scanned_at = now
-                existing.updated_at = now
-                session.add(existing)
-                session.commit()
-                refreshed.append(nickname)
-            else:
+            )
+            if not mutated:
                 duplicates.append(nickname)
+                track_identity(item, nickname, platform_user_id, platform_conversation_id)
+                continue
+
+            old_nickname = existing.nickname_snapshot
+            now = utc_now()
+            try:
+                with session.begin_nested():
+                    if revived:
+                        existing.deleted_at = None
+                        existing.enabled = True
+                    if platform_user_id and existing.platform_user_id is None:
+                        existing.platform_user_id = platform_user_id
+                    if platform_handle:
+                        existing.platform_handle = platform_handle
+                    if platform_conversation_id and existing.platform_conversation_id is None:
+                        existing.platform_conversation_id = platform_conversation_id
+                    if conversation_type:
+                        existing.conversation_type = conversation_type
+                    if same_stable_identity and existing.nickname_snapshot != nickname:
+                        existing.nickname_snapshot = nickname
+                    if has_spark_snapshot:
+                        existing.spark_days = item.spark_days
+                        existing.spark_kind = item.spark_kind
+                        existing.spark_label = item.spark_label
+                        existing.spark_scanned_at = now
+                    existing.updated_at = now
+                    session.add(existing)
+                    session.flush()
+            except IntegrityError:
+                duplicates.append(nickname)
+                track_identity(item, nickname, platform_user_id, platform_conversation_id)
+                continue
+            except Exception as exc:
+                failed.append(f"{nickname}：{exc.__class__.__name__}")
+                continue
+
+            if existing.platform_user_id:
+                by_user_id[existing.platform_user_id] = existing
+            if existing.platform_conversation_id:
+                by_conv_id[existing.platform_conversation_id] = existing
+            if old_nickname != existing.nickname_snapshot and by_nickname.get(old_nickname) is existing:
+                by_nickname.pop(old_nickname, None)
+            by_nickname[existing.nickname_snapshot] = existing
+            refreshed.append(f"{nickname}（已恢复）" if revived else nickname)
             track_identity(item, nickname, platform_user_id, platform_conversation_id)
             continue
+
         try:
-            scanned_at = (
-                utc_now()
-                if has_spark_snapshot
-                else None
+            scanned_at = utc_now() if has_spark_snapshot else None
+            new_row = ContractTarget(
+                account_id=payload.account_id,
+                platform_user_id=platform_user_id,
+                platform_handle=platform_handle,
+                platform_conversation_id=platform_conversation_id,
+                conversation_type=conversation_type,
+                nickname_snapshot=nickname,
+                template_id=payload.template_id,
+                # 扫描读到的官方火花天数作为初始值；之后仍走本地累计
+                streak_days=item.streak_days or 0,
+                spark_days=item.spark_days,
+                spark_kind=item.spark_kind,
+                spark_label=item.spark_label,
+                spark_scanned_at=scanned_at,
             )
-            session.add(
-                ContractTarget(
-                    account_id=payload.account_id,
-                    platform_user_id=platform_user_id,
-                    platform_handle=platform_handle,
-                    platform_conversation_id=platform_conversation_id,
-                    conversation_type=conversation_type,
-                    nickname_snapshot=nickname,
-                    template_id=payload.template_id,
-                    # 扫描读到的官方火花天数作为初始值；之后仍走本地累计
-                    streak_days=item.streak_days or 0,
-                    spark_days=item.spark_days,
-                    spark_kind=item.spark_kind,
-                    spark_label=item.spark_label,
-                    spark_scanned_at=scanned_at,
-                )
-            )
-            session.commit()
+            with session.begin_nested():
+                session.add(new_row)
+                session.flush()
+            if new_row.platform_user_id:
+                by_user_id[new_row.platform_user_id] = new_row
+            if new_row.platform_conversation_id:
+                by_conv_id[new_row.platform_conversation_id] = new_row
+            by_nickname[new_row.nickname_snapshot] = new_row
             created.append(nickname)
             track_identity(item, nickname, platform_user_id, platform_conversation_id)
         except IntegrityError:
-            session.rollback()
             duplicates.append(nickname)
             track_identity(item, nickname, platform_user_id, platform_conversation_id)
         except Exception as exc:  # 单条失败不拖垮整批
-            session.rollback()
             failed.append(f"{nickname}：{exc.__class__.__name__}")
+    session.commit()
     return TargetBatchRead(
         created=created,
         refreshed=refreshed,
@@ -956,10 +959,16 @@ def _running_attempt_job_ids(session: Session, account_ids: set[str]) -> set[str
 def _delete_history_rows(session: Session, jobs: list[SendJob]) -> set[tuple[str, str]]:
     """先收集截图，再于同一事务删除子表和任务；失败时绝不碰磁盘文件。"""
     account_by_job = {job.id: job.account_id for job in jobs}
-    attempts = session.exec(select(SendAttempt).where(SendAttempt.job_id.in_(account_by_job))).all()
-    refs = {(account_by_job[a.job_id], a.artifact_ref) for a in attempts if a.artifact_ref}
-    session.exec(delete(SendAttempt).where(SendAttempt.job_id.in_(account_by_job)))
-    session.exec(delete(SendJob).where(SendJob.id.in_(account_by_job)))
+    refs: set[tuple[str, str]] = set()
+    for ids in batched(account_by_job, SQLITE_ID_BATCH_SIZE):
+        attempts = session.exec(
+            select(SendAttempt.job_id, SendAttempt.artifact_ref).where(
+                SendAttempt.job_id.in_(ids), SendAttempt.artifact_ref.is_not(None)
+            )
+        )
+        refs.update((account_by_job[job_id], ref) for job_id, ref in attempts if ref)
+        session.exec(delete(SendAttempt).where(SendAttempt.job_id.in_(ids)))
+        session.exec(delete(SendJob).where(SendJob.id.in_(ids)))
     session.commit()
     return refs
 
@@ -1143,28 +1152,54 @@ def send_preview(session: Session, account_id: str, user_id: str) -> dict:
     if account is None or account.user_id != user_id:
         raise HTTPException(status_code=404, detail="账号不存在")
 
+    active_targets = (
+        ContractTarget.account_id == account_id,
+        ContractTarget.enabled,
+        ContractTarget.deleted_at.is_(None),
+    )
     targets = session.exec(
-        select(ContractTarget)
-        .where(ContractTarget.account_id == account_id, ContractTarget.enabled)
+        select(ContractTarget).where(*active_targets)
         .order_by(ContractTarget.created_at)
     ).all()
-    targets = [t for t in targets if t.deleted_at is None]
     business_date = datetime.now(ZoneInfo(account.timezone)).date()
+    template_ids = select(ContractTarget.template_id).where(*active_targets)
+    enabled_templates = (
+        MessageTemplate.id.in_(template_ids),
+        MessageTemplate.user_id == user_id,
+        MessageTemplate.enabled,
+    )
+    templates = {
+        template.id: template for template in session.exec(
+            select(MessageTemplate).where(*enabled_templates)
+        )
+    }
+    pool_items: dict[str, list[TemplatePoolItem]] = defaultdict(list)
+    if any(template.type == TemplateType.POOL for template in templates.values()):
+        pool_template_ids = select(MessageTemplate.id).where(
+            *enabled_templates, MessageTemplate.type == TemplateType.POOL
+        )
+        for item in session.exec(
+            select(TemplatePoolItem).where(
+                TemplatePoolItem.template_id.in_(pool_template_ids), TemplatePoolItem.enabled
+            )
+        ):
+            pool_items[item.template_id].append(item)
+    pool_choices = {
+        template_id: choose_pool_item(items, business_date.weekday())
+        for template_id, items in pool_items.items()
+    }
 
     items: list[dict] = []
     for target in targets:
-        template = (
-            session.get(MessageTemplate, target.template_id) if target.template_id else None
-        )
-        if template is not None and template.enabled:
+        template = templates.get(target.template_id) if target.template_id else None
+        if template is not None:
             if template.type == TemplateType.IMAGE:
                 message = f"[图片] {template.image_path or ''}"
             elif template.type == TemplateType.STICKER:
                 message = f"[表情] {template.sticker_name or ''}"
             elif template.type == TemplateType.POOL:
                 # 预览只展示今天会发的候选，不消耗轮换顺序（consume=False）
-                weekday_index = datetime.now(ZoneInfo(account.timezone)).weekday()
-                pool_item = pick_pool_item(session, template.id, weekday_index)
+                pool_item = pool_choices.get(template.id)
                 if pool_item is None:
                     message = "[文案池] 今日无可用候选"
                 else:
@@ -1245,6 +1280,7 @@ def get_dashboard(session: Session, user_id: str) -> DashboardSummary:
             .select_from(SendJob)
             .where(
                 SendJob.business_date == today,
+                SendJob.account_id.in_(account_ids),
                 SendJob.status == JobStatus.SUCCEEDED,
             )
         )
@@ -1256,6 +1292,7 @@ def get_dashboard(session: Session, user_id: str) -> DashboardSummary:
             .select_from(SendJob)
             .where(
                 SendJob.business_date == today,
+                SendJob.account_id.in_(account_ids),
                 SendJob.status.in_(PENDING_JOB_STATUSES),
             )
         )
@@ -1276,7 +1313,10 @@ def get_dashboard(session: Session, user_id: str) -> DashboardSummary:
         session.scalar(
             select(func.count())
             .select_from(SendJob)
-            .where(SendJob.status == JobStatus.UNKNOWN_REQUIRES_REVIEW)
+            .where(
+                SendJob.account_id.in_(account_ids),
+                SendJob.status == JobStatus.UNKNOWN_REQUIRES_REVIEW,
+            )
         )
         or 0
     )

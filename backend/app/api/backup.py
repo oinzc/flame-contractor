@@ -1,6 +1,9 @@
+import asyncio
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
+
+from sqlmodel import Session
 
 from ..backup import export_backup, import_backup
 from ..backup_archive import (
@@ -10,7 +13,7 @@ from ..backup_archive import (
 )
 from ..core.database import SessionDep
 from ..schemas import BackupImportResult, BackupRead
-from .deps import CurrentUser
+from .deps import CurrentUser, get_current_user
 
 router = APIRouter(prefix="/backup", tags=["backup"])
 
@@ -45,11 +48,20 @@ def read_backup_archive(session: SessionDep, user: CurrentUser) -> Response:
     )
 
 
+def _current_user_id(request: Request) -> str:
+    with Session(request.app.state.engine) as session:
+        return get_current_user(request, session).id
+
+
+def _restore_archive(engine, content: bytearray, user_id: str, settings) -> BackupImportResult:
+    with Session(engine) as session:
+        return import_backup_archive(session, bytes(content), user_id, settings)
+
+
 @router.post("/import-archive", response_model=BackupImportResult)
 async def restore_backup_archive(
     request: Request,
-    session: SessionDep,
-    user: CurrentUser,
+    user_id: str = Depends(_current_user_id),
 ) -> BackupImportResult:
     """导入 `.zip` 完整备份包或纯 `.json` 备份（流式限额 <= 60 MB，零 python-multipart 依赖）。"""
     content_length = request.headers.get("content-length")
@@ -79,6 +91,8 @@ async def restore_backup_archive(
 
     settings = request.app.state.settings
     try:
-        return import_backup_archive(session, bytes(buf), user.id, settings)
+        return await asyncio.to_thread(
+            _restore_archive, request.app.state.engine, buf, user_id, settings
+        )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from None

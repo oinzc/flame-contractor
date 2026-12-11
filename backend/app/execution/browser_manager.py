@@ -7,6 +7,7 @@ import os
 import random
 import sys
 import threading
+import time
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -100,6 +101,13 @@ BrowserFactory = Callable[[Path, bool], Awaitable[tuple[object, object]]]
 # Windows 有头窗口会被 Chromium 的原生遮挡计算误判为被遮挡而停止绘制（整页黑屏，
 # headless 不受影响）；关闭该特性规避。headless 携带无害，故统一传入。
 CHROMIUM_LAUNCH_ARGS = ["--disable-features=CalculateNativeWinOcclusion"]
+CHROMIUM_HEADLESS_EXTRA_ARGS = [
+    "--disable-dev-shm-usage",
+    "--disable-background-networking",
+    "--disable-extensions",
+    "--mute-audio",
+    "--no-first-run",
+]
 
 # 扫码后抖音弹「身份验证」风控时的引导文案：验证方式与验证码都在页面里
 # 操作，扫码人手机上点完登录就没有后续了——所以必须由维护者在控制台的
@@ -274,9 +282,14 @@ class BrowserManager:
         self._send_progress: dict[str, SendProgress] = {}
         self._scan_progress: dict[str, ScanProgress] = {}
         self._scan_tasks: dict[str, asyncio.Task] = {}
+        self._active_scan_contexts: dict[str, object] = {}
+        self._scan_last_persist_at: dict[str, float] = {}
+        self._scan_entries_dirty: set[str] = set()
+        self._scan_flush_handles: dict[str, asyncio.TimerHandle] = {}
         self._identity_hydration_progress: dict[str, IdentityHydrationProgress] = {}
         self._identity_hydration_tasks: dict[str, asyncio.Task] = {}
         self._playwright = None
+        self._playwright_lock = asyncio.Lock()
         self._browser_factory = browser_factory
         self._login_poll_interval = login_poll_interval
         self._login_timeout = login_timeout
@@ -528,8 +541,62 @@ class BrowserManager:
             "finished_at": task.finished_at,
         }
 
-    def _persist_scan_progress(self, progress: ScanProgress) -> None:
-        """把内存快照写入 SQLite；每次提交都是一个短事务，避免占住浏览器流程。"""
+    def _assert_account_idle(
+        self,
+        account_id: str,
+        *,
+        action: str,
+        allow_active_scan: bool = False,
+    ) -> None:
+        if self._active_flow(account_id) is not None:
+            raise HTTPException(status_code=409, detail=f"账号正在登录流程中，暂不能{action}")
+        if self._active_check(account_id) is not None:
+            raise HTTPException(status_code=409, detail=f"账号正在执行演练或页面结构体检，暂不能{action}")
+        if not allow_active_scan and self._active_scan(account_id) is not None:
+            raise HTTPException(status_code=409, detail=f"账号正在扫描会话，暂不能{action}")
+        if self._active_send(account_id) is not None:
+            raise HTTPException(status_code=409, detail=f"账号正在发送，暂不能{action}")
+        if self._active_identity_hydration(account_id) is not None:
+            raise HTTPException(status_code=409, detail=f"账号正在补采身份信息，暂不能{action}")
+
+    def _evict_finished_progress(self) -> None:
+        max_keep = 64
+        for store in (self._scan_progress, self._identity_hydration_progress):
+            if len(store) <= max_keep:
+                continue
+            finished = [
+                (task_id, item.finished_at or item.started_at or _utcnow())
+                for task_id, item in store.items()
+                if item.status != "running"
+            ]
+            finished.sort(key=lambda pair: pair[1])
+            for task_id, _ in finished[: max(0, len(store) - max_keep)]:
+                store.pop(task_id, None)
+                self._scan_last_persist_at.pop(task_id, None)
+                self._scan_entries_dirty.discard(task_id)
+                self._cancel_scan_flush(task_id)
+
+    def _cancel_scan_flush(self, task_id: str) -> None:
+        handle = self._scan_flush_handles.pop(task_id, None)
+        if handle is not None:
+            handle.cancel()
+
+    def _flush_scan_progress(self, task_id: str) -> None:
+        self._scan_flush_handles.pop(task_id, None)
+        progress = self._scan_progress.get(task_id)
+        if progress is None or progress.status != "running" or progress.finished_at is not None:
+            self._scan_entries_dirty.discard(task_id)
+            return
+        if task_id not in self._scan_entries_dirty:
+            return
+        self._persist_scan_progress(progress, include_entries=True)
+        self._scan_entries_dirty.discard(task_id)
+        self._scan_last_persist_at[task_id] = time.monotonic()
+
+    def _persist_scan_progress(
+        self, progress: ScanProgress, *, include_entries: bool = True
+    ) -> None:
+        """把内存快照写入 SQLite；按需携带 entries_json 兼顾节流与崩溃恢复。"""
         with Session(self._engine) as session:
             task = session.get(ScanTask, progress.task_id)
             if task is None:
@@ -543,14 +610,15 @@ class BrowserManager:
             task.max_rounds = progress.max_rounds
             task.overall = progress.overall
             task.detail = progress.detail
-            task.entries_json = json.dumps(
-                progress.entries or [], ensure_ascii=False, separators=(",", ":")
-            )
-            task.reconciliation_json = json.dumps(
-                progress.reconciliation or empty_reconciliation(),
-                ensure_ascii=False,
-                separators=(",", ":"),
-            )
+            if include_entries:
+                task.entries_json = json.dumps(
+                    progress.entries or [], ensure_ascii=False, separators=(",", ":")
+                )
+                task.reconciliation_json = json.dumps(
+                    progress.reconciliation or empty_reconciliation(),
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                )
             task.started_at = progress.started_at or task.started_at
             task.finished_at = progress.finished_at
             task.updated_at = _utcnow()
@@ -581,10 +649,38 @@ class BrowserManager:
         progress = self._scan_progress.get(task_id)
         if progress is None:
             return
+        prev_stage = progress.stage
         for key, value in changes.items():
             if hasattr(progress, key):
                 setattr(progress, key, value)
-        self._persist_scan_progress(progress)
+        if "entries" in changes or "reconciliation" in changes:
+            self._scan_entries_dirty.add(task_id)
+        is_terminal = progress.status != "running" or progress.finished_at is not None
+        now_mono = time.monotonic()
+        last_persist = self._scan_last_persist_at.get(task_id, 0.0)
+        if is_terminal:
+            self._cancel_scan_flush(task_id)
+            self._persist_scan_progress(progress, include_entries=True)
+            self._scan_last_persist_at.pop(task_id, None)
+            self._scan_entries_dirty.discard(task_id)
+            self._evict_finished_progress()
+        elif progress.stage != prev_stage or (now_mono - last_persist) >= 2.0:
+            self._cancel_scan_flush(task_id)
+            include_entries = task_id in self._scan_entries_dirty
+            self._persist_scan_progress(progress, include_entries=include_entries)
+            if include_entries:
+                self._scan_entries_dirty.discard(task_id)
+            self._scan_last_persist_at[task_id] = now_mono
+        elif task_id in self._scan_entries_dirty and task_id not in self._scan_flush_handles:
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                loop = None
+            if loop is not None:
+                delay = max(0.05, 2.0 - (now_mono - last_persist))
+                self._scan_flush_handles[task_id] = loop.call_later(
+                    delay, self._flush_scan_progress, task_id
+                )
 
     async def start_scan_chats(
         self,
@@ -597,14 +693,7 @@ class BrowserManager:
             raise ValueError("扫描任务来源无效")
         with self._operation_lock:
             self._assert_accepting_work()
-            if self._active_flow(account_id) is not None:
-                raise HTTPException(status_code=409, detail="账号正在登录流程中，暂不能扫描会话")
-            if self._active_check(account_id) is not None:
-                raise HTTPException(status_code=409, detail="账号正在执行演练或页面结构体检，暂不能扫描会话")
-            if self._active_scan(account_id) is not None:
-                raise HTTPException(status_code=409, detail="账号已有会话扫描进行中")
-            if self._active_send(account_id) is not None:
-                raise HTTPException(status_code=409, detail="账号正在发送，暂不能扫描会话")
+            self._assert_account_idle(account_id, action="扫描会话")
 
             with Session(self._engine) as session:
                 if session.get(Account, account_id) is None:
@@ -652,6 +741,7 @@ class BrowserManager:
                 )
                 session.commit()
             self._scan_progress[progress.task_id] = progress
+            self._evict_finished_progress()
         task = asyncio.create_task(self._run_scan_task(progress))
         self._scan_tasks[progress.task_id] = task
         task.add_done_callback(lambda _: self._scan_tasks.pop(progress.task_id, None))
@@ -681,6 +771,12 @@ class BrowserManager:
                 progress.account_id,
                 self._scan_timeout,
             )
+            active_ctx = self._active_scan_contexts.pop(progress.task_id, None)
+            if active_ctx is not None:
+                try:
+                    await asyncio.wait_for(active_ctx.close(), timeout=5.0)
+                except Exception:
+                    pass
             self._update_scan_progress(
                 progress.task_id,
                 status="failed",
@@ -1336,17 +1432,23 @@ class BrowserManager:
     async def _open(self, profile_path: Path, headless: bool):
         if self._browser_factory is not None:
             return await self._browser_factory(profile_path, headless)
-        if self._playwright is None:
-            from playwright.async_api import async_playwright
+        async with self._playwright_lock:
+            if self._playwright is None:
+                from playwright.async_api import async_playwright
 
-            self._playwright = await async_playwright().start()
+                self._playwright = await async_playwright().start()
         runtime = detect_browser_runtime(
             explicit_executable=self._settings.browser_executable
+        )
+        args = (
+            [*CHROMIUM_LAUNCH_ARGS, *CHROMIUM_HEADLESS_EXTRA_ARGS]
+            if headless
+            else list(CHROMIUM_LAUNCH_ARGS)
         )
         launch_kwargs: dict[str, object] = {
             "user_data_dir": str(profile_path),
             "headless": headless,
-            "args": CHROMIUM_LAUNCH_ARGS,
+            "args": args,
         }
         if runtime.executable_path:
             launch_kwargs["executable_path"] = runtime.executable_path
@@ -1375,10 +1477,7 @@ class BrowserManager:
         """
         with self._operation_lock:
             self._assert_accepting_work()
-            if self._active_flow(account_id) is not None:
-                raise HTTPException(status_code=409, detail="该账号已有登录流程进行中")
-            if self._active_check(account_id) is not None:
-                raise HTTPException(status_code=409, detail="账号正在执行演练或页面结构体检，请稍后再登录")
+            self._assert_account_idle(account_id, action="登录")
             with Session(self._engine) as session:
                 if session.get(Account, account_id) is None:
                     raise HTTPException(status_code=404, detail="账号不存在")
@@ -1566,10 +1665,7 @@ class BrowserManager:
         """
         with self._operation_lock:
             self._assert_accepting_work()
-            if self._active_flow(account_id) is not None:
-                raise HTTPException(status_code=409, detail="该账号已有登录流程进行中")
-            if self._active_check(account_id) is not None:
-                raise HTTPException(status_code=409, detail="账号正在执行演练或页面结构体检，请稍后再登录")
+            self._assert_account_idle(account_id, action="登录")
             with Session(self._engine) as session:
                 if session.get(Account, account_id) is None:
                     raise HTTPException(status_code=404, detail="账号不存在")
@@ -1722,7 +1818,9 @@ class BrowserManager:
                     if data_url:
                         header, _, payload = data_url.partition(",")
                         if "image/png" in header and payload:
-                            target_path.write_bytes(base64.b64decode(payload))
+                            tmp_path = target_path.with_suffix(".tmp")
+                            tmp_path.write_bytes(base64.b64decode(payload))
+                            tmp_path.replace(target_path)
                             flow.qr_image = str(target_path)
                             return
                     # 兜底：整页截图（二维码较小但保底可见）
@@ -1905,6 +2003,7 @@ class BrowserManager:
             finally:
                 shooter.cancel()
                 verifier.cancel()
+                await asyncio.gather(shooter, verifier, return_exceptions=True)
             if not logged_in:
                 flow.state = "expired"
                 flow.detail = (
@@ -2135,14 +2234,11 @@ class BrowserManager:
         sync_claimed = False
         with self._operation_lock:
             self._assert_accepting_work()
-            if self._active_flow(account_id) is not None:
-                raise HTTPException(status_code=409, detail="账号正在登录流程中，暂不能扫描会话")
-            if self._active_check(account_id) is not None:
-                raise HTTPException(status_code=409, detail="账号正在执行演练或页面结构体检，暂不能扫描会话")
-            if progress is None and self._active_scan(account_id) is not None:
-                raise HTTPException(status_code=409, detail="账号已有会话扫描进行中")
-            if self._active_send(account_id) is not None:
-                raise HTTPException(status_code=409, detail="账号正在发送，暂不能扫描会话")
+            self._assert_account_idle(
+                account_id,
+                action="扫描会话",
+                allow_active_scan=progress is not None,
+            )
 
             with Session(self._engine) as session:
                 account = session.get(Account, account_id)
@@ -2175,6 +2271,8 @@ class BrowserManager:
         try:
             update_progress(stage="启动浏览器")
             context, page = await self._open(profile_path, headless=True)
+            if progress is not None:
+                self._active_scan_contexts[progress.task_id] = context
             chat = self._make_chat(page)
             update_progress(stage="打开会话列表")
             await chat.open_chat_page()
@@ -2198,6 +2296,8 @@ class BrowserManager:
         except Exception as exc:
             return {"overall": "error", "detail": describe_exception(exc), "entries": []}
         finally:
+            if progress is not None:
+                self._active_scan_contexts.pop(progress.task_id, None)
             if sync_claimed:
                 self._active_checks.pop(account_id, None)
             if context is not None:
@@ -2642,6 +2742,7 @@ class BrowserManager:
         exclude_scheduled: bool = False,
         force_run_id: str | None = None,
         skip_official_lit_today: bool = False,
+        business_date: date | None = None,
     ) -> dict:
         """对账号批量发送。手动「立即发送/强制发送全部」包含全部启用好友；
         自动账号级调度传 exclude_scheduled=True，只发「未设置独立发送时刻」的好友
@@ -2652,14 +2753,7 @@ class BrowserManager:
         """
         with self._operation_lock:
             self._assert_accepting_work()
-            if self._active_flow(account_id) is not None:
-                raise HTTPException(status_code=409, detail="账号正在登录流程中，暂不能发送")
-            if self._active_check(account_id) is not None:
-                raise HTTPException(status_code=409, detail="账号正在执行演练或页面结构体检，暂不能发送")
-            if self._active_scan(account_id) is not None:
-                raise HTTPException(status_code=409, detail="账号正在扫描会话，暂不能发送")
-            if self._active_send(account_id) is not None:
-                raise HTTPException(status_code=409, detail="账号已有发送任务进行中")
+            self._assert_account_idle(account_id, action="发送")
 
             with Session(self._engine) as session:
                 account = session.get(Account, account_id)
@@ -2702,6 +2796,7 @@ class BrowserManager:
             targets,
             force_run_id=force_run_id,
             skip_official_lit_today=skip_official_lit_today and not force,
+            business_date=business_date,
         )
 
     async def run_send_for_targets(
@@ -2719,14 +2814,7 @@ class BrowserManager:
         """
         with self._operation_lock:
             self._assert_accepting_work()
-            if self._active_flow(account_id) is not None:
-                raise HTTPException(status_code=409, detail="账号正在登录流程中，暂不能发送")
-            if self._active_check(account_id) is not None:
-                raise HTTPException(status_code=409, detail="账号正在执行演练或页面结构体检，暂不能发送")
-            if self._active_scan(account_id) is not None:
-                raise HTTPException(status_code=409, detail="账号正在扫描会话，暂不能发送")
-            if self._active_send(account_id) is not None:
-                raise HTTPException(status_code=409, detail="账号已有发送任务进行中")
+            self._assert_account_idle(account_id, action="发送")
 
             with Session(self._engine) as session:
                 account = session.get(Account, account_id)
@@ -2768,14 +2856,7 @@ class BrowserManager:
         """对单个好友强制发送：可指定模板或直接输入文本（二选一），始终绕过当天成功记录。"""
         with self._operation_lock:
             self._assert_accepting_work()
-            if self._active_flow(account_id) is not None:
-                raise HTTPException(status_code=409, detail="账号正在登录流程中，暂不能发送")
-            if self._active_check(account_id) is not None:
-                raise HTTPException(status_code=409, detail="账号正在执行演练或页面结构体检，暂不能发送")
-            if self._active_scan(account_id) is not None:
-                raise HTTPException(status_code=409, detail="账号正在扫描会话，暂不能发送")
-            if self._active_send(account_id) is not None:
-                raise HTTPException(status_code=409, detail="账号已有发送任务进行中")
+            self._assert_account_idle(account_id, action="发送")
 
             with Session(self._engine) as session:
                 account = session.get(Account, account_id)
@@ -2858,6 +2939,7 @@ class BrowserManager:
         template_id_override: str | None = None,
         content_override: str | None = None,
         skip_official_lit_today: bool = False,
+        business_date: date | None = None,
     ) -> dict:
         """打开浏览器 + 登录检查 + 逐条发送 + 工件落盘。批量 run_send 与单好友 send_target 共用。"""
         account_id = account.id
@@ -2900,7 +2982,7 @@ class BrowserManager:
                     detail=detail,
                 )
             else:
-                business_date = datetime.now(ZoneInfo(account.timezone)).date()
+                business_date = business_date or datetime.now(ZoneInfo(account.timezone)).date()
                 official_lit_target_ids: set[str] = set()
                 if skip_official_lit_today and force_run_id is None:
                     self._update_send_progress(account_id, stage="核对今日火花状态")
@@ -2924,22 +3006,24 @@ class BrowserManager:
                 for index, target in enumerate(targets):
                     if target.id in official_lit_target_ids:
                         with Session(self._engine) as session:
-                            blocking_jobs = session.exec(
-                                select(SendJob).where(
-                                    SendJob.account_id == account.id,
-                                    SendJob.target_id == target.id,
-                                    SendJob.business_date == business_date,
-                                )
-                            ).all()
-                        has_blocking = any(
-                            job.status
-                            in (
-                                JobStatus.UNKNOWN_REQUIRES_REVIEW,
-                                JobStatus.SENDING,
-                                JobStatus.CONFIRMING,
+                            has_blocking = (
+                                session.exec(
+                                    select(SendJob.id)
+                                    .where(
+                                        SendJob.account_id == account.id,
+                                        SendJob.target_id == target.id,
+                                        SendJob.status.in_(
+                                            (
+                                                JobStatus.UNKNOWN_REQUIRES_REVIEW,
+                                                JobStatus.SENDING,
+                                                JobStatus.CONFIRMING,
+                                            )
+                                        ),
+                                    )
+                                    .limit(1)
+                                ).first()
+                                is not None
                             )
-                            for job in blocking_jobs
-                        )
                         if not has_blocking:
                             result = {
                                 "target": target.nickname_snapshot,
@@ -3107,6 +3191,7 @@ class BrowserManager:
             sticker_label = template.sticker_label if template_ok else None
             sticker_category = template.sticker_category if template_ok else None
             sticker_fallback_index = template.sticker_fallback_index if template_ok else None
+            has_unresolved_job = False
             if template_ok or raw_text:
                 daily_jobs = session.exec(
                     select(SendJob).where(
@@ -3115,21 +3200,35 @@ class BrowserManager:
                         SendJob.business_date == business_date,
                     )
                 ).all()
+                has_unresolved_job = (
+                    session.exec(
+                        select(SendJob.id)
+                        .where(
+                            SendJob.account_id == account.id,
+                            SendJob.target_id == target.id,
+                            SendJob.status.in_(
+                                (
+                                    JobStatus.UNKNOWN_REQUIRES_REVIEW,
+                                    JobStatus.SENDING,
+                                    JobStatus.CONFIRMING,
+                                )
+                            ),
+                        )
+                        .limit(1)
+                    ).first()
+                    is not None
+                )
             pool_item = None
             pool_content = None
             if template_ok and template.type == TemplateType.POOL:
-                # M8-1 文案池：按账号本地星期选候选并记 LRU（发送即消耗轮换顺序）
-                weekday_index = datetime.now(ZoneInfo(account.timezone)).weekday()
-                pool_item = pick_pool_item(session, template.id, weekday_index, consume=True)
+                weekday_index = business_date.weekday()
+                pool_item = pick_pool_item(session, template.id, weekday_index)
                 pool_content = pool_item.content if pool_item is not None else None
 
         if not template_ok and not raw_text:
             return {"target": nickname, "status": "skipped",
                     "detail": "未绑定可用模板", "failure_class": None, "message": None}
-        if any(
-            job.status in (JobStatus.UNKNOWN_REQUIRES_REVIEW, JobStatus.SENDING, JobStatus.CONFIRMING)
-            for job in daily_jobs
-        ):
+        if has_unresolved_job:
             return {
                 "target": nickname,
                 "status": "duplicate_unknown",
@@ -3253,71 +3352,223 @@ class BrowserManager:
                     "message": message,
                     "screenshot": screenshot, "page_url": self._page_url(chat)}
 
-        attempt_no = self._record_attempt(job.id)
-        try:
-            try:
-                if template_type == TemplateType.IMAGE:
-                    await chat.send_image(image_path)
-                elif template_type == TemplateType.STICKER:
-                    await chat.send_sticker(
-                        Sticker(
-                            name=sticker_name,
-                            label=sticker_label,
-                            category=sticker_category,
-                            fallback_index=sticker_fallback_index,
-                        )
-                    )
-                else:
-                    await chat.send_text(message)
-            except SendOutcomeUnknownError as exc:
-                screenshot = await self._capture_shot(chat, account.id, "unknown_outcome")
-                self._finalize_send(
-                    job.id, target.id, account.id,
-                    status=JobStatus.UNKNOWN_REQUIRES_REVIEW,
-                    failure=FailureClass.UNKNOWN_OUTCOME,
-                    confirmed=False,
-                    attempt_no=attempt_no,
-                    artifact_ref=screenshot,
-                )
-                return {"target": nickname, "status": "unknown_requires_review",
-                        "failure_class": FailureClass.UNKNOWN_OUTCOME.value,
-                        "detail": str(exc) or "已触发发送但结果未确认，已阻止自动重试",
-                        "message": message,
-                        "screenshot": screenshot, "page_url": self._page_url(chat)}
-            except DomChangedError as exc:
-                screenshot = await self._capture_shot(chat, account.id, "dom_changed")
-                self._finalize_send(
-                    job.id, target.id, account.id,
-                    status=JobStatus.FAILED_RETRYABLE, failure=FailureClass.DOM_CHANGED,
-                    confirmed=False, attempt_no=attempt_no, artifact_ref=screenshot,
-                )
-                return {"target": nickname, "status": "failed_retryable",
-                        "failure_class": FailureClass.DOM_CHANGED.value,
-                        "detail": str(exc) or "页面结构变化", "message": message,
-                        "screenshot": screenshot, "page_url": self._page_url(chat)}
-            except Exception as exc:
-                screenshot = await self._capture_shot(chat, account.id, "send_error")
-                self._finalize_send(
-                    job.id, target.id, account.id,
-                    status=JobStatus.FAILED_RETRYABLE, failure=FailureClass.OTHER,
-                    confirmed=False, attempt_no=attempt_no, artifact_ref=screenshot,
-                )
-                return {"target": nickname, "status": "failed_retryable",
-                        "failure_class": FailureClass.OTHER.value,
-                        "detail": type(exc).__name__, "message": message,
-                        "screenshot": screenshot, "page_url": self._page_url(chat)}
+        job_id = job.id
+        if template_type == TemplateType.POOL:
+            # 在单一事务快照内原子核对模板版本、槽位任务与候选消费，杜绝版本变更与取文案交错。
+            with Session(self._engine) as session:
+                conn = session.connection()
+                if conn.dialect.name == "sqlite":
+                    raw_conn = conn.connection.dbapi_connection
+                    if raw_conn is not None and not getattr(raw_conn, "in_transaction", False):
+                        conn.exec_driver_sql("BEGIN IMMEDIATE")
 
-            self._update_job_status(job.id, JobStatus.CONFIRMING)
+                def _cancel_in_session(target_job_id: str) -> None:
+                    stale = session.get(SendJob, target_job_id)
+                    if stale is not None and stale.status == JobStatus.SCHEDULED:
+                        stale.status = JobStatus.CANCELLED
+                        stale.updated_at = _utcnow()
+                        session.add(stale)
+
+                latest_template = session.get(MessageTemplate, template_id)
+                if (
+                    latest_template is None
+                    or not latest_template.enabled
+                    or latest_template.type != TemplateType.POOL
+                ):
+                    _cancel_in_session(job.id)
+                    session.commit()
+                    return {
+                        "target": nickname,
+                        "status": "skipped",
+                        "detail": "文案池模板已停用或变更",
+                        "failure_class": None,
+                        "message": None,
+                    }
+
+                selected = pick_pool_item(session, template_id, weekday_index, consume=False)
+                if selected is None:
+                    _cancel_in_session(job.id)
+                    session.commit()
+                    return {
+                        "target": nickname,
+                        "status": "skipped",
+                        "detail": "文案池今日无可用候选",
+                        "failure_class": None,
+                        "message": None,
+                    }
+
+                if latest_template.version != template_version:
+                    _cancel_in_session(job.id)
+                    template_version = latest_template.version
+                    base_slot = f"{template_id}:v{template_version}"
+                    refreshed_daily_jobs = session.exec(
+                        select(SendJob).where(
+                            SendJob.account_id == account.id,
+                            SendJob.target_id == target.id,
+                            SendJob.business_date == business_date,
+                        )
+                    ).all()
+                    refreshed_unresolved = (
+                        session.exec(
+                            select(SendJob.id)
+                            .where(
+                                SendJob.account_id == account.id,
+                                SendJob.target_id == target.id,
+                                SendJob.status.in_(
+                                    (
+                                        JobStatus.UNKNOWN_REQUIRES_REVIEW,
+                                        JobStatus.SENDING,
+                                        JobStatus.CONFIRMING,
+                                    )
+                                ),
+                            )
+                            .limit(1)
+                        ).first()
+                        is not None
+                    )
+                    if refreshed_unresolved:
+                        session.commit()
+                        return {
+                            "target": nickname,
+                            "status": "duplicate_unknown",
+                            "detail": "今日已有结果未确认，强制发送仍跳过以防重复",
+                            "failure_class": None,
+                            "message": None,
+                        }
+                    if force_run_id is None and any(
+                        existing_job.status == JobStatus.SUCCEEDED
+                        and existing_job.message_slot_id.startswith(f"{base_slot}:force:")
+                        for existing_job in refreshed_daily_jobs
+                    ):
+                        session.commit()
+                        return {
+                            "target": nickname,
+                            "status": "duplicate_succeeded",
+                            "detail": "今日已通过手动强制发送，已跳过",
+                            "failure_class": None,
+                            "message": message,
+                        }
+                    slot = (
+                        f"{base_slot}:force:{force_run_id}"
+                        if force_run_id is not None
+                        else base_slot
+                    )
+                    existing_v2 = session.exec(
+                        select(SendJob).where(
+                            SendJob.account_id == account.id,
+                            SendJob.target_id == target.id,
+                            SendJob.business_date == business_date,
+                            SendJob.message_slot_id == slot,
+                        )
+                    ).first()
+                    if existing_v2 is not None:
+                        if existing_v2.status == JobStatus.SUCCEEDED:
+                            session.commit()
+                            return {
+                                "target": nickname,
+                                "status": "duplicate_succeeded",
+                                "detail": "今日已发送，已跳过",
+                                "failure_class": None,
+                                "message": message,
+                            }
+                        if existing_v2.status in (
+                            JobStatus.UNKNOWN_REQUIRES_REVIEW,
+                            JobStatus.SENDING,
+                            JobStatus.CONFIRMING,
+                        ):
+                            session.commit()
+                            return {
+                                "target": nickname,
+                                "status": "duplicate_unknown",
+                                "detail": "今日结果未确认，已跳过以防重复",
+                                "failure_class": None,
+                                "message": message,
+                            }
+                        job_id = existing_v2.id
+                    else:
+                        new_job = SendJob(
+                            account_id=account.id,
+                            target_id=target.id,
+                            template_id=template_id,
+                            business_date=business_date,
+                            message_slot_id=slot,
+                            status=JobStatus.SCHEDULED,
+                            scheduled_at=_utcnow(),
+                        )
+                        session.add(new_job)
+                        session.flush()
+                        job_id = new_job.id
+
+                now_ts = _utcnow()
+                selected.last_used_at = now_ts
+                selected.updated_at = now_ts
+                session.add(selected)
+                selected_content = selected.content
+                session.commit()
+                message = render_message(
+                    selected_content,
+                    target_name=nickname,
+                    streak_days=streak_days,
+                    timezone=account.timezone,
+                )
+
+        chat.send_dispatched = False
+        attempt_no = self._record_attempt(job_id)
+        stage = "sending"
+        try:
+            if template_type == TemplateType.IMAGE:
+                await chat.send_image(image_path)
+            elif template_type == TemplateType.STICKER:
+                await chat.send_sticker(
+                    Sticker(
+                        name=sticker_name,
+                        label=sticker_label,
+                        category=sticker_category,
+                        fallback_index=sticker_fallback_index,
+                    )
+                )
+            else:
+                await chat.send_text(message)
+            self._update_job_status(job_id, JobStatus.CONFIRMING)
+            stage = "confirming"
             outcome = await self._confirm_send(chat, template_type)
         except asyncio.CancelledError:
             self._finalize_send(
-                job.id, target.id, account.id,
+                job_id, target.id, account.id,
                 status=JobStatus.UNKNOWN_REQUIRES_REVIEW,
                 failure=FailureClass.UNKNOWN_OUTCOME,
                 confirmed=False,
                 attempt_no=attempt_no,
+                stage=stage,
             )
             raise
+        except Exception as exc:
+            if chat.send_dispatched or isinstance(exc, SendOutcomeUnknownError):
+                status, failure = JobStatus.UNKNOWN_REQUIRES_REVIEW, FailureClass.UNKNOWN_OUTCOME
+                label = "unknown_outcome"
+                error_detail = (
+                    str(exc) if isinstance(exc, SendOutcomeUnknownError)
+                    else f"发送结果未确认（{type(exc).__name__}），已阻止自动重试"
+                )
+            elif isinstance(exc, DomChangedError):
+                status, failure = JobStatus.FAILED_RETRYABLE, FailureClass.DOM_CHANGED
+                label, error_detail = "dom_changed", str(exc) or "页面结构变化"
+            else:
+                status, failure = JobStatus.FAILED_RETRYABLE, FailureClass.OTHER
+                label, error_detail = "send_error", type(exc).__name__
+            # 即使截图过程被取消，也要先落库阻止自动重发。
+            screenshot = None
+            try:
+                screenshot = await self._capture_shot(chat, account.id, label)
+            finally:
+                self._finalize_send(
+                    job_id, target.id, account.id, status=status, failure=failure,
+                    confirmed=False, attempt_no=attempt_no, artifact_ref=screenshot,
+                    stage=stage,
+                )
+            return {"target": nickname, "status": status.value, "failure_class": failure.value,
+                    "detail": error_detail, "message": message,
+                    "screenshot": screenshot, "page_url": self._page_url(chat)}
 
         outcome_map = {
             "succeeded": (JobStatus.SUCCEEDED, None, True),
@@ -3347,16 +3598,17 @@ class BrowserManager:
             )
 
         screenshot: str | None = None
-        if not confirmed:
-            label = "unknown_outcome" if outcome == "unknown_requires_review" else "confirm_failed"
-            screenshot = await self._capture_shot(chat, account.id, label)
-
-        self._finalize_send(
-            job.id, target.id, account.id,
-            status=job_status, failure=failure, confirmed=confirmed, attempt_no=attempt_no,
-            artifact_ref=screenshot if not confirmed else None,
-            stage="confirming",
-        )
+        try:
+            if not confirmed:
+                label = "unknown_outcome" if outcome == "unknown_requires_review" else "confirm_failed"
+                screenshot = await self._capture_shot(chat, account.id, label)
+        finally:
+            self._finalize_send(
+                job_id, target.id, account.id,
+                status=job_status, failure=failure, confirmed=confirmed, attempt_no=attempt_no,
+                artifact_ref=screenshot,
+                stage="confirming",
+            )
         return {"target": nickname, "status": outcome,
                 "failure_class": failure.value if failure else None,
                 "detail": upgrade_detail, "message": message,
@@ -3365,7 +3617,7 @@ class BrowserManager:
     async def _confirm_send(self, chat: DouyinChat, template_type: TemplateType) -> str:
         """发送后的终态确认。
 
-        文本：SendConfirmer（编辑框清空 + 无失败标记）。
+        文本：SendConfirmer（新增己方文本气泡、编辑框与失败标记）。
         图片/表情：编辑框清空不适用（图片/表情后编辑框可能本就空），改为等待
               「从我的 + 非头像」新增气泡出现 + 无失败标记稳定。若气泡未出现/
               有失败标记 → unknown 或 failed。表情与图片都锚定非头像增图。
@@ -3598,6 +3850,8 @@ class BrowserManager:
             except (asyncio.CancelledError, Exception):
                 pass
         self._flows.clear()
+        for task_id in list(self._scan_flush_handles.keys()):
+            self._cancel_scan_flush(task_id)
         self._scan_tasks.clear()
         self._scan_progress.clear()
         self._identity_hydration_tasks.clear()

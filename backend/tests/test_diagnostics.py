@@ -443,8 +443,11 @@ def test_bubble_confirmed_upgrade_does_not_persist_failure_screenshot(settings):
     from app.models import JobStatus, SendAttempt, SendJob
 
     class BubblePage(FakePage):
-        async def wait_for_function(self, _script, arg=None, timeout=None):
-            return True
+        async def press_key(self, key: str) -> None:
+            text_snapshot = self.editor_text
+            await super().press_key(key)
+            if key == "Enter" and text_snapshot:
+                self.outgoing_text_bubbles.append((f"bubble-{len(self.outgoing_text_bubbles) + 1}", text_snapshot))
 
     app = make_app(
         settings,

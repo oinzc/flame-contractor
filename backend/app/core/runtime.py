@@ -60,10 +60,11 @@ def _account_set(obj, name: str) -> set[str]:
 
 
 def collect_busy_send_account_ids(state=None) -> set[str]:
-    """兼容缺失组件和轻量替身，同时检查发送进度、发送锁及调度器占用。"""
+    """BrowserManager 通过发送进度登记占用，调度器通过运行账号登记占用。"""
     manager = _value(state, "browser_manager")
     busy = _progress_accounts(manager, "_send_progress", keyed_by_account=True)
-    locks = _value(manager, "_send_locks", {})
+    # Custom managers may additionally expose per-account locks.
+    locks = _value(manager, "_send_locks")
     if isinstance(locks, Mapping):
         for account_id, lock in list(locks.items()):
             locked = getattr(lock, "locked", None)

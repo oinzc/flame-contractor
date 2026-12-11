@@ -119,6 +119,7 @@ class FakePage:
         self.warmed = False
         self.search_active = False
         self.editor_text = ""
+        self.outgoing_text_bubbles: list[tuple[str, str]] = []
         self.gotos: list[str] = []
         self.fills: list[tuple[str, str]] = []
         self.typed: list[tuple[str, str]] = []
@@ -195,7 +196,7 @@ class FakePage:
             element = FakeElement("")
             element.set_input_files = self._set_image_input  # type: ignore[method-assign]
             return element
-        if selector in SEND_FAILURE_MARKERS:
+        if selector in SEND_FAILURE_MARKERS or selector == ", ".join(SEND_FAILURE_MARKERS):
             return FakeElement("") if self.failure_marker else None
         return None
 
@@ -264,10 +265,15 @@ class FakePage:
 
     async def press_key(self, key: str) -> None:
         self.keys.append(key)
+        if key == "Shift+Enter":
+            self.editor_text += "\n"
         if key == "Enter" and self.editor_text.strip() and self.clear_on_enter:
+            self.outgoing_text_bubbles.append((str(len(self.outgoing_text_bubbles)), self.editor_text))
             self.editor_text = ""
 
     async def evaluate(self, _expression: str, target=None, *args, **kwargs):
+        if _expression.startswith("({titleSelector, contentSelector})"):
+            return {"conversation": str(self.right_title), "messages": self.outgoing_text_bubbles.copy()}
         # 登录二维码查询脚本（结构与 class 无关，只认 data:image 前缀）
         if "data:image" in _expression:
             return self.qr_data_url

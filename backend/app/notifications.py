@@ -187,6 +187,21 @@ class BarkNotifier:
     # 供测试/调用方观察最近一次通知内容
     last_sent: dict | None = field(default=None, init=False)
 
+    _client: httpx.AsyncClient | None = field(default=None, init=False, repr=False, compare=False)
+
+    async def _post(self, url: str, payload: dict) -> httpx.Response:
+        if self._client is None:
+            # Keep Bark traffic direct even when the environment requests a SOCKS proxy.
+            self._client = httpx.AsyncClient(timeout=self.timeout, trust_env=False)
+        response = await self._client.post(url, json=payload)
+        response.raise_for_status()
+        return response
+
+    async def aclose(self) -> None:
+        client, self._client = self._client, None
+        if client is not None:
+            await client.aclose()
+
     @property
     def enabled(self) -> bool:
         return bool(self.base_url and self.base_url.strip())
@@ -250,11 +265,7 @@ class BarkNotifier:
             "body": content,
         }
         try:
-            # trust_env=False：忽略本机环境 HTTPS/HTTP 代理，Bark 推送应直连 api.day.app，
-            # 避免因系统启用了 SOCKS 代理而要求额外依赖 socksio。
-            async with httpx.AsyncClient(timeout=self.timeout, trust_env=False) as client:
-                resp = await client.post(url, json=payload)
-                resp.raise_for_status()
+            await self._post(url, payload)
             return True
         except Exception as exc:  # noqa: BLE001 - 通知失败不影响主流程
             logger.warning("Bark 通知发送失败：%s", type(exc).__name__)
@@ -292,9 +303,7 @@ class BarkNotifier:
                 "title": title,
                 "body": content,
             }
-            async with httpx.AsyncClient(timeout=self.timeout, trust_env=False) as client:
-                resp = await client.post(url, json=payload)
-                resp.raise_for_status()
+            resp = await self._post(url, payload)
             try:
                 data = resp.json()
             except ValueError:

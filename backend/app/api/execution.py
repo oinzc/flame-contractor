@@ -1,10 +1,12 @@
 from pathlib import Path
+from typing import Annotated
 
-from fastapi import APIRouter, HTTPException, Query, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from fastapi.responses import FileResponse
+from sqlmodel import Session, select
 
 from ..core.database import SessionDep
-from ..models import Account
+from ..models import Account, ScanTask
 from ..schemas import (
     DryRunRead,
     IdentityHydrationProgressRead,
@@ -24,72 +26,74 @@ from ..schemas import (
     SendTargetPayload,
 )
 from ..services import send_preview
-from ..models import ScanTask
 from ..scan_reconciliation import parse_reconciliation
-from sqlmodel import select
-from .deps import CurrentUser
+from .deps import CurrentUser, get_current_user
 
 router = APIRouter(prefix="/accounts/{account_id}", tags=["execution"])
 
 
-def _require_account(session: SessionDep, account_id: str, user_id: str) -> None:
+def _require_account(session: Session, account_id: str, user_id: str) -> None:
     account = session.get(Account, account_id)
     if account is None or account.user_id != user_id:
         raise HTTPException(status_code=404, detail="账号不存在")
 
 
+def _authorize_execution_account(account_id: str, request: Request) -> str:
+    with Session(request.app.state.engine) as session:
+        user = get_current_user(request, session)
+        _require_account(session, account_id, user.id)
+    return account_id
+
+
+ExecutionAccount = Annotated[str, Depends(_authorize_execution_account)]
+
+
 @router.post("/login", response_model=LoginStatusRead, status_code=status.HTTP_202_ACCEPTED)
 async def start_login(
-    account_id: str, request: Request, session: SessionDep, user: CurrentUser
+    account_id: ExecutionAccount, request: Request
 ) -> dict:
-    _require_account(session, account_id, user.id)
     manager = request.app.state.browser_manager
     return await manager.start_login(account_id)
 
 
 @router.get("/login", response_model=LoginStatusRead)
 async def read_login(
-    account_id: str, request: Request, session: SessionDep, user: CurrentUser
+    account_id: ExecutionAccount, request: Request
 ) -> dict:
-    _require_account(session, account_id, user.id)
     manager = request.app.state.browser_manager
     return await manager.login_status(account_id)
 
 
 @router.post("/login/cancel", response_model=LoginStatusRead)
 async def cancel_login(
-    account_id: str, request: Request, session: SessionDep, user: CurrentUser
+    account_id: ExecutionAccount, request: Request
 ) -> dict:
-    _require_account(session, account_id, user.id)
     manager = request.app.state.browser_manager
     return await manager.cancel_login(account_id)
 
 
 @router.post("/dry-run", response_model=DryRunRead)
 async def dry_run(
-    account_id: str, request: Request, session: SessionDep, user: CurrentUser
+    account_id: ExecutionAccount, request: Request
 ) -> dict:
-    _require_account(session, account_id, user.id)
     manager = request.app.state.browser_manager
     return await manager.run_dry_run(account_id)
 
 
 @router.post("/probe-selectors", response_model=SelectorProbeRead)
 async def probe_account_selectors(
-    account_id: str, request: Request, session: SessionDep, user: CurrentUser
+    account_id: ExecutionAccount, request: Request
 ) -> dict:
     """只读执行当前账号抖音聊天页的关键选择器与表情面板体检，绝不发送任何消息。"""
-    _require_account(session, account_id, user.id)
     manager = request.app.state.browser_manager
     return await manager.probe_selectors(account_id)
 
 
 @router.post("/scan-chats", response_model=ScanChatsRead)
 async def scan_chats(
-    account_id: str, request: Request, session: SessionDep, user: CurrentUser
+    account_id: ExecutionAccount, request: Request
 ) -> dict:
     """兼容旧客户端的同步扫描接口。控制台使用下面的后台任务接口。"""
-    _require_account(session, account_id, user.id)
     manager = request.app.state.browser_manager
     return await manager.scan_chats(account_id)
 
@@ -100,10 +104,9 @@ async def scan_chats(
     status_code=status.HTTP_202_ACCEPTED,
 )
 async def start_scan_chats(
-    account_id: str, request: Request, session: SessionDep, user: CurrentUser
+    account_id: ExecutionAccount, request: Request
 ) -> dict:
     """发起后台会话扫描；前端可切换页面后继续轮询进度。"""
-    _require_account(session, account_id, user.id)
     manager = request.app.state.browser_manager
     return await manager.start_scan_chats(account_id)
 
@@ -124,14 +127,11 @@ def read_scan_chats_progress(
 
 @router.post("/scan-chats/cancel", response_model=ScanProgressRead)
 async def cancel_scan_chats(
-    account_id: str,
+    account_id: ExecutionAccount,
     request: Request,
-    session: SessionDep,
-    user: CurrentUser,
     task_id: str = Query(..., alias="taskId"),
 ) -> dict:
     """取消后台会话扫描；保留已发现结果，供查看或手动导入。"""
-    _require_account(session, account_id, user.id)
     manager = request.app.state.browser_manager
     return await manager.cancel_scan_chats(account_id, task_id)
 
@@ -188,14 +188,11 @@ def read_scan_chats_history(
     status_code=status.HTTP_202_ACCEPTED,
 )
 async def start_identity_hydration(
-    account_id: str,
+    account_id: ExecutionAccount,
     payload: IdentityHydrationStart,
     request: Request,
-    session: SessionDep,
-    user: CurrentUser,
 ) -> dict:
     """为已存在的普通好友补采稳定身份；只打开会话，不发送消息。"""
-    _require_account(session, account_id, user.id)
     manager = request.app.state.browser_manager
     return await manager.start_identity_hydration(account_id, payload.target_ids)
 
@@ -222,14 +219,11 @@ def read_identity_hydration_progress(
     response_model=IdentityHydrationProgressRead,
 )
 async def cancel_identity_hydration(
-    account_id: str,
+    account_id: ExecutionAccount,
     request: Request,
-    session: SessionDep,
-    user: CurrentUser,
     task_id: str = Query(..., alias="taskId"),
 ) -> dict:
     """取消身份补采；已完成的安全回填保留。"""
-    _require_account(session, account_id, user.id)
     manager = request.app.state.browser_manager
     return await manager.cancel_identity_hydration(account_id, task_id)
 
@@ -269,31 +263,25 @@ def read_send_progress(
 
 @router.post("/send", response_model=SendRead)
 async def send_now(
-    account_id: str,
+    account_id: ExecutionAccount,
     request: Request,
-    session: SessionDep,
-    user: CurrentUser,
     force: bool = Query(
         False,
         description="手动强制发送时绕过今日已成功记录；不绕过身份核验和未知结果保护",
     ),
 ) -> dict:
-    _require_account(session, account_id, user.id)
     manager = request.app.state.browser_manager
     return await manager.run_send(account_id, force=force)
 
 
 @router.post("/targets/{target_id}/send", response_model=SendRead)
 async def send_target_now(
-    account_id: str,
+    account_id: ExecutionAccount,
     target_id: str,
     payload: SendTargetPayload,
     request: Request,
-    session: SessionDep,
-    user: CurrentUser,
 ) -> dict:
     """对单个好友强制发送：选模板或直接输入文本（二选一）。始终绕过当天成功记录。"""
-    _require_account(session, account_id, user.id)
     manager = request.app.state.browser_manager
     return await manager.send_target(
         account_id,
@@ -308,10 +296,9 @@ async def send_target_now(
 
 @router.post("/login/qr", response_model=LoginStatusRead, status_code=status.HTTP_202_ACCEPTED)
 async def start_qr_login(
-    account_id: str, request: Request, session: SessionDep, user: CurrentUser
+    account_id: ExecutionAccount, request: Request
 ) -> dict:
     """headless 截图扫码登录：不弹有头窗口，前端轮询 /login/qr/image 展示二维码。"""
-    _require_account(session, account_id, user.id)
     manager = request.app.state.browser_manager
     return await manager.start_qr_login(account_id)
 
@@ -327,9 +314,8 @@ def read_qr_login(
 
 @router.post("/login/qr/cancel", response_model=LoginStatusRead)
 async def cancel_qr_login(
-    account_id: str, request: Request, session: SessionDep, user: CurrentUser
+    account_id: ExecutionAccount, request: Request
 ) -> dict:
-    _require_account(session, account_id, user.id)
     manager = request.app.state.browser_manager
     return await manager.cancel_login(account_id)
 
@@ -339,10 +325,9 @@ async def cancel_qr_login(
     response_model=LoginVerificationOptionsRead,
 )
 async def read_login_verification_options(
-    account_id: str, request: Request, session: SessionDep, user: CurrentUser
+    account_id: ExecutionAccount, request: Request
 ) -> dict:
     """读取「身份验证」弹窗当前可见的验证方式（仅验证等待中的流程可用）。"""
-    _require_account(session, account_id, user.id)
     manager = request.app.state.browser_manager
     try:
         return await manager.verification_options(account_id)
@@ -355,14 +340,11 @@ async def read_login_verification_options(
     response_model=LoginVerificationActionRead,
 )
 async def select_login_verification_option(
-    account_id: str,
+    account_id: ExecutionAccount,
     payload: LoginVerificationSelectIn,
     request: Request,
-    session: SessionDep,
-    user: CurrentUser,
 ) -> dict:
     """在「身份验证」弹窗里点选某个验证方式（按可见文案匹配）。"""
-    _require_account(session, account_id, user.id)
     manager = request.app.state.browser_manager
     try:
         return await manager.click_verification_option(account_id, payload.option)
@@ -374,14 +356,11 @@ async def select_login_verification_option(
 
 @router.post("/login/verify/code", response_model=LoginVerificationActionRead)
 async def submit_login_verification_code(
-    account_id: str,
+    account_id: ExecutionAccount,
     payload: LoginVerificationCodeIn,
     request: Request,
-    session: SessionDep,
-    user: CurrentUser,
 ) -> dict:
     """把验证码填进弹窗输入框并提交（通用驱动，失败如实上报）。"""
-    _require_account(session, account_id, user.id)
     manager = request.app.state.browser_manager
     try:
         return await manager.submit_verification_code(account_id, payload.code)
@@ -393,13 +372,10 @@ async def submit_login_verification_code(
 
 @router.post("/login/verify/resend", response_model=LoginVerificationActionRead)
 async def resend_login_verification_code(
-    account_id: str,
+    account_id: ExecutionAccount,
     request: Request,
-    session: SessionDep,
-    user: CurrentUser,
 ) -> dict:
     """在「身份验证」短信输入框状态下触发获取/重新发送验证码。"""
-    _require_account(session, account_id, user.id)
     manager = request.app.state.browser_manager
     try:
         return await manager.resend_verification_code(account_id)
@@ -416,6 +392,24 @@ def read_qr_image(
     _require_account(session, account_id, user.id)
     manager = request.app.state.browser_manager
     path = manager.qr_image_path(account_id)
-    if not path or not Path(path).exists():
+    file_path = Path(path) if path else None
+    if file_path is None or not file_path.exists():
         raise HTTPException(status_code=404, detail="二维码截图尚未生成")
-    return FileResponse(path, media_type="image/png", headers={"Cache-Control": "no-store"})
+    try:
+        stat = file_path.stat()
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="二维码截图尚未生成") from None
+    etag = f'"{stat.st_mtime_ns}-{stat.st_size}"'
+    raw_inm = request.headers.get("if-none-match", "")
+    if raw_inm and any(
+        token.strip().removeprefix("W/") == etag for token in raw_inm.split(",")
+    ):
+        return Response(
+            status_code=status.HTTP_304_NOT_MODIFIED,
+            headers={"ETag": etag, "Cache-Control": "no-store"},
+        )
+    return FileResponse(
+        file_path,
+        media_type="image/png",
+        headers={"ETag": etag, "Cache-Control": "no-store"},
+    )

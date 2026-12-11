@@ -40,6 +40,7 @@ class MaintenanceController:
         scheduler: Any = None,
         lock: threading.RLock | None = None,
     ) -> None:
+        # This lock must stay stable after publication to the scheduler and manager.
         self._lock = lock or getattr(browser_manager, "_operation_lock", None) or threading.RLock()
         self._browser_manager = browser_manager
         self._scheduler = scheduler
@@ -55,9 +56,6 @@ class MaintenanceController:
         with self._lock:
             if browser_manager is not None:
                 self._browser_manager = browser_manager
-                op_lock = getattr(browser_manager, "_operation_lock", None)
-                if op_lock is not None:
-                    self._lock = op_lock
             if scheduler is not None:
                 self._scheduler = scheduler
 
