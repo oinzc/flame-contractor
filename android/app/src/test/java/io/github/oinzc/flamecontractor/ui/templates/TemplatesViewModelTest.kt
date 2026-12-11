@@ -50,7 +50,11 @@ class TemplatesViewModelTest {
         private val rootDir: File,
     ) : TemplateImageStorage {
 
+        var resolveCalls = 0
+            private set
+
         override fun resolveExistingFile(storedPath: String?): File? {
+            resolveCalls++
             val clean = storedPath?.trim()?.takeIf { it.isNotEmpty() } ?: return null
             val f = File(clean)
             return if (f.isFile && f.length() > 0L) f else null
@@ -606,6 +610,40 @@ class TemplatesViewModelTest {
             vm.confirmDeleteTemplate()
             advanceUntilIdle()
             assertFalse(File(soloFile).exists())
+        } finally {
+            vmScope.cancel()
+        }
+    }
+
+    @Test
+    fun typingEditorDraftDoesNotRecheckOtherTemplateImages() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val vmScope = CoroutineScope(SupervisorJob() + dispatcher)
+        try {
+            val repo = FakeTemplatesRepository()
+            val imageStore = FakeTemplateImageStorage(tempFolder.newFolder("editor_image_checks"))
+            repo.templatesState.value = listOf(
+                MessageTemplateEntity(id = "image", type = TemplateType.IMAGE, name = "图"),
+            )
+            val vm = TemplatesViewModel(
+                repository = repo,
+                imageStore = imageStore,
+                ioDispatcher = dispatcher,
+                externalScope = vmScope,
+            )
+            vm.openCreateTemplate(TemplateType.TEXT)
+            advanceUntilIdle()
+            val baseline = imageStore.resolveCalls
+
+            vm.updateEditorContent("第一句")
+            advanceUntilIdle()
+            vm.updateEditorContent("第二句")
+            advanceUntilIdle()
+
+            assertEquals(baseline, imageStore.resolveCalls)
+            vm.refreshImageStates()
+            advanceUntilIdle()
+            assertEquals(baseline + 1, imageStore.resolveCalls)
         } finally {
             vmScope.cancel()
         }

@@ -10,6 +10,19 @@ internal object AutoScanAlarmPolicy {
 internal fun installHandoffRetryAtMillis(now: Long, remainingMs: Long): Long =
     now + minOf(30_000L, remainingMs + 5_000L)
 
+internal data class ExecutionHandoffRetry(val startedAt: Long, val attempts: Int, val triggerAt: Long)
+
+private val executionHandoffRetryDelays = listOf(15_000L, 30_000L, 60_000L)
+private const val EXECUTION_HANDOFF_RETRY_WINDOW_MS = 10 * 60_000L
+
+internal fun planExecutionHandoffRetry(now: Long, previous: ExecutionHandoffRetry?): ExecutionHandoffRetry? {
+    val episode = previous?.takeIf { now - it.startedAt in 0 until EXECUTION_HANDOFF_RETRY_WINDOW_MS }
+    if (episode != null && now < episode.triggerAt) return null
+    val attempts = episode?.attempts ?: 0
+    val delay = executionHandoffRetryDelays.getOrNull(attempts) ?: return null
+    return ExecutionHandoffRetry(episode?.startedAt ?: now, attempts + 1, now + delay)
+}
+
 /** Only successful identical registrations within the short window suppress an AlarmManager call. */
 internal class AlarmRegistrationGuard {
     private data class Fingerprint(val triggerAt: Long, val mode: String, val registeredAtElapsedMs: Long)

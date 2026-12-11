@@ -1071,6 +1071,20 @@ class MultiAccountScheduleTest {
     }
 
     private class FakeSendJobDao : SendJobDao {
+        override suspend fun listJobsSince(accountId: String, sinceDate: String): List<SendJobEntity> = error("Not needed")
+        override suspend fun countJobsByStatus(accountId: String, status: JobStatus): Int = error("Not needed")
+        override suspend fun listRecentAttemptsByAccount(accountId: String, recentJobLimit: Int, limit: Int): List<SendAttemptEntity> = error("Not needed")
+
+        override suspend fun countNetworkDefersForDate(accountId: String, businessDate: String): Int =
+            listJobsForDate(accountId, businessDate).sumOf { job ->
+                val attemptCount = attempts.count {
+                    it.jobId == job.id && it.status == AttemptStatus.FAILED && it.failureClass == FailureClass.NETWORK
+                }
+                if (attemptCount > 0) attemptCount
+                else if (job.status == JobStatus.FAILED_RETRYABLE && job.failureClass == FailureClass.NETWORK) 1
+                else 0
+            }
+
         override fun observeUnknownCountsByAccount(): Flow<List<AccountCountRow>> = flowOf(emptyList())
 
         override fun observeDailyHeatmapAggregatesSince(sinceDate: String): Flow<List<AccountDailyHeatmapRow>> =

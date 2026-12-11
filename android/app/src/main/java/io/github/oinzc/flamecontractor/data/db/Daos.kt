@@ -603,11 +603,20 @@ interface SendJobDao {
     @Query("SELECT * FROM send_jobs WHERE account_id = :accountId AND business_date >= :sinceDate ORDER BY business_date DESC, created_at DESC")
     fun observeJobsSince(accountId: String, sinceDate: String): Flow<List<SendJobEntity>>
 
+    @Query("SELECT * FROM send_jobs WHERE account_id = :accountId AND business_date >= :sinceDate ORDER BY business_date DESC, created_at DESC")
+    suspend fun listJobsSince(accountId: String, sinceDate: String): List<SendJobEntity>
+
+    @Query("SELECT COUNT(*) FROM send_jobs WHERE account_id = :accountId AND status = :status")
+    suspend fun countJobsByStatus(accountId: String, status: JobStatus): Int
+
+    @Query(COUNT_NETWORK_DEFERS_FOR_DATE_SQL)
+    suspend fun countNetworkDefersForDate(accountId: String, businessDate: String): Int
+
     @Query(
         """
         SELECT account_id AS accountId, COUNT(*) AS count
         FROM send_jobs
-        WHERE LOWER(status) = 'unknown_requires_review'
+        WHERE status = 'unknown_requires_review'
         GROUP BY account_id
         """,
     )
@@ -619,21 +628,21 @@ interface SendJobDao {
             account_id AS accountId,
             business_date AS businessDate,
             COUNT(DISTINCT CASE
-                WHEN LOWER(status) = 'succeeded'
+                WHEN status = 'succeeded'
                  AND (message_slot_id = 'daily' OR message_slot_id LIKE 'manual_batch:%')
                 THEN target_id
             END) AS batchSucceededTargetCount,
             COUNT(DISTINCT CASE
-                WHEN LOWER(status) = 'succeeded'
+                WHEN status = 'succeeded'
                 THEN target_id
             END) AS allSucceededTargetCount,
             COUNT(DISTINCT CASE
-                WHEN LOWER(status) = 'succeeded'
+                WHEN status = 'succeeded'
                  AND message_slot_id LIKE 'manual:%'
                 THEN target_id
             END) AS manualSucceededTargetCount,
-            COALESCE(SUM(CASE WHEN LOWER(status) IN ('failed_retryable', 'failed_terminal') THEN 1 ELSE 0 END), 0) AS failedJobCount,
-            COALESCE(SUM(CASE WHEN LOWER(status) = 'unknown_requires_review' THEN 1 ELSE 0 END), 0) AS unknownJobCount
+            COALESCE(SUM(CASE WHEN status IN ('failed_retryable', 'failed_terminal') THEN 1 ELSE 0 END), 0) AS failedJobCount,
+            COALESCE(SUM(CASE WHEN status = 'unknown_requires_review' THEN 1 ELSE 0 END), 0) AS unknownJobCount
         FROM send_jobs
         WHERE business_date >= :sinceDate
         GROUP BY account_id, business_date
@@ -646,7 +655,7 @@ interface SendJobDao {
         SELECT DISTINCT account_id AS accountId, target_id AS targetId, business_date AS businessDate
         FROM send_jobs
         WHERE business_date >= :sinceDate
-          AND LOWER(status) = 'succeeded'
+          AND status = 'succeeded'
         """,
     )
     fun observeSucceededTargetsSince(sinceDate: String): Flow<List<AccountTargetDateRow>>
@@ -656,6 +665,23 @@ interface SendJobDao {
 
     @Query("SELECT a.* FROM send_attempts a INNER JOIN send_jobs j ON a.job_id = j.id WHERE j.account_id = :accountId ORDER BY a.started_at ASC, a.attempt_no ASC")
     suspend fun listAllAttemptsForAccount(accountId: String = DEFAULT_ACCOUNT_ID): List<SendAttemptEntity>
+
+    @Query(
+        """
+        SELECT a.*
+        FROM (
+            SELECT id, created_at
+            FROM send_jobs
+            WHERE account_id = :accountId
+            ORDER BY created_at DESC, id
+            LIMIT :recentJobLimit
+        ) j
+        JOIN send_attempts a ON a.job_id = j.id
+        ORDER BY a.started_at DESC, j.created_at DESC, j.id, a.attempt_no
+        LIMIT :limit
+        """,
+    )
+    suspend fun listRecentAttemptsByAccount(accountId: String, recentJobLimit: Int, limit: Int): List<SendAttemptEntity>
 
     @Upsert
     suspend fun upsertJob(job: SendJobEntity)
@@ -917,6 +943,24 @@ interface SendJobDao {
         status: JobStatus = JobStatus.SUCCEEDED,
     ): List<TargetSucceededJobCounts>
 }
+
+internal const val COUNT_NETWORK_DEFERS_FOR_DATE_SQL = """
+    SELECT COALESCE(SUM(
+        CASE
+            WHEN failed_network_attempts > 0 THEN failed_network_attempts
+            WHEN status = 'failed_retryable' AND failure_class = 'network' THEN 1
+            ELSE 0
+        END
+    ), 0)
+    FROM (
+        SELECT j.status, j.failure_class, COUNT(a.job_id) AS failed_network_attempts
+        FROM send_jobs j
+        LEFT JOIN send_attempts a ON a.job_id = j.id
+            AND a.status = 'failed' AND a.failure_class = 'network'
+        WHERE j.account_id = :accountId AND j.business_date = :businessDate
+        GROUP BY j.id
+    )
+"""
 
 @Dao
 interface ScanRunDao {

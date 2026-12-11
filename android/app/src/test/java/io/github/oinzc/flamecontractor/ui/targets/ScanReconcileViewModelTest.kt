@@ -1754,6 +1754,65 @@ class ScanReconcileViewModelTest {
         }
     }
 
+    @Test
+    fun targetsViewModelRefreshesTodayJobsAcrossLocalMidnight() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val vmScope = CoroutineScope(SupervisorJob() + dispatcher)
+        try {
+            var currentInstant = Instant.parse("2026-08-27T15:59:30Z") // 2026-08-27 23:59:30 Asia/Shanghai
+            val repo = FakeTargetsRepository().apply {
+                accountState.value = AccountEntity(
+                    id = DEFAULT_ACCOUNT_ID,
+                    displayName = "主号",
+                    timezone = "Asia/Shanghai",
+                    status = AccountStatus.HEALTHY,
+                )
+                targetsState.value = listOf(
+                    ContractTargetEntity(
+                        id = "t-midnight",
+                        accountId = DEFAULT_ACCOUNT_ID,
+                        nicknameSnapshot = "跨日好友",
+                        platformUserId = "sec-mid",
+                        templateId = "tpl-1",
+                        enabled = true,
+                        createdAt = 1L,
+                        updatedAt = 1L,
+                    ),
+                )
+                jobsState.value = listOf(
+                    SendJobEntity(
+                        id = "job-day1",
+                        accountId = DEFAULT_ACCOUNT_ID,
+                        targetId = "t-midnight",
+                        businessDate = "2026-08-27",
+                        messageSlotId = "slot-1",
+                        status = JobStatus.SUCCEEDED,
+                        updatedAt = 100L,
+                    ),
+                )
+            }
+            val vm = TargetsViewModel(
+                repository = repo,
+                executionGateway = FakeExecutionGateway(),
+                scheduleGateway = FakeScheduleGateway(),
+                accountId = DEFAULT_ACCOUNT_ID,
+                nowInstant = { currentInstant },
+                ioDispatcher = dispatcher,
+                externalScope = vmScope,
+            )
+            advanceUntilIdle()
+            assertEquals("今日已发送", vm.uiState.value.items.single().todayStatusLabel)
+
+            // Cross local midnight into 2026-08-28 00:00:30 Asia/Shanghai
+            currentInstant = Instant.parse("2026-08-27T16:00:30Z")
+            vm.refreshBusinessDate()
+            advanceUntilIdle()
+            assertNull(vm.uiState.value.items.single().todayStatusLabel)
+        } finally {
+            vmScope.cancel()
+        }
+    }
+
     private class FakeTargetsImageStorage(
         private val existingPaths: MutableSet<String> = mutableSetOf(),
     ) : TemplateImageStorage {

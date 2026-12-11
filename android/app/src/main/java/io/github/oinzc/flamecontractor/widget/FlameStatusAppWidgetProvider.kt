@@ -15,16 +15,15 @@ import android.util.Log
 import android.view.View
 import android.widget.RemoteViews
 import androidx.annotation.DrawableRes
+import androidx.room.withTransaction
 import io.github.oinzc.flamecontractor.R
 import io.github.oinzc.flamecontractor.app.FlameApplication
 import io.github.oinzc.flamecontractor.core.notify.LocalNotifier
 import io.github.oinzc.flamecontractor.core.theme.ThemePreferencesStore
 import io.github.oinzc.flamecontractor.data.db.AccountEntity
-import io.github.oinzc.flamecontractor.data.db.ContractTargetEntity
 import io.github.oinzc.flamecontractor.data.db.DEFAULT_ACCOUNT_ID
 import io.github.oinzc.flamecontractor.data.db.FailureClass
 import io.github.oinzc.flamecontractor.data.db.JobStatus
-import io.github.oinzc.flamecontractor.data.db.SendJobEntity
 import io.github.oinzc.flamecontractor.execution.ExecutionRuntimeBus
 import io.github.oinzc.flamecontractor.scheduler.DailySchedulePlanner
 import io.github.oinzc.flamecontractor.ui.shell.MainActivity
@@ -42,8 +41,9 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 
 enum class FlameWidgetKind(
@@ -112,14 +112,19 @@ object WidgetPinEventBus {
 
 private data class WidgetQueryData(
     val account: AccountEntity?,
-    val enabledTargets: List<ContractTargetEntity>,
-    val todayJobs: List<SendJobEntity>,
-    val recentJobs7Days: List<SendJobEntity>,
-    val unknownReviewCount: Int,
-    val networkDeferCountToday: Int,
+    val snapshot: FlameStatusWidgetSnapshot,
     val now: Instant,
     val surface: ResolvedWidgetSurface,
     val hideFriendNames: Boolean,
+)
+
+private data class WidgetRenderContent(
+    val kind: FlameWidgetKind,
+    val snapshot: FlameStatusWidgetSnapshot,
+    val surface: ResolvedWidgetSurface,
+    val density: Float,
+    val hideFriendNames: Boolean,
+    val refreshState: WidgetRefreshState,
 )
 
 internal data class WidgetVisualTheme(
@@ -171,7 +176,8 @@ abstract class BaseFlameAppWidgetProvider(
         appWidgetIds: IntArray,
     ) {
         if (appWidgetIds.isEmpty()) return
-        refreshWidgetsAsync(context, appWidgetManager, appWidgetIds, emptyMap())
+        val pendingResult = goAsync()
+        enqueuePassiveRefresh(context, emptyMap()) { pendingResult.finish() }
     }
 
     override fun onAppWidgetOptionsChanged(
@@ -180,45 +186,13 @@ abstract class BaseFlameAppWidgetProvider(
         appWidgetId: Int,
         newOptions: Bundle?,
     ) {
+        val pendingResult = goAsync()
         val minWidthDp = newOptions?.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH, 0) ?: 0
-        refreshWidgetsAsync(
-            context = context,
-            appWidgetManager = appWidgetManager,
-            appWidgetIds = intArrayOf(appWidgetId),
-            overrideWidthById = mapOf(appWidgetId to minWidthDp),
-        )
+        enqueuePassiveRefresh(context, mapOf(appWidgetId to minWidthDp)) { pendingResult.finish() }
     }
 
-    private fun refreshWidgetsAsync(
-        context: Context,
-        appWidgetManager: AppWidgetManager,
-        appWidgetIds: IntArray,
-        overrideWidthById: Map<Int, Int>,
-    ) {
-        val pendingResult = goAsync()
-        val appContext = context.applicationContext ?: context
-        widgetScope.launch {
-            try {
-                withTimeoutOrNull(UPDATE_TIMEOUT_MS) {
-                    val queryData = loadWidgetQueryData(appContext)
-                    pushWidgetsForKind(
-                        context = appContext,
-                        appWidgetManager = appWidgetManager,
-                        targetKind = kind,
-                        appWidgetIds = appWidgetIds,
-                        overrideWidthById = overrideWidthById,
-                        queryData = queryData,
-                        refreshState = WidgetRefreshState.IDLE,
-                    )
-                }
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (exc: Throwable) {
-                Log.w(TAG, "刷新小组件(${kind.name})失败: ${exc.javaClass.simpleName}")
-            } finally {
-                runCatching { pendingResult.finish() }
-            }
-        }
+    override fun onDeleted(context: Context, appWidgetIds: IntArray) {
+        appWidgetIds.forEach(renderDiff::forget)
     }
 
     /**
@@ -226,63 +200,96 @@ abstract class BaseFlameAppWidgetProvider(
      * 完成后展示约 1.8s 的“✓ 已刷新 HH:mm”状态回执，再平滑恢复常态。
      * 连续快速点击通过 generation 编号防抖，避免前一次延迟回调覆盖新状态。
      */
+    private fun enqueuePassiveRefresh(
+        context: Context,
+        overrideWidthById: Map<Int, Int> = emptyMap(),
+        onFinish: () -> Unit = {},
+    ) {
+        val appContext = context.applicationContext ?: context
+        val token = passiveRefreshSeq.incrementAndGet()
+        widgetScope.launch {
+            try {
+                if (overrideWidthById.isEmpty()) {
+                    delay(PASSIVE_REFRESH_DEBOUNCE_MS)
+                    if (passiveRefreshSeq.get() != token) return@launch
+                }
+                withTimeoutOrNull(UPDATE_TIMEOUT_MS) {
+                    publishMutex.withLock {
+                        val appWidgetManager = AppWidgetManager.getInstance(appContext) ?: return@withLock
+                        val placedByKind = collectPlacedWidgetIdsByKind(appContext, appWidgetManager)
+                        withWidgetSnapshot(
+                            placedByKind = placedByKind,
+                            load = { loadWidgetQueryData(appContext) },
+                            render = { targetKind, ids, queryData ->
+                                pushWidgetsForKind(
+                                    context = appContext,
+                                    appWidgetManager = appWidgetManager,
+                                    targetKind = targetKind,
+                                    appWidgetIds = ids,
+                                    overrideWidthById = overrideWidthById,
+                                    queryData = queryData,
+                                    refreshState = WidgetRefreshState.IDLE,
+                                )
+                            },
+                        )
+                    }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (exc: Throwable) {
+                Log.w(TAG, "刷新桌面小组件失败: ${exc.javaClass.simpleName}")
+            } finally {
+                runCatching { onFinish() }
+            }
+        }
+    }
+
     private fun performInteractiveRefreshAllAsync(appContext: Context) {
         val pendingResult = goAsync()
         val generation = refreshGeneration.incrementAndGet()
         widgetScope.launch {
             try {
                 withTimeoutOrNull(INTERACTIVE_REFRESH_TIMEOUT_MS) {
-                    val appWidgetManager = runCatching { AppWidgetManager.getInstance(appContext) }.getOrNull()
-                        ?: return@withTimeoutOrNull
-                    val placedByKind = collectPlacedWidgetIdsByKind(appContext, appWidgetManager)
-                    if (placedByKind.isEmpty()) return@withTimeoutOrNull
+                    publishMutex.withLock {
+                        if (refreshGeneration.get() != generation) return@withLock
+                        val appWidgetManager = AppWidgetManager.getInstance(appContext) ?: return@withLock
+                        val placedByKind = collectPlacedWidgetIdsByKind(appContext, appWidgetManager)
+                        if (placedByKind.isEmpty()) return@withLock
 
-                    val reducedMotion = isSystemReducedMotion(appContext)
-                    val startedAtMs = SystemClock.elapsedRealtime()
-                    val initialData = loadWidgetQueryData(appContext)
+                        val reducedMotion = isSystemReducedMotion(appContext)
+                        val startedAtMs = SystemClock.elapsedRealtime()
+                        val queryData = loadWidgetQueryData(appContext)
+                        if (refreshGeneration.get() != generation) return@withLock
 
-                    if (refreshGeneration.get() != generation) return@withTimeoutOrNull
-                    if (!reducedMotion) {
-                        pushAllPlacedWidgets(
-                            context = appContext,
-                            appWidgetManager = appWidgetManager,
-                            placedByKind = placedByKind,
-                            queryData = initialData,
-                            refreshState = WidgetRefreshState(phase = WidgetRefreshPhase.REFRESHING),
-                        )
-                        val elapsedMs = SystemClock.elapsedRealtime() - startedAtMs
-                        val remainingSpinMs = (MIN_REFRESH_SPIN_MS - elapsedMs).coerceAtLeast(0L)
-                        if (remainingSpinMs > 0L) {
-                            delay(remainingSpinMs)
+                        try {
+                            if (!reducedMotion) {
+                                pushAllPlacedWidgets(
+                                    appContext, appWidgetManager, placedByKind, queryData,
+                                    WidgetRefreshState(phase = WidgetRefreshPhase.REFRESHING),
+                                )
+                                val elapsedMs = SystemClock.elapsedRealtime() - startedAtMs
+                                delay((MIN_REFRESH_SPIN_MS - elapsedMs).coerceAtLeast(0L))
+                            }
+
+                            if (refreshGeneration.get() != generation) return@withLock
+                            val zoneId = DailySchedulePlanner.resolveZoneId(queryData.account?.timezone)
+                            val hhmm = ZonedDateTime.ofInstant(queryData.now, zoneId).format(REFRESH_HHMM_FORMATTER)
+                            pushAllPlacedWidgets(
+                                appContext, appWidgetManager, placedByKind, queryData,
+                                WidgetRefreshState(
+                                    phase = WidgetRefreshPhase.JUST_UPDATED,
+                                    updatedAtHhmm = hhmm,
+                                ),
+                            )
+                            delay(REFRESH_RECEIPT_HOLD_MS)
+                        } finally {
+                            if (refreshGeneration.get() == generation) {
+                                pushAllPlacedWidgets(
+                                    appContext, appWidgetManager, placedByKind, queryData, WidgetRefreshState.IDLE,
+                                )
+                            }
                         }
                     }
-
-                    if (refreshGeneration.get() != generation) return@withTimeoutOrNull
-                    val freshData = if (reducedMotion) initialData else loadWidgetQueryData(appContext)
-                    val zoneId = DailySchedulePlanner.resolveZoneId(freshData.account?.timezone)
-                    val hhmm = ZonedDateTime.ofInstant(freshData.now, zoneId).format(REFRESH_HHMM_FORMATTER)
-
-                    pushAllPlacedWidgets(
-                        context = appContext,
-                        appWidgetManager = appWidgetManager,
-                        placedByKind = placedByKind,
-                        queryData = freshData,
-                        refreshState = WidgetRefreshState(
-                            phase = WidgetRefreshPhase.JUST_UPDATED,
-                            updatedAtHhmm = hhmm,
-                        ),
-                    )
-
-                    delay(REFRESH_RECEIPT_HOLD_MS)
-                    if (refreshGeneration.get() != generation) return@withTimeoutOrNull
-
-                    pushAllPlacedWidgets(
-                        context = appContext,
-                        appWidgetManager = appWidgetManager,
-                        placedByKind = placedByKind,
-                        queryData = freshData,
-                        refreshState = WidgetRefreshState.IDLE,
-                    )
                 }
             } catch (ce: CancellationException) {
                 throw ce
@@ -339,7 +346,7 @@ abstract class BaseFlameAppWidgetProvider(
     ) {
         val theme = resolveVisualTheme(queryData.surface)
         val density = context.resources.displayMetrics.density
-        val accountExecution = queryData.account?.let { ExecutionRuntimeBus.currentAccount(it.id) }
+        val compactSnapshot = queryData.snapshot.copy(isCompactWidth = true, showActionPill = false)
         for (widgetId in appWidgetIds) {
             val widthDp = overrideWidthById[widgetId]
                 ?: runCatching {
@@ -348,27 +355,31 @@ abstract class BaseFlameAppWidgetProvider(
                         ?: 0
                 }.getOrDefault(0)
 
-            val snapshot = FlameStatusWidgetCalculator.calculate(
-                account = queryData.account,
-                enabledTargets = queryData.enabledTargets,
-                todayJobs = queryData.todayJobs,
-                unknownReviewCount = queryData.unknownReviewCount,
-                now = queryData.now,
-                minWidthDp = widthDp,
-                networkDeferCountToday = queryData.networkDeferCountToday,
-                recentJobs7Days = queryData.recentJobs7Days,
-                accountExecution = accountExecution,
-            )
-            val views = buildRemoteViews(
-                context = context,
-                targetKind = targetKind,
+            val snapshot = if (FlameStatusWidgetCalculator.isCompactWidth(widthDp)) {
+                compactSnapshot
+            } else {
+                queryData.snapshot
+            }
+            val content = WidgetRenderContent(
+                kind = targetKind,
                 snapshot = snapshot,
-                theme = theme,
+                surface = queryData.surface,
                 density = density,
                 hideFriendNames = queryData.hideFriendNames,
                 refreshState = refreshState,
             )
-            appWidgetManager.updateAppWidget(widgetId, views)
+            renderDiff.update(widgetId, content) {
+                val views = buildRemoteViews(
+                    context = context,
+                    targetKind = targetKind,
+                    snapshot = snapshot,
+                    theme = theme,
+                    density = density,
+                    hideFriendNames = queryData.hideFriendNames,
+                    refreshState = refreshState,
+                )
+                appWidgetManager.updateAppWidget(widgetId, views)
+            }
         }
     }
 
@@ -393,57 +404,41 @@ abstract class BaseFlameAppWidgetProvider(
         )
 
         val app = context.applicationContext as? FlameApplication
-            ?: return WidgetQueryData(
-                account = null,
-                enabledTargets = emptyList(),
-                todayJobs = emptyList(),
-                recentJobs7Days = emptyList(),
-                unknownReviewCount = 0,
-                networkDeferCountToday = 0,
-                now = now,
-                surface = surface,
-                hideFriendNames = widgetPrefs.hideFriendNames,
-            )
+        val container = app?.container
+        val database = container?.database
+        val activeId = container?.activeAccountStore?.activeAccountId?.value
+            ?.trim()?.takeIf { it.isNotEmpty() } ?: DEFAULT_ACCOUNT_ID
 
-        val container = app.container
-        val database = container.database
-        val activeId = container.activeAccountStore.activeAccountId.value
-            .trim()
-            .ifEmpty { DEFAULT_ACCOUNT_ID }
-
-        val account = database.accountDao().getAccount(activeId)
-            ?: database.accountDao().listAll().firstOrNull()
-        val resolvedAccountId = account?.id ?: activeId
-        val zoneId = DailySchedulePlanner.resolveZoneId(account?.timezone)
-        val todayDate = ZonedDateTime.ofInstant(now, zoneId).toLocalDate()
-        val todayStr = todayDate.toString()
-        val since7DaysStr = todayDate.minusDays(6).toString()
-
-        val enabledTargets = database.targetDao().listEnabledTargets(resolvedAccountId)
-        val todayJobs = database.sendJobDao().listJobsForDate(resolvedAccountId, todayStr)
-        val recentJobs7Days = runCatching {
-            database.sendJobDao().observeJobsSince(resolvedAccountId, since7DaysStr).first()
-        }.getOrDefault(todayJobs)
-
-        val unknownReviewCount = database.sendJobDao()
-            .listJobsByStatuses(resolvedAccountId, listOf(JobStatus.UNKNOWN_REQUIRES_REVIEW))
-            .size
-
-        val networkDeferCountToday = todayJobs.count {
-            it.status == JobStatus.FAILED_RETRYABLE && it.failureClass == FailureClass.NETWORK
+        val (account, snapshot) = if (database != null) {
+            database.withTransaction {
+                val account = database.accountDao().getAccount(activeId)
+                    ?: database.accountDao().listAll().firstOrNull()
+                val resolvedAccountId = account?.id ?: activeId
+                val zoneId = DailySchedulePlanner.resolveZoneId(account?.timezone)
+                val today = ZonedDateTime.ofInstant(now, zoneId).toLocalDate()
+                val enabledTargets = database.targetDao().listEnabledTargets(resolvedAccountId)
+                val sendJobDao = database.sendJobDao()
+                val recentJobs = sendJobDao.listJobsSince(resolvedAccountId, today.minusDays(6).toString())
+                val todayJobs = recentJobs.filter { it.businessDate == today.toString() }
+                val unknownCount = sendJobDao.countJobsByStatus(resolvedAccountId, JobStatus.UNKNOWN_REQUIRES_REVIEW)
+                val networkDefers = todayJobs.count {
+                    it.status == JobStatus.FAILED_RETRYABLE && it.failureClass == FailureClass.NETWORK
+                }
+                account to FlameStatusWidgetCalculator.calculate(
+                    account = account,
+                    enabledTargets = enabledTargets,
+                    todayJobs = todayJobs,
+                    unknownReviewCount = unknownCount,
+                    now = now,
+                    networkDeferCountToday = networkDefers,
+                    recentJobs7Days = recentJobs,
+                    accountExecution = account?.let { ExecutionRuntimeBus.currentAccount(it.id) },
+                )
+            }
+        } else {
+            null to FlameStatusWidgetCalculator.calculate(null, emptyList(), emptyList(), 0, now)
         }
-
-        return WidgetQueryData(
-            account = account,
-            enabledTargets = enabledTargets,
-            todayJobs = todayJobs,
-            recentJobs7Days = recentJobs7Days,
-            unknownReviewCount = unknownReviewCount,
-            networkDeferCountToday = networkDeferCountToday,
-            now = now,
-            surface = surface,
-            hideFriendNames = widgetPrefs.hideFriendNames,
-        )
+        return WidgetQueryData(account, snapshot, now, surface, widgetPrefs.hideFriendNames)
     }
 
     internal fun buildRemoteViews(
@@ -1093,12 +1088,16 @@ abstract class BaseFlameAppWidgetProvider(
 
         private const val TAG = "FlameWidgets"
         private const val UPDATE_TIMEOUT_MS = 8_000L
+        private const val PASSIVE_REFRESH_DEBOUNCE_MS = 250L
         private const val INTERACTIVE_REFRESH_TIMEOUT_MS = 6_000L
         private const val MIN_REFRESH_SPIN_MS = 520L
         private const val REFRESH_RECEIPT_HOLD_MS = 1_800L
         private val REFRESH_HHMM_FORMATTER: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm", Locale.US)
         private val refreshGeneration = AtomicLong(0L)
+        private val passiveRefreshSeq = AtomicLong(0L)
         private val widgetScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        private val publishMutex = Mutex()
+        private val renderDiff = WidgetRenderDiff<WidgetRenderContent>()
     }
 }
 

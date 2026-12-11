@@ -739,6 +739,11 @@ class AccountManagerTest {
     }
 
     private class InMemorySendJobDao(initialJobs: List<SendJobEntity>) : SendJobDao {
+        override suspend fun listJobsSince(accountId: String, sinceDate: String): List<SendJobEntity> = error("Not needed")
+        override suspend fun countJobsByStatus(accountId: String, status: JobStatus): Int = error("Not needed")
+        override suspend fun countNetworkDefersForDate(accountId: String, businessDate: String): Int = error("Not needed")
+        override suspend fun listRecentAttemptsByAccount(accountId: String, recentJobLimit: Int, limit: Int): List<SendAttemptEntity> = error("Not needed")
+
         override fun observeUnknownCountsByAccount(): Flow<List<AccountCountRow>> = flowOf(emptyList())
 
         override fun observeDailyHeatmapAggregatesSince(sinceDate: String): Flow<List<AccountDailyHeatmapRow>> =

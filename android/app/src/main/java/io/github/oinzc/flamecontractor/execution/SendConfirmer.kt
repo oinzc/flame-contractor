@@ -96,11 +96,13 @@ object SendConfirmer {
         pollIntervalMs: Long = DEFAULT_POLL_INTERVAL_MS,
         clockMs: () -> Long = { System.currentTimeMillis() },
         delayFn: (suspend (Long) -> Unit)? = null,
+        baselineAvailable: Boolean = true,
         pollSample: suspend () -> TextPollSample,
     ): ConfirmOutcome {
         if (classifyIrreversibleClickResult(clickResult) == ClickDispatchOutcome.ABORT_RETRYABLE) {
             return ConfirmOutcome.RETRYABLE_FAILURE
         }
+        if (!baselineAvailable) return ConfirmOutcome.UNKNOWN_REQUIRES_REVIEW
         val tracker = TextConfirmTracker()
         val deadline = clockMs() + timeoutMs
         while (true) {
@@ -158,6 +160,12 @@ object SendConfirmer {
             counts[sig] = (counts[sig] ?: 0) + 1
         }
         return counts
+    }
+
+    internal fun textOutgoingMultiset(snapshot: Map<String, Any?>?): Map<String, Int>? {
+        val raw = snapshot?.get("outgoingSignatures") as? List<*> ?: return null
+        val signatures = raw.filterIsInstance<String>()
+        return if (signatures.size == raw.size) toMultiset(signatures) else null
     }
 
     /**

@@ -37,6 +37,7 @@ import io.github.oinzc.flamecontractor.execution.ScannedChatCandidate
 import io.github.oinzc.flamecontractor.scheduler.DailySchedulePlanner
 import io.github.oinzc.flamecontractor.scheduler.ScheduleCoordinator
 import io.github.oinzc.flamecontractor.ui.components.officialSparkKindShortLabel
+import java.time.Duration
 import java.time.Instant
 import java.time.ZonedDateTime
 import java.util.UUID
@@ -51,10 +52,12 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.update
@@ -507,6 +510,7 @@ class TargetsViewModel(
     private val nowInstant: () -> Instant = { Instant.now() },
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val externalScope: CoroutineScope? = null,
+    private val calculationDispatcher: CoroutineDispatcher = if (externalScope == null) Dispatchers.Default else ioDispatcher,
 ) : ViewModel() {
 
     private val scope: CoroutineScope
@@ -515,6 +519,7 @@ class TargetsViewModel(
     private val selectionTracker = MutableStateFlow(SnapshotSelectionState())
     private val localControls = MutableStateFlow(LocalUiControls())
     private val refreshTick = MutableStateFlow(0L)
+    private val dateTick = MutableStateFlow(0L)
 
     private val _uiState = MutableStateFlow(TargetsUiState())
     val uiState: StateFlow<TargetsUiState> = _uiState.asStateFlow()
@@ -552,8 +557,10 @@ class TargetsViewModel(
             }
             templates to missingIds
         }
-        val todayJobsFlow = accountFlow.flatMapLatest { account ->
-            val todayStr = computeBusinessDate(account?.timezone)
+        val timezoneFlow = accountFlow.map { it?.timezone }.distinctUntilChanged()
+        val todayJobsFlow = combine(timezoneFlow, dateTick) { timezone, _ ->
+            computeBusinessDate(timezone)
+        }.distinctUntilChanged().flatMapLatest { todayStr ->
             repository.observeJobsForDate(accountId, todayStr)
         }
         val accountRuntimeFlow = executionFlow.distinctUntilChanged()
@@ -607,14 +614,30 @@ class TargetsViewModel(
                 officialSparkLitFlow,
             ) { data, runtime, selection, controls, officialLitRecords ->
                 buildUiState(data, runtime, selection, controls, officialLitRecords)
-            }.collect { state ->
+            }.flowOn(calculationDispatcher).collect { state ->
                 _uiState.value = state
+            }
+        }
+
+        if (externalScope == null) {
+            scope.launch {
+                timezoneFlow.collectLatest { timezone ->
+                    while (true) {
+                        delay(millisUntilNextBusinessDate(timezone))
+                        dateTick.value += 1L
+                    }
+                }
             }
         }
     }
 
     fun refreshTemplateStates() {
         refreshTick.value += 1L
+        dateTick.value += 1L
+    }
+
+    fun refreshBusinessDate() {
+        dateTick.value += 1L
     }
 
     private data class AccountRuntime(
@@ -1864,6 +1887,14 @@ class TargetsViewModel(
         return ZonedDateTime.ofInstant(instant, zoneId).toLocalDate().toString()
     }
 
+    private fun millisUntilNextBusinessDate(timezone: String?): Long {
+        val zoneId = DailySchedulePlanner.resolveZoneId(timezone)
+        val now = nowInstant()
+        val nextMidnight = ZonedDateTime.ofInstant(now, zoneId).toLocalDate().plusDays(1).atStartOfDay(zoneId).toInstant()
+        return (Duration.between(now, nextMidnight).toMillis() + MIDNIGHT_ROLLOVER_BUFFER_MS)
+            .coerceAtLeast(1_000L)
+    }
+
     private fun checkIdentityConflict(
         existing: ContractTargetEntity,
         pUserId: String?,
@@ -1972,6 +2003,8 @@ class TargetsViewModel(
 
         internal fun snapshotIdentityKey(snapshot: ScanReconciliationSnapshot): String =
             "${snapshot.scanRunId}:${snapshot.scannedAtEpochMs}"
+
+        private const val MIDNIGHT_ROLLOVER_BUFFER_MS = 250L
 
         fun factory(
             context: Context,

@@ -74,7 +74,6 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
@@ -2098,16 +2097,8 @@ internal class RoomSettingsAccountRepository(
     override suspend fun listJobsForDate(accountId: String, businessDate: String): List<SendJobEntity> =
         database.sendJobDao().listJobsForDate(accountId, businessDate)
 
-    override suspend fun listRecentAttempts(accountId: String, limit: Int): List<SendAttemptEntity> {
-        val recentJobs = database.sendJobDao().observeRecentJobs(accountId, limit = 25).first()
-        val allAttempts = ArrayList<SendAttemptEntity>()
-        for (job in recentJobs) {
-            allAttempts.addAll(database.sendJobDao().listAttemptsForJob(job.id))
-        }
-        return allAttempts
-            .sortedByDescending { it.startedAt }
-            .take(limit)
-    }
+    override suspend fun listRecentAttempts(accountId: String, limit: Int): List<SendAttemptEntity> =
+        database.sendJobDao().listRecentAttemptsByAccount(accountId, recentJobLimit = 25, limit = limit)
 
     override suspend fun getLatestAutoScanRun(accountId: String): ScanRunEntity? =
         database.scanRunDao().getLatestAutoScanRun(accountId)

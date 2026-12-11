@@ -402,6 +402,11 @@ class FlameDatabaseMigrationTest {
         }
 
         private val emptySendJobDao = object : SendJobDao {
+            override suspend fun listJobsSince(accountId: String, sinceDate: String): List<SendJobEntity> = emptyList()
+            override suspend fun countJobsByStatus(accountId: String, status: JobStatus): Int = 0
+            override suspend fun countNetworkDefersForDate(accountId: String, businessDate: String): Int = 0
+            override suspend fun listRecentAttemptsByAccount(accountId: String, recentJobLimit: Int, limit: Int): List<SendAttemptEntity> = emptyList()
+
             override fun observeUnknownCountsByAccount(): Flow<List<AccountCountRow>> = flowOf(emptyList())
 
             override fun observeDailyHeatmapAggregatesSince(sinceDate: String): Flow<List<AccountDailyHeatmapRow>> =

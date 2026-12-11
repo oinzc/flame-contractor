@@ -6,6 +6,8 @@ import androidx.webkit.Profile
 import androidx.webkit.ProfileStore
 import androidx.webkit.WebViewFeature
 import io.github.oinzc.flamecontractor.data.db.DEFAULT_ACCOUNT_ID
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 object WebViewProfileRegistry {
 
@@ -69,12 +71,15 @@ class PendingProfileCleanupStore(
 ) {
     private val prefs = (context.applicationContext ?: context)
         .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val pendingLock = Any()
 
     fun enqueue(profileName: String) {
         val clean = profileName.trim()
         if (clean.isEmpty() || clean == WebViewProfileRegistry.DEFAULT_PROFILE_NAME) return
-        val next = readPendingSet().toMutableSet().apply { add(clean) }
-        prefs.edit().putStringSet(KEY_PENDING_PROFILES, next).apply()
+        synchronized(pendingLock) {
+            val next = readPendingSet() + clean
+            prefs.edit().putStringSet(KEY_PENDING_PROFILES, next).apply()
+        }
     }
 
     fun listPending(): Set<String> = readPendingSet()
@@ -83,15 +88,23 @@ class PendingProfileCleanupStore(
      * 必须在进程冷启动且任何 WebView 初始化目标 Profile 前调用，避免触发现行 Chromium
      * `IllegalStateException("Cannot delete in-use profile")` 限制。
      */
-    fun cleanupPendingProfiles(): Int {
-        val pending = readPendingSet()
-        if (pending.isEmpty()) return 0
-        if (!WebViewProfileRegistry.isMultiProfileSupported()) return 0
+    suspend fun cleanupPendingProfiles(): Int = withContext(Dispatchers.IO) {
+        val pending = listPending()
+        if (pending.isEmpty()) return@withContext 0
+        val removed = withContext(Dispatchers.Main) { deleteProfiles(pending) }
+        synchronized(pendingLock) {
+            prefs.edit().putStringSet(KEY_PENDING_PROFILES, readPendingSet() - removed).apply()
+        }
+        removed.size
+    }
+
+    private fun deleteProfiles(pending: Set<String>): Set<String> {
+        if (!WebViewProfileRegistry.isMultiProfileSupported()) return emptySet()
 
         val store = try {
             ProfileStore.getInstance()
         } catch (_: Throwable) {
-            return 0
+            return emptySet()
         }
         val existingNames = try {
             store.getAllProfileNames().toSet()
@@ -99,12 +112,11 @@ class PendingProfileCleanupStore(
             emptySet()
         }
 
-        val remaining = mutableSetOf<String>()
-        var deletedCount = 0
+        val deleted = mutableSetOf<String>()
         for (name in pending) {
             if (name == WebViewProfileRegistry.DEFAULT_PROFILE_NAME) continue
             if (existingNames.isNotEmpty() && name !in existingNames) {
-                deletedCount += 1
+                deleted += name
                 continue
             }
             val removed = try {
@@ -113,22 +125,17 @@ class PendingProfileCleanupStore(
                 false
             }
             if (removed) {
-                deletedCount += 1
+                deleted += name
             } else {
                 val stillPresent = try {
                     name in store.getAllProfileNames()
                 } catch (_: Throwable) {
                     true
                 }
-                if (stillPresent) {
-                    remaining += name
-                } else {
-                    deletedCount += 1
-                }
+                if (!stillPresent) deleted += name
             }
         }
-        prefs.edit().putStringSet(KEY_PENDING_PROFILES, remaining).apply()
-        return deletedCount
+        return deleted
     }
 
     private fun readPendingSet(): Set<String> =

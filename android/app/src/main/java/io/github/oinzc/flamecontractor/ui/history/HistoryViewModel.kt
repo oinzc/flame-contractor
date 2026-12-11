@@ -27,9 +27,11 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
@@ -114,6 +116,7 @@ class HistoryViewModel(
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     customScope: CoroutineScope? = null,
     initialAccountTimezone: String? = null,
+    private val calculationDispatcher: CoroutineDispatcher = if (customScope == null) Dispatchers.Default else ioDispatcher,
 ) : ViewModel() {
 
     private val vmScope: CoroutineScope = customScope ?: viewModelScope
@@ -170,7 +173,7 @@ class HistoryViewModel(
         today to windowDays
     }.flatMapLatest { (today, windowDays) ->
         val sinceDate = today.minusDays((windowDays - 1).toLong()).toString()
-        repository.observeJobsSince(accountId, sinceDate).map { jobs ->
+        repository.observeJobsSince(accountId, sinceDate).distinctUntilChanged().conflate().map { jobs ->
             val targets = withContext(ioDispatcher) {
                 repository.listAllTargetsIncludingDeleted(accountId)
             }
@@ -195,9 +198,9 @@ class HistoryViewModel(
             statusFilter = statusFilter,
             detailState = detailState,
         )
-    }.stateIn(
+    }.flowOn(calculationDispatcher).stateIn(
         scope = vmScope,
-        started = SharingStarted.Eagerly,
+        started = SharingStarted.WhileSubscribed(5_000),
         initialValue = HistoryUiState(
             isLoading = true,
             windowDays = DEFAULT_WINDOW_DAYS,

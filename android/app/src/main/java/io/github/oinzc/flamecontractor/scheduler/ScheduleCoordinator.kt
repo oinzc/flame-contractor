@@ -16,9 +16,7 @@ import io.github.oinzc.flamecontractor.core.storage.SchedulePreferencesStore
 import io.github.oinzc.flamecontractor.data.db.AccountDao
 import io.github.oinzc.flamecontractor.data.db.AccountEntity
 import io.github.oinzc.flamecontractor.data.db.AccountStatus
-import io.github.oinzc.flamecontractor.data.db.AttemptStatus
 import io.github.oinzc.flamecontractor.data.db.DEFAULT_ACCOUNT_ID
-import io.github.oinzc.flamecontractor.data.db.FailureClass
 import io.github.oinzc.flamecontractor.data.db.FlameDatabase
 import io.github.oinzc.flamecontractor.data.db.JobStatus
 import io.github.oinzc.flamecontractor.data.db.ScanRunDao
@@ -67,6 +65,7 @@ internal data class ScheduleReadSnapshot(
     val evaluation: ScheduleEvaluation,
     val autoScanEvaluation: AutoScanEvaluation? = null,
     val timezone: String? = null,
+    val alarmEvaluation: ScheduleEvaluation = evaluation,
 )
 
 internal data class AccountDispatchPlan(
@@ -178,20 +177,7 @@ internal object MultiAccountSchedulePlanner {
         val targets = targetDao.listEnabledTargets(account.id)
         val todayJobs = sendJobDao.listJobsForDate(account.id, todayStr)
 
-        var networkDeferCountToday = 0
-        for (job in todayJobs) {
-            val attempts = sendJobDao.listAttemptsForJob(job.id)
-            val failedNetworkAttempts = attempts.count {
-                it.failureClass == FailureClass.NETWORK && it.status == AttemptStatus.FAILED
-            }
-            networkDeferCountToday += if (failedNetworkAttempts > 0) {
-                failedNetworkAttempts
-            } else if (job.status == JobStatus.FAILED_RETRYABLE && job.failureClass == FailureClass.NETWORK) {
-                1
-            } else {
-                0
-            }
-        }
+        val networkDeferCountToday = sendJobDao.countNetworkDefersForDate(account.id, todayStr)
 
         val crashInProgressCount = todayJobs.count { it.status in SendGuard.CRASH_IN_PROGRESS_STATUSES }
         val effectiveJobs = if (staleCrashRecoveryMillis != null) {
@@ -216,16 +202,18 @@ internal object MultiAccountSchedulePlanner {
             ?.map { it.id }
             ?.toHashSet()
 
-        val evaluation = DailySchedulePlanner.evaluateNow(
+        fun evaluate(jobs: List<SendJobEntity>) = DailySchedulePlanner.evaluateNow(
             now = now,
             account = account,
             targets = targets,
-            todayJobs = effectiveJobs,
+            todayJobs = jobs,
             zoneId = zoneId,
             networkDeferCountToday = networkDeferCountToday,
             skipOfficialLitTargetIds = skipOfficialLitIds,
             validTemplateIds = validTemplateIds,
         )
+        val evaluation = evaluate(effectiveJobs)
+        val alarmEvaluation = if (todayJobs == effectiveJobs) evaluation else evaluate(todayJobs)
 
         val latestCompletedScan = scanRunDao.getLatestCompletedScanRun(account.id)
         val latestAnyScan = scanRunDao.getLatestScanRun(account.id)
@@ -246,6 +234,7 @@ internal object MultiAccountSchedulePlanner {
             evaluation = evaluation,
             autoScanEvaluation = autoScanEvaluation,
             timezone = account.timezone,
+            alarmEvaluation = alarmEvaluation,
         )
     }
 

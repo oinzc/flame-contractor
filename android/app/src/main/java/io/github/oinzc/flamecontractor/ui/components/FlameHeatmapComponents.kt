@@ -38,6 +38,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -655,121 +656,123 @@ fun MultiAccountHeatmapRowsBand(
             verticalArrangement = Arrangement.spacedBy(if (compact) 4.dp else 3.dp),
         ) {
             slice.visible.forEach { snap ->
-                val isActive = snap.accountId == activeAccountId
-                val exec = executionSnapshot.account(snap.accountId)
-                val isRunning = exec.isRunning
-                val isQueued = !isRunning && (exec.isQueued || exec.isSubmitting)
+                key(snap.accountId) {
+                    val isActive = snap.accountId == activeAccountId
+                    val exec = executionSnapshot.account(snap.accountId)
+                    val isRunning = exec.isRunning
+                    val isQueued = !isRunning && (exec.isQueued || exec.isSubmitting)
 
-                val rowBg by animateColorAsState(
-                    targetValue = if (isActive) activeRowTone else Color.Transparent,
-                    animationSpec = tween(animMs, easing = FlameMotionSpec.easeOut),
-                    label = "heatmap_row_bg_${snap.accountId}",
-                )
+                    val rowBg by animateColorAsState(
+                        targetValue = if (isActive) activeRowTone else Color.Transparent,
+                        animationSpec = tween(animMs, easing = FlameMotionSpec.easeOut),
+                        label = "heatmap_row_bg_${snap.accountId}",
+                    )
 
-                val statusDotColor = when {
-                    isRunning || isQueued -> heatmap.accent
-                    snap.unknownTotalCount > 0 ||
-                        snap.status == io.github.oinzc.flamecontractor.data.db.AccountStatus.AUTH_EXPIRED ||
-                        snap.status == io.github.oinzc.flamecontractor.data.db.AccountStatus.DOM_BROKEN -> semantics.danger
-                    snap.hasAttention -> semantics.warning
-                    else -> semantics.healthy
-                }
-
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(rowBg)
-                        .clickable(
-                            role = Role.Button,
-                            onClick = {
-                                if (!isActive) {
-                                    haptics.performFlameLightTick()
-                                    onSwitchAccount(snap.accountId)
-                                }
-                            },
-                        )
-                        .semantics {
-                            contentDescription = if (isActive) {
-                                "当前账号 ${snap.displayName} 近 14 天热力带"
-                            } else {
-                                "切换到账号 ${snap.displayName}"
-                            }
-                        }
-                        .padding(
-                            horizontal = if (compact) 12.dp else 10.dp,
-                            vertical = if (compact) 10.dp else 9.dp,
-                        ),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    Row(
-                        modifier = Modifier.width(if (compact) 84.dp else 78.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(7.dp),
-                    ) {
-                        val dotAlpha = if (isActive) 1f else 0.65f
-                        if (isQueued) {
-                            Box(
-                                modifier = Modifier
-                                    .size(6.dp)
-                                    .border(1.4.dp, statusDotColor.copy(alpha = dotAlpha), CircleShape),
-                            )
-                        } else {
-                            Box(
-                                modifier = Modifier
-                                    .size(6.dp)
-                                    .clip(CircleShape)
-                                    .background(statusDotColor.copy(alpha = dotAlpha)),
-                            )
-                        }
-                        Text(
-                            text = snap.displayName,
-                            style = MaterialTheme.typography.labelMedium.copy(
-                                fontSize = 12.5.sp,
-                                fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Normal,
-                            ),
-                            color = if (isActive) palette.ink else palette.inkTertiary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
+                    val statusDotColor = when {
+                        isRunning || isQueued -> heatmap.accent
+                        snap.unknownTotalCount > 0 ||
+                            snap.status == io.github.oinzc.flamecontractor.data.db.AccountStatus.AUTH_EXPIRED ||
+                            snap.status == io.github.oinzc.flamecontractor.data.db.AccountStatus.DOM_BROKEN -> semantics.danger
+                        snap.hasAttention -> semantics.warning
+                        else -> semantics.healthy
                     }
 
-                    BoxWithConstraints(
-                        modifier = Modifier.weight(1f),
-                        contentAlignment = Alignment.CenterEnd,
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(rowBg)
+                            .clickable(
+                                role = Role.Button,
+                                onClick = {
+                                    if (!isActive) {
+                                        haptics.performFlameLightTick()
+                                        onSwitchAccount(snap.accountId)
+                                    }
+                                },
+                            )
+                            .semantics {
+                                contentDescription = if (isActive) {
+                                    "当前账号 ${snap.displayName} 近 14 天热力带"
+                                } else {
+                                    "切换到账号 ${snap.displayName}"
+                                }
+                            }
+                            .padding(
+                                horizontal = if (compact) 12.dp else 10.dp,
+                                vertical = if (compact) 10.dp else 9.dp,
+                            ),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
-                        val days = snap.recent14Days
-                        val count = days.size.coerceAtLeast(1)
-                        val gap = tileGap ?: if (compact) 4.dp else 3.5.dp
-                        val capCell = maxCellSize ?: if (compact) 16.dp else 14.5.dp
-                        val cellSize = ((maxWidth - 6.dp - gap * (count - 1)) / count)
-                            .coerceIn(7.5.dp, capCell)
-
                         Row(
-                            modifier = Modifier.padding(horizontal = 3.dp),
-                            horizontalArrangement = Arrangement.spacedBy(gap),
+                            modifier = Modifier.width(if (compact) 84.dp else 78.dp),
                             verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(7.dp),
                         ) {
-                            days.forEach { cell ->
-                                val isCellSelected = isActive &&
-                                    selectedCellPair?.first == snap.accountId &&
-                                    selectedCellPair.second == cell.date
-                                HeatmapSquareCell(
-                                    cell = cell,
-                                    isSelected = isCellSelected,
-                                    isRunningToday = cell.isToday && isRunning,
-                                    isQueuedToday = cell.isToday && isQueued,
-                                    hasAccountAlertToday = cell.isToday && snap.hasAttention,
-                                    size = cellSize,
-                                    heatmap = heatmap,
-                                    dangerColor = semantics.danger,
-                                    warningColor = semantics.warning,
-                                    canvasRingColor = if (isActive) activeRowCompositeRing else palette.canvas,
-                                    onElevatedSurface = false,
-                                    interactive = isActive && !cell.isFuture,
-                                    onClick = { onSelectCell(snap.accountId, cell) },
+                            val dotAlpha = if (isActive) 1f else 0.65f
+                            if (isQueued) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(6.dp)
+                                        .border(1.4.dp, statusDotColor.copy(alpha = dotAlpha), CircleShape),
                                 )
+                            } else {
+                                Box(
+                                    modifier = Modifier
+                                        .size(6.dp)
+                                        .clip(CircleShape)
+                                        .background(statusDotColor.copy(alpha = dotAlpha)),
+                                )
+                            }
+                            Text(
+                                text = snap.displayName,
+                                style = MaterialTheme.typography.labelMedium.copy(
+                                    fontSize = 12.5.sp,
+                                    fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Normal,
+                                ),
+                                color = if (isActive) palette.ink else palette.inkTertiary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+
+                        BoxWithConstraints(
+                            modifier = Modifier.weight(1f),
+                            contentAlignment = Alignment.CenterEnd,
+                        ) {
+                            val days = snap.recent14Days
+                            val count = days.size.coerceAtLeast(1)
+                            val gap = tileGap ?: if (compact) 4.dp else 3.5.dp
+                            val capCell = maxCellSize ?: if (compact) 16.dp else 14.5.dp
+                            val cellSize = ((maxWidth - 6.dp - gap * (count - 1)) / count)
+                                .coerceIn(7.5.dp, capCell)
+
+                            Row(
+                                modifier = Modifier.padding(horizontal = 3.dp),
+                                horizontalArrangement = Arrangement.spacedBy(gap),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                days.forEach { cell ->
+                                    val isCellSelected = isActive &&
+                                        selectedCellPair?.first == snap.accountId &&
+                                        selectedCellPair.second == cell.date
+                                    HeatmapSquareCell(
+                                        cell = cell,
+                                        isSelected = isCellSelected,
+                                        isRunningToday = cell.isToday && isRunning,
+                                        isQueuedToday = cell.isToday && isQueued,
+                                        hasAccountAlertToday = cell.isToday && snap.hasAttention,
+                                        size = cellSize,
+                                        heatmap = heatmap,
+                                        dangerColor = semantics.danger,
+                                        warningColor = semantics.warning,
+                                        canvasRingColor = if (isActive) activeRowCompositeRing else palette.canvas,
+                                        onElevatedSurface = false,
+                                        interactive = isActive && !cell.isFuture,
+                                        onClick = { onSelectCell(snap.accountId, cell) },
+                                    )
+                                }
                             }
                         }
                     }

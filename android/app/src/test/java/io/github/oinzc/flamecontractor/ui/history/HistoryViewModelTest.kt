@@ -20,6 +20,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
@@ -353,7 +354,7 @@ class HistoryViewModelTest {
             clock = fixedClock,
             ioDispatcher = dispatcher,
             customScope = scope,
-        )
+        ).also { vm -> scope.launch { vm.uiState.collect {} } }
     }
 
     private fun sampleTarget(
@@ -422,6 +423,7 @@ class HistoryViewModelTest {
             customScope = scope,
             initialAccountTimezone = "Asia/Shanghai",
         )
+        scope.launch { vm.uiState.collect {} }
         vm.focusDate(shanghaiToday)
         advanceUntilIdle()
 

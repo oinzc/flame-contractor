@@ -113,6 +113,7 @@ class DouyinWebExecutor(
     context: Context,
     private val selectorBundleStore: SelectorBundleStore =
         SelectorBundleStore(context.applicationContext ?: context),
+    private val beforeProfileOpen: suspend (String) -> Unit = {},
 ) {
     private val appContext: Context = context.applicationContext ?: context
     private val sessionGenerationSeq = AtomicLong(0L)
@@ -628,6 +629,7 @@ class DouyinWebExecutor(
         if (coldStartDelayMs > 0L) {
             delay(coldStartDelayMs)
         }
+        beforeProfileOpen(accountId)
         val bundle = selectorBundleStore.current()
         val profileName = WebViewProfileRegistry.profileNameForAccount(accountId)
         val sessionGen = sessionGenerationSeq.incrementAndGet()
@@ -1149,9 +1151,7 @@ class DouyinWebExecutor(
             session.webView,
             DouyinJsScripts.buildSampleTextConfirmJs(bundle, normalizedKey),
         )
-        val beforeOutgoingMultiset = SendConfirmer.toMultiset(
-            beforeConfirmSnapshot?.stringListOrEmpty("outgoingSignatures").orEmpty(),
-        )
+        val beforeOutgoingMultiset = SendConfirmer.textOutgoingMultiset(beforeConfirmSnapshot)
 
         // 先将状态落为 CONFIRMING 再点击不可逆发送按钮，防止进程强杀后漏判为可重试
         onStageConfirming?.invoke()
@@ -1163,16 +1163,17 @@ class DouyinWebExecutor(
             timeoutMs = SendConfirmer.DEFAULT_CONFIRM_TIMEOUT_MS,
             pollIntervalMs = SendConfirmer.DEFAULT_POLL_INTERVAL_MS,
             clockMs = { SystemClock.elapsedRealtime() },
+            baselineAvailable = beforeOutgoingMultiset != null,
         ) {
             val pollObj = evalObject(
                 session.webView,
                 DouyinJsScripts.buildSampleTextConfirmJs(bundle, normalizedKey),
             )
             val failureHit = pollObj?.boolOrDefault("failureMarkerHit", false) == true
-            val afterMultiset = SendConfirmer.toMultiset(
-                pollObj?.stringListOrEmpty("outgoingSignatures").orEmpty(),
-            )
-            val outgoingMatched = SendConfirmer.diffMediaMultiset(beforeOutgoingMultiset, afterMultiset) > 0
+            val afterMultiset = SendConfirmer.textOutgoingMultiset(pollObj)
+            val outgoingMatched = beforeOutgoingMultiset != null &&
+                afterMultiset != null &&
+                SendConfirmer.diffMediaMultiset(beforeOutgoingMultiset, afterMultiset) > 0
             if (outgoingMatched) lastOutgoingMatched = true
             val editorFound = pollObj?.boolOrDefault("editorFound", false) == true
             val editorEmpty = editorFound && (pollObj?.boolOrDefault("editorEmpty", false) == true)

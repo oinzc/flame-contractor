@@ -181,6 +181,17 @@ object ExecutionMutex {
     fun tryAcquireGlobalSession(owner: String): SessionToken? =
         tryAcquireSession(owner = owner, scopeKey = GLOBAL_SCOPE)
 
+    internal suspend fun <T> withColdStartRecoveryLock(owner: String, block: suspend () -> T): T {
+        val token = checkNotNull(acquireSession(owner, timeoutMs = 5_000L, allowDuringInstallHandoff = true)) {
+            "Cold-start recovery could not acquire the global execution lock"
+        }
+        try {
+            return block()
+        } finally {
+            releaseSession(token)
+        }
+    }
+
     fun tryAcquireSession(
         owner: String,
         scopeKey: String = GLOBAL_SCOPE,

@@ -56,9 +56,12 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
@@ -413,6 +416,7 @@ class TodayViewModel(
     private val clock: Clock = Clock.systemDefaultZone(),
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     customScope: CoroutineScope? = null,
+    private val calculationDispatcher: CoroutineDispatcher = if (customScope == null) Dispatchers.Default else ioDispatcher,
     private val executionSnapshotFlow: StateFlow<ExecutionSnapshot> = ExecutionRuntimeBus.snapshot,
 ) : ViewModel() {
 
@@ -429,9 +433,10 @@ class TodayViewModel(
     }
 
     private val accountFlow: Flow<AccountEntity?> = repository.observeAccount(accountId)
+    private val timezoneFlow = accountFlow.map { it?.timezone }.distinctUntilChanged()
     private val dateTickFlow = MutableStateFlow(0L)
-    private val businessDateFlow: Flow<String> = combine(accountFlow, dateTickFlow) { account, _ ->
-        currentBusinessDate(account?.timezone)
+    private val businessDateFlow: Flow<String> = combine(timezoneFlow, dateTickFlow) { timezone, _ ->
+        currentBusinessDate(timezone)
     }.distinctUntilChanged()
     private val controlFlow = MutableStateFlow(ControlState())
     private val refreshTickFlow = MutableStateFlow(0L)
@@ -443,15 +448,15 @@ class TodayViewModel(
 
     private val datedTodayJobsFlow: Flow<Pair<String, List<SendJobEntity>>> =
         businessDateFlow.flatMapLatest { date ->
-            repository.observeJobsForDate(accountId, date).map { jobs -> date to jobs }
+            repository.observeJobsForDate(accountId, date).distinctUntilChanged().conflate().map { jobs -> date to jobs }
         }
 
     private val dataFlow: Flow<DbSnapshot> = combine(
         accountFlow,
-        repository.observeActiveTargets(accountId),
+        repository.observeActiveTargets(accountId).distinctUntilChanged(),
         datedTodayJobsFlow,
-        repository.observeJobsByStatus(accountId, JobStatus.UNKNOWN_REQUIRES_REVIEW),
-        repository.observeRecentJobs(accountId, RECENT_JOBS_LIMIT),
+        repository.observeJobsByStatus(accountId, JobStatus.UNKNOWN_REQUIRES_REVIEW).distinctUntilChanged(),
+        repository.observeRecentJobs(accountId, RECENT_JOBS_LIMIT).distinctUntilChanged(),
     ) { account, targets, (businessDate, todayJobs), unknownJobs, recentJobs ->
         DbSnapshot(
             account = account,
@@ -461,7 +466,7 @@ class TodayViewModel(
             unknownJobs = unknownJobs,
             recentJobs = recentJobs,
         )
-    }
+    }.conflate()
 
     private val templatesWithMissingFlow: Flow<Pair<List<MessageTemplateEntity>, Set<String>>> = combine(
         repository.observeTemplates(accountId),
@@ -504,9 +509,9 @@ class TodayViewModel(
         officialSparkLitRecordsFlow,
     ) { db, meta, officialLitRecords ->
         buildUiState(db, meta, officialLitRecords)
-    }.stateIn(
+    }.flowOn(calculationDispatcher).stateIn(
         scope = vmScope,
-        started = SharingStarted.Eagerly,
+        started = SharingStarted.WhileSubscribed(5_000),
         initialValue = executionSnapshotFlow.value.let { snapshot ->
             TodayUiState(
                 isLoading = true,
@@ -520,13 +525,10 @@ class TodayViewModel(
 
     init {
         vmScope.launch {
-            combine(
-                dataFlow,
-                controlFlow.map { it.pendingUrgentCategory }.distinctUntilChanged(),
-            ) { db, pending ->
-                db to pending
-            }.collect { (db, pending) ->
-                if (pending == null) return@collect
+            controlFlow.map { it.pendingUrgentCategory }.distinctUntilChanged()
+                .flatMapLatest { pending ->
+                    if (pending == null) emptyFlow() else dataFlow.map { it to pending }
+                }.collect { (db, pending) ->
                 when (pending) {
                     UrgentCategory.UNKNOWN_REQUIRES_REVIEW -> {
                         val firstUnknown = db.unknownJobs.firstOrNull()
@@ -586,9 +588,7 @@ class TodayViewModel(
         }
         if (customScope == null) {
             vmScope.launch {
-                accountFlow
-                    .map { it?.timezone }
-                    .distinctUntilChanged()
+                timezoneFlow
                     .collectLatest { timezone ->
                         while (true) {
                             delay(millisUntilNextBusinessDate(timezone))

@@ -42,8 +42,10 @@ import io.github.oinzc.flamecontractor.scheduler.WakeSelfTestManager
 import io.github.oinzc.flamecontractor.core.diagnostics.SafetyNetHeartbeatStore
 import kotlin.coroutines.resume
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
@@ -62,22 +64,41 @@ class AppContainer(context: Context) {
         SchedulerDatabaseHolder.attach(database)
         ExecutionForegroundService.attachDatabase(database)
     }
-    val wakeSelfTestManager: WakeSelfTestManager = WakeSelfTestManager.resolve(appContext)
-    val safetyNetHeartbeatStore: SafetyNetHeartbeatStore = SafetyNetHeartbeatStore.resolve(appContext)
-    val selectorBundleStore: SelectorBundleStore = SelectorBundleStore(appContext)
-    val secretStore: EncryptedSecretStore = EncryptedSecretStore(appContext)
-    val barkNotifier: BarkNotifier = BarkNotifier(baseUrlProvider = { secretStore.readBarkUrl() })
-    val localNotifier: LocalNotifier = LocalNotifier(appContext)
-    val scheduleCoordinator: ScheduleCoordinator = ScheduleCoordinator(appContext, database)
-    val templateImageStore: AndroidTemplateImageStore = AndroidTemplateImageStore(appContext)
-    val diagnosticScreenshotStore: DiagnosticScreenshotStore = DiagnosticScreenshotStore(appContext)
-    val officialSparkLitStore: OfficialSparkLitStore = OfficialSparkLitStore(appContext)
-    val schedulePreferencesStore: SchedulePreferencesStore = SchedulePreferencesStore(appContext)
+    val wakeSelfTestManager: WakeSelfTestManager by lazy { WakeSelfTestManager.resolve(appContext) }
+    val safetyNetHeartbeatStore: SafetyNetHeartbeatStore by lazy { SafetyNetHeartbeatStore.resolve(appContext) }
+    val selectorBundleStore: SelectorBundleStore by lazy { SelectorBundleStore(appContext) }
+    val secretStore: EncryptedSecretStore by lazy { EncryptedSecretStore(appContext) }
+    val barkNotifier: BarkNotifier by lazy { BarkNotifier(baseUrlProvider = { secretStore.readBarkUrl() }) }
+    val localNotifier: LocalNotifier by lazy { LocalNotifier(appContext) }
+    val scheduleCoordinator: ScheduleCoordinator by lazy {
+        officialSparkLitStore
+        ScheduleCoordinator(appContext, database)
+    }
+    val templateImageStore: AndroidTemplateImageStore by lazy { AndroidTemplateImageStore(appContext) }
+    val diagnosticScreenshotStore: DiagnosticScreenshotStore by lazy { DiagnosticScreenshotStore(appContext) }
+    val officialSparkLitStore: OfficialSparkLitStore by lazy {
+        OfficialSparkLitStore(appContext).also(OfficialSparkLitStore::attachGlobal)
+    }
+    val schedulePreferencesStore: SchedulePreferencesStore = SchedulePreferencesStore.resolve(appContext)
     val diagnosticLogStore: DiagnosticLogStore = DiagnosticLogStore(appContext)
-    val pendingProfileCleanupStore: PendingProfileCleanupStore = PendingProfileCleanupStore(appContext)
-    val activeAccountStore: ActiveAccountStore = ActiveAccountStore.fromContext(appContext)
-    val themePreferencesStore: ThemePreferencesStore = ThemePreferencesStore.fromContext(appContext)
-    val setupOnboardingStore: SetupOnboardingStore = SetupOnboardingStore.fromContext(appContext)
+    val pendingProfileCleanupStore: PendingProfileCleanupStore by lazy { PendingProfileCleanupStore(appContext) }
+    private val pendingProfileCleanup = maintenanceScope.async(start = CoroutineStart.LAZY) {
+        pendingProfileCleanupStore.cleanupPendingProfiles()
+    }
+
+    internal suspend fun awaitPendingWebViewProfileCleanup(accountId: String) {
+        pendingProfileCleanup.await()
+        val profile = WebViewProfileRegistry.profileNameForAccount(accountId)
+        withContext(Dispatchers.IO) {
+            check(profile !in pendingProfileCleanupStore.listPending()) {
+                "The WebView profile is pending deletion"
+            }
+        }
+    }
+
+    val activeAccountStore: ActiveAccountStore by lazy { ActiveAccountStore.fromContext(appContext) }
+    val themePreferencesStore: ThemePreferencesStore by lazy { ThemePreferencesStore.fromContext(appContext) }
+    val setupOnboardingStore: SetupOnboardingStore by lazy { SetupOnboardingStore.fromContext(appContext) }
     private val isInstallSessionAlive: (Int) -> Boolean = { sessionId ->
         runCatching { appContext.packageManager.packageInstaller.getSessionInfo(sessionId) != null }
             .getOrDefault(false)
@@ -93,10 +114,10 @@ class AppContainer(context: Context) {
                 abandonSession = abandonInstallSession,
             )
         }
-    private val appUpdateNotifications = AppUpdateNotificationDispatcher(
+    private val appUpdateNotifications by lazy { AppUpdateNotificationDispatcher(
         appUpdatePreferencesStore, localNotifier::notifyAppUpdate,
-    )
-    val appUpdateManager: AppUpdateManager = AppUpdateManager(
+    ) }
+    val appUpdateManager: AppUpdateManager by lazy { AppUpdateManager(
         preferencesStore = appUpdatePreferencesStore,
         manifestUrlProvider = { BuildConfig.UPDATE_MANIFEST_URL },
         currentVersionName = BuildConfig.VERSION_NAME,
@@ -104,7 +125,7 @@ class AppContainer(context: Context) {
         isDebugVariant = BuildConfig.DEBUG,
         cacheDir = appContext.cacheDir,
         onReleaseDiscovered = appUpdateNotifications::onReleaseDiscovered,
-        onPreDownloadStateChanged = ::syncAppUpdatePreDownloadWork,
+        onPreDownloadStateChanged = { state -> maintenanceScope.launch { syncAppUpdatePreDownloadWork(state) } },
         cancelAppUpdateNotifications = localNotifier::cancelAppUpdateNotifications,
         nextScheduledWakeAtEpochMs = scheduleCoordinator::nextScheduledWakeAtEpochMs,
         onInstallHandoffCancelled = {
@@ -121,7 +142,7 @@ class AppContainer(context: Context) {
                 info.firstInstallTime > 0L && info.lastUpdateTime > info.firstInstallTime
             }.getOrDefault(false)
         },
-    )
+    ) }
 
     internal fun syncAppUpdatePreDownloadWork(state: AppUpdateUiState) {
         AppUpdateScheduler.syncPreDownloadWork(
@@ -129,11 +150,11 @@ class AppContainer(context: Context) {
         )
     }
 
-    val feedbackSubmitter: FeedbackSubmitter = FeedbackSubmitter(
+    val feedbackSubmitter: FeedbackSubmitter by lazy { FeedbackSubmitter(
         endpointProvider = { BuildConfig.FEEDBACK_ENDPOINT },
-    )
-    val feedbackThreadStore: FeedbackThreadStore = FeedbackThreadStore.fromContext(appContext)
-    val feedbackThreadManager: FeedbackThreadManager = FeedbackThreadManager(
+    ) }
+    val feedbackThreadStore: FeedbackThreadStore by lazy { FeedbackThreadStore.fromContext(appContext) }
+    val feedbackThreadManager: FeedbackThreadManager by lazy { FeedbackThreadManager(
         submitter = feedbackSubmitter,
         store = feedbackThreadStore,
         onNotifyReply = { issueNumber, title, preview ->
@@ -143,14 +164,15 @@ class AppContainer(context: Context) {
                 preview = preview,
             )
         },
-    )
-    val accountManager: AccountManager = AccountManager(
+    ) }
+    val accountManager: AccountManager by lazy { AccountManager(
         database = database,
         activeAccountStore = activeAccountStore,
         imageStore = templateImageStore,
         pendingProfileCleanupStore = pendingProfileCleanupStore,
         onClearAccountCookies = { accountId ->
             withTimeoutOrNull(3_000L) {
+                awaitPendingWebViewProfileCleanup(accountId)
                 withContext(Dispatchers.Main.immediate) {
                     suspendCancellableCoroutine { cont ->
                         WebViewProfileRegistry.clearAccountCookies(accountId) {
@@ -164,14 +186,16 @@ class AppContainer(context: Context) {
         isAccountBusy = { accountId ->
             ExecutionRuntimeBus.currentAccount(accountId).isBusy
         },
-    )
-    val backupManager: BackupManager = BackupManager(
+    ) }
+    val backupManager: BackupManager by lazy { BackupManager(
         store = RoomBackupStore(database),
         onScheduleChanged = { scheduleCoordinator.rescheduleAll() },
         imageExists = { path -> templateImageStore.isImageAvailable(path) },
         templateImageStore = templateImageStore,
-    )
-    val webExecutor: DouyinWebExecutor = DouyinWebExecutor(appContext, selectorBundleStore)
+    ) }
+    val webExecutor: DouyinWebExecutor by lazy {
+        DouyinWebExecutor(appContext, selectorBundleStore, beforeProfileOpen = ::awaitPendingWebViewProfileCleanup)
+    }
 
     val sendGuard: SendGuard = SendGuard
     val accountHealthReducer: AccountHealthReducer = AccountHealthReducer
@@ -180,9 +204,6 @@ class AppContainer(context: Context) {
 
     init {
         DiagnosticLogStore.attachGlobal(diagnosticLogStore)
-        OfficialSparkLitStore.attachGlobal(officialSparkLitStore)
-        SchedulePreferencesStore.attachGlobal(schedulePreferencesStore)
-        ExecutionForegroundService.attachDatabase(database)
         maintenanceScope.launch {
             FlameDatabase.migrateLegacyDefaultTextTemplateOnce(
                 context = appContext,
@@ -194,9 +215,6 @@ class AppContainer(context: Context) {
             )
             runCatching {
                 diagnosticScreenshotStore.pruneExpiredAndExcess()
-            }
-            runCatching {
-                appUpdateManager.cleanupStaleApks()
             }
         }
     }

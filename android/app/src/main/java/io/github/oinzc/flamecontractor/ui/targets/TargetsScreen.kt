@@ -37,6 +37,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -83,8 +84,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -714,30 +721,41 @@ fun TargetsScreen(
                             .fillMaxWidth()
                             .weight(1f),
                         contentPadding = PaddingValues(top = 2.dp, bottom = bottomClearance),
-                        verticalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
-                        item(key = "targets_grouped_list") {
-                            FlameGroupedSection(
-                                title = "续火名单",
-                                trailingHeader = {
-                                    Text(
-                                        text = if (uiState.items.size == uiState.allTargetsCount) {
-                                            "共 ${uiState.allTargetsCount} 位 · 点行操作"
-                                        } else {
-                                            "显示 ${uiState.items.size} / ${uiState.allTargetsCount} 位"
-                                        },
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = palette.inkTertiary,
-                                    )
-                                },
+                        item(key = "targets_list_header") {
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(start = 6.dp, end = 6.dp, bottom = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
-                                uiState.items.forEachIndexed { index, item ->
-                                    TargetGritListRow(
-                                        item = item,
-                                        showDivider = index < uiState.items.lastIndex,
-                                        onClick = { modalDetailTargetId = item.target.id },
-                                    )
-                                }
+                                Text(
+                                    text = "续火名单",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = palette.inkTertiary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                Text(
+                                    text = if (uiState.items.size == uiState.allTargetsCount) {
+                                        "共 ${uiState.allTargetsCount} 位 · 点行操作"
+                                    } else {
+                                        "显示 ${uiState.items.size} / ${uiState.allTargetsCount} 位"
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = palette.inkTertiary,
+                                )
+                            }
+                        }
+                        itemsIndexed(uiState.items, key = { _, item -> item.target.id }) { index, item ->
+                            val last = index == uiState.items.lastIndex
+                            TargetGroupedRowSurface(first = index == 0, last = last) {
+                                TargetGritListRow(
+                                    item = item,
+                                    showDivider = !last,
+                                    onClick = { modalDetailTargetId = item.target.id },
+                                )
                             }
                         }
                     }
@@ -910,6 +928,46 @@ private fun RecentScanReconcileShortcut(
             }
         }
     }
+}
+
+@Composable
+private fun TargetGroupedRowSurface(
+    first: Boolean,
+    last: Boolean,
+    content: @Composable () -> Unit,
+) {
+    val palette = FlameThemeTokens.palette
+    val topCorner = if (first) 20.dp else 0.dp
+    val bottomCorner = if (last) 20.dp else 0.dp
+    Surface(
+        modifier = Modifier.fillMaxWidth().drawWithContent {
+            drawContent()
+            val strokeWidth = 1.dp.toPx()
+            val halfStroke = strokeWidth / 2
+            val radius = 20.dp.toPx()
+            // Extend the hidden edges past the viewport so adjacent rows share only the side borders.
+            val top = if (first) halfStroke else -radius
+            val bottom = if (last) size.height - halfStroke else size.height + radius
+            clipRect {
+                drawRoundRect(
+                    color = palette.hairline,
+                    topLeft = Offset(halfStroke, top),
+                    size = Size(size.width - strokeWidth, bottom - top),
+                    cornerRadius = CornerRadius(radius - halfStroke),
+                    style = Stroke(strokeWidth),
+                )
+            }
+        },
+        shape = RoundedCornerShape(
+            topStart = topCorner,
+            topEnd = topCorner,
+            bottomStart = bottomCorner,
+            bottomEnd = bottomCorner,
+        ),
+        color = palette.surface,
+        contentColor = palette.ink,
+        content = content,
+    )
 }
 
 @Composable

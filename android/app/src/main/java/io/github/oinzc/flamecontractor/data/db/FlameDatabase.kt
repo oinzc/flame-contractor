@@ -60,7 +60,7 @@ class FlameTypeConverters {
         SendAttemptEntity::class,
         ScanRunEntity::class,
     ],
-    version = 4,
+    version = 5,
     exportSchema = false,
 )
 @TypeConverters(FlameTypeConverters::class)
@@ -163,13 +163,33 @@ abstract class FlameDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_4_5: Migration = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                // Typed readers accepted mixed-case enum values. Keep that behavior in indexed SQL.
+                db.execSQL("UPDATE send_jobs SET status = LOWER(status) WHERE status != LOWER(status)")
+                db.execSQL("UPDATE send_jobs SET failure_class = 'network' WHERE failure_class != 'network' AND LOWER(failure_class) = 'network'")
+                db.execSQL("UPDATE send_attempts SET status = 'failed' WHERE status != 'failed' AND LOWER(status) = 'failed'")
+                db.execSQL("UPDATE send_attempts SET failure_class = 'network' WHERE failure_class != 'network' AND LOWER(failure_class) = 'network'")
+
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_send_jobs_account_id_business_date_created_at ON send_jobs (account_id, business_date, created_at)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_send_jobs_account_id_status_updated_at ON send_jobs (account_id, status, updated_at)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_send_jobs_account_id_created_at ON send_jobs (account_id, created_at)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_send_jobs_status_account_id ON send_jobs (status, account_id)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_contract_targets_account_id_deleted_at_enabled ON contract_targets (account_id, deleted_at, enabled)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_contract_targets_enabled_deleted_at ON contract_targets (enabled, deleted_at)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_scan_runs_account_id_started_at ON scan_runs (account_id, started_at)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_scan_runs_account_id_source_started_at ON scan_runs (account_id, source, started_at)")
+            }
+        }
+
         fun create(context: Context): FlameDatabase =
             Room.databaseBuilder(
                 context.applicationContext,
                 FlameDatabase::class.java,
                 DATABASE_NAME,
             )
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
+                .setJournalMode(JournalMode.WRITE_AHEAD_LOGGING)
                 .addCallback(seedCallback())
                 .build()
 
@@ -178,11 +198,15 @@ abstract class FlameDatabase : RoomDatabase() {
                 context.applicationContext,
                 FlameDatabase::class.java,
             )
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
                 .addCallback(seedCallback())
                 .build()
 
         private fun seedCallback(): Callback = object : Callback() {
+            override fun onOpen(db: SupportSQLiteDatabase) {
+                db.query("PRAGMA busy_timeout = 5000").use { it.moveToFirst() }
+            }
+
             override fun onCreate(db: SupportSQLiteDatabase) {
                 super.onCreate(db)
                 seedInitialData(db)

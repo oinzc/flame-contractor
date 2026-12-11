@@ -1429,7 +1429,7 @@ class TodayViewModelTest {
             ioDispatcher = dispatcher,
             customScope = vmScope,
             executionSnapshotFlow = executionSnapshotFlow,
-        )
+        ).also { vm -> vmScope.launch { vm.uiState.collect {} } }
     }
 
     private fun sampleAccount(

@@ -461,6 +461,10 @@ class ExecutionForegroundService : Service() {
         serviceScope.launch(start = CoroutineStart.UNDISPATCHED) {
             try {
                 admissionOrder.withLock {
+                    if (kind != ExecutionCommandKind.WAKE_SELF_TEST && !ProcessSessionRuntime.coldStartRecoveryGate.isReady) {
+                        (application as? FlameApplication)?.requestColdStartRecovery()
+                        ProcessSessionRuntime.awaitColdStartRecovery()
+                    }
                     val account = if (kind == ExecutionCommandKind.WAKE_SELF_TEST) null else withContext(Dispatchers.IO) {
                         database.accountDao().getAccount(accountId)
                     }
@@ -564,6 +568,9 @@ class ExecutionForegroundService : Service() {
         serviceScope.launch(start = CoroutineStart.UNDISPATCHED) {
             try {
                 logServiceFailure("schedule_evaluation_error", null) {
+                    if (!ProcessSessionRuntime.coldStartRecoveryGate.isReady) {
+                        (application as? FlameApplication)?.requestColdStartRecovery()
+                    }
                     if (ProcessSessionRuntime.awaitColdStartRecovery()) {
                         withContext(Dispatchers.IO) { evaluateScheduleInService(intent) }
                     }

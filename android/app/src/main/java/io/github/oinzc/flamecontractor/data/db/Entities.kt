@@ -78,6 +78,8 @@ data class AccountEntity(
     indices = [
         Index(value = ["account_id"]),
         Index(value = ["template_id"]),
+        Index(value = ["account_id", "deleted_at", "enabled"]),
+        Index(value = ["enabled", "deleted_at"]),
         Index(
             value = ["account_id", "nickname_snapshot"],
             unique = true,
@@ -240,6 +242,10 @@ data class TemplatePoolItemEntity(
         Index(value = ["template_id"]),
         Index(value = ["business_date"]),
         Index(value = ["status"]),
+        Index(value = ["account_id", "business_date", "created_at"]),
+        Index(value = ["account_id", "status", "updated_at"]),
+        Index(value = ["account_id", "created_at"]),
+        Index(value = ["status", "account_id"]),
         Index(
             value = ["account_id", "target_id", "business_date", "message_slot_id"],
             unique = true,
@@ -330,6 +336,8 @@ data class SendAttemptEntity(
     indices = [
         Index(value = ["account_id"]),
         Index(value = ["started_at"]),
+        Index(value = ["account_id", "started_at"]),
+        Index(value = ["account_id", "source", "started_at"]),
     ],
 )
 data class ScanRunEntity(
