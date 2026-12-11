@@ -1597,6 +1597,39 @@ class DouyinWebExecutor(
         timeoutMs: Long,
     ): AuthCheckResult {
         val bundle = selectorBundleStore.current()
+        val startedAt = SystemClock.elapsedRealtime()
+        return retryAuthNetworkErrorOnce(
+            timeoutMs = timeoutMs,
+            poll = { windowMs, reloadedNetworkErrorOnce ->
+                pollAuthInSession(session, bundle, windowMs, reloadedNetworkErrorOnce)
+            },
+            onRetry = {
+                DiagnosticLogStore.recordGlobal(
+                    "AUTH", "auth_net_retry", "WARN",
+                    "mainErr=${session.mainFrameError.get()?.first ?: "none"} " +
+                        "httpErr=${session.httpError.get()?.first ?: "none"} " +
+                        "elapsedMs=${SystemClock.elapsedRealtime() - startedAt}",
+                    accountTag = DiagnosticLogStore.safeAccountTag(session.accountId),
+                )
+            },
+            reload = {
+                withContext(Dispatchers.Main) {
+                    session.mainFrameError.set(null)
+                    session.httpError.set(null)
+                    session.pageFinished.set(false)
+                    session.fallbackHookInjected = false
+                    session.webView.loadUrl(bundle.chatUrl)
+                }
+            },
+        )
+    }
+
+    private suspend fun pollAuthInSession(
+        session: SessionHandle,
+        bundle: SelectorBundle,
+        timeoutMs: Long,
+        reloadedNetworkErrorOnce: Boolean,
+    ): AuthCheckResult {
         val startMs = SystemClock.elapsedRealtime()
         val deadline = startMs + timeoutMs
         var reloadedSkeletonOnce = false
@@ -1684,6 +1717,7 @@ class DouyinWebExecutor(
                     elapsedMs = elapsed,
                     consecutiveVerificationSignals = consecutiveVerificationSignals,
                     consecutiveLoginSignals = consecutiveLoginSignals,
+                    reloadedNetworkErrorOnce = reloadedNetworkErrorOnce,
                 )
             ) {
                 AuthPollDecision.NETWORK_ERROR -> {
@@ -1692,7 +1726,9 @@ class DouyinWebExecutor(
                         webViewVersion = session.webViewVersion,
                         detail = "页面未能正常加载（网络异常）",
                     )
-                    recordAuthOutcome("auth_probe", "WARN", result, probe, elapsed, mainErr, httpErr)
+                    if (reloadedNetworkErrorOnce) {
+                        recordAuthOutcome("auth_probe", "WARN", result, probe, elapsed, mainErr, httpErr)
+                    }
                     return result
                 }
 
@@ -1737,7 +1773,7 @@ class DouyinWebExecutor(
                 AuthPollDecision.CONTINUE -> {
                     val hasUserInfo = probe?.boolOrDefault("hasLocalStorageUserInfo", false) == true
                     val isChatRoute = probe?.boolOrDefault("isChatRoute", true) == true
-                    if (hasUserInfo && isChatRoute && !reloadedSkeletonOnce && elapsed >= 6_000L) {
+                    if (hasUserInfo && isChatRoute && !reloadedSkeletonOnce && !reloadedNetworkErrorOnce && elapsed >= 6_000L) {
                         reloadedSkeletonOnce = true
                         withContext(Dispatchers.Main) {
                             session.webView.reload()
@@ -1755,7 +1791,9 @@ class DouyinWebExecutor(
                     httpErr = httpErr,
                     webViewVersion = session.webViewVersion,
                 )
-                recordAuthOutcome("auth_timeout", "WARN", result, probe, elapsed, mainErr, httpErr)
+                if (result.outcome != AuthProbeOutcome.NETWORK_ERROR || reloadedNetworkErrorOnce) {
+                    recordAuthOutcome("auth_timeout", "WARN", result, probe, elapsed, mainErr, httpErr)
+                }
                 return result
             }
             delay(500L)
@@ -3931,6 +3969,20 @@ class DouyinWebExecutor(
             return if (segments.isEmpty()) "/" else "/" + segments.joinToString("/")
         }
 
+        internal suspend fun retryAuthNetworkErrorOnce(
+            timeoutMs: Long,
+            poll: suspend (timeoutMs: Long, reloadedNetworkErrorOnce: Boolean) -> AuthCheckResult,
+            onRetry: () -> Unit = {},
+            reload: suspend () -> Unit,
+        ): AuthCheckResult {
+            val first = poll(timeoutMs, false)
+            if (first.outcome != AuthProbeOutcome.NETWORK_ERROR) return first
+            onRetry()
+            delay(2_000L)
+            reload()
+            return poll(12_000L, true)
+        }
+
         internal fun classifyAuthTimeout(
             probe: Map<String, Any?>?,
             mainErr: Pair<Int, String>?,
@@ -3980,6 +4032,7 @@ class DouyinWebExecutor(
             elapsedMs: Long,
             consecutiveVerificationSignals: Int,
             consecutiveLoginSignals: Int,
+            reloadedNetworkErrorOnce: Boolean = false,
         ): AuthPollDecision {
             if (probe != null) {
                 val isDouyinHost = probe.boolOrDefault("isDouyinHost", false)
@@ -3994,6 +4047,10 @@ class DouyinWebExecutor(
                 val hasLoginSignal = probe.boolOrDefault("hasQrOrLoginSignal", false)
 
                 if (isErrorPage) {
+                    // evaluateJavascript may still see the prior error document just after loadUrl.
+                    if (reloadedNetworkErrorOnce && mainErr == null && !pageFinished && elapsedMs < 1_500L) {
+                        return AuthPollDecision.CONTINUE
+                    }
                     return AuthPollDecision.NETWORK_ERROR
                 }
                 if (isBlankPage && mainErr == null) {

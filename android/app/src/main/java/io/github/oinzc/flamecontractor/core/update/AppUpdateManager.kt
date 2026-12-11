@@ -88,6 +88,7 @@ class AppUpdateManager(
     private val abandonInstallSession: (Int) -> Unit = {},
     private val hasPreviousInstall: () -> Boolean = { false },
     private val onPreDownloadStateChanged: (AppUpdateUiState) -> Unit = {},
+    private val onPreDownloadReady: (AppUpdateRelease, Boolean) -> Unit = { _, _ -> },
     private val usePackageInstallerSession: Boolean = true,
     private val packageInstallerSessionLauncher: (Context, File, (Int, () -> Unit) -> Unit) -> ApkPackageInstallerOutcome =
         ApkPackageInstallerSession::launch,
@@ -791,8 +792,11 @@ class AppUpdateManager(
                 ?: return showInstallOutcome(AppUpdateInstallOutcome.Failed("安装包尚未下载完成，请先下载更新"))
             val file = verifiedReadyFile(ready) ?: return showInstallOutcome(failInvalidApk(ready))
             if (!canRequestPackageInstalls(context)) {
+                _state.update { it.copy(canInstallPackages = false) }
+                diagnosticLog(LOG_CATEGORY, "install_perm_needed", "INFO", "version=${ready.release.versionName}")
                 return showInstallOutcome(AppUpdateInstallOutcome.NeedsUnknownSourcesPermission)
             }
+            _state.update { it.copy(canInstallPackages = true) }
             armInstallHandoff(ignoreImminentAlarmWarning)?.let { return showInstallOutcome(it) }
             installRequestInProgress = true
             lastInstallLaunchAtEpochMs = 0L
@@ -923,6 +927,45 @@ class AppUpdateManager(
     fun createUnknownSourcesSettingsIntent(context: Context): Intent =
         Companion.createUnknownSourcesSettingsIntent(context)
 
+    fun refreshInstallPermissionState(context: Context): Boolean = synchronized(downloadLock) {
+        val allowed = canRequestPackageInstalls(context)
+        _state.update { it.copy(canInstallPackages = allowed) }
+        allowed
+    }
+
+    /**
+     * 供设置页主动唤醒「允许安装未知应用」系统授权页：
+     * 显式保持 `pendingInstallAfterPermissionGrant = false`，返回前台时仅刷新授权状态而不自动弹安装器。
+     */
+    fun openUnknownSourcesPermissionSettings(context: Context): Boolean {
+        synchronized(downloadLock) {
+            val allowed = canRequestPackageInstalls(context)
+            _state.update {
+                it.copy(
+                    canInstallPackages = allowed,
+                    pendingInstallAfterPermissionGrant = false,
+                )
+            }
+        }
+        val launched = runCatching {
+            context.startActivity(createUnknownSourcesSettingsIntent(context))
+            true
+        }.getOrElse {
+            runCatching {
+                val fallback = Intent(
+                    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.parse("package:${context.packageName}"),
+                ).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                context.startActivity(fallback)
+                true
+            }.getOrDefault(false)
+        }
+        diagnosticLog(LOG_CATEGORY, "install_perm_settings", "INFO", "launched=$launched")
+        return launched
+    }
+
     fun setHostForeground(inForeground: Boolean) = synchronized(downloadLock) {
         hostInForeground = inForeground
     }
@@ -936,6 +979,8 @@ class AppUpdateManager(
     suspend fun onHostResumed(context: Context): AppUpdateInstallOutcome? {
         val shouldAutoResume = synchronized(downloadLock) {
             hostInForeground = true
+            val allowed = canRequestPackageInstalls(context)
+            _state.update { it.copy(canInstallPackages = allowed) }
             val auto = autoResumeConfirmationOnForeground
             autoResumeConfirmationOnForeground = false
             auto
@@ -1409,8 +1454,10 @@ class AppUpdateManager(
                 return
             }
 
+            var readyNotificationTarget: Pair<AppUpdateRelease, Boolean>? = null
             synchronized(downloadLock) {
                 if (activeDownloadRunId != runId) return
+                val wasPreDownload = activeDownloadIsPreDownload
                 val renamed = moveAtomically(partFile, targetFile)
                 if (!renamed || !targetFile.isFile) {
                     setDownloadError(runId, release, "安装包保存失败，请检查设备存储空间后重试", retryable = true)
@@ -1427,6 +1474,10 @@ class AppUpdateManager(
                     cleanupOtherFilesInUpdatesDir(keepFileName = targetFile.name)
                     diagnosticLog(LOG_CATEGORY, "download_verified", "INFO",
                         "version=${release.versionName} bytes=$downloadedBytes")
+                    if (wasPreDownload && !hostInForeground) {
+                        val mandatory = status.release.minVersionCode > 0L && currentVersionCode < status.release.minVersionCode
+                        readyNotificationTarget = status.release to mandatory
+                    }
                 }
                 succeeded = true
                 clearActiveDownloadHandles(runId)
@@ -1437,6 +1488,9 @@ class AppUpdateManager(
                         showDialog = it.showDialog && status != AppUpdateStatus.UpToDate,
                     )
                 }
+            }
+            readyNotificationTarget?.let { (readyRelease, mandatory) ->
+                runCatching { onPreDownloadReady(readyRelease, mandatory) }
             }
         } catch (ce: CancellationException) {
             deletePartFile(partFile)

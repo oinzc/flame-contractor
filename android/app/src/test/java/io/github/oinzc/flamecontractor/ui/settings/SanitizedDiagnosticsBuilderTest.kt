@@ -713,4 +713,144 @@ class SanitizedDiagnosticsBuilderTest {
         assertTrue(clampedReport.textReport.contains("设备型号: HONOR · BVL-AN16"))
         assertTrue(clampedReport.textReport.contains("系统 ROM: ${clampedReport.romDisplay}"))
     }
+
+    @Test
+    fun rendersMultiAccountScheduleOverviewWithHashedTagsAndHyperOsNightSleepGuidance() {
+        val secretAcctId = "MS4wLjABAAAA_PrivateAccountId_112233"
+        val secretNick = "平板主号私密昵称"
+        val secondAcctId = "acct-work-pad-2"
+        val expectedSecondTag = io.github.oinzc.flamecontractor.core.diagnostics.DiagnosticLogStore.safeAccountTag(secondAcctId)!!
+
+        val report = SanitizedDiagnosticsBuilder.build(
+            RawDiagnosticsContext(
+                generatedAtEpochMs = 1_796_902_923_703L,
+                appVersionName = "0.11.2",
+                appVersionCode = 1102L,
+                androidSdkInt = 33,
+                androidRelease = "13",
+                selectorDigest = "60dbb6a6f9e1",
+                hasSelectorOverrides = false,
+                account = AccountEntity(
+                    id = "default",
+                    displayName = secretNick,
+                    douyinNickname = secretNick,
+                    selfUid = secretAcctId,
+                    status = AccountStatus.HEALTHY,
+                    enabled = true,
+                ),
+                totalAccountCount = 3,
+                accountOverviews = listOf(
+                    RawAccountOverviewItem(
+                        accountId = "default",
+                        status = AccountStatus.HEALTHY,
+                        enabled = true,
+                        sendWindowStart = "00:00",
+                        sendWindowEnd = "08:00",
+                        sendTimeHhmm = null,
+                        enabledTargetCount = 19,
+                        todayJobStatusCounts = linkedMapOf("failed_retryable" to 6),
+                        networkDeferCount = 3,
+                        offlineCatchupPendingCount = 13,
+                    ),
+                    RawAccountOverviewItem(
+                        accountId = secondAcctId,
+                        status = AccountStatus.HEALTHY,
+                        enabled = true,
+                        sendWindowStart = "20:00",
+                        sendWindowEnd = "22:00",
+                        sendTimeHhmm = "21:30",
+                        enabledTargetCount = 9,
+                        todayJobStatusCounts = linkedMapOf("succeeded" to 9),
+                    ),
+                    RawAccountOverviewItem(
+                        accountId = secretAcctId,
+                        status = AccountStatus.PAUSED,
+                        enabled = false,
+                        sendWindowStart = "bad-$secretNick",
+                        sendWindowEnd = "99:99",
+                        sendTimeHhmm = "inject-$secretNick",
+                        enabledTargetCount = 2,
+                    ),
+                ),
+            ),
+        )
+
+        assertEquals(3, report.accountOverviews.size)
+        assertTrue(report.textReport.contains("当前诊断账号: [default]"))
+        assertTrue(report.textReport.contains("[default] status=healthy | enabled=true | schedule=window(00:00-08:00) | enabledTargets=19 | todayJobs=failed_retryable=6 | netDefer=3 | offlineCatchup=13"))
+        assertTrue(report.textReport.contains("[$expectedSecondTag] status=healthy | enabled=true | schedule=fixed(21:30) | enabledTargets=9 | todayJobs=succeeded=9"))
+
+        for (output in listOf(report.textReport, report.jsonReport)) {
+            assertFalse(output.contains("[REDACTED_TOKEN]"))
+            assertFalse(output.contains(secretAcctId))
+            assertFalse(output.contains("PrivateAccountId"))
+            assertFalse(output.contains(secretNick))
+            assertFalse(output.contains(secondAcctId))
+        }
+
+        val xiaomiGuidance = RomSurvivalChecker.resolveOemBackgroundGuidance(
+            vendorFamily = OemVendorFamily.XIAOMI,
+            manufacturer = "Xiaomi",
+            isSystemVerifiedAutostart = true,
+            batteryOptimizationIgnored = true,
+            autostartAllowed = true,
+        )
+        assertTrue(xiaomiGuidance.detail.contains("夜间休眠省电"))
+    }
+
+    @Test
+    fun preservesReportHeaderAccountOverviewAndMorningWarningsUnderHeavyInfoSpam() {
+        val morningLogs = listOf(
+            "2026-12-11T00:46:40Z [INFO] [BATCH] [default] batch_start mode=scheduled enabled=19 run=19",
+            "2026-12-11T00:46:43Z [WARN] [AUTH] [default] auth_offline_precheck mode=scheduled wifiDisabled=true waitedMs=3000 targets=19",
+        )
+        val noisyInfoLogs = (1..160).map { idx ->
+            "2026-12-11T12:00:00Z [INFO] [SCHED] alarm_set kind=scheduled_wake mode=alarm_clock inMin=$idx src=reschedule_" +
+                "pad_check_padding_segment_alpha_beta_gamma_$idx"
+        }
+        val report = SanitizedDiagnosticsBuilder.build(
+            RawDiagnosticsContext(
+                generatedAtEpochMs = 1_796_902_923_703L,
+                appVersionName = "0.11.2",
+                appVersionCode = 1102L,
+                androidSdkInt = 33,
+                androidRelease = "13",
+                selectorDigest = "60dbb6a6f9e1",
+                hasSelectorOverrides = false,
+                account = AccountEntity(id = "default", status = AccountStatus.HEALTHY, enabled = true),
+                totalAccountCount = 2,
+                accountOverviews = listOf(
+                    RawAccountOverviewItem(
+                        accountId = "default",
+                        status = AccountStatus.HEALTHY,
+                        enabled = true,
+                        sendWindowStart = "00:00",
+                        sendWindowEnd = "08:00",
+                        sendTimeHhmm = null,
+                        enabledTargetCount = 19,
+                        networkDeferCount = 3,
+                        offlineCatchupPendingCount = 19,
+                    ),
+                ),
+                runtimeLogLines = morningLogs + noisyInfoLogs,
+            ),
+        )
+
+        assertTrue(report.textReport.length <= MAX_FEEDBACK_DIAGNOSTIC_LOG_CHARS)
+        assertTrue(report.textReport.contains("=== 焰之契约者脱敏诊断报告 ==="))
+        assertTrue(report.textReport.contains("多账号调度概览:"))
+        assertTrue(report.textReport.contains("auth_offline_precheck"))
+        assertTrue(report.textReport.contains("batch_start mode=scheduled"))
+        assertTrue(report.textReport.contains("inMin=160"))
+
+        // 即便传入超出 15,500 字的原始报告文本，反馈裁剪器也必须保留报告头、多账号概览、关键告警与最新尾部
+        val oversizedRaw = report.textReport + "\n" + noisyInfoLogs.joinToString("\n")
+        assertTrue(oversizedRaw.length > MAX_FEEDBACK_DIAGNOSTIC_LOG_CHARS)
+        val trimmedForFeedback = trimDiagnosticLogForFeedback(oversizedRaw)
+        assertTrue(trimmedForFeedback.length <= MAX_FEEDBACK_DIAGNOSTIC_LOG_CHARS)
+        assertTrue(trimmedForFeedback.startsWith("=== 焰之契约者脱敏诊断报告 ==="))
+        assertTrue(trimmedForFeedback.contains("多账号调度概览:"))
+        assertTrue(trimmedForFeedback.contains("auth_offline_precheck"))
+        assertTrue(trimmedForFeedback.contains("inMin=160"))
+    }
 }

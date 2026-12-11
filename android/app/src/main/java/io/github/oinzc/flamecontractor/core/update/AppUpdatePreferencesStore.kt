@@ -22,6 +22,7 @@ data class AppUpdatePreferences(
     val consecutiveFailureCount: Int = 0,
     val lastNotifiedVersionCode: Long = 0L,
     val lastNotifiedMandatoryVersionCode: Long = 0L,
+    val lastNotifiedReadyVersionCode: Long = 0L,
     val lastSeenInstalledVersionCode: Long = 0L,
     val pendingUpgradeToastVersionName: String? = null,
     val installHandoffUntilEpochMs: Long = 0L,
@@ -142,6 +143,13 @@ class AppUpdatePreferencesStore(
         }
     }
 
+    internal fun recordNotifiedReadyVersion(versionCode: Long) {
+        val safeCode = versionCode.coerceAtLeast(0L)
+        update {
+            it.copy(lastNotifiedReadyVersionCode = maxOf(it.lastNotifiedReadyVersionCode, safeCode))
+        }
+    }
+
     internal fun recordInstalledVersion(versionCode: Long, upgradeVersionName: String?) {
         update {
             it.copy(
@@ -222,6 +230,7 @@ class AppUpdatePreferencesStore(
         private const val KEY_FAILURE_COUNT = "consecutive_failure_count"
         private const val KEY_LAST_NOTIFIED_CODE = "last_notified_version_code"
         private const val KEY_LAST_NOTIFIED_MANDATORY_CODE = "last_notified_mandatory_version_code"
+        private const val KEY_LAST_NOTIFIED_READY_CODE = "last_notified_ready_version_code"
         private const val KEY_LAST_SEEN_INSTALLED_CODE = "last_seen_installed_version_code"
         private const val KEY_PENDING_UPGRADE_NAME = "pending_upgrade_toast_version_name"
         private const val KEY_INSTALL_HANDOFF_UNTIL = "install_handoff_until_epoch_ms"
@@ -258,6 +267,7 @@ class AppUpdatePreferencesStore(
                 consecutiveFailureCount = prefs.getInt(KEY_FAILURE_COUNT, 0).coerceAtLeast(0),
                 lastNotifiedVersionCode = prefs.getLong(KEY_LAST_NOTIFIED_CODE, 0L).coerceAtLeast(0),
                 lastNotifiedMandatoryVersionCode = prefs.getLong(KEY_LAST_NOTIFIED_MANDATORY_CODE, 0L).coerceAtLeast(0),
+                lastNotifiedReadyVersionCode = prefs.getLong(KEY_LAST_NOTIFIED_READY_CODE, 0L).coerceAtLeast(0),
                 lastSeenInstalledVersionCode = prefs.getLong(KEY_LAST_SEEN_INSTALLED_CODE, 0L).coerceAtLeast(0),
                 pendingUpgradeToastVersionName = prefs.getString(KEY_PENDING_UPGRADE_NAME, null),
                 installHandoffUntilEpochMs = prefs.getLong(KEY_INSTALL_HANDOFF_UNTIL, 0L).coerceAtLeast(0),
@@ -287,6 +297,7 @@ class AppUpdatePreferencesStore(
                         .putInt(KEY_FAILURE_COUNT, state.consecutiveFailureCount)
                         .putLong(KEY_LAST_NOTIFIED_CODE, state.lastNotifiedVersionCode)
                         .putLong(KEY_LAST_NOTIFIED_MANDATORY_CODE, state.lastNotifiedMandatoryVersionCode)
+                        .putLong(KEY_LAST_NOTIFIED_READY_CODE, state.lastNotifiedReadyVersionCode)
                         .putLong(KEY_LAST_SEEN_INSTALLED_CODE, state.lastSeenInstalledVersionCode)
                         .putString(KEY_PENDING_UPGRADE_NAME, state.pendingUpgradeToastVersionName)
                         .putLong(KEY_INSTALL_HANDOFF_UNTIL, state.installHandoffUntilEpochMs)

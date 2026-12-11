@@ -242,4 +242,74 @@ class DiagnosticLogStoreTest {
 
         assertEquals(40, store.recentLines(limit = 100).size)
     }
+
+    @Test
+    fun highValueWarningsErrorsAndBatchEventsSurvive24hRoutineInfoFlood() {
+        var nowMs = Instant.parse("2026-12-10T01:10:00Z").toEpochMilli()
+        val store = DiagnosticLogStore(logFile = null, clockMillis = { nowMs })
+
+        store.record(
+            category = "AUTH",
+            event = "auth_offline_precheck",
+            level = "WARN",
+            detail = "wifiDisabled=true waitedMs=1500 targets=19",
+            accountTag = DEFAULT_ACCOUNT_ID,
+        )
+        nowMs += 5_000L
+        store.record(
+            category = "BATCH",
+            event = "batch_done",
+            level = "WARN",
+            detail = "mode=scheduled ok=0 skip=0 fail=6 unk=0",
+            accountTag = DEFAULT_ACCOUNT_ID,
+        )
+
+        // 模拟随后 12 小时内写入 340 条常规 INFO 调度/扫描日志，超出环缓冲容量与报告默认行数
+        for (i in 1..340) {
+            nowMs += 120_000L
+            store.record(
+                category = "SCHED",
+                event = "alarm_set",
+                level = "INFO",
+                detail = "kind=auto_scan mode=exact inMin=${120 - (i % 60)} seq=$i",
+            )
+        }
+
+        val allBuffered = store.recentLines(limit = DiagnosticLogStore.MAX_ENTRIES)
+        assertEquals(DiagnosticLogStore.MAX_ENTRIES, allBuffered.size)
+        assertTrue(allBuffered.any { it.contains("auth_offline_precheck wifiDisabled=true") })
+        assertTrue(allBuffered.any { it.contains("batch_done mode=scheduled ok=0") })
+
+        val reportText = store.formatForReport()
+        assertTrue(
+            "24h morning warning should survive afternoon INFO flood in report:\n$reportText",
+            reportText.contains("auth_offline_precheck wifiDisabled=true"),
+        )
+        assertTrue(
+            "24h morning batch summary should survive afternoon INFO flood in report:\n$reportText",
+            reportText.contains("batch_done mode=scheduled ok=0"),
+        )
+        assertTrue(reportText.contains("seq=340"))
+    }
+
+    @Test
+    fun warnAndErrorTakePriorityOverOlderBatchLifecycleInfoInPinnedBudget() {
+        var nowMs = Instant.parse("2026-12-11T00:05:00Z").toEpochMilli()
+        val store = DiagnosticLogStore(logFile = null, clockMillis = { nowMs })
+
+        for (i in 1..45) {
+            nowMs += 10_000L
+            store.record("BATCH", "batch_start", "INFO", "mode=scheduled run=$i")
+        }
+        nowMs += 10_000L
+        store.record("AUTH", "auth_offline_precheck", "WARN", "wifiDisabled=true targets=19")
+        for (i in 1..220) {
+            nowMs += 30_000L
+            store.record("SCHED", "alarm_set", "INFO", "kind=scheduled_wake inMin=$i")
+        }
+
+        val reportText = store.formatForReport()
+        assertTrue(reportText.contains("auth_offline_precheck wifiDisabled=true"))
+        assertTrue(reportText.contains("inMin=220"))
+    }
 }

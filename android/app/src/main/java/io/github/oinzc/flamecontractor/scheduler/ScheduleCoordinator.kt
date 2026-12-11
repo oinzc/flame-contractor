@@ -7,7 +7,11 @@ import android.content.Intent
 import android.os.Build
 import android.os.SystemClock
 import android.util.Log
+import androidx.work.Constraints
 import androidx.work.ExistingPeriodicWorkPolicy
+import androidx.work.ExistingWorkPolicy
+import androidx.work.NetworkType
+import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import io.github.oinzc.flamecontractor.core.diagnostics.DiagnosticLogStore
@@ -31,6 +35,7 @@ import java.time.Duration
 import java.time.Instant
 import java.time.ZonedDateTime
 import java.util.concurrent.TimeUnit
+import kotlin.math.abs
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.Mutex
@@ -171,6 +176,8 @@ internal object MultiAccountSchedulePlanner {
         officialSparkLitStore: OfficialSparkLitStore? = null,
         schedulePreferencesStore: SchedulePreferencesStore? = null,
         templateDao: TemplateDao? = null,
+        accountNetworkDeferStore: AccountNetworkDeferStore? = null,
+        networkRestored: Boolean = false,
     ): ScheduleReadSnapshot {
         val zoneId = DailySchedulePlanner.resolveZoneId(account.timezone)
         val todayStr = ZonedDateTime.ofInstant(now, zoneId).toLocalDate().toString()
@@ -201,6 +208,7 @@ internal object MultiAccountSchedulePlanner {
             ?.filter { it.enabled }
             ?.map { it.id }
             ?.toHashSet()
+        val accountNetworkDefer = accountNetworkDeferStore?.stateForScheduling(todayStr, account.id, networkRestored)
 
         fun evaluate(jobs: List<SendJobEntity>) = DailySchedulePlanner.evaluateNow(
             now = now,
@@ -211,6 +219,7 @@ internal object MultiAccountSchedulePlanner {
             networkDeferCountToday = networkDeferCountToday,
             skipOfficialLitTargetIds = skipOfficialLitIds,
             validTemplateIds = validTemplateIds,
+            accountNetworkDefer = accountNetworkDefer,
         )
         val evaluation = evaluate(effectiveJobs)
         val alarmEvaluation = if (todayJobs == effectiveJobs) evaluation else evaluate(todayJobs)
@@ -248,6 +257,8 @@ internal object MultiAccountSchedulePlanner {
         officialSparkLitStore: OfficialSparkLitStore? = null,
         schedulePreferencesStore: SchedulePreferencesStore? = null,
         templateDao: TemplateDao? = null,
+        accountNetworkDeferStore: AccountNetworkDeferStore? = null,
+        networkRestored: Boolean = false,
     ): MultiAccountScheduleAggregation {
         val accounts = accountDao.listAll()
         if (accounts.isEmpty()) {
@@ -264,6 +275,8 @@ internal object MultiAccountSchedulePlanner {
                 officialSparkLitStore = officialSparkLitStore,
                 schedulePreferencesStore = schedulePreferencesStore,
                 templateDao = templateDao,
+                accountNetworkDeferStore = accountNetworkDeferStore,
+                networkRestored = networkRestored,
             )
         }
         return aggregate(snapshots)
@@ -279,12 +292,14 @@ internal object MultiAccountSchedulePlanner {
         officialSparkLitStore: OfficialSparkLitStore? = null,
         schedulePreferencesStore: SchedulePreferencesStore? = null,
         templateDao: TemplateDao? = null,
+        accountNetworkDeferStore: AccountNetworkDeferStore? = null,
     ): Instant? {
         val account = accountDao.getAccount(accountId) ?: return null
         if (!account.enabled || account.status != AccountStatus.HEALTHY) return null
         return evaluateAccount(account, targetDao, sendJobDao, scanRunDao, now,
             officialSparkLitStore = officialSparkLitStore,
-            schedulePreferencesStore = schedulePreferencesStore, templateDao = templateDao).evaluation.nextWakeAt
+            schedulePreferencesStore = schedulePreferencesStore, templateDao = templateDao,
+            accountNetworkDeferStore = accountNetworkDeferStore).evaluation.nextWakeAt
     }
 
     suspend fun inspectNextAutoScanAt(
@@ -425,6 +440,7 @@ class ScheduleCoordinator private constructor(
             officialSparkLitStore = resolveOfficialSparkLitStore(),
             schedulePreferencesStore = resolveSchedulePreferencesStore(),
             templateDao = db.templateDao(),
+            accountNetworkDeferStore = AccountNetworkDeferStore.resolve(appContext),
         )
     }
 
@@ -439,6 +455,8 @@ class ScheduleCoordinator private constructor(
         }
         try {
             val db = databaseProvider()
+            val deferStore = AccountNetworkDeferStore.resolve(appContext)
+            val networkRestored = triggerSource == NETWORK_RESTORED_SOURCE
             val aggregation = MultiAccountSchedulePlanner.evaluateAllAccounts(
                 accountDao = db.accountDao(),
                 targetDao = db.targetDao(),
@@ -449,16 +467,30 @@ class ScheduleCoordinator private constructor(
                 officialSparkLitStore = resolveOfficialSparkLitStore(),
                 schedulePreferencesStore = resolveSchedulePreferencesStore(),
                 templateDao = db.templateDao(),
+                accountNetworkDeferStore = deferStore,
+                networkRestored = networkRestored,
             )
             val autoScans = aggregation.dispatchPlans.filter { it.action == ExecutionDispatchContract.ACTION_RUN_AUTO_SCAN }
             for (plan in aggregation.dispatchPlans) {
                 if (plan.action == ExecutionDispatchContract.ACTION_RUN_AUTO_SCAN) continue
-                ExecutionDispatchContract.dispatchEvaluationIfNeeded(
+                val dispatched = ExecutionDispatchContract.dispatchEvaluationIfNeeded(
                     context = appContext,
                     accountId = plan.snapshot.accountId,
                     evaluation = plan.snapshot.evaluation,
                     triggerSource = triggerSource,
                 )
+                if (!dispatched && plan.action == ExecutionDispatchContract.ACTION_RUN_SCHEDULED &&
+                    (networkRestored || plan.snapshot.evaluation.dueTargets.any { it.isNetworkRetry || it.isOfflineCatchup })
+                ) {
+                    val cutoffEpochMs = plan.snapshot.evaluation.earliestDueCutoffAt?.toEpochMilli()
+                        ?: (now.toEpochMilli() + 60_000L)
+                    deferStore.scheduleShortHandoffRetry(
+                        businessDate = plan.snapshot.evaluation.businessDate.toString(),
+                        accountId = plan.snapshot.accountId,
+                        nowEpochMs = now.toEpochMilli(),
+                        cutoffAtEpochMs = cutoffEpochMs,
+                    )
+                }
             }
             if (autoScans.isNotEmpty()) {
                 // The service claims scan attempts after it is admitted by the install gate.
@@ -490,7 +522,8 @@ class ScheduleCoordinator private constructor(
             accountDao = db.accountDao(), targetDao = db.targetDao(), sendJobDao = db.sendJobDao(),
             scanRunDao = db.scanRunDao(), accountId = accountId, now = now,
             officialSparkLitStore = resolveOfficialSparkLitStore(),
-            schedulePreferencesStore = SchedulePreferencesStore.resolve(appContext), templateDao = db.templateDao())
+            schedulePreferencesStore = SchedulePreferencesStore.resolve(appContext), templateDao = db.templateDao(),
+            accountNetworkDeferStore = AccountNetworkDeferStore.resolve(appContext))
     }
 
     suspend fun inspectNextAutoScanAt(
@@ -572,7 +605,8 @@ class ScheduleCoordinator private constructor(
     private suspend fun rescheduleAllAlarmsLocked(now: Instant, source: String): Instant? {
         scheduleInstallHandoffRetry()?.let { return it }
         val db = databaseProvider()
-        val aggregation = MultiAccountSchedulePlanner.evaluateAllAccounts(
+        val deferStore = AccountNetworkDeferStore.resolve(appContext)
+        suspend fun evaluateAll() = MultiAccountSchedulePlanner.evaluateAllAccounts(
             accountDao = db.accountDao(),
             targetDao = db.targetDao(),
             sendJobDao = db.sendJobDao(),
@@ -582,7 +616,28 @@ class ScheduleCoordinator private constructor(
             officialSparkLitStore = resolveOfficialSparkLitStore(),
             schedulePreferencesStore = resolveSchedulePreferencesStore(),
             templateDao = db.templateDao(),
+            accountNetworkDeferStore = deferStore,
         )
+        var aggregation = evaluateAll()
+        if (source in SHORT_NETWORK_RETRY_SOURCES) {
+            var bumpedAny = false
+            for (snapshot in aggregation.schedulableSnapshots) {
+                val eval = snapshot.evaluation
+                if (eval.dueTargets.any { it.isNetworkRetry || it.isOfflineCatchup }) {
+                    val cutoffEpochMs = eval.earliestDueCutoffAt?.toEpochMilli() ?: continue
+                    val scheduled = deferStore.scheduleShortHandoffRetry(
+                        businessDate = eval.businessDate.toString(),
+                        accountId = snapshot.accountId,
+                        nowEpochMs = now.toEpochMilli(),
+                        cutoffAtEpochMs = cutoffEpochMs,
+                    )
+                    if (scheduled != null) bumpedAny = true
+                }
+            }
+            if (bumpedAny) {
+                aggregation = evaluateAll()
+            }
+        }
         if (!aggregation.hasAnySchedulableAccount) {
             if (!aggregation.hasRunningAccount) cancelAllAlarms()
             return null
@@ -740,6 +795,16 @@ class ScheduleCoordinator private constructor(
         WorkManager.getInstance(appContext).cancelUniqueWork(WORK_NAME_SAFETY_NET)
     }
 
+    fun enqueueNetworkRestoredCatchupWork() {
+        val request = OneTimeWorkRequestBuilder<SafetyNetWorker>()
+            .addTag(WORK_NAME_NETWORK_RESTORED_CATCHUP)
+            .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
+            .build()
+        WorkManager.getInstance(appContext).enqueueUniqueWork(
+            WORK_NAME_NETWORK_RESTORED_CATCHUP, ExistingWorkPolicy.REPLACE, request,
+        )
+    }
+
     private fun createAlarmShowPendingIntent(): PendingIntent? {
         val launchIntent = appContext.packageManager
             ?.getLaunchIntentForPackage(appContext.packageName)
@@ -769,6 +834,18 @@ class ScheduleCoordinator private constructor(
         val manager = alarmManager ?: return
         val remainingMs = (triggerAtMillis - System.currentTimeMillis()).coerceAtLeast(0L)
         val inMin = if (kind == KIND_AUTO_SCAN) (remainingMs + 59_999L) / 60_000L else remainingMs / 60_000L
+        val previousTriggerAt = alarmRegistrationGuard.nextTriggerAt(kind)
+        val quietRegistration = source == "safety_net" && previousTriggerAt != null &&
+            abs(triggerAtMillis - previousTriggerAt) < 60_000L
+        fun recordRegistration(mode: String) {
+            if (quietRegistration) return
+            DiagnosticLogStore.recordGlobal(
+                category = "SCHED",
+                event = "alarm_set",
+                level = "INFO",
+                detail = "kind=$kind mode=$mode inMin=$inMin src=${WindowRecoveryPolicy.safeSource(source)}",
+            )
+        }
         val canExact = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             manager.canScheduleExactAlarms()
         } else {
@@ -781,12 +858,7 @@ class ScheduleCoordinator private constructor(
                         manager.setAlarmClock(AlarmManager.AlarmClockInfo(triggerAtMillis, showIntent), pendingIntent)
                     }
                 ) return
-                DiagnosticLogStore.recordGlobal(
-                    category = "SCHED",
-                    event = "alarm_set",
-                    level = "INFO",
-                    detail = "kind=$kind mode=alarm_clock inMin=$inMin src=${WindowRecoveryPolicy.safeSource(source)}",
-                )
+                recordRegistration("alarm_clock")
                 return
             } catch (ex: SecurityException) {
                 Log.w(TAG, "AlarmClock denied, falling back to exact allowWhileIdle: ${ex.javaClass.simpleName}")
@@ -798,12 +870,7 @@ class ScheduleCoordinator private constructor(
                         manager.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAtMillis, pendingIntent)
                     }
                 ) return
-                DiagnosticLogStore.recordGlobal(
-                    category = "SCHED",
-                    event = "alarm_set",
-                    level = "INFO",
-                    detail = "kind=$kind mode=exact inMin=$inMin src=${WindowRecoveryPolicy.safeSource(source)}",
-                )
+                recordRegistration("exact")
                 return
             } catch (ex: SecurityException) {
                 Log.w(TAG, "Exact alarm denied, falling back to inexact allowWhileIdle: ${ex.javaClass.simpleName}")
@@ -814,12 +881,7 @@ class ScheduleCoordinator private constructor(
                     manager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAtMillis, pendingIntent)
                 }
             ) return
-            DiagnosticLogStore.recordGlobal(
-                category = "SCHED",
-                event = "alarm_set",
-                level = "INFO",
-                detail = "kind=$kind mode=inexact inMin=$inMin src=${WindowRecoveryPolicy.safeSource(source)}",
-            )
+            recordRegistration("inexact")
         } catch (ex: SecurityException) {
             DiagnosticLogStore.recordGlobal(
                 category = "SCHED",
@@ -864,6 +926,15 @@ class ScheduleCoordinator private constructor(
         private val alarmRegistrationGuard = AlarmRegistrationGuard()
         private const val TAG = "ScheduleCoordinator"
         const val WORK_NAME_SAFETY_NET = "flame_safety_net_periodic"
+        internal const val WORK_NAME_NETWORK_RESTORED_CATCHUP = "flame_network_restored_catchup"
+        internal const val NETWORK_RESTORED_SOURCE = "network_restored"
+        internal const val ALARM_HANDOFF_RETRY_SOURCE = "alarm_handoff_retry"
+        private val SHORT_NETWORK_RETRY_SOURCES = setOf(
+            "fgs_denied",
+            "handoff_retry",
+            ALARM_HANDOFF_RETRY_SOURCE,
+            "install_handoff_cancelled",
+        )
         const val SAFETY_NET_INTERVAL_MINUTES = 30L
         const val ACTION_ALARM_WAKE = "io.github.oinzc.flamecontractor.action.ALARM_WAKE"
         const val EXTRA_ALARM_KIND = "alarm_kind"

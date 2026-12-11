@@ -41,6 +41,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -53,6 +54,9 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -93,11 +97,25 @@ internal fun SettingsUpdatesPage(
     embeddedInSplitPane: Boolean = false,
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val haptics = LocalHapticFeedback.current
     val coroutineScope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
     val palette = FlameThemeTokens.palette
     val semantics = FlameThemeTokens.semanticColors
+
+    DisposableEffect(lifecycleOwner, appUpdateManager, context) {
+        appUpdateManager?.refreshInstallPermissionState(context)
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                appUpdateManager?.refreshInstallPermissionState(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
 
     val versionLabel = remember {
         ProjectLinks.formatVersionLabel(BuildConfig.VERSION_NAME, BuildConfig.VERSION_CODE)
@@ -173,6 +191,13 @@ internal fun SettingsUpdatesPage(
                 onWifiPreDownloadChanged = { enabled ->
                     haptics.performFlameLightTick()
                     appUpdateManager?.setWifiPreDownloadEnabled(enabled)
+                },
+                onOpenInstallPermission = {
+                    haptics.performFlameLightTick()
+                    val opened = appUpdateManager?.openUnknownSourcesPermissionSettings(context) ?: false
+                    if (!opened) {
+                        showNotice("无法直接打开安装授权页，请在系统设置中搜索「安装未知应用」并允许本应用")
+                    }
                 },
                 onCheckNow = {
                     val manager = appUpdateManager ?: return@AppUpdateSectionCard
@@ -455,6 +480,7 @@ private fun AppUpdateSectionCard(
     canManageUpdates: Boolean,
     onAutoCheckChanged: (Boolean) -> Unit,
     onWifiPreDownloadChanged: (Boolean) -> Unit,
+    onOpenInstallPermission: () -> Unit,
     onCheckNow: () -> Unit,
     onReopenUpdateDialog: () -> Unit,
     onOpenHistory: () -> Unit,
@@ -683,6 +709,77 @@ private fun AppUpdateSectionCard(
                         onCheckedChange = onWifiPreDownloadChanged,
                         colors = settingsSwitchColors(),
                     )
+                }
+            }
+
+            val installPermGranted = updateUiState?.canInstallPackages == true
+            HorizontalDivider(thickness = 1.dp, color = palette.hairline)
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(enabled = canManageUpdates) {
+                        onOpenInstallPermission()
+                    },
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    Text(
+                        text = "允许安装应用更新",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = palette.ink,
+                    )
+                    Text(
+                        text = if (installPermGranted) {
+                            "已允许本应用拉起系统覆盖安装，下载新版本后可一键升级且保留全部数据"
+                        } else {
+                            "系统默认关闭；点击提前唤醒并开启「允许来自此来源的应用」，更新时免二次拦截"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.inkSecondary,
+                    )
+                }
+                if (installPermGranted) {
+                    FlameStatusPill(
+                        text = "已授权",
+                        tone = FlameTone.HEALTHY,
+                        showDot = true,
+                    )
+                } else {
+                    val permBtnInteraction = remember { MutableInteractionSource() }
+                    OutlinedButton(
+                        onClick = onOpenInstallPermission,
+                        enabled = canManageUpdates,
+                        interactionSource = permBtnInteraction,
+                        modifier = Modifier.flamePressScale(
+                            interactionSource = permBtnInteraction,
+                            enabled = canManageUpdates,
+                        ),
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, palette.hairlineStrong),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            contentColor = palette.ink,
+                        ),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.VerifiedUser,
+                            contentDescription = null,
+                            modifier = Modifier
+                                .size(15.dp)
+                                .padding(end = 4.dp),
+                        )
+                        Text(
+                            text = "去授权",
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                        )
+                    }
                 }
             }
 

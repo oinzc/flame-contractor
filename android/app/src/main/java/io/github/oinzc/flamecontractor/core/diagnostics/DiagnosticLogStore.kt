@@ -32,7 +32,10 @@ class DiagnosticLogStore(
     private data class LogEntry(
         val epochMs: Long,
         val line: String,
-    )
+        val pinPriority: Int = diagnosticLinePinPriority(line),
+    ) {
+        val isHighValue: Boolean get() = pinPriority > 0
+    }
 
     private val lock = Any()
     private val entries = ArrayDeque<LogEntry>(MAX_ENTRIES + 1)
@@ -58,9 +61,7 @@ class DiagnosticLogStore(
             ensureLoadedLocked(nowMs)
             pruneExpiredLocked(nowMs)
             entries.addLast(LogEntry(epochMs = nowMs, line = line))
-            while (entries.size > MAX_ENTRIES) {
-                entries.removeFirst()
-            }
+            evictToMaxEntriesLocked(nowMs)
             persistLocked()
         }
     }
@@ -76,8 +77,38 @@ class DiagnosticLogStore(
                 persistLocked()
             }
             if (entries.isEmpty()) return emptyList()
-            val skip = (entries.size - safeLimit).coerceAtLeast(0)
-            return entries.drop(skip).map { it.line }
+            if (entries.size <= safeLimit) {
+                return entries.map { it.line }
+            }
+            val skip = entries.size - safeLimit
+            if (safeLimit < MIN_REPORT_LIMIT_FOR_PINNING) {
+                return entries.drop(skip).map { it.line }
+            }
+            val pinCutoffMs = nowMs - PINNED_HIGH_VALUE_WINDOW_MS
+            val maxPinned = minOf(MAX_REPORT_PINNED_ENTRIES, safeLimit / 4)
+            val prefixEntries = entries.take(skip)
+            val chosenPrefixIndices = HashSet<Int>()
+            for (tier in listOf(PIN_PRIORITY_WARN_ERROR, PIN_PRIORITY_LIFECYCLE)) {
+                for (idx in prefixEntries.lastIndex downTo 0) {
+                    if (chosenPrefixIndices.size >= maxPinned) break
+                    val entry = prefixEntries[idx]
+                    if (entry.pinPriority == tier && entry.epochMs >= pinCutoffMs) {
+                        chosenPrefixIndices += idx
+                    }
+                }
+            }
+            if (chosenPrefixIndices.isEmpty()) {
+                return entries.drop(skip).map { it.line }
+            }
+            val earlierHighValue = prefixEntries.filterIndexed { idx, _ -> idx in chosenPrefixIndices }
+            val tailCount = (safeLimit - earlierHighValue.size).coerceAtLeast(0)
+            val tailStart = (entries.size - tailCount).coerceAtLeast(skip)
+            val result = ArrayList<String>(earlierHighValue.size + (entries.size - tailStart))
+            earlierHighValue.forEach { result.add(it.line) }
+            for (idx in tailStart until entries.size) {
+                result.add(entries[idx].line)
+            }
+            return result
         }
     }
 
@@ -89,7 +120,10 @@ class DiagnosticLogStore(
         if (safeMax == 0) return ""
         val lines = recentLines(limit)
         if (lines.isEmpty()) return ""
-        return trimLinesFromHeadToMaxChars(lines, safeMax)
+        if (safeMax < MIN_REPORT_CHARS_FOR_PINNING) {
+            return trimLinesFromHeadToMaxChars(lines, safeMax)
+        }
+        return trimLinesPreservingPinnedHighValue(lines, safeMax)
     }
 
     fun clear() {
@@ -129,7 +163,34 @@ class DiagnosticLogStore(
                 entries.addLast(LogEntry(epochMs = epochMs, line = sanitizedLine))
             }
         }
+        evictToMaxEntriesLocked(nowMs)
+    }
+
+    private fun evictToMaxEntriesLocked(nowMs: Long) {
+        val pinCutoffMs = nowMs - PINNED_HIGH_VALUE_WINDOW_MS
         while (entries.size > MAX_ENTRIES) {
+            val first = entries.first()
+            if (!first.isHighValue || first.epochMs < pinCutoffMs) {
+                entries.removeFirst()
+                continue
+            }
+            val recentHighValueCount = entries.count { it.isHighValue && it.epochMs >= pinCutoffMs }
+            if (recentHighValueCount <= MAX_PINNED_ENTRIES_IN_BUFFER) {
+                val nonPinnedIdx = entries.indexOfFirst { !it.isHighValue || it.epochMs < pinCutoffMs }
+                if (nonPinnedIdx >= 0) {
+                    entries.removeAt(nonPinnedIdx)
+                    continue
+                }
+            }
+            if (first.pinPriority >= PIN_PRIORITY_WARN_ERROR) {
+                val lowerTierIdx = entries.indexOfFirst {
+                    it.epochMs < pinCutoffMs || it.pinPriority < PIN_PRIORITY_WARN_ERROR
+                }
+                if (lowerTierIdx >= 0) {
+                    entries.removeAt(lowerTierIdx)
+                    continue
+                }
+            }
             entries.removeFirst()
         }
     }
@@ -191,10 +252,18 @@ class DiagnosticLogStore(
         const val MAX_ENTRIES: Int = 300
         const val RETENTION_DAYS: Long = 7L
         const val RETENTION_MS: Long = RETENTION_DAYS * 24L * 60L * 60L * 1000L
-        const val DEFAULT_REPORT_LIMIT: Int = 120
-        const val DEFAULT_REPORT_MAX_CHARS: Int = 10_000
+        const val DEFAULT_REPORT_LIMIT: Int = 160
+        const val DEFAULT_REPORT_MAX_CHARS: Int = 9_500
         const val MAX_DETAIL_CHARS: Int = 240
+        private const val PINNED_HIGH_VALUE_WINDOW_MS: Long = 24L * 60L * 60L * 1000L
+        private const val MAX_PINNED_ENTRIES_IN_BUFFER: Int = 60
+        private const val MAX_REPORT_PINNED_ENTRIES: Int = 30
+        private const val MIN_REPORT_LIMIT_FOR_PINNING: Int = 40
+        private const val MIN_REPORT_CHARS_FOR_PINNING: Int = 2_000
         private const val MAX_RAW_DETAIL_INPUT_CHARS: Int = 2_048
+        private const val PIN_PRIORITY_NONE: Int = 0
+        private const val PIN_PRIORITY_LIFECYCLE: Int = 1
+        private const val PIN_PRIORITY_WARN_ERROR: Int = 2
 
         private val ALLOWED_LEVELS = setOf("DEBUG", "INFO", "WARN", "ERROR")
         private val SAFE_CATEGORY_REGEX = Regex("""^[A-Z0-9_-]{1,24}$""")
@@ -340,19 +409,22 @@ class DiagnosticLogStore(
             return if (redacted.length <= maxLineLen) redacted else redacted.take(maxLineLen)
         }
 
-        internal fun trimLinesFromHeadToMaxChars(
+        internal fun selectLinesFromTailToMaxChars(
             lines: List<String>,
             maxChars: Int,
-        ): String {
-            if (lines.isEmpty() || maxChars <= 0) return ""
-            val joined = lines.joinToString("\n")
-            if (joined.length <= maxChars) return joined
+            maxLines: Int = Int.MAX_VALUE,
+        ): List<String> {
+            val safeMaxLines = maxLines.coerceAtLeast(0)
+            if (lines.isEmpty() || maxChars <= 0 || safeMaxLines == 0) return emptyList()
+            val bounded = if (lines.size <= safeMaxLines) lines else lines.takeLast(safeMaxLines)
+            val joinedLen = bounded.sumOf { it.length } + (bounded.size - 1)
+            if (joinedLen <= maxChars) return bounded
 
             // 保留最新记录，从头部整行裁剪，单条超长时尾部保底截断
-            val keptReversed = ArrayList<String>(lines.size)
+            val keptReversed = ArrayList<String>(bounded.size)
             var currentLen = 0
-            for (i in lines.lastIndex downTo 0) {
-                val line = lines[i]
+            for (i in bounded.lastIndex downTo 0) {
+                val line = bounded[i]
                 val extra = if (keptReversed.isEmpty()) line.length else line.length + 1
                 if (currentLen + extra > maxChars) {
                     break
@@ -361,10 +433,94 @@ class DiagnosticLogStore(
                 currentLen += extra
             }
             if (keptReversed.isEmpty()) {
-                return lines.last().takeLast(maxChars)
+                return listOf(bounded.last().takeLast(maxChars))
             }
             keptReversed.reverse()
-            return keptReversed.joinToString("\n")
+            return keptReversed
         }
+
+        internal fun trimLinesFromHeadToMaxChars(
+            lines: List<String>,
+            maxChars: Int,
+        ): String = selectLinesFromTailToMaxChars(lines, maxChars).joinToString("\n")
+
+        internal fun diagnosticLinePinPriority(line: String): Int {
+            if (line.contains(" [WARN] ") || line.contains(" [ERROR] ")) return PIN_PRIORITY_WARN_ERROR
+            if (line.contains(" [BATCH] ") && (line.contains(" batch_start") || line.contains(" batch_done"))) {
+                return PIN_PRIORITY_LIFECYCLE
+            }
+            if (line.contains(" [AUTH] ") && (
+                    line.contains(" auth_gate") ||
+                        line.contains(" auth_probe") ||
+                        line.contains(" auth_offline_precheck") ||
+                        line.contains(" auth_net_retry") ||
+                        line.contains(" auth_verify")
+                    )
+            ) {
+                return PIN_PRIORITY_LIFECYCLE
+            }
+            return PIN_PRIORITY_NONE
+        }
+
+        internal fun isHighValueDiagnosticLine(line: String): Boolean =
+            diagnosticLinePinPriority(line) > PIN_PRIORITY_NONE
+
+        internal fun selectLinesPreservingPinnedHighValue(
+            lines: List<String>,
+            maxChars: Int,
+            maxLines: Int = Int.MAX_VALUE,
+        ): List<String> {
+            val safeMaxLines = maxLines.coerceAtLeast(0)
+            if (lines.isEmpty() || maxChars <= 0 || safeMaxLines == 0) return emptyList()
+            if (maxChars < MIN_REPORT_CHARS_FOR_PINNING || safeMaxLines < MIN_REPORT_LIMIT_FOR_PINNING) {
+                return selectLinesFromTailToMaxChars(lines, maxChars, safeMaxLines)
+            }
+            val joinedLen = lines.sumOf { it.length } + (lines.size - 1)
+            if (lines.size <= safeMaxLines && joinedLen <= maxChars) return lines
+            val pinnedBudget = maxChars / 3
+            val maxPinnedCount = minOf(MAX_REPORT_PINNED_ENTRIES, safeMaxLines / 4)
+            val pinnedSet = HashSet<Int>()
+            var pinnedChars = 0
+            // 优先保留较新的 [WARN]/[ERROR]，剩余预算再分配给较新的批次/鉴权关键节点，避免旧成功批次挤掉真实故障告警
+            for (tier in listOf(PIN_PRIORITY_WARN_ERROR, PIN_PRIORITY_LIFECYCLE)) {
+                for (i in lines.lastIndex downTo 0) {
+                    if (pinnedSet.size >= maxPinnedCount) break
+                    if (i in pinnedSet) continue
+                    val line = lines[i]
+                    if (diagnosticLinePinPriority(line) != tier) continue
+                    val extra = if (pinnedSet.isEmpty()) line.length else line.length + 1
+                    if (pinnedChars + extra > pinnedBudget) continue
+                    pinnedSet.add(i)
+                    pinnedChars += extra
+                }
+            }
+            if (pinnedSet.isEmpty()) {
+                return selectLinesFromTailToMaxChars(lines, maxChars, safeMaxLines)
+            }
+            val selectedTail = HashSet<Int>()
+            var totalChars = pinnedChars
+            val maxTailCount = (safeMaxLines - pinnedSet.size).coerceAtLeast(0)
+            for (i in lines.lastIndex downTo 0) {
+                if (selectedTail.size >= maxTailCount) break
+                if (i in pinnedSet) continue
+                val line = lines[i]
+                val extra = line.length + 1
+                if (totalChars + extra > maxChars) break
+                selectedTail.add(i)
+                totalChars += extra
+            }
+            val ordered = ArrayList<String>(pinnedSet.size + selectedTail.size)
+            for (i in lines.indices) {
+                if (i in pinnedSet || i in selectedTail) {
+                    ordered.add(lines[i])
+                }
+            }
+            return ordered
+        }
+
+        private fun trimLinesPreservingPinnedHighValue(
+            lines: List<String>,
+            maxChars: Int,
+        ): String = selectLinesPreservingPinnedHighValue(lines, maxChars).joinToString("\n")
     }
 }

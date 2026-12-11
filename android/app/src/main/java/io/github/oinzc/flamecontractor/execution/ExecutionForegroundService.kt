@@ -52,6 +52,7 @@ import io.github.oinzc.flamecontractor.data.db.SendJobEntity
 import io.github.oinzc.flamecontractor.data.db.TemplateType
 import io.github.oinzc.flamecontractor.domain.AccountHealthReducer
 import io.github.oinzc.flamecontractor.domain.AuthProbeOutcome
+import io.github.oinzc.flamecontractor.domain.AuthTransitionResult
 import io.github.oinzc.flamecontractor.domain.BatchTargetOutcome
 import io.github.oinzc.flamecontractor.domain.ManualSendDecision
 import io.github.oinzc.flamecontractor.domain.SendGuard
@@ -59,6 +60,8 @@ import io.github.oinzc.flamecontractor.domain.SparkDeteriorationAlert
 import io.github.oinzc.flamecontractor.domain.SparkDeteriorationDetector
 import io.github.oinzc.flamecontractor.domain.TemplatePoolPicker
 import io.github.oinzc.flamecontractor.execution.webview.CookieFlushCoordinator
+import io.github.oinzc.flamecontractor.scheduler.AccountNetworkDeferStore
+import io.github.oinzc.flamecontractor.scheduler.OfflineTargetProof
 import io.github.oinzc.flamecontractor.scheduler.AutoScanPlanner
 import io.github.oinzc.flamecontractor.scheduler.DailySchedulePlanner
 import io.github.oinzc.flamecontractor.scheduler.ExecutionDispatchContract
@@ -612,6 +615,7 @@ class ExecutionForegroundService : Service() {
             officialSparkLitStore = officialSparkLitStore,
             schedulePreferencesStore = SchedulePreferencesStore.resolve(applicationContext),
             templateDao = database.templateDao(),
+            accountNetworkDeferStore = AccountNetworkDeferStore.resolve(this),
         )
         val candidates = aggregation.dispatchPlans.mapNotNull { plan ->
             val account = database.accountDao().getAccount(plan.snapshot.accountId) ?: return@mapNotNull null
@@ -1117,7 +1121,10 @@ class ExecutionForegroundService : Service() {
             }
         }
         val scheduledTargets = if (scheduledOnly) {
-            evaluateSendWindow(account, now, enabledTargets, todayJobs, skipScheduledOfficialLit)
+            evaluateSendWindow(
+                account, now, enabledTargets, todayJobs, skipScheduledOfficialLit,
+                networkRestored = reason == "${ScheduleCoordinator.NETWORK_RESTORED_SOURCE}_scheduled",
+            )
                 .dueTargets.associateBy { it.target.id }
         } else emptyMap()
         val targets = when {
@@ -1161,18 +1168,77 @@ class ExecutionForegroundService : Service() {
         )
         updateProgressState(run, taskLabel, 0, targets.size, ExecutionRunStage.AUTH)
 
+        val networkDeferStore = AccountNetworkDeferStore.resolve(this)
+        val hadOfflineCatchup = scheduledTargets.values.any { it.isOfflineCatchup }
+        fun deferScheduledNetwork(deviceConfirmedOffline: Boolean, observedOfflineAt: Instant = Instant.now()) {
+            val deferredAt = Instant.now()
+            if (!scheduledOnly || deferredAt.atZone(zoneId).toLocalDate().toString() != todayStr) return
+            val offlineProofs = if (deviceConfirmedOffline &&
+                observedOfflineAt.atZone(zoneId).toLocalDate().toString() == todayStr
+            ) {
+                scheduledTargets.values.filter {
+                    // A coalesced future slot or an outage observed after cutoff never earns out-of-window eligibility.
+                    !observedOfflineAt.isBefore(it.schedule.dueAt) &&
+                        observedOfflineAt.isBefore(it.schedule.cutoffAt) &&
+                        !observedOfflineAt.isBefore(it.effectiveDueAt)
+                }.associate { it.target.id to OfflineTargetProof.fromSchedule(it.schedule) }
+            } else {
+                emptyMap()
+            }
+            networkDeferStore.recordScheduledNetworkDefer(
+                businessDate = todayStr,
+                accountId = accountId,
+                dueProofs = offlineProofs,
+                nowEpochMs = deferredAt.toEpochMilli(),
+                waitingForConnectivity = deviceConfirmedOffline,
+            )
+            if (deviceConfirmedOffline && offlineProofs.isNotEmpty()) {
+                ScheduleCoordinator(this, database).enqueueNetworkRestoredCatchupWork()
+            }
+        }
+
+        if (existingSession == null && verifiedAuth == null) {
+            val precheckObservedAt = Instant.now()
+            val network = DeviceNetworkReadiness.awaitUsableNetwork(this)
+            checkRunOpen(run)
+            if (network is NetworkReadinessResult.Offline) {
+                DiagnosticLogStore.recordGlobal(
+                    "AUTH", "auth_offline_precheck", "WARN",
+                    "mode=$mode scheduled=$scheduledOnly wifiDisabled=${network.wifiDisabled} " +
+                        "waitedMs=${network.waitedMs} targets=${targets.size}",
+                    accountTag = accountTag,
+                )
+                deferScheduledNetwork(deviceConfirmedOffline = true, observedOfflineAt = precheckObservedAt)
+                val message = when {
+                    !scheduledOnly -> "当前设备无可用网络，请联网后重试"
+                    network.wifiDisabled -> "当前设备 Wi-Fi 已关闭且无可用网络，已整批顺延并在今日联网后自动补发"
+                    else -> "当前网络不可用，已整批顺延等待网络恢复"
+                }
+                setRunResult(run, message, ExecutionRequestPhase.FAILED, errorSummary = message)
+                return
+            }
+        }
+
         val executeInSession: suspend (DouyinWebExecutor.SessionHandle) -> Unit = execute@{ session ->
             val auth = verifiedAuth ?: executor.checkAuthAndIdentity(session = session, accountId = accountId)
             checkRunOpen(run, session)
             if (verifiedAuth == null) {
                 val transition = applyAuthProbeTransition(accountId, auth.outcome, System.currentTimeMillis())
                 if (auth.outcome != AuthProbeOutcome.AUTHENTICATED) {
+                    if (auth.outcome == AuthProbeOutcome.NETWORK_ERROR && scheduledOnly) {
+                        val observedAt = Instant.now()
+                        val deviceOfflineNow = !DeviceNetworkReadiness.snapshot(this).usable
+                        deferScheduledNetwork(deviceConfirmedOffline = deviceOfflineNow, observedOfflineAt = observedAt)
+                    }
                     handleAuthFailureTransition(
-                        run, transition.account, auth, targets, todayStr, transition.scheduleRecheckIn10Min, transition.shouldNotifyUrgent,
+                        run, transition.account, auth, scheduledOnly, transition.scheduleRecheckIn10Min, transition.shouldNotifyUrgent,
                     )
                     return@execute
                 }
-                if (!verifySendIdentity(run, account, auth)) return@execute
+                if (!verifySendIdentity(run, account, auth)) {
+                    networkDeferStore.clearAllForAccountDate(todayStr, accountId)
+                    return@execute
+                }
             }
 
             val runningAccount = run.persistenceLock.withLock {
@@ -1213,6 +1279,7 @@ class ExecutionForegroundService : Service() {
                 val plan = ExecutionServiceStoreOps.filterScheduledTargetsByOfficialLit(targets, jobsByTarget, todayStr, litStore)
                 officialLitSkipped += plan.officialLitSkippedTargets.size
                 repeat(plan.officialLitSkippedTargets.size) { skip(ExecutionServiceStoreOps.SKIP_REASON_OFFICIAL_LIT_TODAY) }
+                networkDeferStore.removeOfflineTargets(todayStr, accountId, plan.officialLitSkippedTargets.map { it.id })
                 plan.targetsToRun
             } else targets
 
@@ -1257,6 +1324,7 @@ class ExecutionForegroundService : Service() {
                     skipIfOfficiallyLitToday = (!scheduledOnly && !forceAll) || skipScheduledOfficialLit,
                     scheduledBoundary = scheduledBoundary,
                 )
+                networkDeferStore.removeOfflineTargets(todayStr, accountId, listOf(target.id))
                 when (outcome.outcomeType) {
                     TargetRunKind.SKIPPED -> skip(ExecutionServiceStoreOps.normalizeSkipReason(outcome.message))
                     TargetRunKind.UNKNOWN -> ExecutionServiceStoreOps.incrementReasonCount(errorReasons, "发送结果待核对")
@@ -1310,7 +1378,9 @@ class ExecutionForegroundService : Service() {
             val failedCount = outcomes.size - succeededCount - unknownCount
             val skipSummary = ExecutionServiceStoreOps.formatSkipSummary(skipReasons)
             val errorSummary = ExecutionServiceStoreOps.formatErrorSummary(errorReasons)
-            val summary = ExecutionServiceStoreOps.formatBatchSummary(succeededCount, run.skippedCount, failedCount, unknownCount, skipSummary)
+            val summary = ExecutionServiceStoreOps.formatBatchSummary(
+                succeededCount, run.skippedCount, failedCount, unknownCount, skipSummary,
+            ) + if (hadOfflineCatchup && succeededCount > 0) "（含断网恢复自动补发）" else ""
             if (run.phase == ExecutionRequestPhase.COMPLETED) {
                 setRunResult(run, summary, skipSummary = skipSummary, errorSummary = errorSummary)
             }
@@ -1333,11 +1403,13 @@ class ExecutionForegroundService : Service() {
         targets: List<ContractTargetEntity>,
         jobs: List<SendJobEntity>,
         skipOfficialLit: Boolean,
+        networkRestored: Boolean = false,
     ): ScheduleEvaluation {
         val zoneId = DailySchedulePlanner.resolveZoneId(account.timezone)
+        val todayStr = now.atZone(zoneId).toLocalDate().toString()
         val litIds = if (skipOfficialLit) {
             (OfficialSparkLitStore.globalOrNull() ?: officialSparkLitStore)
-                .todayLitTargetIds(account.id, now.atZone(zoneId).toLocalDate().toString())
+                .todayLitTargetIds(account.id, todayStr)
         } else emptySet()
         return DailySchedulePlanner.evaluateNow(
             now = now,
@@ -1348,6 +1420,7 @@ class ExecutionForegroundService : Service() {
             networkDeferCountToday = countNetworkDefers(jobs),
             skipOfficialLitTargetIds = litIds,
             validTemplateIds = database.templateDao().listTemplates(account.id).filter { it.enabled }.map { it.id }.toSet(),
+            accountNetworkDefer = AccountNetworkDeferStore.resolve(this).stateForScheduling(todayStr, account.id, networkRestored),
         )
     }
 
@@ -1427,13 +1500,29 @@ class ExecutionForegroundService : Service() {
 
     private suspend fun applyAuthProbeTransition(
         accountId: String, outcome: AuthProbeOutcome, nowEpochMs: Long,
-    ) = database.withTransaction {
-        val dao = database.accountDao()
-        val latest = checkNotNull(dao.getAccount(accountId)) { "账号不存在" }
-        val transition = AccountHealthReducer.onAuthProbeResult(latest, outcome, nowEpochMs)
-        val next = transition.account
-        dao.updateAuthProbeTransition(accountId, next.status, next.authFailCount, next.lastVerifiedAt, next.updatedAt)
-        transition
+    ): AuthTransitionResult {
+        val transition = database.withTransaction {
+            val dao = database.accountDao()
+            val latest = checkNotNull(dao.getAccount(accountId)) { "账号不存在" }
+            val result = AccountHealthReducer.onAuthProbeResult(latest, outcome, nowEpochMs)
+            val next = result.account
+            dao.updateAuthProbeTransition(
+                accountId, next.status, next.authFailCount, next.lastVerifiedAt, next.updatedAt,
+            )
+            result
+        }
+        if (outcome != AuthProbeOutcome.NETWORK_ERROR) {
+            val store = AccountNetworkDeferStore.resolve(this)
+            val zoneId = DailySchedulePlanner.resolveZoneId(transition.account.timezone)
+            val todayStr = Instant.ofEpochMilli(nowEpochMs).atZone(zoneId).toLocalDate().toString()
+            if (outcome == AuthProbeOutcome.AUTHENTICATED) {
+                // Keep offline eligibility available to live checks for each remaining target in the batch.
+                store.clearOnNetworkRecovered(todayStr, accountId)
+            } else {
+                store.clearAllForAccountDate(todayStr, accountId)
+            }
+        }
+        return transition
     }
 
     private suspend fun syncProbeIdentity(
@@ -1448,8 +1537,7 @@ class ExecutionForegroundService : Service() {
         run: ActiveRun,
         account: AccountEntity,
         authResult: AuthCheckResult,
-        targetsToRun: List<ContractTargetEntity>,
-        todayStr: String,
+        scheduledOnly: Boolean,
         scheduleRecheckIn10Min: Boolean,
         shouldNotifyUrgent: Boolean,
     ) {
@@ -1466,18 +1554,7 @@ class ExecutionForegroundService : Service() {
 
         when (authResult.outcome) {
             AuthProbeOutcome.NETWORK_ERROR -> {
-                // 记录一条不递增 retry attemptCount 的 NETWORK 尝试，供 DailySchedulePlanner 顺延 10 分钟（最多 5 次）
-                val firstTarget = targetsToRun.firstOrNull()
-                if (firstTarget != null) {
-                    database.withTransaction {
-                        val dao = database.sendJobDao()
-                        val jobs = dao.listJobsForTargetDate(account.id, firstTarget.id, todayStr)
-                        if (SendGuard.canDispatchDaily(jobs)) {
-                            ExecutionServiceStoreOps.recordNetworkDeferAttempt(account.id, firstTarget, todayStr, dao, nowMs)
-                        }
-                    }
-                }
-                val msg = "当前网络异常，本轮不计入鉴权失败并等待 10 分钟顺延"
+                val msg = if (scheduledOnly) "当前网络异常，已整批顺延等待网络恢复" else "当前网络异常，请联网后重试"
                 setRunResult(run, msg, ExecutionRequestPhase.FAILED, errorSummary = msg)
             }
 

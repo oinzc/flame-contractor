@@ -115,7 +115,9 @@ class AppContainer(context: Context) {
             )
         }
     private val appUpdateNotifications by lazy { AppUpdateNotificationDispatcher(
-        appUpdatePreferencesStore, localNotifier::notifyAppUpdate,
+        appUpdatePreferencesStore,
+        localNotifier::notifyAppUpdate,
+        localNotifier::notifyAppUpdateReadyToInstall,
     ) }
     val appUpdateManager: AppUpdateManager by lazy { AppUpdateManager(
         preferencesStore = appUpdatePreferencesStore,
@@ -125,6 +127,7 @@ class AppContainer(context: Context) {
         isDebugVariant = BuildConfig.DEBUG,
         cacheDir = appContext.cacheDir,
         onReleaseDiscovered = appUpdateNotifications::onReleaseDiscovered,
+        onPreDownloadReady = appUpdateNotifications::onPreDownloadReady,
         onPreDownloadStateChanged = { state -> maintenanceScope.launch { syncAppUpdatePreDownloadWork(state) } },
         cancelAppUpdateNotifications = localNotifier::cancelAppUpdateNotifications,
         nextScheduledWakeAtEpochMs = scheduleCoordinator::nextScheduledWakeAtEpochMs,

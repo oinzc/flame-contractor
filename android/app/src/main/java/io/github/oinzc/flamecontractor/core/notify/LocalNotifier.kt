@@ -120,6 +120,45 @@ class LocalNotifier(context: Context) {
         }
     }
 
+    @SuppressLint("MissingPermission")
+    fun notifyAppUpdateReadyToInstall(versionName: String, versionCode: Long, isMandatory: Boolean): Boolean {
+        ensureChannels()
+        if (!canPostNotifications()) return false
+        val channel = if (isMandatory) CHANNEL_APP_UPDATES_URGENT else CHANNEL_APP_UPDATES
+        val manager = appContext.getSystemService(NotificationManager::class.java) ?: return false
+        if (manager.getNotificationChannel(channel)?.importance == NotificationManager.IMPORTANCE_NONE) return false
+
+        val id = if (isMandatory) NOTIFICATION_ID_APP_UPDATE_URGENT else NOTIFICATION_ID_APP_UPDATE
+        val launch = Intent(appContext, MainActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            putExtra(EXTRA_URGENT_CATEGORY, CATEGORY_APP_UPDATE)
+            putExtra(EXTRA_APP_UPDATE_VERSION_CODE, versionCode)
+        }
+        val pending = PendingIntent.getActivity(
+            appContext, id, launch, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val version = "v" + versionName.trimStart('v', 'V')
+        val title = "新版本 $version 已下载就绪"
+        val text = "已在 Wi-Fi 下完成完整性校验，点击即可一键覆盖安装"
+        val notification = NotificationCompat.Builder(appContext, channel)
+            .setSmallIcon(android.R.drawable.stat_sys_download_done)
+            .setContentTitle(title)
+            .setContentText(text)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+            .setCategory(NotificationCompat.CATEGORY_STATUS)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setContentIntent(pending)
+            .setAutoCancel(true)
+            .build()
+        return try {
+            manager.notify(id, notification)
+            manager.cancel(if (isMandatory) NOTIFICATION_ID_APP_UPDATE else NOTIFICATION_ID_APP_UPDATE_URGENT)
+            true
+        } catch (_: SecurityException) {
+            false
+        }
+    }
+
     fun cancelAppUpdateNotifications() {
         val manager = appContext.getSystemService(NotificationManager::class.java) ?: return
         manager.cancel(NOTIFICATION_ID_APP_UPDATE)

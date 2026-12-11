@@ -162,7 +162,7 @@ internal suspend fun handleAlarmWakeHandoff(
         }
         if (shouldRescheduleFallback) {
             try {
-                rescheduleOnHandoffFailure("alarm_handoff_retry")
+                rescheduleOnHandoffFailure(ScheduleCoordinator.ALARM_HANDOFF_RETRY_SOURCE)
             } catch (ce: CancellationException) {
                 throw ce
             } catch (ex: Throwable) {

@@ -35,6 +35,7 @@ import io.github.oinzc.flamecontractor.data.db.AccountStatus
 import io.github.oinzc.flamecontractor.data.db.ContractTargetEntity
 import io.github.oinzc.flamecontractor.data.db.DEFAULT_ACCOUNT_ID
 import io.github.oinzc.flamecontractor.data.db.FlameDatabase
+import io.github.oinzc.flamecontractor.data.db.JobStatus
 import io.github.oinzc.flamecontractor.data.db.ScanRunEntity
 import io.github.oinzc.flamecontractor.data.db.SendAttemptEntity
 import io.github.oinzc.flamecontractor.data.db.SendJobEntity
@@ -45,6 +46,7 @@ import io.github.oinzc.flamecontractor.execution.ExecutionForegroundService
 import io.github.oinzc.flamecontractor.execution.ExecutionLiveState
 import io.github.oinzc.flamecontractor.execution.ExecutionRuntimeBus
 import io.github.oinzc.flamecontractor.execution.StructureProbeReport
+import io.github.oinzc.flamecontractor.scheduler.AccountNetworkDeferStore
 import io.github.oinzc.flamecontractor.scheduler.DailySchedulePlanner
 import io.github.oinzc.flamecontractor.scheduler.ScheduleCoordinator
 import io.github.oinzc.flamecontractor.scheduler.WakeSelfTestManager
@@ -138,6 +140,7 @@ interface SettingsAccountRepository {
     fun observeLatestAutoScanRun(accountId: String = DEFAULT_ACCOUNT_ID): Flow<ScanRunEntity?> = flowOf(null)
     fun observeEnabledTargetCount(accountId: String = DEFAULT_ACCOUNT_ID): Flow<Int> = flowOf(0)
     suspend fun countAccounts(): Int = 1
+    suspend fun listAllAccounts(): List<AccountEntity> = emptyList()
 }
 
 interface SettingsScheduleGateway {
@@ -326,6 +329,7 @@ class SettingsViewModel(
         ExecutionRuntimeBus.currentAccount(accountId).lastReceipt?.skipSummary
     },
     private val schedulePreferencesStore: SchedulePreferencesStore? = SchedulePreferencesStore.globalOrNull(),
+    private val accountNetworkDeferStore: AccountNetworkDeferStore? = AccountNetworkDeferStore.globalOrNull(),
     private val wakeSelfTestManager: WakeSelfTestManager? = null,
     private val systemDiagnosticsProvider: () -> SystemBackgroundDiagnostics? = { null },
     private val safetyNetHeartbeatProvider: () -> SafetyNetHeartbeatSnapshot? = { null },
@@ -1716,6 +1720,9 @@ class SettingsViewModel(
             runCatching { wakeSelfTestManager?.snapshot() }.getOrNull()
         } ?: runCatching { wakeSelfTestManager?.snapshot() }.getOrNull()
 
+        val allAccounts = accountRepo.listAllAccounts()
+        val accountOverviews = buildAccountOverviews(accountRepo, allAccounts, nowMs, accountNetworkDeferStore)
+
         SanitizedDiagnosticsBuilder.build(
             RawDiagnosticsContext(
                 generatedAtEpochMs = nowMs,
@@ -1734,7 +1741,7 @@ class SettingsViewModel(
                 rawBarkUrl = rawBark,
                 latestProbeReport = probeReport,
                 latestAutoScan = latestAutoScan,
-                totalAccountCount = totalAccountCount,
+                totalAccountCount = maxOf(totalAccountCount, allAccounts.size),
                 runtimeLogLines = runtimeLogLines,
                 recentSkipSummary = recentSkipSummary,
                 unboundTemplateTargetCount = unboundTemplateTargetCount,
@@ -1748,6 +1755,7 @@ class SettingsViewModel(
                 wakeSelfTestSummary = wakeRecord?.diagnosticSummary(),
                 autostartDetectionSource = survival.autostartDetectionSource,
                 backgroundPopupDetectedBySystem = survival.backgroundPopupDetectedBySystem,
+                accountOverviews = accountOverviews,
             ),
         )
     }
@@ -1894,6 +1902,7 @@ class SettingsViewModel(
                                     .orEmpty()
                             },
                             schedulePreferencesStore = SchedulePreferencesStore.resolve(appContext),
+                            accountNetworkDeferStore = AccountNetworkDeferStore.resolve(appContext),
                             wakeSelfTestManager = WakeSelfTestManager.resolve(appContext),
                             systemDiagnosticsProvider = {
                                 SystemBackgroundDiagnosticsCollector.collect(appContext)
@@ -1958,6 +1967,14 @@ class SettingsViewModel(
                 runCatching { WakeSelfTestManager.resolve(appContext).snapshot() }.getOrNull()
             }
 
+            val allAccounts = repo.listAllAccounts()
+            val accountOverviews = buildAccountOverviews(
+                repo,
+                allAccounts,
+                nowMs,
+                AccountNetworkDeferStore.resolve(appContext),
+            )
+
             SanitizedDiagnosticsBuilder.build(
                 RawDiagnosticsContext(
                     generatedAtEpochMs = nowMs,
@@ -1976,7 +1993,7 @@ class SettingsViewModel(
                     rawBarkUrl = secretStore.readBarkUrl(),
                     latestProbeReport = latestProbe,
                     latestAutoScan = latestAutoScan,
-                    totalAccountCount = totalAccountCount,
+                    totalAccountCount = maxOf(totalAccountCount, allAccounts.size),
                     runtimeLogLines = runtimeLines,
                     recentSkipSummary = execution.lastReceipt?.skipSummary,
                     unboundTemplateTargetCount = unboundTemplateTargetCount,
@@ -1990,8 +2007,44 @@ class SettingsViewModel(
                     wakeSelfTestSummary = wakeRecord?.diagnosticSummary(),
                     autostartDetectionSource = survival.autostartDetectionSource,
                     backgroundPopupDetectedBySystem = survival.backgroundPopupDetectedBySystem,
+                    accountOverviews = accountOverviews,
                 ),
             ).textReport
+        }
+
+        private suspend fun buildAccountOverviews(
+            repo: SettingsAccountRepository,
+            accounts: List<AccountEntity>,
+            nowMs: Long,
+            deferStore: AccountNetworkDeferStore? = null,
+        ): List<RawAccountOverviewItem> {
+            if (accounts.isEmpty()) return emptyList()
+            return accounts.map { acc ->
+                val accZone = DailySchedulePlanner.resolveZoneId(acc.timezone)
+                val accToday = ZonedDateTime.ofInstant(Instant.ofEpochMilli(nowMs), accZone)
+                    .toLocalDate()
+                    .toString()
+                val accTargets = repo.listActiveTargets(acc.id)
+                val accJobs = repo.listJobsForDate(acc.id, accToday)
+                val statusCounts = linkedMapOf<String, Int>()
+                for (status in JobStatus.entries) {
+                    val count = accJobs.count { it.status == status }
+                    if (count > 0) statusCounts[status.wireValue] = count
+                }
+                val deferState = deferStore?.state(accToday, acc.id)
+                RawAccountOverviewItem(
+                    accountId = acc.id,
+                    status = acc.status,
+                    enabled = acc.enabled,
+                    sendWindowStart = acc.sendWindowStart,
+                    sendWindowEnd = acc.sendWindowEnd,
+                    sendTimeHhmm = acc.sendTimeHhmm,
+                    enabledTargetCount = accTargets.count { it.enabled && it.deletedAt == null },
+                    todayJobStatusCounts = statusCounts,
+                    networkDeferCount = deferState?.deferCount ?: 0,
+                    offlineCatchupPendingCount = deferState?.offlineTargetIds?.size ?: 0,
+                )
+            }
         }
     }
 }
@@ -2113,6 +2166,9 @@ internal class RoomSettingsAccountRepository(
 
     override suspend fun countAccounts(): Int =
         database.accountDao().listAll().size
+
+    override suspend fun listAllAccounts(): List<AccountEntity> =
+        database.accountDao().listAll()
 }
 
 internal class AndroidScheduleGateway(

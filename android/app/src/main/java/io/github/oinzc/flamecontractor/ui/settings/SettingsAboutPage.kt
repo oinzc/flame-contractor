@@ -107,6 +107,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.github.oinzc.flamecontractor.BuildConfig
+import io.github.oinzc.flamecontractor.core.diagnostics.DiagnosticLogStore
 import io.github.oinzc.flamecontractor.core.support.EncodedFeedbackImage
 import io.github.oinzc.flamecontractor.core.support.FeedbackDraftStore
 import io.github.oinzc.flamecontractor.core.support.FeedbackImageEncoder
@@ -1442,9 +1443,26 @@ internal const val MAX_FEEDBACK_DIAGNOSTIC_LOG_CHARS: Int = 15_500
 internal fun trimDiagnosticLogForFeedback(rawReport: String): String {
     val trimmed = rawReport.trim()
     if (trimmed.length <= MAX_FEEDBACK_DIAGNOSTIC_LOG_CHARS) return trimmed
-    val prefix = "[日志较长，已自动保留最新片段]\n"
-    val keepLen = (MAX_FEEDBACK_DIAGNOSTIC_LOG_CHARS - prefix.length).coerceAtLeast(1)
-    return prefix + trimmed.takeLast(keepLen)
+    val notice = "[日志较长，已自动保留关键告警与最新片段]\n"
+    val marker = "\n[近期脱敏运行轨迹]\n"
+    val markerIdx = trimmed.indexOf(marker)
+    if (markerIdx >= 0) {
+        val headerAndMarker = trimmed.substring(0, markerIdx + marker.length)
+        val remainingBudget = MAX_FEEDBACK_DIAGNOSTIC_LOG_CHARS - headerAndMarker.length - notice.length
+        if (remainingBudget >= 256) {
+            val logLines = trimmed.substring(markerIdx + marker.length)
+                .lines()
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+            val selected = DiagnosticLogStore.selectLinesPreservingPinnedHighValue(logLines, remainingBudget)
+            val combined = (headerAndMarker + notice + selected.joinToString("\n")).trimEnd()
+            if (combined.length <= MAX_FEEDBACK_DIAGNOSTIC_LOG_CHARS) {
+                return combined
+            }
+        }
+    }
+    val keepLen = (MAX_FEEDBACK_DIAGNOSTIC_LOG_CHARS - notice.length).coerceAtLeast(1)
+    return notice + trimmed.takeLast(keepLen)
 }
 
 @Composable
