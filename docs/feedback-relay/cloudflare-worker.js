@@ -33,8 +33,12 @@ const MAX_TITLE_LEN = 100
 const MAX_ENV_LEN = 400
 const MAX_DIAGNOSTIC_LOG_LEN = 16_000
 const MAX_SYNC_ITEMS = 20
+const SYNC_CONCURRENCY = 5
 const SYNC_CACHE_TTL_MS = 60_000
+const SYNC_ETAG_TTL_SEC = 3600
 const SYNC_CACHE_MAX_ENTRIES = 200
+const IMAGE_EDGE_TTL_SEC = 3600
+const IMAGE_CLIENT_CACHE_CONTROL = 'public, max-age=31536000, immutable'
 const USER_REPLY_MARKER = '<!-- flame-user-reply -->'
 
 const IMAGE_PATH_REGEX = /^\/v1\/images\/([0-9a-f-]{36}\.(jpg|png|webp))$/i
@@ -57,6 +61,7 @@ const IMAGE_STORAGE_UNAVAILABLE_ERROR =
 const memoryBuckets = new Map()
 const syncSummaryCache = new Map()
 const textEncoder = new TextEncoder()
+let threadSigningKey = null
 
 const KIND_META = {
   bug: { prefix: '[Bug] ', label: 'bug', display: 'Bug 反馈' },
@@ -73,7 +78,7 @@ const CLIENT_LABELS = {
 function corsHeaders() {
   return {
     'Access-Control-Allow-Origin': '*',
-    'Access-Control-Allow-Methods': 'POST, GET, OPTIONS',
+    'Access-Control-Allow-Methods': 'POST, GET, HEAD, OPTIONS',
     'Access-Control-Allow-Headers': 'Content-Type, X-Feedback-Token',
     'Access-Control-Max-Age': '86400',
   }
@@ -316,6 +321,15 @@ async function cleanupUploadedImages(uploadedImages, env) {
   )
 }
 
+async function uploadImages(images, storage, env) {
+  const uploaded = await Promise.all(images.map((image) => storeImage(image, storage, env).catch(() => null)))
+  if (uploaded.includes(null)) {
+    await cleanupUploadedImages(uploaded.filter(Boolean), env)
+    return null
+  }
+  return uploaded
+}
+
 function normalizeImageContentType(rawType, fallback) {
   if (typeof rawType === 'string' && ALLOWED_IMAGE_CONTENT_TYPES.has(rawType.toLowerCase())) {
     return rawType.toLowerCase()
@@ -412,14 +426,7 @@ async function checkRateLimit(ip, env, prefix = 'rl', maxOverride = null) {
   const nowSec = Math.floor(Date.now() / 1000)
   const bucketKey = `${prefix}:${ip}:${Math.floor(nowSec / windowSec)}`
 
-  if (env && env.RATE_LIMIT_KV && typeof env.RATE_LIMIT_KV.get === 'function') {
-    const current = Number.parseInt((await env.RATE_LIMIT_KV.get(bucketKey)) || '0', 10) || 0
-    if (current >= maxReq) return false
-    await env.RATE_LIMIT_KV.put(bucketKey, String(current + 1), { expirationTtl: windowSec + 30 })
-    return true
-  }
-
-  // Fallback: isolate-local sliding window
+  // Keep track of every attempt locally, including when KV becomes unavailable mid-window.
   const memKey = `${prefix}:${ip}`
   const cutoff = nowSec - windowSec
   const history = (memoryBuckets.get(memKey) || []).filter((ts) => ts > cutoff)
@@ -428,10 +435,24 @@ async function checkRateLimit(ip, env, prefix = 'rl', maxOverride = null) {
     return false
   }
   history.push(nowSec)
+  memoryBuckets.delete(memKey)
   memoryBuckets.set(memKey, history)
   if (memoryBuckets.size > 500) {
     const oldestKey = memoryBuckets.keys().next().value
     if (oldestKey) memoryBuckets.delete(oldestKey)
+  }
+
+  const kv = env?.RATE_LIMIT_KV
+  if (kv) {
+    try {
+      const current = Number.parseInt((await kv.get(bucketKey)) || '0', 10) || 0
+      if (current >= maxReq) return false
+      const bucketStart = Math.floor(nowSec / windowSec) * windowSec
+      const localCount = history.filter((ts) => ts >= bucketStart).length
+      await kv.put(bucketKey, String(Math.max(current + 1, localCount)), { expirationTtl: windowSec + 30 })
+    } catch {
+      // KV quota, throttling and binding errors leave the local limit in effect.
+    }
   }
   return true
 }
@@ -461,26 +482,27 @@ function base64UrlToBytes(raw) {
   }
 }
 
-async function resolveThreadHmacKey(env) {
-  const explicit = env && typeof env.THREAD_TOKEN_SECRET === 'string' ? env.THREAD_TOKEN_SECRET.trim() : ''
-  let keyMaterialBytes = null
-  if (explicit) {
-    keyMaterialBytes = textEncoder.encode(explicit)
-  } else if (env && typeof env.GITHUB_TOKEN === 'string' && env.GITHUB_TOKEN.trim()) {
-    const derived = await crypto.subtle.digest(
-      'SHA-256',
-      textEncoder.encode(`${env.GITHUB_TOKEN.trim()}:flame-feedback-thread-token-v1`),
-    )
-    keyMaterialBytes = new Uint8Array(derived)
+function resolveThreadHmacKey(env) {
+  const explicit = typeof env?.THREAD_TOKEN_SECRET === 'string' ? env.THREAD_TOKEN_SECRET.trim() : ''
+  const derived = !explicit
+  const secret = explicit || (typeof env?.GITHUB_TOKEN === 'string' ? env.GITHUB_TOKEN.trim() : '')
+  if (!secret) return null
+  if (threadSigningKey?.secret === secret && threadSigningKey.derived === derived) {
+    return threadSigningKey.promise
   }
-  if (!keyMaterialBytes) return null
-  return crypto.subtle.importKey(
-    'raw',
-    keyMaterialBytes,
-    { name: 'HMAC', hash: 'SHA-256' },
-    false,
-    ['sign'],
-  )
+
+  const entry = { secret, derived, promise: null }
+  entry.promise = (async () => {
+    const material = derived
+      ? await crypto.subtle.digest('SHA-256', textEncoder.encode(`${secret}:flame-feedback-thread-token-v1`))
+      : textEncoder.encode(secret)
+    return crypto.subtle.importKey('raw', material, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'])
+  })().catch((error) => {
+    if (threadSigningKey === entry) threadSigningKey = null
+    throw error
+  })
+  threadSigningKey = entry
+  return entry.promise
 }
 
 export async function createThreadToken(issueNumber, env) {
@@ -497,6 +519,7 @@ export async function createThreadToken(issueNumber, env) {
 export async function verifyThreadToken(issueNumber, token, env) {
   const parsedNumber = Number(issueNumber)
   if (!Number.isInteger(parsedNumber) || parsedNumber <= 0) return false
+  if (typeof token !== 'string' || token.trim().length !== 43) return false
   const actualBytes = base64UrlToBytes(token)
   if (!actualBytes) return false
   const hmacKey = await resolveThreadHmacKey(env)
@@ -649,51 +672,63 @@ function githubHeaders(token, hasJsonBody = false) {
   return headers
 }
 
-async function fetchIssueAndComments(repo, issueNumber, token, includeComments = true) {
+function githubReadHeaders(token, etag) {
+  const headers = githubHeaders(token)
+  if (etag) headers['If-None-Match'] = etag
+  return headers
+}
+
+async function fetchIssueAndComments(repo, issueNumber, token, includeComments = true, cached = null) {
   const issueResp = await fetch(`https://api.github.com/repos/${repo}/issues/${issueNumber}`, {
     method: 'GET',
-    headers: githubHeaders(token, false),
+    headers: githubReadHeaders(token, cached?.issueEtag),
+    signal: AbortSignal.timeout(8000),
   })
   if (issueResp.status === 404 || issueResp.status === 410) {
     return { notFound: true }
   }
-  if (!issueResp.ok) {
+  const issueNotModified = issueResp.status === 304 && cached?.issueEtag
+  if (!issueResp.ok && !issueNotModified) {
     return { upstreamErrorStatus: issueResp.status }
   }
-  const issue = await issueResp.json()
-  if (!issue || issue.pull_request || !hasInAppFeedbackLabel(issue)) {
+  const issue = issueNotModified ? cached.issue : await issueResp.json()
+  if (!issue || (!issueNotModified && (issue.pull_request || !hasInAppFeedbackLabel(issue)))) {
     return { notFound: true }
   }
-  if (!includeComments) {
-    return { issue, comments: [] }
+  const issueEtag = issueResp.headers.get('ETag') || (issueNotModified ? cached.issueEtag : null)
+  if (!includeComments || issue.comments === 0) {
+    return { issue, issueEtag, comments: [] }
   }
   const commentsResp = await fetch(
     `https://api.github.com/repos/${repo}/issues/${issueNumber}/comments?per_page=100`,
     {
       method: 'GET',
-      headers: githubHeaders(token, false),
+      headers: githubReadHeaders(token, cached?.commentsEtag),
+      signal: AbortSignal.timeout(8000),
     },
   )
+  if (commentsResp.status === 304 && cached?.commentsEtag) {
+    return { issue, issueEtag, commentsEtag: commentsResp.headers.get('ETag') || cached.commentsEtag,
+      commentSummary: cached.commentSummary }
+  }
   if (!commentsResp.ok) {
     return { upstreamErrorStatus: commentsResp.status }
   }
   const rawComments = await commentsResp.json()
   return {
     issue,
+    issueEtag,
     comments: Array.isArray(rawComments) ? rawComments : [],
+    commentsEtag: commentsResp.headers.get('ETag'),
   }
 }
 
-function buildSyncSummary(issue, rawComments, repo) {
+function buildCommentSummary(rawComments, repo) {
   const parsedComments = rawComments.map((item) => parseCommentItem(item, repo))
   const latest = parsedComments.length > 0 ? parsedComments[parsedComments.length - 1] : null
   const otherComments = parsedComments.filter((item) => item.authorRole !== 'user')
   const latestOther = otherComments.length > 0 ? otherComments[otherComments.length - 1] : null
   return {
-    issueNumber: issue.number,
-    title: issue.title || '',
-    state: issue.state || 'open',
-    locked: Boolean(issue.locked),
     commentCount: parsedComments.length,
     latestCommentId: latest ? latest.id : null,
     latestCommentAt: latest ? latest.createdAt : null,
@@ -706,25 +741,88 @@ function buildSyncSummary(issue, rawComments, repo) {
   }
 }
 
-function getCachedSyncSummary(cacheKey) {
-  const entry = syncSummaryCache.get(cacheKey)
-  if (!entry) return null
-  if (Date.now() - entry.cachedAt > SYNC_CACHE_TTL_MS) {
-    syncSummaryCache.delete(cacheKey)
-    return null
+function buildSyncSummary(entry) {
+  const issue = entry.issue
+  return {
+    issueNumber: issue.number,
+    title: issue.title,
+    state: issue.state,
+    locked: issue.locked,
+    ...entry.commentSummary,
   }
-  return entry.summary
 }
 
-function setCachedSyncSummary(cacheKey, summary) {
-  if (syncSummaryCache.has(cacheKey)) {
-    syncSummaryCache.delete(cacheKey)
-  }
-  syncSummaryCache.set(cacheKey, { cachedAt: Date.now(), summary })
+function setCachedSyncSummary(cacheKey, entry) {
+  syncSummaryCache.delete(cacheKey)
+  syncSummaryCache.set(cacheKey, entry)
   while (syncSummaryCache.size > SYNC_CACHE_MAX_ENTRIES) {
     const oldestKey = syncSummaryCache.keys().next().value
     if (!oldestKey) break
     syncSummaryCache.delete(oldestKey)
+  }
+}
+
+function getEdgeSyncKey(origin, repo, issueNumber) {
+  return new Request(new URL(`/_relay-cache/v1/sync/${encodeURIComponent(repo)}/${issueNumber}`, origin))
+}
+
+async function readEdgeCache(key) {
+  try {
+    return await globalThis.caches?.default?.match(key)
+  } catch {
+    return undefined
+  }
+}
+
+async function writeEdgeCache(key, response) {
+  try {
+    await globalThis.caches?.default?.put(key, response)
+  } catch {
+    // Edge caching is optional. Origin reads and writes still work during a cache outage.
+  }
+}
+
+async function resolveSyncSummary(repo, issueNumber, token, cacheKey, cached, edgeKey) {
+  try {
+    if (edgeKey && !cached) {
+      const hit = await readEdgeCache(edgeKey)
+      if (hit) {
+        cached = await hit.json().catch(() => null)
+        if (cached?.issue?.number !== issueNumber || !cached.commentSummary || !Number.isFinite(cached.cachedAt)) {
+          cached = null
+        }
+        if (cached && Date.now() - cached.cachedAt <= SYNC_CACHE_TTL_MS) {
+          setCachedSyncSummary(cacheKey, cached)
+          return buildSyncSummary(cached)
+        }
+      }
+    }
+
+    const fetched = await fetchIssueAndComments(repo, issueNumber, token, true, cached)
+    if (fetched.notFound || fetched.upstreamErrorStatus) return null
+    const issue = fetched.issue
+    const entry = {
+      cachedAt: Date.now(),
+      issue: {
+        number: issue.number,
+        title: issue.title || '',
+        state: issue.state || 'open',
+        locked: Boolean(issue.locked),
+        comments: issue.comments,
+      },
+      issueEtag: fetched.issueEtag,
+      commentsEtag: fetched.commentsEtag ?? null,
+      commentSummary: fetched.commentSummary ?? buildCommentSummary(fetched.comments, repo),
+    }
+    setCachedSyncSummary(cacheKey, entry)
+    if (edgeKey) {
+      await writeEdgeCache(edgeKey, Response.json(entry, {
+        headers: { 'Cache-Control': `public, max-age=${SYNC_ETAG_TTL_SEC}` },
+      }))
+    }
+    return buildSyncSummary(entry)
+  } catch {
+    return null
   }
 }
 
@@ -735,31 +833,51 @@ export function invalidateSyncCache(repo, issueNumber) {
 export function resetRelayCachesForTest() {
   memoryBuckets.clear()
   syncSummaryCache.clear()
+  threadSigningKey = null
 }
 
-async function readJsonBodyWithLimit(request) {
-  const contentLength = Number.parseInt(request.headers.get('content-length') || '0', 10)
-  if (Number.isFinite(contentLength) && contentLength > MAX_BODY_BYTES) {
+async function readRateLimitedJsonBody(request, env, prefix, max, rateError) {
+  const length = request.headers.get('Content-Length')
+  if (length !== null && !/^\d+$/.test(length)) {
+    return { errorResponse: jsonResponse({ ok: false, error: '请求体长度无效' }, 400) }
+  }
+  if (Number(length) > MAX_BODY_BYTES) {
     return { errorResponse: jsonResponse({ ok: false, error: '提交内容体积过大' }, 413) }
   }
+  if (!(await checkRateLimit(getClientIp(request), env, prefix, max))) {
+    return { errorResponse: jsonResponse({ ok: false, error: rateError }, 429) }
+  }
 
-  let rawText
-  if (typeof request.arrayBuffer === 'function') {
-    const rawBytes = new Uint8Array(await request.arrayBuffer())
-    if (rawBytes.byteLength > MAX_BODY_BYTES) {
-      return { errorResponse: jsonResponse({ ok: false, error: '提交内容体积过大' }, 413) }
-    }
-    rawText = new TextDecoder().decode(rawBytes)
-  } else {
-    rawText = await request.text()
-    if (new TextEncoder().encode(rawText).byteLength > MAX_BODY_BYTES) {
-      return { errorResponse: jsonResponse({ ok: false, error: '提交内容体积过大' }, 413) }
+  let rawBytes = new Uint8Array(0)
+  let used = 0
+  const reader = request.body?.getReader()
+  if (reader) {
+    try {
+      while (true) {
+        const { done, value } = await reader.read()
+        if (done) break
+        const nextSize = used + value.byteLength
+        if (nextSize > MAX_BODY_BYTES) {
+          void reader.cancel().catch(() => {})
+          return { errorResponse: jsonResponse({ ok: false, error: '提交内容体积过大' }, 413) }
+        }
+        if (nextSize > rawBytes.length) {
+          const capacity = Math.min(MAX_BODY_BYTES, Math.max(4096, nextSize, rawBytes.length * 2))
+          const expanded = new Uint8Array(capacity)
+          expanded.set(rawBytes)
+          rawBytes = expanded
+        }
+        rawBytes.set(value, used)
+        used = nextSize
+      }
+    } finally {
+      reader.releaseLock()
     }
   }
 
   let body
   try {
-    body = JSON.parse(rawText)
+    body = JSON.parse(new TextDecoder().decode(rawBytes.subarray(0, used)))
   } catch {
     return { errorResponse: jsonResponse({ ok: false, error: '请求体 JSON 格式不正确' }, 400) }
   }
@@ -923,6 +1041,10 @@ async function handleGetThreadDetail(issueNumber, request, url, env) {
   })
 }
 
+function isUpstreamTimeoutError(err) {
+  return Boolean(err && (err.name === 'TimeoutError' || err.name === 'AbortError'))
+}
+
 async function handlePostThreadComment(issueNumber, request, url, env) {
   if (!env || !env.GITHUB_TOKEN) {
     return jsonResponse({ ok: false, error: '反馈中转服务尚未配置 GITHUB_TOKEN' }, 503)
@@ -937,7 +1059,8 @@ async function handlePostThreadComment(issueNumber, request, url, env) {
     return jsonResponse({ ok: false, error: '无权访问该反馈凭据' }, 403)
   }
 
-  const parsedJson = await readJsonBodyWithLimit(request)
+  const replyMax = parsePositiveInt(env.REPLY_RATE_LIMIT_MAX, 10)
+  const parsedJson = await readRateLimitedJsonBody(request, env, 'rl_reply', replyMax, '回复过于频繁，请稍后再试')
   if (parsedJson.errorResponse) return parsedJson.errorResponse
   const body = parsedJson.body
 
@@ -964,12 +1087,6 @@ async function handlePostThreadComment(issueNumber, request, url, env) {
     return jsonResponse({ ok: false, error: IMAGE_STORAGE_UNAVAILABLE_ERROR }, 503)
   }
 
-  const replyMax = parsePositiveInt(env.REPLY_RATE_LIMIT_MAX, 10)
-  const allowed = await checkRateLimit(getClientIp(request), env, 'rl_reply', replyMax)
-  if (!allowed) {
-    return jsonResponse({ ok: false, error: '回复过于频繁，请稍后再试' }, 429)
-  }
-
   const repo = (env.GITHUB_REPO || DEFAULT_REPO).trim()
   let issueCheck
   try {
@@ -991,16 +1108,9 @@ async function handlePostThreadComment(issueNumber, request, url, env) {
     return jsonResponse({ ok: false, error: '该反馈已关闭，如有新问题请提交新反馈' }, 409)
   }
 
-  const uploadedImages = []
-  if (parsedImages.length > 0) {
-    try {
-      for (const image of parsedImages) {
-        uploadedImages.push(await storeImage(image, storage, env))
-      }
-    } catch {
-      await cleanupUploadedImages(uploadedImages, env)
-      return jsonResponse({ ok: false, error: '图片上传失败，请稍后重试' }, 502)
-    }
+  const uploadedImages = await uploadImages(parsedImages, storage, env)
+  if (!uploadedImages) {
+    return jsonResponse({ ok: false, error: '图片上传失败，请稍后重试' }, 502)
   }
 
   const configuredPublicBase =
@@ -1015,8 +1125,15 @@ async function handlePostThreadComment(issueNumber, request, url, env) {
       method: 'POST',
       headers: githubHeaders(env.GITHUB_TOKEN, true),
       body: JSON.stringify({ body: commentMarkdown }),
+      signal: AbortSignal.timeout(8000),
     })
-  } catch {
+  } catch (err) {
+    if (isUpstreamTimeoutError(err)) {
+      return jsonResponse(
+        { ok: false, error: '发送回复超时，回复可能已提交成功，请先刷新「我的反馈」确认后再决定是否重试' },
+        504,
+      )
+    }
     await cleanupUploadedImages(uploadedImages, env)
     return jsonResponse({ ok: false, error: '发送回复暂时不可用（上游网络异常），请稍后重试' }, 502)
   }
@@ -1031,6 +1148,11 @@ async function handlePostThreadComment(issueNumber, request, url, env) {
 
   const createdComment = await ghResp.json()
   invalidateSyncCache(repo, issueNumber)
+  try {
+    await globalThis.caches?.default?.delete(getEdgeSyncKey(url.origin, repo, issueNumber))
+  } catch {
+    // The local entry is gone. An edge entry will be revalidated after its freshness window.
+  }
   const parsedComment = parseCommentItem(
     {
       ...createdComment,
@@ -1049,12 +1171,13 @@ async function handlePostThreadComment(issueNumber, request, url, env) {
   )
 }
 
-async function handleSyncThreads(request, env) {
+async function handleSyncThreads(request, url, env) {
   if (!env || !env.GITHUB_TOKEN) {
     return jsonResponse({ ok: false, error: '反馈中转服务尚未配置 GITHUB_TOKEN' }, 503)
   }
 
-  const parsedJson = await readJsonBodyWithLimit(request)
+  const syncMax = parsePositiveInt(env.SYNC_RATE_LIMIT_MAX, 30)
+  const parsedJson = await readRateLimitedJsonBody(request, env, 'rl_sync', syncMax, '同步过于频繁，请稍后再试')
   if (parsedJson.errorResponse) return parsedJson.errorResponse
   const body = parsedJson.body
 
@@ -1066,12 +1189,6 @@ async function handleSyncThreads(request, env) {
   }
   if (body.items.length === 0) {
     return jsonResponse({ ok: true, items: [] })
-  }
-
-  const syncMax = parsePositiveInt(env.SYNC_RATE_LIMIT_MAX, 30)
-  const allowed = await checkRateLimit(getClientIp(request), env, 'rl_sync', syncMax)
-  if (!allowed) {
-    return jsonResponse({ ok: false, error: '同步过于频繁，请稍后再试' }, 429)
   }
 
   const repo = (env.GITHUB_REPO || DEFAULT_REPO).trim()
@@ -1089,23 +1206,29 @@ async function handleSyncThreads(request, env) {
     validItems.push(num)
   }
 
-  const results = await Promise.all(
-    validItems.map(async (issueNumber) => {
+  const results = new Array(validItems.length)
+  let nextIndex = 0
+  // Cache API and fetch share the free Worker's 50-subrequest budget. Reserve two
+  // GitHub calls per item, plus two KV calls, and allow one edge read/write pair per slot.
+  let edgeSlots = globalThis.caches?.default ? 24 - validItems.length : 0
+  const runners = Array.from({ length: Math.min(SYNC_CONCURRENCY, validItems.length) }, async () => {
+    while (nextIndex < validItems.length) {
+      const index = nextIndex++
+      const issueNumber = validItems[index]
       const cacheKey = `${repo}#${issueNumber}`
-      const cached = getCachedSyncSummary(cacheKey)
-      if (cached) return cached
-
-      try {
-        const fetched = await fetchIssueAndComments(repo, issueNumber, env.GITHUB_TOKEN, true)
-        if (fetched.notFound || fetched.upstreamErrorStatus) return null
-        const summary = buildSyncSummary(fetched.issue, fetched.comments, repo)
-        setCachedSyncSummary(cacheKey, summary)
-        return summary
-      } catch {
-        return null
+      const cached = syncSummaryCache.get(cacheKey)
+      const age = cached ? Date.now() - cached.cachedAt : Infinity
+      if (age <= SYNC_CACHE_TTL_MS) {
+        results[index] = buildSyncSummary(cached)
+        continue
       }
-    }),
-  )
+      const edgeKey = edgeSlots > 0 ? getEdgeSyncKey(url.origin, repo, issueNumber) : null
+      if (edgeKey) edgeSlots -= 1
+      const staleEntry = age <= SYNC_ETAG_TTL_SEC * 1000 ? cached : null
+      results[index] = await resolveSyncSummary(repo, issueNumber, env.GITHUB_TOKEN, cacheKey, staleEntry, edgeKey)
+    }
+  })
+  await Promise.all(runners)
 
   return jsonResponse({
     ok: true,
@@ -1113,8 +1236,58 @@ async function handleSyncThreads(request, env) {
   })
 }
 
+async function handleGetImage(request, url, match, env, ctx) {
+  const isHead = request.method === 'HEAD'
+  const key = new Request(new URL(url.pathname, url.origin))
+  const cached = await readEdgeCache(key)
+  if (cached) {
+    const headers = new Headers(cached.headers)
+    headers.set('Cache-Control', IMAGE_CLIENT_CACHE_CONTROL)
+    if (isHead) void cached.body?.cancel().catch(() => {})
+    return new Response(isHead ? null : cached.body, { headers })
+  }
+
+  const [, filename, ext] = match
+  const found = await readImageFromStorage(filename, EXT_TO_CONTENT_TYPE[ext.toLowerCase()], env)
+  if (!found) {
+    const missing = jsonResponse({ ok: false, error: '图片不存在或已过期' }, 404)
+    return isHead ? new Response(null, missing) : missing
+  }
+
+  const headers = new Headers({
+    'Content-Type': found.contentType,
+    'X-Content-Type-Options': 'nosniff',
+    'Content-Security-Policy': "default-src 'none'; sandbox",
+    'Cache-Control': IMAGE_CLIENT_CACHE_CONTROL,
+    'Cross-Origin-Resource-Policy': 'cross-origin',
+    ...corsHeaders(),
+  })
+  if (isHead) {
+    void found.body.cancel?.().catch(() => {})
+    return new Response(null, { headers })
+  }
+  const response = new Response(found.body, { headers })
+  if (globalThis.caches?.default) {
+    headers.set('Cache-Control', `public, max-age=${IMAGE_EDGE_TTL_SEC}`)
+    const write = writeEdgeCache(key, new Response(response.clone().body, { headers }))
+    if (ctx) ctx.waitUntil(write)
+    else await write
+  }
+  return response
+}
+
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
+    try {
+      return await routeRequest(request, env, ctx)
+    } catch {
+      console.error('Unhandled feedback relay request failure')
+      return jsonResponse({ ok: false, error: '反馈中转服务暂时不可用，请稍后重试' }, 500)
+    }
+  },
+}
+
+async function routeRequest(request, env, ctx) {
     const url = new URL(request.url)
 
     if (request.method === 'OPTIONS') {
@@ -1134,39 +1307,22 @@ export default {
       })
     }
 
-    if (request.method === 'GET') {
+    if (request.method === 'GET' || request.method === 'HEAD') {
       const rawPathname = getRawPathname(request.url)
       const imageMatch = rawPathname === url.pathname ? IMAGE_PATH_REGEX.exec(url.pathname) : null
       if (imageMatch) {
-        const filename = imageMatch[1]
-        const ext = imageMatch[2].toLowerCase()
-        const fallbackContentType = EXT_TO_CONTENT_TYPE[ext] || 'application/octet-stream'
-        const found = await readImageFromStorage(filename, fallbackContentType, env)
-        if (!found) {
-          return jsonResponse({ ok: false, error: '图片不存在或已过期' }, 404)
-        }
-        return new Response(found.body, {
-          status: 200,
-          headers: {
-            'Content-Type': found.contentType,
-            'X-Content-Type-Options': 'nosniff',
-            'Content-Security-Policy': "default-src 'none'; sandbox",
-            'Cache-Control': 'public, max-age=31536000, immutable',
-            'Cross-Origin-Resource-Policy': 'cross-origin',
-            ...corsHeaders(),
-          },
-        })
+        return handleGetImage(request, url, imageMatch, env, ctx)
       }
 
       const threadMatch = rawPathname === url.pathname ? THREAD_DETAIL_PATH_REGEX.exec(url.pathname) : null
-      if (threadMatch) {
+      if (request.method === 'GET' && threadMatch) {
         const issueNumber = Number.parseInt(threadMatch[1], 10)
         return handleGetThreadDetail(issueNumber, request, url, env)
       }
     }
 
     if (request.method === 'POST' && url.pathname === '/v1/feedback/sync') {
-      return handleSyncThreads(request, env)
+      return handleSyncThreads(request, url, env)
     }
 
     if (request.method === 'POST') {
@@ -1187,7 +1343,7 @@ export default {
       return jsonResponse({ ok: false, error: '反馈中转服务尚未配置 GITHUB_TOKEN' }, 503)
     }
 
-    const parsedJson = await readJsonBodyWithLimit(request)
+    const parsedJson = await readRateLimitedJsonBody(request, env, 'rl', null, '提交过于频繁，请稍后再试')
     if (parsedJson.errorResponse) return parsedJson.errorResponse
     const body = parsedJson.body
 
@@ -1221,22 +1377,9 @@ export default {
       return jsonResponse({ ok: false, error: IMAGE_STORAGE_UNAVAILABLE_ERROR }, 503)
     }
 
-    const allowed = await checkRateLimit(getClientIp(request), env, 'rl')
-    if (!allowed) {
-      return jsonResponse({ ok: false, error: '提交过于频繁，请稍后再试' }, 429)
-    }
-
-    const uploadedImages = []
-    if (parsedImages.length > 0) {
-      try {
-        for (const image of parsedImages) {
-          const stored = await storeImage(image, storage, env)
-          uploadedImages.push(stored)
-        }
-      } catch {
-        await cleanupUploadedImages(uploadedImages, env)
-        return jsonResponse({ ok: false, error: '图片上传失败，请稍后重试' }, 502)
-      }
+    const uploadedImages = await uploadImages(parsedImages, storage, env)
+    if (!uploadedImages) {
+      return jsonResponse({ ok: false, error: '图片上传失败，请稍后重试' }, 502)
     }
 
     const configuredPublicBase =
@@ -1253,8 +1396,15 @@ export default {
         method: 'POST',
         headers: githubHeaders(env.GITHUB_TOKEN, true),
         body: JSON.stringify(issuePayload),
+        signal: AbortSignal.timeout(8000),
       })
-    } catch {
+    } catch (err) {
+      if (isUpstreamTimeoutError(err)) {
+        return jsonResponse(
+          { ok: false, error: '反馈提交超时，请稍后再试；若重复提交我们会自动合并处理' },
+          504,
+        )
+      }
       await cleanupUploadedImages(uploadedImages, env)
       return jsonResponse(
         { ok: false, error: '反馈提交暂时不可用（上游网络异常），请稍后重试' },
@@ -1294,5 +1444,4 @@ export default {
       },
       201,
     )
-  },
 }

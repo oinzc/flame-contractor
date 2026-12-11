@@ -115,6 +115,175 @@ async function withMockFetch(mockImpl, fn) {
   }
 }
 
+async function withMockEdgeCache(fn) {
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'caches')
+  const entries = new Map()
+  let calls = 0
+  Object.defineProperty(globalThis, 'caches', { configurable: true, value: { default: {
+    async match(key) { calls += 1; return entries.get(key.url)?.clone() },
+    async put(key, value) { calls += 1; entries.set(key.url, value.clone()) },
+    async delete(key) { calls += 1; return entries.delete(key.url) },
+  } } })
+  try {
+    await fn({ entries, get calls() { return calls } })
+  } finally {
+    if (original) Object.defineProperty(globalThis, 'caches', original)
+    else delete globalThis.caches
+  }
+}
+
+test('请求体读取之前检查声明大小和限流，KV 读写异常回退且保留已用额度', async () => {
+  resetRelayCachesForTest()
+  const ip = nextClientIp()
+  let kvReads = 0
+  let kvWrites = 0
+  let bodyReads = 0
+  const env = { GITHUB_TOKEN: 'test', RATE_LIMIT_MAX: '2', RATE_LIMIT_KV: {
+    async get() {
+      kvReads += 1
+      if (kvReads === 2) throw new Error('KV get unavailable')
+      return '0'
+    },
+    async put() { kvWrites += 1; throw new Error('KV put unavailable') },
+  } }
+  function request(contentLength) {
+    const headers = { 'CF-Connecting-IP': ip }
+    if (contentLength !== undefined) headers['Content-Length'] = contentLength
+    return new Request('https://feedback.example.com/v1/feedback', {
+      method: 'POST', headers, duplex: 'half', body: new ReadableStream({
+        pull(controller) {
+          bodyReads += 1
+          controller.enqueue(new TextEncoder().encode('{'))
+          controller.close()
+        },
+      }, { highWaterMark: 0 }),
+    })
+  }
+  assert.equal((await worker.fetch(request(String(4 * 1024 * 1024 + 1)), env)).status, 413)
+  assert.equal(kvReads, 0)
+  assert.equal((await worker.fetch(request(), env)).status, 400)
+  assert.equal((await worker.fetch(request(), env)).status, 400)
+  assert.equal((await worker.fetch(request(), env)).status, 429)
+  assert.equal(kvWrites, 1)
+  assert.equal(bodyReads, 2)
+})
+
+test('顶层捕获流和图片存储异常，返回 JSON 与 CORS', async () => {
+  const request = new Request('https://feedback.example.com/v1/feedback', {
+    method: 'POST', duplex: 'half', body: new ReadableStream({
+      pull(controller) { controller.error(new Error('stream unavailable')) },
+    }),
+  })
+  const failedBody = await worker.fetch(request, { GITHUB_TOKEN: 'test' })
+  const failedImage = await worker.fetch(new Request('https://feedback.example.com/v1/images/12345678-1234-1234-1234-123456789012.png'), {
+    FEEDBACK_IMAGES_R2: { async get() { throw new Error('storage unavailable') } },
+  })
+  for (const response of [failedBody, failedImage]) {
+    assert.equal(response.status, 500)
+    assert.equal(response.headers.get('Access-Control-Allow-Origin'), '*')
+    assert.equal((await response.json()).ok, false)
+  }
+})
+
+test('截图并行写入，部分失败后清理由其他并行写入生成的对象', async () => {
+  const r2 = createMockR2()
+  const originalPut = r2.put.bind(r2)
+  let started = 0
+  r2.put = async (...args) => {
+    started += 1
+    assert.equal(args[0].endsWith('.png'), true)
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.equal(started, 3)
+    if (args[1].length === PNG_BYTES.length + 1) throw new Error('one write failed')
+    await originalPut(...args)
+  }
+  const request = makeFeedbackRequest({
+    content: '验证部分截图上传失败的回滚',
+    images: [PNG_BYTES, Uint8Array.from([...PNG_BYTES, 0]), PNG_BYTES].map((bytes) => ({ dataBase64: toBase64(bytes) })),
+  })
+  const response = await worker.fetch(request, { GITHUB_TOKEN: 'test', FEEDBACK_IMAGES_R2: r2 })
+  assert.equal(response.status, 502)
+  assert.equal(started, 3)
+  assert.equal(r2.store.size, 0)
+  assert.equal(r2.deleted.length, 2)
+})
+
+test('图片 GET 和 HEAD 共享边缘缓存，HEAD 只返回响应头', async () => {
+  await withMockEdgeCache(async () => {
+    const filename = '12345678-1234-1234-1234-123456789012.png'
+    const url = `https://feedback.example.com/v1/images/${filename}`
+    const r2 = createMockR2()
+    await r2.put(filename, PNG_BYTES, { httpMetadata: { contentType: 'image/png' } })
+    let reads = 0
+    const env = { FEEDBACK_IMAGES_R2: { get(key) { reads += 1; return r2.get(key) } } }
+    const resp = await worker.fetch(new Request(url), env)
+    assert.deepEqual(new Uint8Array(await resp.arrayBuffer()), PNG_BYTES)
+    const head = await worker.fetch(new Request(`${url}?v=1`, { method: 'HEAD' }), env)
+    assert.equal(head.status, 200)
+    assert.equal(head.headers.get('Content-Type'), 'image/png')
+    assert.equal(head.headers.get('Access-Control-Allow-Origin'), '*')
+    assert.equal(await head.text(), '')
+    const cached = await worker.fetch(new Request(url), env)
+    assert.deepEqual(new Uint8Array(await cached.arrayBuffer()), PNG_BYTES)
+    assert.equal(reads, 1)
+  })
+})
+
+test('同步限制并发至五路，命中边缘缓存并用 ETag 复用未变更的反馈', async (t) => {
+  resetRelayCachesForTest()
+  let now = 1_800_000_000_000
+  t.mock.method(Date, 'now', () => now)
+  const env = { GITHUB_TOKEN: 'test', THREAD_TOKEN_SECRET: 'test-sync' }
+  const items = await Promise.all(Array.from({ length: 20 }, async (_, index) => {
+    const issueNumber = index + 1
+    return { issueNumber, threadToken: await createThreadToken(issueNumber, env) }
+  }))
+  function sync(itemsToSync) {
+    return worker.fetch(makeFeedbackRequest({ items: itemsToSync }, { url: 'https://feedback.example.com/v1/feedback/sync' }), env)
+  }
+  let active = 0
+  let peak = 0
+  let calls = 0
+  let comments = 0
+  let conditional = 0
+  await withMockEdgeCache(async (edge) => withMockFetch(async (url, options) => {
+    assert.ok(options.signal instanceof AbortSignal)
+    calls += 1
+    active += 1
+    peak = Math.max(peak, active)
+    await new Promise((resolve) => setImmediate(resolve))
+    active -= 1
+    const path = new URL(url).pathname
+    const number = Number(path.split('/')[5])
+    const isComments = path.endsWith('/comments')
+    if (isComments) comments += 1
+    const etag = isComments ? '"comments-v1"' : '"issue-v1"'
+    if (new Headers(options.headers).get('If-None-Match') === etag) {
+      conditional += 1
+      return new Response(null, { status: 304 })
+    }
+    const value = isComments ? [{ id: 10, body: '最新回复' }] : {
+      number, title: '本地测试反馈', comments: number === 2 ? 0 : 1, labels: ['in-app-feedback'],
+    }
+    return Response.json(value, { headers: { ETag: etag } })
+  }, async () => {
+    const first = await (await sync(items)).json()
+    assert.equal(first.items.length, 20)
+    assert.equal(peak, 5)
+    assert.equal(comments, 19)
+    assert.ok(calls + edge.calls <= 48)
+    resetRelayCachesForTest()
+    const warm = await (await sync(items.slice(0, 2))).json()
+    assert.deepEqual(warm.items, first.items.slice(0, 2))
+    assert.equal(calls, 39)
+    now += 61_000
+    resetRelayCachesForTest()
+    const refreshed = await (await sync(items.slice(0, 2))).json()
+    assert.deepEqual(refreshed.items, warm.items)
+    assert.equal(conditional, 3)
+  }))
+})
+
 test('GET /health 与 GET / 返回存储能力与配置状态字段', async () => {
   const cases = [
     {
@@ -1481,6 +1650,66 @@ test('POST /v1/feedback/sync 仅同步验签通过的工单、区分 latestOther
       )
       assert.equal(secondResp.status, 200)
       assert.equal(ghIssueCalls, 1)
+    },
+  )
+})
+
+test('上游 GitHub 超时（TimeoutError）返回 504 且保留已上传图片，避免工单/回复慢成功后外链失效', async () => {
+  resetRelayCachesForTest()
+  const r2 = createMockR2()
+  const env = {
+    GITHUB_TOKEN: 'ghp_test_timeout',
+    THREAD_TOKEN_SECRET: 'secret-timeout',
+    FEEDBACK_IMAGES_R2: r2,
+  }
+  const token77 = await createThreadToken(77, env)
+
+  await withMockFetch(
+    async (url, init) => {
+      if (url.endsWith('/issues/77') && (!init || !init.method || init.method === 'GET')) {
+        return new Response(
+          JSON.stringify({
+            number: 77,
+            title: '[Bug] 超时保图验证',
+            state: 'open',
+            locked: false,
+            labels: [{ name: 'in-app-feedback' }],
+          }),
+          { status: 200 },
+        )
+      }
+      throw new DOMException('The operation timed out.', 'TimeoutError')
+    },
+    async () => {
+      const issueResp = await worker.fetch(
+        makeFeedbackRequest({
+          content: '创建工单超时不应删掉刚上传的图片',
+          images: [{ name: 'issue-timeout.jpg', mimeType: 'image/jpeg', dataBase64: toBase64(JPEG_BYTES) }],
+        }),
+        env,
+      )
+      assert.equal(issueResp.status, 504)
+      assert.equal(r2.deleted.length, 0)
+      assert.equal(r2.store.size, 1)
+
+      const commentResp = await worker.fetch(
+        new Request('https://feedback.example.com/v1/feedback/77/comments', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Feedback-Token': token77,
+            'CF-Connecting-IP': nextClientIp(),
+          },
+          body: JSON.stringify({
+            content: '追加回复超时也不应删掉刚上传的图片',
+            images: [{ name: 'reply-timeout.jpg', mimeType: 'image/jpeg', dataBase64: toBase64(JPEG_BYTES) }],
+          }),
+        }),
+        env,
+      )
+      assert.equal(commentResp.status, 504)
+      assert.equal(r2.deleted.length, 0)
+      assert.equal(r2.store.size, 2)
     },
   )
 })
