@@ -15,6 +15,7 @@ import {
   type GlassToastRecord,
 } from '../src/components/liquid-glass/policy.ts'
 import { deriveTargetDayMap, mergeAccountSendPreview } from '../src/lib/workspace.ts'
+import { resolvePreferredAccountId } from '../src/hooks/useWorkspaceUrlState.ts'
 
 test('flame sweep palette preserves brand ember-to-violet chromatic dispersion stops', () => {
   assert.deepEqual(FLAME_SWEEP_COLORS, ['#ff5a1f', '#ff8c2a', '#ffc46b', '#7c5cff'])
@@ -99,7 +100,7 @@ test('evaluateSlideRelease confirms past threshold or fast flick and springs bac
   )
 })
 
-test('evaluateSlideKeyAction steps, holds, resets, and confirms cleanly', () => {
+test('evaluateSlideKeyAction steps, holds, resets, confirms, and blocks repeat confirmations', () => {
   assert.deepEqual(evaluateSlideKeyAction('ArrowRight', 0), { mode: 'keys', nextProgress: 0.1 })
   assert.deepEqual(evaluateSlideKeyAction('PageUp', 0.8), { mode: 'confirm', nextProgress: 1 })
   assert.deepEqual(evaluateSlideKeyAction('ArrowLeft', 0.1), { mode: 'reset', nextProgress: 0 })
@@ -108,9 +109,23 @@ test('evaluateSlideKeyAction steps, holds, resets, and confirms cleanly', () => 
   assert.deepEqual(evaluateSlideKeyAction(' ', 0.3), { mode: 'hold', nextProgress: 0.3 })
   assert.deepEqual(evaluateSlideKeyAction('Enter', 0.3), { mode: 'hold', nextProgress: 0.3 })
   assert.deepEqual(evaluateSlideKeyAction('Tab', 0.3), { mode: 'ignore', nextProgress: 0.3 })
+  // Key-repeat events must never auto-confirm after an auto-reset or held key
+  assert.deepEqual(evaluateSlideKeyAction('End', 0, true), { mode: 'ignore', nextProgress: 0 })
+  assert.deepEqual(evaluateSlideKeyAction(' ', 0, true), { mode: 'ignore', nextProgress: 0 })
+  assert.deepEqual(evaluateSlideKeyAction('Enter', 0, true), { mode: 'ignore', nextProgress: 0 })
+  assert.deepEqual(evaluateSlideKeyAction('ArrowRight', 0.95, true), { mode: 'ignore', nextProgress: 0.95 })
+  assert.deepEqual(evaluateSlideKeyAction('ArrowRight', 0.2, true), { mode: 'keys', nextProgress: 0.3 })
 })
 
-test('reduceSlideConfirmState enforces idle -> pending -> success/reject lifecycle', () => {
+test('resolvePreferredAccountId respects URL query account before localStorage and first account fallback', () => {
+  const accounts = [{ id: 'acc-a' }, { id: 'acc-b' }]
+  assert.equal(resolvePreferredAccountId(accounts, '?account=acc-b&view=targets', 'acc-a'), 'acc-b')
+  assert.equal(resolvePreferredAccountId(accounts, '?account=missing', 'acc-b'), 'acc-b')
+  assert.equal(resolvePreferredAccountId(accounts, '', 'missing'), 'acc-a')
+  assert.equal(resolvePreferredAccountId([], '?account=acc-b', 'acc-a'), '')
+})
+
+test('reduceSlideConfirmState policy enforces idle -> pending -> success/reject lifecycle', () => {
   const pending = reduceSlideConfirmState(INITIAL_SLIDE_MACHINE_STATE, { type: 'commit' })
   assert.deepEqual(pending, { phase: 'pending', failed: false, locked: true })
 
@@ -159,7 +174,7 @@ test('reduceToastQueue deduplicates, caps stack size, and dismisses by id or ded
   assert.deepEqual(reduceToastQueue(queue, { type: 'clear' }), [])
 })
 
-test('force-resend slide confirmation still preserves unknown_requires_review safety boundary', () => {
+test('mergeAccountSendPreview keeps unknown_requires_review targets skipped during force-resend', () => {
   const mkTarget = (id: string, name: string) => ({
     id,
     accountId: 'a1',

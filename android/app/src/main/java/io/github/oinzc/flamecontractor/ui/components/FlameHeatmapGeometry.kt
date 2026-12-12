@@ -1,7 +1,49 @@
 package io.github.oinzc.flamecontractor.ui.components
 
 import androidx.compose.runtime.Immutable
+import kotlin.math.abs
 import kotlin.math.floor
+
+internal enum class HeatmapDragDecision {
+    UNDECIDED,
+    CLAIM_HORIZONTAL_SCRUB,
+    YIELD_VERTICAL_SCROLL,
+}
+
+/**
+ * 方向感知的热力图滑扫判定：仅在水平位移明显占优（超过触控阈值且 `|dx| > |dy| * 1.25`）时认领水平滑扫，
+ * 避免斜向上下滚动页面时被热力图抢占纵向滚动手势。
+ */
+internal fun evaluateHeatmapDragDirection(
+    totalDxPx: Float,
+    totalDyPx: Float,
+    touchSlopPx: Float,
+): HeatmapDragDecision {
+    val absX = abs(totalDxPx)
+    val absY = abs(totalDyPx)
+    if (absX < touchSlopPx && absY < touchSlopPx) return HeatmapDragDecision.UNDECIDED
+    return if (absX > absY * 1.25f && absX >= touchSlopPx) {
+        HeatmapDragDecision.CLAIM_HORIZONTAL_SCRUB
+    } else {
+        HeatmapDragDecision.YIELD_VERTICAL_SCROLL
+    }
+}
+
+/**
+ * 供单 Canvas 热力图 TalkBack 自定义操作与方向键步进使用的纯函数日期索引跳转。
+ */
+internal fun <T> stepSelectableHeatmapItem(
+    items: List<T>,
+    currentIndex: Int,
+    delta: Int,
+): T? {
+    if (items.isEmpty()) return null
+    if (currentIndex !in items.indices) {
+        return items.last()
+    }
+    val next = (currentIndex + delta).coerceIn(0, items.lastIndex)
+    return items[next]
+}
 
 @Immutable
 data class HeatmapCellCoord(

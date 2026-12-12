@@ -79,34 +79,58 @@ function SendAccountContent({
   const canStart =
     account.enabled && account.status === 'healthy' && !loading && willSendCount > 0 && !submitting
 
-  function handleStartSend() {
+  async function handleStartSend(throwOnNonOk = false) {
     const signal = lifetime.current
-    if (!signal || signal.aborted || !canStart) return
+    if (!signal || signal.aborted || !canStart) {
+      if (throwOnNonOk) throw new Error('当前不可发起发送')
+      return
+    }
     setSubmitting(true)
+    setError(null)
     toast.push({
       tone: force ? 'warn' : 'info',
       message: force
-        ? `已发起「${account.displayName}」全量强制重发（${willSendCount} 位）`
+        ? `已受理「${account.displayName}」全量强制重发（${willSendCount} 位），正在执行…`
         : `已发起「${account.displayName}」今日群发（${willSendCount} 位）`,
     })
-    // Start root-level send task; user may keep drawer open or close it freely
-    void tasks.runAccountSend(accountId, force)
-      .catch((err) => {
-        if (!signal.aborted) {
-          const msg = err instanceof ApiError ? err.message : '发起发送失败'
-          setError(msg)
-          toast.push({ tone: 'error', message: msg })
-        }
-      })
-      .finally(() => {
-        if (!signal.aborted) setSubmitting(false)
-      })
-    if (force) {
-      window.setTimeout(() => {
-        if (!signal.aborted) onClose()
-      }, 360)
-    } else {
+    if (!force) {
+      void tasks.runAccountSend(accountId, false)
+        .catch((err) => {
+          if (!signal.aborted) {
+            const msg = err instanceof ApiError ? err.message : '发起发送失败'
+            setError(msg)
+            toast.push({ tone: 'error', message: msg })
+          }
+        })
+        .finally(() => {
+          if (!signal.aborted) setSubmitting(false)
+        })
       onClose()
+      return
+    }
+    try {
+      const res = await tasks.runAccountSend(accountId, true)
+      if (signal.aborted) return
+      if (res?.overall === 'ok') {
+        toast.push({ tone: 'ok', message: `「${account.displayName}」全量强制重发已完成` })
+        window.setTimeout(() => {
+          if (!signal.aborted) onClose()
+        }, 520)
+        return
+      }
+      const msg = res?.detail ?? '强制重发未全部成功或存在待人工复核项，请在记录中核对'
+      setError(msg)
+      toast.push({ tone: res ? 'warn' : 'error', message: msg })
+      if (throwOnNonOk) throw new Error(msg)
+    } catch (err) {
+      if (!signal.aborted) {
+        const msg = err instanceof ApiError || err instanceof Error ? err.message : '发起强制重发失败'
+        setError(msg)
+        toast.push({ tone: 'error', message: msg })
+      }
+      if (throwOnNonOk) throw err
+    } finally {
+      if (!signal.aborted) setSubmitting(false)
     }
   }
 
@@ -127,11 +151,11 @@ function SendAccountContent({
       <GlassSlideToConfirm
         size="sm"
         tone="ember"
-        disabled={!canStart}
-        pendingLabel="正在加入发送队列…"
-        successLabel="已发起强制重发"
-        errorLabel="发起失败，请重试"
-        onConfirm={handleStartSend}
+        disabled={!canStart && !submitting}
+        pendingLabel="正在执行强制重发…"
+        successLabel="强制重发已完成"
+        errorLabel="发送未全部成功，请核对"
+        onConfirm={() => handleStartSend(true)}
       >
         {canStart ? `右滑确认全量强制重发 (${willSendCount} 位)` : '当前无可强制重发好友'}
       </GlassSlideToConfirm>

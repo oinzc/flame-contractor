@@ -74,4 +74,12 @@ class LiquidGlassEngineTest {
         assertTrue(SlideToConfirmMath.hintLabelAlpha(0.3f) in 0.4f..0.6f)
         assertEquals(0f, SlideToConfirmMath.hintLabelAlpha(0.75f), 0.0001f)
     }
+
+    @Test
+    fun `backdrop recording is skipped on API 26-30 fallback or when no glass consumer is active`() {
+        assertFalse(shouldRecordLiquidBackdrop(renderEffectSupported = false, activeConsumerCount = 0))
+        assertFalse(shouldRecordLiquidBackdrop(renderEffectSupported = false, activeConsumerCount = 3))
+        assertFalse(shouldRecordLiquidBackdrop(renderEffectSupported = true, activeConsumerCount = 0))
+        assertTrue(shouldRecordLiquidBackdrop(renderEffectSupported = true, activeConsumerCount = 1))
+    }
 }

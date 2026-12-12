@@ -156,4 +156,28 @@ class FlameHeatmapGeometryTest {
             metrics.hitTest(xPx = 9999f, yPx = 9999f, clampForScrub = true),
         )
     }
+
+    @Test
+    fun `evaluateHeatmapDragDirection yields vertical or diagonal scroll and claims clear horizontal scrub`() {
+        val slop = 18f
+        assertEquals(HeatmapDragDecision.UNDECIDED, evaluateHeatmapDragDirection(10f, 12f, slop))
+        // Diagonal upward scroll crossing slop on both axes must yield to outer vertical scroll
+        assertEquals(HeatmapDragDecision.YIELD_VERTICAL_SCROLL, evaluateHeatmapDragDirection(20f, -22f, slop))
+        assertEquals(HeatmapDragDecision.YIELD_VERTICAL_SCROLL, evaluateHeatmapDragDirection(20f, -18f, slop))
+        assertEquals(HeatmapDragDecision.YIELD_VERTICAL_SCROLL, evaluateHeatmapDragDirection(4f, -25f, slop))
+        // Clearly horizontal scrub claims gesture
+        assertEquals(HeatmapDragDecision.CLAIM_HORIZONTAL_SCRUB, evaluateHeatmapDragDirection(26f, -6f, slop))
+        assertEquals(HeatmapDragDecision.CLAIM_HORIZONTAL_SCRUB, evaluateHeatmapDragDirection(-30f, 10f, slop))
+    }
+
+    @Test
+    fun `stepSelectableHeatmapItem steps across dates cleanly for TalkBack and keyboard accessibility`() {
+        val days = listOf("12-10", "12-11", "12-12", "12-13")
+        assertEquals("12-13", stepSelectableHeatmapItem(days, currentIndex = -1, delta = -1))
+        assertEquals("12-12", stepSelectableHeatmapItem(days, currentIndex = 3, delta = -1))
+        assertEquals("12-10", stepSelectableHeatmapItem(days, currentIndex = 0, delta = -1))
+        assertEquals("12-13", stepSelectableHeatmapItem(days, currentIndex = 2, delta = +1))
+        assertEquals("12-13", stepSelectableHeatmapItem(days, currentIndex = 3, delta = +1))
+        assertNull(stepSelectableHeatmapItem(emptyList<String>(), currentIndex = -1, delta = -1))
+    }
 }

@@ -30,7 +30,10 @@ import { TargetsWorkspaceView } from './components/views/TargetsWorkspaceView.ts
 import { useAppUpdate } from './hooks/useAppUpdate.ts'
 import { useBackgroundTasks } from './hooks/useBackgroundTasks.ts'
 import { useThemePreference } from './hooks/useThemePreference.ts'
-import { useWorkspaceUrlState } from './hooks/useWorkspaceUrlState.ts'
+import {
+  resolvePreferredAccountId,
+  useWorkspaceUrlState,
+} from './hooks/useWorkspaceUrlState.ts'
 import { dateInAccountTimezone } from './lib/date.ts'
 import { collectAccountReviewItems, deriveTargetDayMap } from './lib/workspace.ts'
 import { ErrorBoundary } from './components/ui/ErrorBoundary.tsx'
@@ -75,7 +78,7 @@ async function preloadWorkspaceSnapshot(): Promise<WorkspaceSnapshot | null> {
   try {
     const accountsRequest = api.accounts({ timeoutMs: 2_500 })
     const jobsRequest = accountsRequest.then(async (nextAccounts) => {
-      const accountId = nextAccounts[0]?.id ?? ''
+      const accountId = resolvePreferredAccountId(nextAccounts)
       if (!accountId) return { accountId: '', pages: null }
       const pages = await Promise.all([
         api.listJobs({ accountId, limit: 100 }, { timeoutMs: 2_500 }),
@@ -934,6 +937,7 @@ function AuthenticatedWorkspace({
                 daySummary={activeTargetForDrawer ? dayMap.get(activeTargetForDrawer.id) : undefined}
                 accountJobs={accountJobs}
                 unresolvedReviewJobs={unresolvedReviewJobs}
+                jobsReady={snapshot.jobsAccountId === selectedAccount.id}
                 activeTab={drawer.tab}
                 tasks={tasks}
                 onTabChange={(tab) =>

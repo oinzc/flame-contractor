@@ -251,6 +251,7 @@ export function mountGlassSlideToConfirm(
 
   const reduced = window.matchMedia('(prefers-reduced-motion: reduce)')
   let engine = reduced.matches ? null : getGlassEngine()
+  const registeredEngine = engine
 
   const threshold = options.threshold ?? 0.86
   const showFill = options.fill ?? false
@@ -887,13 +888,15 @@ export function mountGlassSlideToConfirm(
     const holds = k === ' ' || k === 'Enter'
     if (!stepVal && !holds && k !== 'Home' && k !== 'End') return
     e.preventDefault()
-    if (input === 'drag' || (holds && e.repeat)) return
+    if (input === 'drag' || ((holds || k === 'End') && e.repeat)) return
     nudged = true
     if (holds) {
       input = 'hold'
       hold = clamp(x.x / travel)
     } else {
-      keyValue = k === 'Home' ? 0 : k === 'End' ? 1 : clamp((input === 'keys' ? keyValue : 0) + stepVal)
+      const nextVal = k === 'Home' ? 0 : k === 'End' ? 1 : clamp((input === 'keys' ? keyValue : 0) + stepVal)
+      if (nextVal >= 0.999 && e.repeat) return
+      keyValue = nextVal
       input = 'keys'
       if (keyValue >= 0.999) commit()
       else if (keyValue <= 0.001) input = 'none'
@@ -1000,7 +1003,7 @@ export function mountGlassSlideToConfirm(
     destroy() {
       if (destroyed) return
       destroyed = true
-      engine?.remove(view)
+      ;(engine ?? registeredEngine)?.remove(view)
       window.cancelAnimationFrame(raf)
       window.clearInterval(nudgeTimer)
       bands.forEach((one) => one.cancel())

@@ -285,16 +285,21 @@ export function initIntroCurtain(options: IntroCurtainOptions = {}): IntroCurtai
     if (anchorEl && !reduced.matches) {
       const workWait = trigger === 'slide' ? Math.min(cfg.tune.gather, SWEEP.gather) : 0
       const work = workWait > 0 ? new Promise<void>((r) => window.setTimeout(r, workWait)) : Promise.resolve()
-      const started = sweepPage({
-        ...sweepFrom(anchorEl, cfg.from),
-        under: null,
-        colors: [...FLAME_SWEEP_COLORS],
-        tune: cfg.tune,
-        work,
-        change: () => {
-          finishReveal()
-        },
-      })
+      let started = false
+      try {
+        started = sweepPage({
+          ...sweepFrom(anchorEl, cfg.from),
+          under: null,
+          colors: [...FLAME_SWEEP_COLORS],
+          tune: cfg.tune,
+          work,
+          change: () => {
+            finishReveal()
+          },
+        })
+      } catch {
+        started = false
+      }
       if (started) {
         // 防御性保护：若浏览器窗口被遮挡/切后台导致 rAF 暂停，超时后主动释放 ViewTransition，避免阻塞主页点击
         const maxGuardMs =

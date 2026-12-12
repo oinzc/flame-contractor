@@ -5,6 +5,35 @@ import type { Account, DrawerState, WorkspaceView } from '../types.ts'
 const ACTIVE_ACCOUNT_KEY = 'flame_active_account_id'
 const VALID_VIEWS: ReadonlySet<string> = new Set(['targets', 'jobs', 'templates', 'settings'])
 
+export function resolvePreferredAccountId(
+  accounts: ReadonlyArray<Pick<Account, 'id'>>,
+  search?: string,
+  storedAccountId?: string | null,
+): string {
+  if (accounts.length === 0) return ''
+  const rawSearch = search ?? (typeof window !== 'undefined' ? window.location.search : '')
+  const urlAccount = new URLSearchParams(rawSearch).get('account') || ''
+  if (urlAccount && accounts.some((acct) => acct.id === urlAccount)) {
+    return urlAccount
+  }
+  const saved =
+    storedAccountId !== undefined
+      ? storedAccountId || ''
+      : typeof window !== 'undefined'
+        ? (() => {
+            try {
+              return window.localStorage.getItem(ACTIVE_ACCOUNT_KEY) || ''
+            } catch {
+              return ''
+            }
+          })()
+        : ''
+  if (saved && accounts.some((acct) => acct.id === saved)) {
+    return saved
+  }
+  return accounts[0].id
+}
+
 function readInitialUrl(): { accountId: string; view: WorkspaceView } {
   const params = new URLSearchParams(window.location.search)
   const rawView = params.get('view') ?? 'targets'

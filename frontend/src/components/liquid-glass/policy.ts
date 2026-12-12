@@ -112,15 +112,18 @@ export type SlideKeyActionResult =
 export function evaluateSlideKeyAction(
   key: string,
   currentProgress: number,
+  repeat = false,
 ): SlideKeyActionResult {
   const clamped = Math.min(1, Math.max(0, currentProgress))
   if (key === ' ' || key === 'Enter') {
+    if (repeat) return { mode: 'ignore', nextProgress: clamped }
     return { mode: 'hold', nextProgress: clamped }
   }
   if (key === 'Home') {
     return { mode: 'reset', nextProgress: 0 }
   }
   if (key === 'End') {
+    if (repeat) return { mode: 'ignore', nextProgress: clamped }
     return { mode: 'confirm', nextProgress: 1 }
   }
   const step =
@@ -135,7 +138,10 @@ export function evaluateSlideKeyAction(
             : 0
   if (step === 0) return { mode: 'ignore', nextProgress: clamped }
   const next = Math.min(1, Math.max(0, Number((clamped + step).toFixed(4))))
-  if (next >= 0.999) return { mode: 'confirm', nextProgress: 1 }
+  if (next >= 0.999) {
+    if (repeat) return { mode: 'ignore', nextProgress: clamped }
+    return { mode: 'confirm', nextProgress: 1 }
+  }
   if (next <= 0.001) return { mode: 'reset', nextProgress: 0 }
   return { mode: 'keys', nextProgress: next }
 }

@@ -141,9 +141,14 @@ function JobsCleanupForm({
         parts.push(`释放 ${result.cleanedScreenshots} 张关联诊断截图`)
       }
       await onCleaned(parts.join('，'))
-      if (!signal.aborted) onClose()
+      if (!signal.aborted) {
+        window.setTimeout(() => {
+          if (!signal.aborted) onClose()
+        }, 420)
+      }
     } catch (err) {
       if (!signal.aborted) setError(err instanceof ApiError ? err.message : '批量清理历史记录失败')
+      throw err
     } finally {
       if (!signal.aborted) setExecuting(false)
     }
@@ -155,14 +160,15 @@ function JobsCleanupForm({
       preview.protectedActiveCount
     : 0
 
-  const canExecute =
+  const hasEligibleMatches =
     !loadingPreview &&
-    !executing &&
     !customDateInvalid &&
     selectedStatuses.length > 0 &&
     Boolean(preview && preview.matchedCount > 0)
 
-  const footer = canExecute && preview ? (
+  const canExecute = hasEligibleMatches && !executing
+
+  const footer = (hasEligibleMatches || executing) && preview ? (
     <div className="fc-drawer-footer-row" style={{ gap: 10 }}>
       <button
         type="button"
@@ -176,7 +182,7 @@ function JobsCleanupForm({
         <GlassSlideToConfirm
           size="sm"
           tone="danger"
-          disabled={!canExecute}
+          disabled={!canExecute && !executing}
           pendingLabel="清理中…"
           successLabel="已完成清理"
           errorLabel="清理失败，请重试"

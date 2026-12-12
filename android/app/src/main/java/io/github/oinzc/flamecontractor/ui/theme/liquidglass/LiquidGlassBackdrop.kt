@@ -72,6 +72,10 @@ interface LiquidBackdrop {
         coordinates: LayoutCoordinates?,
         layerBlock: (GraphicsLayerScope.() -> Unit)?,
     )
+
+    fun attachConsumer() {}
+
+    fun detachConsumer() {}
 }
 
 @Stable
@@ -83,8 +87,28 @@ class LayerLiquidBackdrop internal constructor(
     override val isCoordinatesDependent: Boolean = true
 
     internal var layerCoordinates: LayoutCoordinates? by mutableStateOf(null)
+    internal var onConsumersChanged: (() -> Unit)? = null
+    internal var activeConsumerCount: Int = 0
+        private set
 
     private var inverseLayerScope: InverseLayerScope? = null
+
+    override fun attachConsumer() {
+        val wasZero = activeConsumerCount == 0
+        activeConsumerCount += 1
+        if (wasZero) {
+            onConsumersChanged?.invoke()
+        }
+    }
+
+    override fun detachConsumer() {
+        if (activeConsumerCount > 0) {
+            activeConsumerCount -= 1
+        }
+    }
+
+    internal fun shouldRecord(renderEffectSupported: Boolean = isLiquidRenderEffectSupported()): Boolean =
+        shouldRecordLiquidBackdrop(renderEffectSupported, activeConsumerCount)
 
     override fun DrawScope.drawBackdrop(
         density: Density,
@@ -149,6 +173,14 @@ class CombinedLiquidBackdrop(
             }
         }
     }
+
+    override fun attachConsumer() {
+        backdrops.forEach { it.attachConsumer() }
+    }
+
+    override fun detachConsumer() {
+        backdrops.forEach { it.detachConsumer() }
+    }
 }
 
 @Immutable
@@ -168,6 +200,14 @@ class TransformedLiquidBackdrop(
                 drawBackdrop(density, coordinates, layerBlock)
             }
         }
+    }
+
+    override fun attachConsumer() {
+        backdrop.attachConsumer()
+    }
+
+    override fun detachConsumer() {
+        backdrop.detachConsumer()
     }
 }
 
@@ -240,8 +280,12 @@ private class LayerLiquidBackdropElement(
 
     override fun update(node: LayerLiquidBackdropNode) {
         if (node.backdrop != backdrop) {
+            node.backdrop.onConsumersChanged = null
             node.backdrop.layerCoordinates = null
             node.backdrop = backdrop
+            backdrop.onConsumersChanged = {
+                if (node.isAttached) node.invalidateDraw()
+            }
         }
         node.invalidateDraw()
     }
@@ -264,8 +308,15 @@ private class LayerLiquidBackdropNode(
     var backdrop: LayerLiquidBackdrop,
 ) : DrawModifierNode, GlobalPositionAwareModifierNode, Modifier.Node() {
 
+    override fun onAttach() {
+        backdrop.onConsumersChanged = {
+            if (isAttached) invalidateDraw()
+        }
+    }
+
     override fun ContentDrawScope.draw() {
         drawContent()
+        if (!backdrop.shouldRecord()) return
         val widthPx = ceil(size.width).toInt()
         val heightPx = ceil(size.height).toInt()
         if (widthPx > 0 && heightPx > 0) {
@@ -287,6 +338,7 @@ private class LayerLiquidBackdropNode(
     }
 
     override fun onDetach() {
+        backdrop.onConsumersChanged = null
         backdrop.layerCoordinates = null
     }
 }

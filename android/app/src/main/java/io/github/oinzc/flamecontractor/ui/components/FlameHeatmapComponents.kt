@@ -18,7 +18,9 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.focusable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -56,12 +58,21 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
@@ -172,41 +183,113 @@ private fun HeatmapGridCanvas(
         Modifier
     }
 
+    val selectableCells = remember(columnsData) {
+        columnsData.asSequence().flatten().filterNot { it.isFuture }.sortedBy { it.date }.toList()
+    }
+    val latestSelectableCells by rememberUpdatedState(selectableCells)
+    val latestHighlightedDate by rememberUpdatedState(highlightedDate)
+
+    fun stepDateSelection(delta: Int): Boolean {
+        val cells = latestSelectableCells
+        if (cells.isEmpty()) return false
+        val currentIdx = latestHighlightedDate?.let { date -> cells.indexOfFirst { it.date == date } } ?: -1
+        val target = stepSelectableHeatmapItem(cells, currentIdx, delta) ?: return false
+        if (target.date == latestHighlightedDate) return false
+        haptics.performFlameLightTick()
+        latestOnTap(target)
+        return true
+    }
+
+    fun selectTodayOrLatest(): Boolean {
+        val cells = latestSelectableCells
+        if (cells.isEmpty()) return false
+        val target = cells.firstOrNull { it.isToday } ?: cells.last()
+        haptics.performFlameLightTick()
+        latestOnTap(target)
+        return true
+    }
+
     val scrubModifier = if (interactive && enableScrubPreview) {
         Modifier.pointerInput(interactive, enableScrubPreview) {
-            var lastScrubbed: HeatmapDayCell? = null
-            detectHorizontalDragGestures(
-                onDragStart = { startOffset ->
-                    lastScrubbed = null
-                    val hit = cellAtCoord(latestMetrics.hitTest(startOffset.x, startOffset.y, clampForScrub = true))
-                    if (hit != null) {
-                        lastScrubbed = hit
-                        haptics.performFlameLightTick()
-                        latestOnScrub(hit)
+            val slop = viewConfiguration.touchSlop
+            awaitEachGesture {
+                val down = awaitFirstDown(requireUnconsumed = false)
+                val pointerId = down.id
+                var totalDx = 0f
+                var totalDy = 0f
+                var decision = HeatmapDragDecision.UNDECIDED
+                var lastScrubbed: HeatmapDayCell? = null
+                var finished = false
+
+                try {
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        val change = event.changes.firstOrNull { it.id == pointerId } ?: break
+                        if (!change.pressed) {
+                            if (decision == HeatmapDragDecision.CLAIM_HORIZONTAL_SCRUB) {
+                                finished = true
+                                latestOnScrubFinish(lastScrubbed)
+                            }
+                            break
+                        }
+                        if (change.isConsumed && decision != HeatmapDragDecision.CLAIM_HORIZONTAL_SCRUB) {
+                            break
+                        }
+                        val delta = change.positionChange()
+                        totalDx += delta.x
+                        totalDy += delta.y
+
+                        if (decision == HeatmapDragDecision.UNDECIDED) {
+                            decision = evaluateHeatmapDragDirection(totalDx, totalDy, slop)
+                            if (decision == HeatmapDragDecision.YIELD_VERTICAL_SCROLL) {
+                                break
+                            }
+                            if (decision == HeatmapDragDecision.CLAIM_HORIZONTAL_SCRUB) {
+                                change.consume()
+                                val hit = cellAtCoord(
+                                    latestMetrics.hitTest(change.position.x, change.position.y, clampForScrub = true),
+                                )
+                                if (hit != null) {
+                                    lastScrubbed = hit
+                                    haptics.performFlameLightTick()
+                                    latestOnScrub(hit)
+                                }
+                            }
+                        } else if (decision == HeatmapDragDecision.CLAIM_HORIZONTAL_SCRUB) {
+                            change.consume()
+                            val hit = cellAtCoord(
+                                latestMetrics.hitTest(change.position.x, change.position.y, clampForScrub = true),
+                            )
+                            if (hit != null && hit.date != lastScrubbed?.date) {
+                                lastScrubbed = hit
+                                haptics.performFlameLightTick()
+                                latestOnScrub(hit)
+                            }
+                        }
                     }
-                },
-                onHorizontalDrag = { change, _ ->
-                    change.consume()
-                    val hit = cellAtCoord(
-                        latestMetrics.hitTest(change.position.x, change.position.y, clampForScrub = true),
-                    )
-                    if (hit != null && hit.date != lastScrubbed?.date) {
-                        lastScrubbed = hit
-                        haptics.performFlameLightTick()
-                        latestOnScrub(hit)
+                } finally {
+                    if (decision == HeatmapDragDecision.CLAIM_HORIZONTAL_SCRUB && !finished) {
+                        latestOnScrubCancel()
                     }
-                },
-                onDragEnd = {
-                    val committed = lastScrubbed
-                    lastScrubbed = null
-                    latestOnScrubFinish(committed)
-                },
-                onDragCancel = {
-                    lastScrubbed = null
-                    latestOnScrubCancel()
-                },
-            )
+                }
+            }
         }
+    } else {
+        Modifier
+    }
+
+    val keyboardModifier = if (interactive) {
+        Modifier
+            .focusable()
+            .onKeyEvent { keyEvent ->
+                if (keyEvent.type != KeyEventType.KeyDown) return@onKeyEvent false
+                when (keyEvent.key) {
+                    Key.DirectionLeft -> stepDateSelection(-1)
+                    Key.DirectionRight -> stepDateSelection(1)
+                    Key.Enter, Key.Spacebar -> selectTodayOrLatest()
+                    else -> false
+                }
+            }
     } else {
         Modifier
     }
@@ -223,11 +306,18 @@ private fun HeatmapGridCanvas(
                     placeable.place(0, 0)
                 }
             }
+            .then(keyboardModifier)
             .then(tapModifier)
             .then(scrubModifier)
             .semantics {
                 if (interactive) {
                     role = Role.Button
+                    onClick(label = "查看日期摘要") { selectTodayOrLatest() }
+                    customActions = listOf(
+                        CustomAccessibilityAction("查看前一天") { stepDateSelection(-1) },
+                        CustomAccessibilityAction("查看后一天") { stepDateSelection(1) },
+                        CustomAccessibilityAction("查看今天") { selectTodayOrLatest() },
+                    )
                 }
                 contentDescription = accessibilityLabel
                 if (accessibilityState.isNotEmpty()) {

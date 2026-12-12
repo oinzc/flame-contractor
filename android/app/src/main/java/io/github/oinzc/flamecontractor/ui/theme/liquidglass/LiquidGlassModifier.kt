@@ -168,7 +168,7 @@ private class DrawLiquidBackdropElement(
     )
 
     override fun update(node: DrawLiquidBackdropNode) {
-        node.backdrop = backdrop
+        node.updateBackdrop(backdrop)
         node.shapeProvider = shapeProvider
         node.effects = effects
         node.layerBlock = layerBlock
@@ -325,12 +325,33 @@ private class DrawLiquidBackdropNode(
         padding = effectScope.padding
     }
 
+    private var consumerRegistered = false
+
+    fun updateBackdrop(next: LiquidBackdrop) {
+        if (backdrop === next) return
+        if (consumerRegistered) {
+            backdrop.detachConsumer()
+            backdrop = next
+            backdrop.attachConsumer()
+        } else {
+            backdrop = next
+        }
+    }
+
     override fun onAttach() {
-        graphicsLayer = requireGraphicsContext().createGraphicsLayer()
-        observeReads { updateEffects() }
+        if (isLiquidRenderEffectSupported()) {
+            graphicsLayer = requireGraphicsContext().createGraphicsLayer()
+            backdrop.attachConsumer()
+            consumerRegistered = true
+            observeReads { updateEffects() }
+        }
     }
 
     override fun onDetach() {
+        if (consumerRegistered) {
+            backdrop.detachConsumer()
+            consumerRegistered = false
+        }
         graphicsLayer?.let {
             requireGraphicsContext().releaseGraphicsLayer(it)
             graphicsLayer = null

@@ -33,6 +33,7 @@ export interface TargetDetailDrawerProps {
   daySummary: TargetDaySummary | undefined
   accountJobs: SendJob[]
   unresolvedReviewJobs: SendJob[]
+  jobsReady?: boolean
   activeTab: 'config' | 'history'
   tasks: BackgroundTasksController
   onTabChange: (tab: 'config' | 'history') => void
@@ -61,6 +62,7 @@ function TargetDetailForm({
   daySummary,
   accountJobs,
   unresolvedReviewJobs,
+  jobsReady = true,
   activeTab,
   tasks,
   onTabChange,
@@ -136,8 +138,9 @@ function TargetDetailForm({
 
   const pausedBlocked = !account.enabled || !target.enabled
   const reviewBlocked = Boolean(daySummary?.hasUnresolvedReview)
-  const repeatToday = Boolean(daySummary?.todaySucceeded && !reviewBlocked && !pausedBlocked)
+  const repeatToday = Boolean(jobsReady && daySummary?.todaySucceeded && !reviewBlocked && !pausedBlocked)
   const canSend =
+    jobsReady &&
     !pausedBlocked &&
     !reviewBlocked &&
     !sendingNow &&
@@ -192,9 +195,12 @@ function TargetDetailForm({
     }
   }
 
-  async function handleSingleSend(skipConfirm = false) {
+  async function handleSingleSend(skipConfirm = false, throwOnNonOk = false) {
     const signal = lifetime.current
-    if (!signal || signal.aborted || !canSend) return
+    if (!signal || signal.aborted || !canSend) {
+      if (throwOnNonOk) throw new Error('当前状态暂不可发送')
+      return
+    }
     if (
       !skipConfirm &&
       repeatToday &&
@@ -216,17 +222,19 @@ function TargetDetailForm({
       if (signal.aborted) return
       if (res?.overall === 'ok') {
         toast.push({ tone: 'ok', message: `已向「${target.nicknameSnapshot}」投递消息` })
-      } else if (res) {
-        const msg = res.detail ?? '投递结束，部分状态需在发送记录中人工核对'
-        setError(msg)
-        toast.push({ tone: 'warn', message: msg })
+        return
       }
+      const msg = res?.detail ?? '投递未成功或存在待人工核对状态，请在发送记录中确认'
+      setError(msg)
+      toast.push({ tone: res ? 'warn' : 'error', message: msg })
+      if (throwOnNonOk) throw new Error(msg)
     } catch (err) {
       if (!signal.aborted) {
-        const msg = err instanceof ApiError ? err.message : '投递失败'
+        const msg = err instanceof ApiError || err instanceof Error ? err.message : '投递失败'
         setError(msg)
         toast.push({ tone: 'error', message: msg })
       }
+      if (throwOnNonOk) throw err
     } finally {
       if (!signal.aborted) setSendingNow(false)
     }
@@ -263,7 +271,7 @@ function TargetDetailForm({
             pendingLabel="正在投递…"
             successLabel="已再次投递"
             errorLabel="投递失败，请重试"
-            onConfirm={() => handleSingleSend(true)}
+            onConfirm={() => handleSingleSend(true, true)}
           >
             右滑确认今日再次发送
           </GlassSlideToConfirm>
@@ -271,11 +279,13 @@ function TargetDetailForm({
       ) : (
         <>
           <span style={{ fontSize: 12, color: reviewBlocked ? 'var(--warn)' : 'var(--muted)' }}>
-            {reviewBlocked
-              ? '存在待人工复核任务，禁止盲目重发'
-              : pausedBlocked
-                ? '请先启用当前账号与该好友'
-                : '发送结果将写入今日幂等记录'}
+            {!jobsReady
+              ? '正在同步今日发送与复核记录…'
+              : reviewBlocked
+                ? '存在待人工复核任务，禁止盲目重发'
+                : pausedBlocked
+                  ? '请先启用当前账号与该好友'
+                  : '发送结果将写入今日幂等记录'}
           </span>
           <GlassButton
             type="button"

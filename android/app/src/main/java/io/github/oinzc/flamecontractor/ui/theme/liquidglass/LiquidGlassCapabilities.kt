@@ -46,6 +46,15 @@ fun isLiquidRuntimeShaderSupported(sdkInt: Int = Build.VERSION.SDK_INT): Boolean
     sdkInt >= Build.VERSION_CODES.TIRAMISU
 
 /**
+ * 仅在设备支持硬件 RenderEffect（API 31+）且至少有一个液态玻璃消费者挂载时录制共享背景层，
+ * 避免 API 26–30 降级设备或当前屏幕无玻璃元素时产生冗余的二次子树录制开销。
+ */
+internal fun shouldRecordLiquidBackdrop(
+    renderEffectSupported: Boolean,
+    activeConsumerCount: Int,
+): Boolean = renderEffectSupported && activeConsumerCount > 0
+
+/**
  * 向上下文树共享当前可折射背景层；未显式提供时（如独立弹窗或单测环境），组件自动回退到环境画布背景。
  */
 val LocalLiquidGlassBackdrop = staticCompositionLocalOf<LiquidBackdrop?> { null }

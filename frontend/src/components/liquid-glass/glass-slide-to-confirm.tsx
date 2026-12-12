@@ -297,6 +297,7 @@ export function GlassSlideToConfirm({
     const ink = mark.querySelector('[data-glass-slide="ink"]')
     const checkPath = check.querySelector('path')
     let engine = getGlassEngine()
+    const registeredEngine = engine
     const reduced = window.matchMedia('(prefers-reduced-motion: reduce)')
 
     // Geometry (CSS px): track width and height, thumb diameter and inset, the thumb's travel.
@@ -915,12 +916,29 @@ export function GlassSlideToConfirm({
       startLens()
       wake()
     }
+    let keyConfirmPendingRelease = false
     const onKeyDown = (e: KeyboardEvent) => {
       if (!usable()) return
-      const action = evaluateSlideKeyAction(e.key, input === 'keys' ? keyValue : clamp(x.x / travel))
-      if (action.mode === 'ignore') return
+      if (keyConfirmPendingRelease) {
+        if (e.repeat) {
+          e.preventDefault()
+          return
+        }
+        keyConfirmPendingRelease = false
+      }
+      const action = evaluateSlideKeyAction(
+        e.key,
+        input === 'keys' ? keyValue : clamp(x.x / travel),
+        e.repeat,
+      )
+      if (action.mode === 'ignore') {
+        if (e.repeat && (e.key === 'End' || e.key === ' ' || e.key === 'Enter')) {
+          e.preventDefault()
+        }
+        return
+      }
       e.preventDefault()
-      if (input === 'drag' || (action.mode === 'hold' && e.repeat)) return
+      if (input === 'drag') return
       nudged = true
       if (action.mode === 'hold') {
         input = 'hold'
@@ -928,6 +946,7 @@ export function GlassSlideToConfirm({
       } else {
         keyValue = action.nextProgress
         if (action.mode === 'confirm') {
+          keyConfirmPendingRelease = true
           input = 'keys'
           commit()
         } else if (action.mode === 'reset') {
@@ -940,11 +959,13 @@ export function GlassSlideToConfirm({
       wake()
     }
     const letGo = () => {
+      keyConfirmPendingRelease = false
       if (input !== 'hold' && input !== 'keys') return
       input = 'none'
       wake()
     }
     const onKeyUp = (e: KeyboardEvent) => {
+      keyConfirmPendingRelease = false
       if (input === 'hold' && (e.key === ' ' || e.key === 'Enter')) letGo()
     }
 
@@ -1002,7 +1023,7 @@ export function GlassSlideToConfirm({
     engine?.add(view)
 
     return () => {
-      engine?.remove(view)
+      ;(engine ?? registeredEngine)?.remove(view)
       cancelAnimationFrame(raf)
       clearInterval(nudge)
       bands.forEach((one) => one.cancel())
