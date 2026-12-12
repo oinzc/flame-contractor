@@ -9,6 +9,7 @@ import {
   parseHostGlassOptions,
   parseIntroQueryOverride,
   resolveGlassCapability,
+  resolveIntroGlobalKeyAction,
   resolveIntroSweepConfig,
   shouldAutoShowIntro,
   type StorageLike,
@@ -147,4 +148,73 @@ test('parseHostGlassOptions resolves presets and explicit data attribute overrid
   assert.equal(customCfg.swell, false)
   assert.equal(customCfg.pull, true)
   assert.equal(customCfg.live, true)
+})
+
+test('intro global keyboard handler blocks held Enter repeat and respects skip/slider focus', () => {
+  assert.equal(
+    resolveIntroGlobalKeyAction({
+      key: 'Enter',
+      repeat: true,
+      isOpen: true,
+      closing: false,
+      targetIsSkip: false,
+      targetInsideSlide: false,
+    }),
+    'ignore',
+  )
+  assert.equal(
+    resolveIntroGlobalKeyAction({
+      key: 'Escape',
+      repeat: true,
+      isOpen: true,
+      closing: false,
+      targetIsSkip: false,
+      targetInsideSlide: false,
+    }),
+    'ignore',
+  )
+  assert.equal(
+    resolveIntroGlobalKeyAction({
+      key: 'Enter',
+      repeat: false,
+      isOpen: true,
+      closing: false,
+      targetIsSkip: false,
+      targetInsideSlide: false,
+    }),
+    'confirm',
+  )
+  assert.equal(
+    resolveIntroGlobalKeyAction({
+      key: 'Enter',
+      repeat: false,
+      isOpen: true,
+      closing: false,
+      targetIsSkip: true,
+      targetInsideSlide: false,
+    }),
+    'ignore',
+  )
+  assert.equal(
+    resolveIntroGlobalKeyAction({
+      key: 'Enter',
+      repeat: false,
+      isOpen: true,
+      closing: false,
+      targetIsSkip: false,
+      targetInsideSlide: true,
+    }),
+    'ignore',
+  )
+  assert.equal(
+    resolveIntroGlobalKeyAction({
+      key: 'Escape',
+      repeat: false,
+      isOpen: true,
+      closing: false,
+      targetIsSkip: false,
+      targetInsideSlide: false,
+    }),
+    'skip',
+  )
 })

@@ -379,3 +379,28 @@ export function parseHostGlassOptions(dataset: Record<string, string | undefined
     optics: base.optics,
   }
 }
+
+export interface IntroGlobalKeyInput {
+  key: string
+  repeat: boolean
+  isOpen: boolean
+  closing: boolean
+  targetIsSkip: boolean
+  targetInsideSlide: boolean
+}
+
+export type IntroGlobalKeyAction = 'ignore' | 'skip' | 'confirm'
+
+/**
+ * 官网开场幕布全局键盘快捷键判定：统一拦截按键连发（repeat），
+ * 防止按住 Enter 点击「重播开场」后在同一次按键持续期间瞬间误确认关闭开场。
+ */
+export function resolveIntroGlobalKeyAction(input: IntroGlobalKeyInput): IntroGlobalKeyAction {
+  if (!input.isOpen || input.closing || input.repeat) return 'ignore'
+  if (input.key === 'Escape') return 'skip'
+  if (input.key === 'Enter') {
+    if (input.targetIsSkip || input.targetInsideSlide) return 'ignore'
+    return 'confirm'
+  }
+  return 'ignore'
+}

@@ -6,6 +6,7 @@ import {
   INITIAL_SLIDE_MACHINE_STATE,
   MAX_VISIBLE_TOASTS,
   canTriggerLoginSweep,
+  evaluateSendOutcome,
   evaluateSlideKeyAction,
   evaluateSlideRelease,
   reduceSlideConfirmState,
@@ -14,7 +15,11 @@ import {
   resolveNextTabValue,
   type GlassToastRecord,
 } from '../src/components/liquid-glass/policy.ts'
-import { deriveTargetDayMap, mergeAccountSendPreview } from '../src/lib/workspace.ts'
+import {
+  deriveTargetDayMap,
+  isTargetConfirmedOnBusinessDate,
+  mergeAccountSendPreview,
+} from '../src/lib/workspace.ts'
 import { resolvePreferredAccountId } from '../src/hooks/useWorkspaceUrlState.ts'
 
 test('flame sweep palette preserves brand ember-to-violet chromatic dispersion stops', () => {
@@ -246,4 +251,82 @@ test('mergeAccountSendPreview keeps unknown_requires_review targets skipped duri
   assert.equal(okRow?.willSend, true)
   assert.equal(reviewRow?.willSend, false)
   assert.match(reviewRow?.skipReason ?? '', /复核/)
+})
+
+test('isTargetConfirmedOnBusinessDate catches same-day confirmed targets beyond 100-job pagination cap', () => {
+  assert.equal(
+    isTargetConfirmedOnBusinessDate(
+      { lastConfirmedAt: '2026-12-12T16:30:00' }, // UTC 16:30 -> Asia/Shanghai 2026-12-13 00:30
+      '2026-12-13',
+      'Asia/Shanghai',
+    ),
+    true,
+  )
+  assert.equal(
+    isTargetConfirmedOnBusinessDate(
+      { lastConfirmedAt: '2026-12-12T15:30:00' }, // UTC 15:30 -> Asia/Shanghai 2026-12-12 23:30
+      '2026-12-13',
+      'Asia/Shanghai',
+    ),
+    false,
+  )
+  assert.equal(
+    isTargetConfirmedOnBusinessDate({ lastConfirmedAt: null }, '2026-12-13', 'Asia/Shanghai'),
+    false,
+  )
+})
+
+test('evaluateSendOutcome distinguishes delivered vs skipped vs partial results for slide-confirm feedback', () => {
+  const singleDelivered = evaluateSendOutcome(
+    { overall: 'ok', detail: null, results: [{ status: 'succeeded', detail: null }] },
+    'single',
+    '小满',
+  )
+  assert.equal(singleDelivered.delivered, true)
+  assert.equal(singleDelivered.tone, 'ok')
+
+  const singleSkipped = evaluateSendOutcome(
+    {
+      overall: 'ok',
+      detail: null,
+      results: [{ status: 'skipped', detail: '文案池今日无可用候选' }],
+    },
+    'single',
+    '小满',
+  )
+  assert.equal(singleSkipped.delivered, false)
+  assert.equal(singleSkipped.tone, 'warn')
+  assert.match(singleSkipped.message, /文案池/)
+
+  const accountMixed = evaluateSendOutcome(
+    {
+      overall: 'ok',
+      detail: null,
+      results: [
+        { status: 'succeeded', detail: null },
+        { status: 'skipped', detail: '今日无候选' },
+      ],
+    },
+    'account',
+    '测试号',
+  )
+  assert.equal(accountMixed.delivered, false)
+  assert.equal(accountMixed.tone, 'warn')
+  assert.equal(accountMixed.deliveredCount, 1)
+  assert.equal(accountMixed.skippedCount, 1)
+
+  const accountAllDelivered = evaluateSendOutcome(
+    {
+      overall: 'ok',
+      detail: null,
+      results: [
+        { status: 'succeeded', detail: null },
+        { status: 'duplicate_succeeded', detail: null },
+      ],
+    },
+    'account',
+    '测试号',
+  )
+  assert.equal(accountAllDelivered.delivered, true)
+  assert.equal(accountAllDelivered.deliveredCount, 2)
 })

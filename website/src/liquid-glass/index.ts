@@ -13,6 +13,7 @@ export {
   parseHostGlassOptions,
   parseIntroQueryOverride,
   resolveGlassCapability,
+  resolveIntroGlobalKeyAction,
   resolveIntroSweepConfig,
   shouldAutoShowIntro,
   type GlassCapability,
@@ -21,6 +22,8 @@ export {
   type GlassMaterial,
   type GlassOpticsConfig,
   type GlassPresetName,
+  type IntroGlobalKeyAction,
+  type IntroGlobalKeyInput,
   type IntroPolicyInput,
   type StorageLike,
 } from './presets.ts'

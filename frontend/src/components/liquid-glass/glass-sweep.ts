@@ -1168,9 +1168,17 @@ export function sweepPage({ at: point, keep, under = keep, span, above, tune, wo
   pulled = null
   const engine = canSweep() && !playing ? getGlassEngine() : null
   // The wave, where it can be drawn (WebGL2); the band where it cannot.
-  const w = engine && S.look === 'wave' ? waveOf() : null
-  if (engine && w) return turnBehindWave({ point, keep, under, span, above, work, change, S, from, colors: given?.length ? given : null, taken, engine, w })
-  const b = engine && bandOf()
+  let b: ReturnType<typeof bandOf> | null = null
+  try {
+    const w = engine && S.look === 'wave' ? waveOf() : null
+    if (engine && w) {
+      return turnBehindWave({ point, keep, under, span, above, work, change, S, from, colors: given?.length ? given : null, taken, engine, w })
+    }
+    b = engine ? bandOf() : null
+  } catch (err) {
+    taken?.lean.end()
+    throw err
+  }
   if (!engine || !b) {
     taken?.lean.end()
     return false

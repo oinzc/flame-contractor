@@ -8,6 +8,7 @@ import type { Account, ContractTarget, SendPreviewRead } from '../../types.ts'
 import { GlassButton } from '../liquid-glass/glass-button.tsx'
 import { GlassSlideToConfirm } from '../liquid-glass/glass-slide-to-confirm.tsx'
 import { useGlassToast } from '../liquid-glass/glass-toast.tsx'
+import { evaluateSendOutcome } from '../liquid-glass/policy.ts'
 import { DrawerShell } from '../ui/DrawerShell.tsx'
 import { PaginationBar } from '../ui/PaginationBar.tsx'
 import { StatusPill } from '../ui/StatusPill.tsx'
@@ -111,17 +112,17 @@ function SendAccountContent({
     try {
       const res = await tasks.runAccountSend(accountId, true)
       if (signal.aborted) return
-      if (res?.overall === 'ok') {
-        toast.push({ tone: 'ok', message: `「${account.displayName}」全量强制重发已完成` })
+      const outcome = evaluateSendOutcome(res, 'account', account.displayName)
+      if (outcome.delivered) {
+        toast.push({ tone: 'ok', message: outcome.message })
         window.setTimeout(() => {
           if (!signal.aborted) onClose()
         }, 520)
         return
       }
-      const msg = res?.detail ?? '强制重发未全部成功或存在待人工复核项，请在记录中核对'
-      setError(msg)
-      toast.push({ tone: res ? 'warn' : 'error', message: msg })
-      if (throwOnNonOk) throw new Error(msg)
+      setError(outcome.message)
+      toast.push({ tone: outcome.tone, message: outcome.message })
+      if (throwOnNonOk) throw new Error(outcome.message)
     } catch (err) {
       if (!signal.aborted) {
         const msg = err instanceof ApiError || err instanceof Error ? err.message : '发起强制重发失败'

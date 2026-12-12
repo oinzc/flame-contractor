@@ -236,3 +236,130 @@ export function reduceToastQueue(
       return []
   }
 }
+
+export interface SendResultItemLike {
+  status: string
+  detail?: string | null
+}
+
+export interface SendReadLike {
+  overall: string
+  detail?: string | null
+  results: readonly SendResultItemLike[]
+}
+
+export interface SendOutcomeAssessment {
+  delivered: boolean
+  tone: GlassToastTone
+  message: string
+  deliveredCount: number
+  skippedCount: number
+  failedCount: number
+}
+
+/**
+ * 按后端 `results` 逐人状态精准判定实际投递结果，
+ * 避免后端将 `skipped` 计入 `overall: 'ok'` 时滑块误判“已投递/已完成”。
+ */
+export function evaluateSendOutcome(
+  res: SendReadLike | null | undefined,
+  mode: 'single' | 'account',
+  subjectName: string,
+): SendOutcomeAssessment {
+  if (!res) {
+    return {
+      delivered: false,
+      tone: 'error',
+      message: mode === 'single' ? '投递失败，未收到执行结果' : '发起强制重发失败',
+      deliveredCount: 0,
+      skippedCount: 0,
+      failedCount: 0,
+    }
+  }
+
+  let deliveredCount = 0
+  let skippedCount = 0
+  let failedCount = 0
+  for (const item of res.results) {
+    if (item.status === 'succeeded' || item.status === 'duplicate_succeeded') {
+      deliveredCount += 1
+    } else if (item.status === 'skipped') {
+      skippedCount += 1
+    } else {
+      failedCount += 1
+    }
+  }
+
+  if (mode === 'single') {
+    if (res.overall === 'ok' && deliveredCount > 0 && failedCount === 0) {
+      return {
+        delivered: true,
+        tone: 'ok',
+        message: `已向「${subjectName}」投递消息`,
+        deliveredCount,
+        skippedCount,
+        failedCount,
+      }
+    }
+    if (res.overall === 'ok' && skippedCount > 0 && deliveredCount === 0 && failedCount === 0) {
+      return {
+        delivered: false,
+        tone: 'warn',
+        message: res.results[0]?.detail || `「${subjectName}」本次发送被跳过，未实际投递消息`,
+        deliveredCount,
+        skippedCount,
+        failedCount,
+      }
+    }
+    return {
+      delivered: false,
+      tone: 'warn',
+      message:
+        res.detail ||
+        res.results[0]?.detail ||
+        '投递未成功或存在待人工核对状态，请在发送记录中确认',
+      deliveredCount,
+      skippedCount,
+      failedCount,
+    }
+  }
+
+  if (res.overall === 'ok' && deliveredCount > 0 && skippedCount === 0 && failedCount === 0) {
+    return {
+      delivered: true,
+      tone: 'ok',
+      message: `「${subjectName}」全量强制重发已完成（已投递 ${deliveredCount} 位）`,
+      deliveredCount,
+      skippedCount,
+      failedCount,
+    }
+  }
+  if (res.overall === 'ok' && deliveredCount > 0 && skippedCount > 0 && failedCount === 0) {
+    return {
+      delivered: false,
+      tone: 'warn',
+      message: `「${subjectName}」已投递 ${deliveredCount} 位，另有 ${skippedCount} 位被跳过，请在记录中核对`,
+      deliveredCount,
+      skippedCount,
+      failedCount,
+    }
+  }
+  if (res.overall === 'ok' && deliveredCount === 0 && skippedCount > 0 && failedCount === 0) {
+    return {
+      delivered: false,
+      tone: 'warn',
+      message: `「${subjectName}」本次未实际投递（共跳过 ${skippedCount} 位），请检查文案池或发送条件`,
+      deliveredCount,
+      skippedCount,
+      failedCount,
+    }
+  }
+  return {
+    delivered: false,
+    tone: 'warn',
+    message: res.detail || '强制重发未全部成功或存在待人工复核项，请在记录中核对',
+    deliveredCount,
+    skippedCount,
+    failedCount,
+  }
+}

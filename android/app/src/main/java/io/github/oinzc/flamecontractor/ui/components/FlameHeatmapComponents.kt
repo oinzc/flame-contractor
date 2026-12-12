@@ -63,6 +63,7 @@ import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.pointer.changedToUp
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.layout.layout
@@ -225,8 +226,16 @@ private fun HeatmapGridCanvas(
                     while (true) {
                         val event = awaitPointerEvent()
                         val change = event.changes.firstOrNull { it.id == pointerId } ?: break
-                        if (!change.pressed) {
-                            if (decision == HeatmapDragDecision.CLAIM_HORIZONTAL_SCRUB) {
+                        val releaseOutcome = evaluateHeatmapPointerRelease(
+                            pressed = change.pressed,
+                            isConsumed = change.isConsumed,
+                        )
+                        if (releaseOutcome != HeatmapPointerRelease.STILL_PRESSED) {
+                            if (decision == HeatmapDragDecision.CLAIM_HORIZONTAL_SCRUB &&
+                                releaseOutcome == HeatmapPointerRelease.COMMIT_RELEASE &&
+                                change.changedToUp()
+                            ) {
+                                change.consume()
                                 finished = true
                                 latestOnScrubFinish(lastScrubbed)
                             }
@@ -1201,6 +1210,17 @@ fun MultiAccountHeatmapRowsBand(
                                 else -> null
                             }
 
+                            val activeAccessibilityCell = if (isActive) {
+                                days.firstOrNull { it.date == highlightedDate }
+                                    ?: days.lastOrNull { it.isToday }
+                                    ?: days.lastOrNull()
+                            } else {
+                                null
+                            }
+                            val ribbonAccessibilityState = activeAccessibilityCell?.let { cell ->
+                                "${if (cell.isToday) "今日" else cell.shortDateLabel}，完成 ${cell.displayTotalCount} 位"
+                            }.orEmpty()
+
                             HeatmapGridCanvas(
                                 columnsData = ribbonColumns,
                                 metrics = metrics,
@@ -1217,7 +1237,7 @@ fun MultiAccountHeatmapRowsBand(
                                 interactive = isActive,
                                 enableScrubPreview = isActive,
                                 accessibilityLabel = "${snap.displayName} 近 14 天热力带",
-                                accessibilityState = "",
+                                accessibilityState = ribbonAccessibilityState,
                                 onTapCell = { cell ->
                                     scrubbingPair = null
                                     onSelectCell(snap.accountId, cell)

@@ -10,6 +10,25 @@ internal enum class HeatmapDragDecision {
     YIELD_VERTICAL_SCROLL,
 }
 
+internal enum class HeatmapPointerRelease {
+    STILL_PRESSED,
+    COMMIT_RELEASE,
+    CANCEL_RELEASE,
+}
+
+/**
+ * 区分热力图横向滑扫的正常抬指与系统手势取消（Compose 1.7+ 将取消派发为 `pressed == false && isConsumed == true`）：
+ * 仅未消费的正常抬指提交选中日期，已消费/取消态走取消回滚。
+ */
+internal fun evaluateHeatmapPointerRelease(
+    pressed: Boolean,
+    isConsumed: Boolean,
+): HeatmapPointerRelease = when {
+    pressed -> HeatmapPointerRelease.STILL_PRESSED
+    !isConsumed -> HeatmapPointerRelease.COMMIT_RELEASE
+    else -> HeatmapPointerRelease.CANCEL_RELEASE
+}
+
 /**
  * 方向感知的热力图滑扫判定：仅在水平位移明显占优（超过触控阈值且 `|dx| > |dy| * 1.25`）时认领水平滑扫，
  * 避免斜向上下滚动页面时被热力图抢占纵向滚动手势。

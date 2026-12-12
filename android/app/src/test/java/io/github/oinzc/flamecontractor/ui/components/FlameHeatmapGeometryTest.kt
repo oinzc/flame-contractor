@@ -171,6 +171,23 @@ class FlameHeatmapGeometryTest {
     }
 
     @Test
+    fun `evaluateHeatmapPointerRelease commits unconsumed finger lift and cancels consumed pointer up`() {
+        assertEquals(
+            HeatmapPointerRelease.STILL_PRESSED,
+            evaluateHeatmapPointerRelease(pressed = true, isConsumed = false),
+        )
+        assertEquals(
+            HeatmapPointerRelease.COMMIT_RELEASE,
+            evaluateHeatmapPointerRelease(pressed = false, isConsumed = false),
+        )
+        // System gesture cancellation in Compose dispatches !pressed with isConsumed == true
+        assertEquals(
+            HeatmapPointerRelease.CANCEL_RELEASE,
+            evaluateHeatmapPointerRelease(pressed = false, isConsumed = true),
+        )
+    }
+
+    @Test
     fun `stepSelectableHeatmapItem steps across dates cleanly for TalkBack and keyboard accessibility`() {
         val days = listOf("12-10", "12-11", "12-12", "12-13")
         assertEquals("12-13", stepSelectableHeatmapItem(days, currentIndex = -1, delta = -1))

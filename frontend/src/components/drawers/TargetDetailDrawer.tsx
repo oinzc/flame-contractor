@@ -9,13 +9,19 @@ import {
   JOB_STATUS_LIGHT_TONES,
   formatDateTime,
 } from '../../lib/format.ts'
+import { dateInAccountTimezone } from '../../lib/date.ts'
 import { paginateItems } from '../../lib/pagination.ts'
 import { previewTemplateForTarget, renderTemplateVariables } from '../../lib/preview.ts'
-import { formatJobTemplateLabel, type TargetDaySummary } from '../../lib/workspace.ts'
+import {
+  formatJobTemplateLabel,
+  isTargetConfirmedOnBusinessDate,
+  type TargetDaySummary,
+} from '../../lib/workspace.ts'
 import type { Account, ContractTarget, MessageTemplate, SendJob } from '../../types.ts'
 import { GlassButton } from '../liquid-glass/glass-button.tsx'
 import { GlassSlideToConfirm } from '../liquid-glass/glass-slide-to-confirm.tsx'
 import { useGlassToast } from '../liquid-glass/glass-toast.tsx'
+import { evaluateSendOutcome } from '../liquid-glass/policy.ts'
 import { DrawerShell } from '../ui/DrawerShell.tsx'
 import { TrashIcon } from '../ui/Icons.tsx'
 import { PaginationBar } from '../ui/PaginationBar.tsx'
@@ -138,7 +144,12 @@ function TargetDetailForm({
 
   const pausedBlocked = !account.enabled || !target.enabled
   const reviewBlocked = Boolean(daySummary?.hasUnresolvedReview)
-  const repeatToday = Boolean(jobsReady && daySummary?.todaySucceeded && !reviewBlocked && !pausedBlocked)
+  const todayBusinessDate = dateInAccountTimezone(new Date(), account.timezone)
+  const confirmedToday = Boolean(
+    daySummary?.todaySucceeded ||
+      isTargetConfirmedOnBusinessDate(target, todayBusinessDate, account.timezone),
+  )
+  const repeatToday = Boolean(jobsReady && confirmedToday && !reviewBlocked && !pausedBlocked)
   const canSend =
     jobsReady &&
     !pausedBlocked &&
@@ -220,14 +231,14 @@ function TargetDetailForm({
     try {
       const res = await tasks.runTargetSend(account.id, target, payload)
       if (signal.aborted) return
-      if (res?.overall === 'ok') {
-        toast.push({ tone: 'ok', message: `已向「${target.nicknameSnapshot}」投递消息` })
+      const outcome = evaluateSendOutcome(res, 'single', target.nicknameSnapshot)
+      if (outcome.delivered) {
+        toast.push({ tone: 'ok', message: outcome.message })
         return
       }
-      const msg = res?.detail ?? '投递未成功或存在待人工核对状态，请在发送记录中确认'
-      setError(msg)
-      toast.push({ tone: res ? 'warn' : 'error', message: msg })
-      if (throwOnNonOk) throw new Error(msg)
+      setError(outcome.message)
+      toast.push({ tone: outcome.tone, message: outcome.message })
+      if (throwOnNonOk) throw new Error(outcome.message)
     } catch (err) {
       if (!signal.aborted) {
         const msg = err instanceof ApiError || err instanceof Error ? err.message : '投递失败'

@@ -7,6 +7,7 @@ import {
   markIntroSeen,
   mountGlassSlideToConfirm,
   pullPage,
+  resolveIntroGlobalKeyAction,
   resolveIntroSweepConfig,
   shouldAutoShowIntro,
   sweepFrom,
@@ -395,16 +396,21 @@ export function initIntroCurtain(options: IntroCurtainOptions = {}): IntroCurtai
   }
 
   const onKeyDown = (e: KeyboardEvent) => {
-    if (!isOpen || closing) return
-    if (e.key === 'Escape') {
+    const target = e.target as HTMLElement | null
+    const action = resolveIntroGlobalKeyAction({
+      key: e.key,
+      repeat: e.repeat,
+      isOpen,
+      closing,
+      targetIsSkip: target === skipBtn,
+      targetInsideSlide: Boolean(target && slideHost.contains(target)),
+    })
+    if (action === 'skip') {
       e.preventDefault()
       skip()
       return
     }
-    if (e.key === 'Enter') {
-      const target = e.target as HTMLElement | null
-      if (target === skipBtn) return
-      if (target && slideHost.contains(target)) return
+    if (action === 'confirm') {
       e.preventDefault()
       const handle = ensureSlideMounted()
       handle.confirmProgrammatically()
