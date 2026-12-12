@@ -132,7 +132,9 @@ class AppContainer(context: Context) {
         cancelAppUpdateNotifications = localNotifier::cancelAppUpdateNotifications,
         nextScheduledWakeAtEpochMs = scheduleCoordinator::nextScheduledWakeAtEpochMs,
         onInstallHandoffCancelled = {
-            maintenanceScope.launch { scheduleCoordinator.rescheduleAll(source = "install_handoff_cancelled") }
+            maintenanceScope.launch {
+                scheduleCoordinator.rescheduleAll(source = ScheduleCoordinator.INSTALL_HANDOFF_CANCELLED_SOURCE)
+            }
         },
         onInstallConfirmationPendingInBackground = { versionName ->
             localNotifier.notifyAppUpdateInstallConfirmationPending(versionName)
@@ -145,6 +147,9 @@ class AppContainer(context: Context) {
                 info.firstInstallTime > 0L && info.lastUpdateTime > info.firstInstallTime
             }.getOrDefault(false)
         },
+        usePackageInstallerSession = AppUpdateManager.shouldPreferPackageInstallerSession(
+            hasMiuiPackageInstaller = AppUpdateManager.hasMiuiPackageInstaller(appContext),
+        ),
     ) }
 
     internal fun syncAppUpdatePreDownloadWork(state: AppUpdateUiState) {

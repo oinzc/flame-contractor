@@ -929,11 +929,12 @@ class ScheduleCoordinator private constructor(
         internal const val WORK_NAME_NETWORK_RESTORED_CATCHUP = "flame_network_restored_catchup"
         internal const val NETWORK_RESTORED_SOURCE = "network_restored"
         internal const val ALARM_HANDOFF_RETRY_SOURCE = "alarm_handoff_retry"
+        internal const val INSTALL_HANDOFF_CANCELLED_SOURCE = "install_handoff_cancelled"
         private val SHORT_NETWORK_RETRY_SOURCES = setOf(
             "fgs_denied",
             "handoff_retry",
             ALARM_HANDOFF_RETRY_SOURCE,
-            "install_handoff_cancelled",
+            INSTALL_HANDOFF_CANCELLED_SOURCE,
         )
         const val SAFETY_NET_INTERVAL_MINUTES = 30L
         const val ACTION_ALARM_WAKE = "io.github.oinzc.flamecontractor.action.ALARM_WAKE"

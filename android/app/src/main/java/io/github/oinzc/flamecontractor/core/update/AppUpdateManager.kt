@@ -123,6 +123,7 @@ class AppUpdateManager(
     private var activeDownloadIsPreDownload = false
     private var nextDownloadRunId: Long = 0L
     private var lastInstallLaunchAtEpochMs: Long = 0L
+    private var lastConfirmationLaunchAtEpochMs: Long = 0L
     private var installRequestInProgress = false
     private var preferActionView = false
     private var hostInForeground = false
@@ -800,6 +801,7 @@ class AppUpdateManager(
             armInstallHandoff(ignoreImminentAlarmWarning)?.let { return showInstallOutcome(it) }
             installRequestInProgress = true
             lastInstallLaunchAtEpochMs = 0L
+            lastConfirmationLaunchAtEpochMs = 0L
             showInstallOutcome(AppUpdateInstallOutcome.Launched)
             Triple(ready, file, usePackageInstallerSession && !preferActionView)
         }
@@ -838,11 +840,11 @@ class AppUpdateManager(
                 when (sessionOutcome) {
                     is ApkPackageInstallerOutcome.SessionCommitted -> {
                         launched = true
-                        diagnosticLog(LOG_CATEGORY, "install_session_committed", "INFO", "session=${sessionOutcome.sessionId}")
+                        diagnosticLog(LOG_CATEGORY, "pkg_install_committed", "INFO", "id=${sessionOutcome.sessionId}")
                         return AppUpdateInstallOutcome.Launched
                     }
                     is ApkPackageInstallerOutcome.SessionUnavailable ->
-                        diagnosticLog(LOG_CATEGORY, "install_session_unavailable", "WARN", "reason=${sessionOutcome.reason}")
+                        diagnosticLog(LOG_CATEGORY, "pkg_install_unavailable", "WARN", "reason=${sessionOutcome.reason}")
                 }
             }
 
@@ -1012,6 +1014,9 @@ class AppUpdateManager(
             activeSession to Intent(intent)
         }
         return try {
+            synchronized(downloadLock) {
+                lastConfirmationLaunchAtEpochMs = clockMillis()
+            }
             context.startActivity(pendingIntent)
             AppUpdateInstallOutcome.Launched
         } catch (exc: Exception) {
@@ -1069,6 +1074,9 @@ class AppUpdateManager(
             if (hostInForeground) Intent(confirmationIntent) else null
         }
         if (launchTarget != null) {
+            synchronized(downloadLock) {
+                lastConfirmationLaunchAtEpochMs = clockMillis()
+            }
             startActivity(launchTarget)
         } else {
             // 宿主当前处于后台：严禁盲目后台 startActivity 被 Android 10-15 BAL 静默吞掉；
@@ -1088,33 +1096,56 @@ class AppUpdateManager(
             launch()
         }
 
-    fun onPackageInstallerSessionResult(status: Int, statusMessage: String?, sessionId: Int? = null) {
-        synchronized(downloadLock) {
-            if (sessionId != null && sessionId != preferencesStore.preferences.value.installSessionId) return
-            if (status == PackageInstaller.STATUS_PENDING_USER_ACTION) return
-            pendingConfirmationSessionId = null
-            pendingConfirmationIntent = null
-            autoResumeConfirmationOnForeground = false
-            releaseInstallHandoff()
-            preferencesStore.setInstallSessionId(null)
-            _state.update { it.copy(pendingInstallConfirmation = false) }
-            when (status) {
-                PackageInstaller.STATUS_SUCCESS -> {
-                    cancelAppUpdateNotifications()
-                    _state.update { it.copy(installFeedback = null) }
-                }
-                PackageInstaller.STATUS_FAILURE_ABORTED -> {
-                    diagnosticLog(LOG_CATEGORY, "install_session_cancelled", "INFO", "status=$status")
+    fun onPackageInstallerSessionResult(
+        status: Int,
+        statusMessage: String?,
+        sessionId: Int? = null,
+    ) = synchronized(downloadLock) {
+        if (sessionId != null && sessionId != preferencesStore.preferences.value.installSessionId) return@synchronized
+        if (status == PackageInstaller.STATUS_PENDING_USER_ACTION) return@synchronized
+        val confirmLaunchedAt = lastConfirmationLaunchAtEpochMs
+        val elapsedSinceConfirm = if (confirmLaunchedAt > 0L) clockMillis() - confirmLaunchedAt else -1L
+        lastConfirmationLaunchAtEpochMs = 0L
+        pendingConfirmationSessionId = null
+        pendingConfirmationIntent = null
+        autoResumeConfirmationOnForeground = false
+        preferencesStore.setInstallSessionId(null)
+        _state.update { it.copy(pendingInstallConfirmation = false) }
+        releaseInstallHandoff()
+        when (status) {
+            PackageInstaller.STATUS_SUCCESS -> {
+                cancelAppUpdateNotifications()
+                _state.update { it.copy(installFeedback = null) }
+            }
+            PackageInstaller.STATUS_FAILURE_ABORTED -> {
+                val instantBlocked = elapsedSinceConfirm in 0L until INSTANT_ABORT_FALLBACK_THRESHOLD_MS
+                if (instantBlocked) {
+                    preferActionView = true
+                    diagnosticLog(
+                        LOG_CATEGORY,
+                        "pkg_install_fallback",
+                        "WARN",
+                        "status=$status elapsedMs=$elapsedSinceConfirm",
+                    )
+                    showInstallOutcome(
+                        AppUpdateInstallOutcome.Failed("当前系统未弹出会话安装页，请再点一次「立即安装更新」切换系统安装器"),
+                    )
+                } else {
+                    diagnosticLog(LOG_CATEGORY, "pkg_install_cancelled", "INFO", "status=$status")
                     showInstallOutcome(AppUpdateInstallOutcome.Cancelled)
                 }
-                else -> {
-                    preferActionView = true
-                    diagnosticLog(LOG_CATEGORY, "install_session_failed", "WARN",
-                        "status=$status reason=${statusMessage.orEmpty().take(240)}")
-                    showInstallOutcome(
-                        AppUpdateInstallOutcome.Failed("系统更新安装失败，请重试以使用系统安装界面"),
-                    )
-                }
+            }
+            else -> {
+                preferActionView = true
+                diagnosticLog(
+                    LOG_CATEGORY,
+                    "pkg_install_failed",
+                    "WARN",
+                    "status=$status reason=${statusMessage.orEmpty().take(240)}",
+                )
+                showInstallOutcome(
+                    AppUpdateInstallOutcome.Failed("系统更新安装失败，请重试以使用系统安装界面"),
+                )
             }
         }
     }
@@ -1779,6 +1810,38 @@ class AppUpdateManager(
         }
 
         private const val MIN_INSTALLER_RESULT_GUARD_MS: Long = 800L
+        private const val INSTANT_ABORT_FALLBACK_THRESHOLD_MS: Long = 600L
+        private const val MIUI_PACKAGE_INSTALLER_PKG: String = "com.miui.packageinstaller"
+
+        internal fun hasMiuiPackageInstaller(context: Context): Boolean =
+            runCatching {
+                @Suppress("DEPRECATION")
+                context.packageManager.getPackageInfo(MIUI_PACKAGE_INSTALLER_PKG, 0) != null
+            }.getOrDefault(false)
+
+        /**
+         * 小米 `com.miui.packageinstaller`（5.5.4+）在 Android 13（API 33）及以下会直接拦截第三方应用的
+         * `PackageInstaller` 会话安装（`blocked session install because sdk version too low`）并瞬间回传
+         * `STATUS_FAILURE_ABORTED`；在这些设备上默认直接走 `ACTION_VIEW` + `FileProvider` 系统安装界面。
+         */
+        internal fun shouldPreferPackageInstallerSession(
+            sdkInt: Int = Build.VERSION.SDK_INT,
+            manufacturer: String = Build.MANUFACTURER.orEmpty(),
+            brand: String = Build.BRAND.orEmpty(),
+            hasMiuiPackageInstaller: Boolean = false,
+        ): Boolean {
+            val isXiaomiFamily = hasMiuiPackageInstaller ||
+                manufacturer.equals("Xiaomi", ignoreCase = true) ||
+                manufacturer.equals("Redmi", ignoreCase = true) ||
+                manufacturer.equals("POCO", ignoreCase = true) ||
+                brand.equals("Xiaomi", ignoreCase = true) ||
+                brand.equals("Redmi", ignoreCase = true) ||
+                brand.equals("POCO", ignoreCase = true)
+            if (isXiaomiFamily && sdkInt < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                return false
+            }
+            return true
+        }
 
         internal fun buildInstallApkIntent(
             context: Context,

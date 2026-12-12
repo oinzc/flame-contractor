@@ -596,7 +596,9 @@ class ExecutionForegroundService : Service() {
                 logServiceFailure("install_handoff_reschedule_error", null) {
                     withContext(Dispatchers.IO) {
                         val scheduler = ScheduleCoordinator(applicationContext, database)
-                        if (!scheduler.deferForInstallHandoff()) scheduler.rescheduleAll(source = "install_handoff_cancelled")
+                        if (!scheduler.deferForInstallHandoff()) {
+                            scheduler.rescheduleAll(source = ScheduleCoordinator.INSTALL_HANDOFF_CANCELLED_SOURCE)
+                        }
                     }
                 }
             } finally {
