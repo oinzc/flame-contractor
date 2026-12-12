@@ -178,6 +178,7 @@ import io.github.oinzc.flamecontractor.ui.shell.SettingsSection
 import io.github.oinzc.flamecontractor.ui.shell.accountStatusStyle
 import io.github.oinzc.flamecontractor.ui.shell.accountStatusTone
 import io.github.oinzc.flamecontractor.ui.theme.FlameThemeTokens
+import io.github.oinzc.flamecontractor.ui.theme.liquidglass.LiquidGlassSlideToConfirm
 import java.io.File
 import java.time.Instant
 import java.time.LocalDate
@@ -3504,10 +3505,12 @@ internal fun ForceAllConfirmSheet(
                 }
             }
 
-            FlameSheetActionRow(
-                text = "确认全部续火",
-                primary = true,
-                onClick = onConfirm,
+            LiquidGlassSlideToConfirm(
+                label = "右滑确认全量重发",
+                confirmedLabel = "已确认，正在加入续火队列…",
+                accentColor = FlameThemeTokens.heatmapColors.accent,
+                leadingIcon = Icons.Filled.LocalFireDepartment,
+                onConfirmed = onConfirm,
             )
             FlameSheetActionRow(
                 text = "取消",

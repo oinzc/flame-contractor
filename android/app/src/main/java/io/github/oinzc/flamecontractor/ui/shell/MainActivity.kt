@@ -5,7 +5,6 @@ import android.graphics.Color as AndroidColor
 import android.os.Bundle
 import android.os.Looper
 import android.webkit.WebSettings
-import android.widget.Toast
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -21,34 +20,9 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
-import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.background
 import androidx.compose.foundation.isSystemInDarkTheme
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.WindowInsetsSides
-import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.only
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.safeDrawing
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBars
-import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.layout.windowInsetsPadding
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.CheckCircle
-import androidx.compose.material3.Icon
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
-import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
@@ -63,7 +37,8 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.unit.dp
+import androidx.compose.ui.zIndex
+import androidx.compose.material3.Surface
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -85,11 +60,17 @@ import io.github.oinzc.flamecontractor.domain.FlameHeatmapCalculator
 import io.github.oinzc.flamecontractor.execution.LoginMode
 import io.github.oinzc.flamecontractor.execution.LoginWebViewActivity
 import io.github.oinzc.flamecontractor.execution.login.LoginReturnHelper
+import io.github.oinzc.flamecontractor.ui.components.FlameFloatingToastOverlay
 import io.github.oinzc.flamecontractor.ui.components.FlameMotionSpec
+import io.github.oinzc.flamecontractor.ui.components.FlameToastTone
 import io.github.oinzc.flamecontractor.ui.components.LocalFlameReducedMotion
+import io.github.oinzc.flamecontractor.ui.components.LocalFlameToastHost
 import io.github.oinzc.flamecontractor.ui.components.LocalFlameWindowLayout
 import io.github.oinzc.flamecontractor.ui.components.ProvideFlameWindowLayout
+import io.github.oinzc.flamecontractor.ui.components.rememberFlameToastHostState
 import io.github.oinzc.flamecontractor.ui.components.rememberReducedMotion
+import io.github.oinzc.flamecontractor.ui.theme.liquidglass.liquidBackdropSource
+import io.github.oinzc.flamecontractor.ui.theme.liquidglass.rememberLayerLiquidBackdrop
 import io.github.oinzc.flamecontractor.ui.history.HistoryRoute
 import io.github.oinzc.flamecontractor.ui.settings.RomSurvivalChecker
 import io.github.oinzc.flamecontractor.ui.settings.SettingsRoute
@@ -176,7 +157,11 @@ class MainActivity : AppCompatActivity(), ApkInstallLauncherHost {
 
             FlameTheme(preference = themePreference) {
                 val rootReducedMotion = rememberReducedMotion()
-                CompositionLocalProvider(LocalFlameReducedMotion provides rootReducedMotion) {
+                val toastHostState = rememberFlameToastHostState()
+                CompositionLocalProvider(
+                    LocalFlameReducedMotion provides rootReducedMotion,
+                    LocalFlameToastHost provides toastHostState,
+                ) {
                     ProvideFlameWindowLayout {
                     val windowLayout = LocalFlameWindowLayout.current
                     val isSimpleMode = true
@@ -366,12 +351,14 @@ class MainActivity : AppCompatActivity(), ApkInstallLauncherHost {
                             if (launchSignal.category == LocalNotifier.CATEGORY_APP_UPDATE) {
                                 appCoroutineScope.launch {
                                     val notice = when (val result = container.appUpdateManager.openUpdateFromNotification()) {
-                                        AppUpdateCheckResult.UpToDate -> "已是最新版本"
-                                        is AppUpdateCheckResult.NotConfigured -> result.message
-                                        is AppUpdateCheckResult.Error -> result.message
+                                        AppUpdateCheckResult.UpToDate -> "已是最新版本" to FlameToastTone.SUCCESS
+                                        is AppUpdateCheckResult.NotConfigured -> result.message to FlameToastTone.INFO
+                                        is AppUpdateCheckResult.Error -> result.message to FlameToastTone.WARNING
                                         else -> null
                                     }
-                                    if (notice != null) Toast.makeText(this@MainActivity, notice, Toast.LENGTH_LONG).show()
+                                    if (notice != null) {
+                                        toastHostState.show(text = notice.first, tone = notice.second)
+                                    }
                                 }
                             }
                         }
@@ -484,11 +471,10 @@ class MainActivity : AppCompatActivity(), ApkInstallLauncherHost {
 
                     val startOnboardingWizard: () -> Unit = {
                         if (activeEnabledTargetCount < 0) {
-                            Toast.makeText(
-                                this@MainActivity,
-                                "正在读取账号与好友状态，请稍后再试",
-                                Toast.LENGTH_SHORT,
-                            ).show()
+                            toastHostState.show(
+                                text = "正在读取账号与好友状态，请稍后再试",
+                                tone = FlameToastTone.INFO,
+                            )
                         } else {
                             val freshSurvival = RomSurvivalChecker.inspect(applicationContext)
                             survivalSnapshot = freshSurvival
@@ -503,11 +489,10 @@ class MainActivity : AppCompatActivity(), ApkInstallLauncherHost {
                                 entryMode = OnboardingEntryMode.RESUME_INCOMPLETE,
                             )
                             if (targetStep == null) {
-                                Toast.makeText(
-                                    this@MainActivity,
-                                    "全部初始化项已完成",
-                                    Toast.LENGTH_SHORT,
-                                ).show()
+                                toastHostState.show(
+                                    text = "全部初始化项已完成",
+                                    tone = FlameToastTone.SUCCESS,
+                                )
                             } else {
                                 onboardingEntryMode = OnboardingEntryMode.RESUME_INCOMPLETE
                                 onboardingInitialStep = targetStep
@@ -642,7 +627,13 @@ class MainActivity : AppCompatActivity(), ApkInstallLauncherHost {
                         }
                     }
 
+                    val rootToastBackdrop = rememberLayerLiquidBackdrop()
                     Box(modifier = Modifier.fillMaxSize()) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .liquidBackdropSource(rootToastBackdrop),
+                        ) {
                         AdaptiveNavShell(
                             selectedTab = navState.selectedTab,
                             onSelectTab = { tab ->
@@ -680,68 +671,47 @@ class MainActivity : AppCompatActivity(), ApkInstallLauncherHost {
                             },
                             settingsContent = if (useEmbeddedSettings) renderSettingsContent else null,
                             todayContent = {
-                                val postUpgradeVersion = updateUiState.postUpgradeBannerVersion
-                                Column(Modifier.fillMaxSize()) {
-                                    postUpgradeVersion?.let { version ->
-                                        PostUpgradeBanner(
-                                            version = version,
-                                            onDismiss = container.appUpdateManager::dismissPostUpgradeBanner,
-                                        )
-                                    }
-                                    Box(
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .then(
-                                                if (postUpgradeVersion != null) {
-                                                    Modifier.consumeWindowInsets(WindowInsets.statusBars)
-                                                } else {
-                                                    Modifier
-                                                },
-                                            ),
-                                    ) {
-                                        TodayRoute(
-                                            container = container,
-                                            onOpenTab = { targetTab ->
-                                                isFullscreenEditorOpen = false
-                                                navState = navState.selectTab(targetTab, themePreference.displayMode)
-                                            },
-                                            onOpenSettings = openSettings,
-                                            onOpenFeedback = openFeedbackDirect,
-                                            onOpenFeedbackWithDraft = openFeedbackWithDraft,
-                                            onBuildDiagnosticsReportText = buildQuickDiagnosticsReportText,
-                                            onOpenAccountSwitcher = { showAccountManagerSheet = true },
-                                            otherAccountAlertBadge = hasOtherAccountAlert,
-                                            setupReadiness = if (activeEnabledTargetCount >= 0) setupReadiness else null,
-                                            onStartOnboardingWizard = startOnboardingWizard,
-                                            initialUrgentCategory = urgentCategoryForActive,
-                                            urgentSignalNonce = urgentNonceForActive,
-                                            accountId = activeAccountId,
-                                            displayMode = UiDisplayMode.SIMPLE,
-                                            unreadFeedbackCount = unreadFeedbackCount,
-                                            homeHeatmapStyle = themePreference.homeHeatmapStyle,
-                                            heatmapSnapshots = heatmapSnapshots,
-                                            executionSnapshot = executionSnapshot,
-                                            onSelectAccount = { nextAccountId ->
-                                                if (nextAccountId != activeAccountId) {
-                                                    runOrGuardUnsavedSchedule {
-                                                        container.activeAccountStore.selectAccount(nextAccountId)
-                                                    }
-                                                }
-                                            },
-                                            onOpenHistoryForDate = { pickedDate ->
-                                                pendingHistorySelectedDateIso = pickedDate.toString()
-                                                isFullscreenEditorOpen = false
-                                                navState = navState.selectTab(MainTab.HISTORY, UiDisplayMode.SIMPLE)
-                                            },
-                                            initialReviewJobId = pendingReviewJobId,
-                                            reviewSignalNonce = pendingReviewSignalNonce,
-                                            onConsumeReviewSignal = {
-                                                pendingReviewJobId = null
-                                                pendingReviewSignalNonce = 0L
-                                            },
-                                        )
-                                    }
-                                }
+                                TodayRoute(
+                                    container = container,
+                                    onOpenTab = { targetTab ->
+                                        isFullscreenEditorOpen = false
+                                        navState = navState.selectTab(targetTab, themePreference.displayMode)
+                                    },
+                                    onOpenSettings = openSettings,
+                                    onOpenFeedback = openFeedbackDirect,
+                                    onOpenFeedbackWithDraft = openFeedbackWithDraft,
+                                    onBuildDiagnosticsReportText = buildQuickDiagnosticsReportText,
+                                    onOpenAccountSwitcher = { showAccountManagerSheet = true },
+                                    otherAccountAlertBadge = hasOtherAccountAlert,
+                                    setupReadiness = if (activeEnabledTargetCount >= 0) setupReadiness else null,
+                                    onStartOnboardingWizard = startOnboardingWizard,
+                                    initialUrgentCategory = urgentCategoryForActive,
+                                    urgentSignalNonce = urgentNonceForActive,
+                                    accountId = activeAccountId,
+                                    displayMode = UiDisplayMode.SIMPLE,
+                                    unreadFeedbackCount = unreadFeedbackCount,
+                                    homeHeatmapStyle = themePreference.homeHeatmapStyle,
+                                    heatmapSnapshots = heatmapSnapshots,
+                                    executionSnapshot = executionSnapshot,
+                                    onSelectAccount = { nextAccountId ->
+                                        if (nextAccountId != activeAccountId) {
+                                            runOrGuardUnsavedSchedule {
+                                                container.activeAccountStore.selectAccount(nextAccountId)
+                                            }
+                                        }
+                                    },
+                                    onOpenHistoryForDate = { pickedDate ->
+                                        pendingHistorySelectedDateIso = pickedDate.toString()
+                                        isFullscreenEditorOpen = false
+                                        navState = navState.selectTab(MainTab.HISTORY, UiDisplayMode.SIMPLE)
+                                    },
+                                    initialReviewJobId = pendingReviewJobId,
+                                    reviewSignalNonce = pendingReviewSignalNonce,
+                                    onConsumeReviewSignal = {
+                                        pendingReviewJobId = null
+                                        pendingReviewSignalNonce = 0L
+                                    },
+                                )
                             },
                             targetsContent = {
                                 TargetsRoute(
@@ -931,6 +901,18 @@ class MainActivity : AppCompatActivity(), ApkInstallLauncherHost {
                                 onSelectDisplayMode = container.themePreferencesStore::setDisplayMode,
                             )
                         }
+                        }
+
+                        FlameFloatingToastOverlay(
+                            toastHostState = toastHostState,
+                            backdrop = rootToastBackdrop,
+                            postUpgradeVersion = updateUiState.postUpgradeBannerVersion,
+                            onDismissPostUpgrade = container.appUpdateManager::dismissPostUpgradeBanner,
+                            suspendPostUpgradeTimer = showOnboardingWizard,
+                            modifier = Modifier
+                                .align(Alignment.TopCenter)
+                                .zIndex(60f),
+                        )
                     }
 
                     if (showAccountManagerSheet) {
@@ -1043,54 +1025,6 @@ class MainActivity : AppCompatActivity(), ApkInstallLauncherHost {
         )
     }
 
-}
-
-@Composable
-private fun PostUpgradeBanner(version: String, onDismiss: () -> Unit) {
-    val palette = FlameThemeTokens.palette
-    val semantics = FlameThemeTokens.semanticColors
-    val label = formatSidebarVersionShortLabel(version)
-    Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            .background(palette.canvas)
-            .statusBarsPadding()
-            .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))
-            .padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 2.dp),
-    ) {
-        Surface(
-            modifier = Modifier.fillMaxWidth(),
-            color = semantics.healthyContainer,
-            border = BorderStroke(1.dp, semantics.healthy.copy(alpha = 0.25f)),
-            shape = RoundedCornerShape(14.dp),
-        ) {
-            Row(
-                modifier = Modifier.padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Icon(
-                    imageVector = Icons.Outlined.CheckCircle,
-                    contentDescription = null,
-                    tint = semantics.healthy,
-                    modifier = Modifier.size(16.dp),
-                )
-                Text(
-                    text = "已升级至 $label，全部定时续火闹钟已自动恢复",
-                    modifier = Modifier.weight(1f),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = semantics.onHealthyContainer,
-                )
-                TextButton(onClick = onDismiss) {
-                    Text(
-                        text = "关闭",
-                        color = semantics.healthy,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                }
-            }
-        }
-    }
 }
 
 private fun formatSidebarVersionShortLabel(rawVersionName: String): String {

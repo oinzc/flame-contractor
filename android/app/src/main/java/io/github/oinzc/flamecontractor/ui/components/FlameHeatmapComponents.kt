@@ -14,9 +14,12 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -39,7 +42,10 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -50,16 +56,21 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -71,6 +82,8 @@ import io.github.oinzc.flamecontractor.execution.ExecutionSnapshot
 import io.github.oinzc.flamecontractor.ui.theme.FlameHeatmapColors
 import io.github.oinzc.flamecontractor.ui.theme.FlameThemeTokens
 import java.time.LocalDate
+import kotlin.math.ceil
+import kotlin.math.roundToInt
 
 private val ISO_DAY_LABELS = listOf("一", "", "", "四", "", "", "日")
 
@@ -91,6 +104,270 @@ private fun rememberPulseProgress(active: Boolean): Float {
         label = "heatmap_tile_pulse_value",
     )
     return value
+}
+
+/**
+ * 单 `Canvas` 像素级等宽热力图渲染引擎：
+ * - 零子组件膨胀（84 格仅 1 个 `Canvas` 节点）；
+ * - 严格按 [HeatmapGridPixelMetrics] 整数像素尺寸布局，在任意屏幕密度（含 `density = 2.25`）下每列宽度 0px 偏差；
+ * - 完整保留 L0–L3 色阶、深色 L3 柔光、今日运行态呼吸光环、选中/滑扫双环、异常中心点、今日右上角告警点与未来日留白；
+ * - 支持点击选中与手指横向滑扫实时预览每日数据（与外层垂直滚动无冲突，滑过新日期触发轻触觉反馈）。
+ */
+@Composable
+private fun HeatmapGridCanvas(
+    columnsData: List<List<HeatmapDayCell>>,
+    metrics: HeatmapGridPixelMetrics,
+    highlightedDate: LocalDate?,
+    isScrubbing: Boolean,
+    isRunning: Boolean,
+    isQueued: Boolean,
+    hasAccountAlertToday: Boolean,
+    heatmap: FlameHeatmapColors,
+    dangerColor: Color,
+    warningColor: Color,
+    canvasRingColor: Color,
+    onElevatedSurface: Boolean,
+    interactive: Boolean,
+    enableScrubPreview: Boolean,
+    accessibilityLabel: String,
+    accessibilityState: String,
+    onTapCell: (HeatmapDayCell) -> Unit,
+    onScrubCell: (HeatmapDayCell) -> Unit = {},
+    onScrubFinish: (HeatmapDayCell?) -> Unit = {},
+    onScrubCancel: () -> Unit = {},
+    modifier: Modifier = Modifier,
+) {
+    val isDark = FlameThemeTokens.isDark
+    val haptics = LocalHapticFeedback.current
+    val hasRunningToday = isRunning && remember(columnsData) {
+        columnsData.any { col -> col.any { !it.isFuture && it.isToday } }
+    }
+    val pulse = rememberPulseProgress(hasRunningToday)
+
+    val latestColumns by rememberUpdatedState(columnsData)
+    val latestMetrics by rememberUpdatedState(metrics)
+    val latestOnTap by rememberUpdatedState(onTapCell)
+    val latestOnScrub by rememberUpdatedState(onScrubCell)
+    val latestOnScrubFinish by rememberUpdatedState(onScrubFinish)
+    val latestOnScrubCancel by rememberUpdatedState(onScrubCancel)
+
+    fun cellAtCoord(coord: HeatmapCellCoord?): HeatmapDayCell? {
+        if (coord == null) return null
+        val col = latestColumns.getOrNull(coord.col) ?: return null
+        val cell = col.getOrNull(coord.row) ?: return null
+        return cell.takeUnless { it.isFuture }
+    }
+
+    val tapModifier = if (interactive) {
+        Modifier.pointerInput(interactive) {
+            detectTapGestures { offset ->
+                val hit = cellAtCoord(latestMetrics.hitTest(offset.x, offset.y, clampForScrub = false))
+                if (hit != null) {
+                    haptics.performFlameLightTick()
+                    latestOnTap(hit)
+                }
+            }
+        }
+    } else {
+        Modifier
+    }
+
+    val scrubModifier = if (interactive && enableScrubPreview) {
+        Modifier.pointerInput(interactive, enableScrubPreview) {
+            var lastScrubbed: HeatmapDayCell? = null
+            detectHorizontalDragGestures(
+                onDragStart = { startOffset ->
+                    lastScrubbed = null
+                    val hit = cellAtCoord(latestMetrics.hitTest(startOffset.x, startOffset.y, clampForScrub = true))
+                    if (hit != null) {
+                        lastScrubbed = hit
+                        haptics.performFlameLightTick()
+                        latestOnScrub(hit)
+                    }
+                },
+                onHorizontalDrag = { change, _ ->
+                    change.consume()
+                    val hit = cellAtCoord(
+                        latestMetrics.hitTest(change.position.x, change.position.y, clampForScrub = true),
+                    )
+                    if (hit != null && hit.date != lastScrubbed?.date) {
+                        lastScrubbed = hit
+                        haptics.performFlameLightTick()
+                        latestOnScrub(hit)
+                    }
+                },
+                onDragEnd = {
+                    val committed = lastScrubbed
+                    lastScrubbed = null
+                    latestOnScrubFinish(committed)
+                },
+                onDragCancel = {
+                    lastScrubbed = null
+                    latestOnScrubCancel()
+                },
+            )
+        }
+    } else {
+        Modifier
+    }
+
+    Canvas(
+        modifier = modifier
+            .layout { measurable, _ ->
+                val fixed = Constraints.fixed(
+                    width = metrics.canvasWidthPx.coerceAtLeast(1),
+                    height = metrics.canvasHeightPx.coerceAtLeast(1),
+                )
+                val placeable = measurable.measure(fixed)
+                layout(placeable.width, placeable.height) {
+                    placeable.place(0, 0)
+                }
+            }
+            .then(tapModifier)
+            .then(scrubModifier)
+            .semantics {
+                if (interactive) {
+                    role = Role.Button
+                }
+                contentDescription = accessibilityLabel
+                if (accessibilityState.isNotEmpty()) {
+                    stateDescription = accessibilityState
+                }
+            },
+    ) {
+        val cellSizeF = metrics.cellPx.toFloat()
+        val tileSize = Size(cellSizeF, cellSizeF)
+        val cornerPx = (cellSizeF * 0.22f).coerceIn(2.dp.toPx(), 5.dp.toPx())
+        val tileCorner = CornerRadius(cornerPx, cornerPx)
+
+        val ringGapPx = 1.4.dp.toPx()
+        val ringStrokePx = (if (isScrubbing) 1.65.dp else 1.4.dp).toPx()
+        val runningBaseSpreadPx = 1.5.dp.toPx()
+        val runningPulseSpreadPx = 2.2.dp.toPx()
+        val dangerDotRadiusPx = ((cellSizeF * 0.28f).coerceIn(3.dp.toPx(), 5.dp.toPx())) * 0.5f
+        val alertPipRadiusPx = 2.1.dp.toPx()
+        val alertPipBorderPx = 0.7.dp.toPx()
+        val alertPipOffsetPx = 1.dp.toPx()
+
+        // Pass 1：运行态呼吸光环 & 深色模式 L3 峰值柔光（位于色块下方，永不遮挡邻格）
+        for (colIdx in columnsData.indices) {
+            val weekCol = columnsData[colIdx]
+            val left = metrics.cellLeftPx(colIdx).toFloat()
+            for (rowIdx in weekCol.indices) {
+                val cell = weekCol[rowIdx]
+                if (cell.isFuture) continue
+                val top = metrics.cellTopPx(rowIdx).toFloat()
+                val isSelected = cell.date == highlightedDate
+                val isRunningToday = cell.isToday && isRunning
+                val showPeakGlow = isDark && !isRunningToday && !isSelected && cell.level >= 3
+
+                if (isRunningToday) {
+                    val spread = runningBaseSpreadPx + runningPulseSpreadPx * pulse
+                    drawRoundRect(
+                        color = heatmap.ring.copy(alpha = heatmap.ring.alpha * (0.4f + 0.6f * pulse)),
+                        topLeft = Offset(left - spread, top - spread),
+                        size = Size(cellSizeF + spread * 2f, cellSizeF + spread * 2f),
+                        cornerRadius = CornerRadius(cornerPx + spread * 0.55f, cornerPx + spread * 0.55f),
+                    )
+                } else if (showPeakGlow) {
+                    val center = Offset(left + cellSizeF * 0.5f, top + cellSizeF * 0.5f)
+                    val radius = cellSizeF * 0.92f
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            colors = listOf(heatmap.glow, Color.Transparent),
+                            center = center,
+                            radius = radius,
+                        ),
+                        radius = radius,
+                        center = center,
+                    )
+                }
+            }
+        }
+
+        // Pass 2：严格整数像素等宽等高方格色块填充
+        for (colIdx in columnsData.indices) {
+            val weekCol = columnsData[colIdx]
+            val left = metrics.cellLeftPx(colIdx).toFloat()
+            for (rowIdx in weekCol.indices) {
+                val cell = weekCol[rowIdx]
+                if (cell.isFuture) continue
+                val top = metrics.cellTopPx(rowIdx).toFloat()
+                val isRunningToday = cell.isToday && isRunning
+                val isQueuedToday = cell.isToday && isQueued
+                val fillColor = when {
+                    isRunningToday -> heatmap.accent
+                    isQueuedToday -> heatmap.colorForLevel(1, onElevatedSurface = onElevatedSurface)
+                    else -> heatmap.colorForLevel(cell.level, onElevatedSurface = onElevatedSurface)
+                }
+                drawRoundRect(
+                    color = fillColor,
+                    topLeft = Offset(left, top),
+                    size = tileSize,
+                    cornerRadius = tileCorner,
+                )
+            }
+        }
+
+        // Pass 3：前景指示器（异常中心点、今日右上角告警点）与选中/滑扫双环
+        for (colIdx in columnsData.indices) {
+            val weekCol = columnsData[colIdx]
+            val left = metrics.cellLeftPx(colIdx).toFloat()
+            for (rowIdx in weekCol.indices) {
+                val cell = weekCol[rowIdx]
+                if (cell.isFuture) continue
+                val top = metrics.cellTopPx(rowIdx).toFloat()
+
+                val showCenterDangerDot = !cell.isToday &&
+                    (cell.unknownCount > 0 || (cell.localEffectiveCount == 0 && cell.failedCount > 0))
+                if (showCenterDangerDot) {
+                    drawCircle(
+                        color = dangerColor.copy(alpha = 0.85f),
+                        radius = dangerDotRadiusPx,
+                        center = Offset(left + cellSizeF * 0.5f, top + cellSizeF * 0.5f),
+                    )
+                }
+
+                val showTodayAlertPip = cell.isToday && (hasAccountAlertToday || cell.unknownCount > 0)
+                if (showTodayAlertPip) {
+                    val todayPipColor = if (cell.unknownCount > 0) dangerColor else warningColor
+                    val pipCenter = Offset(
+                        x = left + cellSizeF + alertPipOffsetPx - alertPipRadiusPx,
+                        y = top - alertPipOffsetPx + alertPipRadiusPx,
+                    )
+                    drawCircle(
+                        color = canvasRingColor,
+                        radius = alertPipRadiusPx + alertPipBorderPx,
+                        center = pipCenter,
+                    )
+                    drawCircle(
+                        color = todayPipColor,
+                        radius = alertPipRadiusPx,
+                        center = pipCenter,
+                    )
+                }
+
+                if (cell.date == highlightedDate) {
+                    val gapMid = ringGapPx * 0.5f
+                    drawRoundRect(
+                        color = canvasRingColor,
+                        topLeft = Offset(left - gapMid, top - gapMid),
+                        size = Size(cellSizeF + gapMid * 2f, cellSizeF + gapMid * 2f),
+                        cornerRadius = CornerRadius(cornerPx + gapMid * 0.55f, cornerPx + gapMid * 0.55f),
+                        style = Stroke(width = ringGapPx),
+                    )
+                    val outerMid = ringGapPx + ringStrokePx * 0.5f
+                    drawRoundRect(
+                        color = heatmap.selectedRing,
+                        topLeft = Offset(left - outerMid, top - outerMid),
+                        size = Size(cellSizeF + outerMid * 2f, cellSizeF + outerMid * 2f),
+                        cornerRadius = CornerRadius(cornerPx + outerMid * 0.55f, cornerPx + outerMid * 0.55f),
+                        style = Stroke(width = ringStrokePx),
+                    )
+                }
+            }
+        }
+    }
 }
 
 /**
@@ -334,9 +611,10 @@ private fun TopAccountMiniSquare(
 }
 
 /**
- * 方案 A · 无框草坪（首页默认 `frameless = true`）& 记录页复用的 `7×12` ISO 自然周 Git 热力图。
- * - `frameless = true`：0 外框卡片、0 空方格描边、0 未来虚线框、0 图例与轴标签，点格原地 0dp 跳动替换单行摘要；
- * - `frameless = false`（记录页）：保留轻量分组卡片、周轴标签与无描边图例，方格同样采用 HabitKit 无框微染色块与未来日留白。
+ * 方案 A · 无框草坪（首页默认 `frameless = true`）& 记录页复用的 `7×12` ISO 自然周单 Canvas 热力图：
+ * - 严格整数像素几何计算（`cellPx` 与 `gapPx` 均为整数，12 列 0px 宽差）；
+ * - 单 `Canvas` 渲染 84 格并支持点击 + 手指横向滑扫实时预览每日数据；
+ * - 0dp 跳动原地摘要。
  */
 @Composable
 fun GitHeatmap7x12Card(
@@ -357,8 +635,11 @@ fun GitHeatmap7x12Card(
 ) {
     val palette = FlameThemeTokens.palette
     val semantics = FlameThemeTokens.semanticColors
+    val density = LocalDensity.current
     val weeks = snapshot.weeksGrid
     if (weeks.isEmpty()) return
+
+    var scrubbingCell by remember(snapshot.accountId) { mutableStateOf<HeatmapDayCell?>(null) }
 
     val selectedCell = remember(weeks, selectedDate) {
         if (selectedDate == null) {
@@ -367,8 +648,25 @@ fun GitHeatmap7x12Card(
             weeks.asSequence().flatten().firstOrNull { !it.isFuture && it.date == selectedDate }
         }
     }
+    val inspectedCell = scrubbingCell ?: selectedCell
+    val highlightedDate = inspectedCell?.date
     val isRunning = execution.isRunning
     val isQueued = !isRunning && (execution.isQueued || execution.isSubmitting)
+
+    val accessibilityLabel = buildString {
+        append("$caption 续火热力图，共 ${snapshot.activeDaysInGrid} 天点亮")
+        append("，支持点击或横向滑动预览每日数据")
+    }
+    val accessibilityState = inspectedCell?.let { cell ->
+        "${if (cell.isToday) "今日" else cell.shortDateLabel}，完成 ${cell.displayTotalCount} 位"
+    }.orEmpty()
+
+    val commitScrubSelection: (HeatmapDayCell?) -> Unit = { committed ->
+        scrubbingCell = null
+        if (committed != null && committed.date != selectedDate) {
+            onSelectCell(committed)
+        }
+    }
 
     if (frameless) {
         BoxWithConstraints(
@@ -376,75 +674,85 @@ fun GitHeatmap7x12Card(
             contentAlignment = Alignment.Center,
         ) {
             val weekCount = weeks.size.coerceAtLeast(1)
-            val edgeAllowance = 6.dp // 给边缘方格选中光环留出不裁切呼吸边距
-            val gap = tileGap ?: if (compact) 5.dp else 5.dp
-            val capCell = maxCellSize ?: if (compact) 21.dp else 21.dp
-            val usableW = (maxWidth - edgeAllowance - gap * (weekCount - 1))
-                .coerceAtLeast(weekCount.dp * 6f)
-            val widthBoundCell = usableW / weekCount
-            val heightBoundCell = if (constraints.hasBoundedHeight && maxHeight < 480.dp) {
-                val captionAllowance = if (showInspector) 34.dp else 0.dp
-                ((maxHeight - captionAllowance - edgeAllowance - gap * 6) / 7f)
-                    .coerceAtLeast(8.dp)
+            val rowCount = weeks.firstOrNull()?.size?.coerceAtLeast(1) ?: 7
+            val edgePaddingPx = with(density) { ceil(3.5.dp.toPx()).toInt() }
+            val preferredGapPx = with(density) { (tileGap ?: 5.dp).toPx().roundToInt().coerceAtLeast(1) }
+            val minCellPx = with(density) { 8.dp.toPx().roundToInt().coerceAtLeast(1) }
+            val maxCellPx = with(density) { (maxCellSize ?: 21.dp).toPx().roundToInt().coerceAtLeast(minCellPx) }
+
+            val boundedHeightPx = if (constraints.hasBoundedHeight && maxHeight < 480.dp) {
+                val captionAllowancePx = with(density) { (if (showInspector) 34.dp else 0.dp).roundToPx() }
+                (constraints.maxHeight - captionAllowancePx).coerceAtLeast(rowCount + edgePaddingPx * 2)
             } else {
-                capCell
+                null
             }
-            val cellSize = minOf(widthBoundCell, heightBoundCell, capCell).coerceAtLeast(8.dp)
-            val gridWidth = cellSize * weekCount + gap * (weekCount - 1)
+
+            val metrics = computeHeatmapGridPixelMetrics(
+                availableWidthPx = constraints.maxWidth,
+                availableHeightPx = boundedHeightPx,
+                columns = weekCount,
+                rows = rowCount,
+                preferredGapPx = preferredGapPx,
+                minCellPx = minCellPx,
+                maxCellPx = maxCellPx,
+                edgePaddingPx = edgePaddingPx,
+            )
+            val gridWidthDp = with(density) { metrics.gridWidthPx.toDp() }
+            val canvasWidthDp = with(density) { metrics.canvasWidthPx.toDp() }
             val captionGap = if (compact) 11.dp else 10.dp
 
             Column(
-                modifier = Modifier.width(gridWidth + edgeAllowance),
+                modifier = Modifier.width(canvasWidthDp),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
                 if (showInspector && captionAbove) {
                     HeatmapInPlaceCaption(
-                        selectedCell = selectedCell,
+                        selectedCell = inspectedCell,
                         accountNamePrefix = null,
                         defaultText = "$caption · ${snapshot.activeDaysInGrid} 天点亮",
                         accentColor = heatmapColors.accent,
                         onOpenHistory = onOpenHistory,
                         modifier = Modifier
-                            .width(gridWidth)
+                            .width(gridWidthDp)
                             .padding(bottom = captionGap),
                     )
                 }
 
-                Box(modifier = Modifier.padding(edgeAllowance / 2)) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(gap)) {
-                        weeks.forEach { weekColumn ->
-                            Column(verticalArrangement = Arrangement.spacedBy(gap)) {
-                                weekColumn.forEach { cell ->
-                                    HeatmapSquareCell(
-                                        cell = cell,
-                                        isSelected = !cell.isFuture && cell.date == selectedDate,
-                                        isRunningToday = cell.isToday && isRunning,
-                                        isQueuedToday = cell.isToday && isQueued,
-                                        hasAccountAlertToday = cell.isToday && snapshot.hasAttention,
-                                        size = cellSize,
-                                        heatmap = heatmapColors,
-                                        dangerColor = semantics.danger,
-                                        warningColor = semantics.warning,
-                                        canvasRingColor = palette.canvas,
-                                        onElevatedSurface = false,
-                                        interactive = !cell.isFuture,
-                                        onClick = { onSelectCell(cell) },
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
+                HeatmapGridCanvas(
+                    columnsData = weeks,
+                    metrics = metrics,
+                    highlightedDate = highlightedDate,
+                    isScrubbing = scrubbingCell != null,
+                    isRunning = isRunning,
+                    isQueued = isQueued,
+                    hasAccountAlertToday = snapshot.hasAttention,
+                    heatmap = heatmapColors,
+                    dangerColor = semantics.danger,
+                    warningColor = semantics.warning,
+                    canvasRingColor = palette.canvas,
+                    onElevatedSurface = false,
+                    interactive = true,
+                    enableScrubPreview = true,
+                    accessibilityLabel = accessibilityLabel,
+                    accessibilityState = accessibilityState,
+                    onTapCell = { cell ->
+                        scrubbingCell = null
+                        onSelectCell(cell)
+                    },
+                    onScrubCell = { cell -> scrubbingCell = cell },
+                    onScrubFinish = commitScrubSelection,
+                    onScrubCancel = { scrubbingCell = null },
+                )
 
                 if (showInspector && !captionAbove) {
                     HeatmapInPlaceCaption(
-                        selectedCell = selectedCell,
+                        selectedCell = inspectedCell,
                         accountNamePrefix = null,
                         defaultText = "$caption · ${snapshot.activeDaysInGrid} 天点亮",
                         accentColor = heatmapColors.accent,
                         onOpenHistory = onOpenHistory,
                         modifier = Modifier
-                            .width(gridWidth)
+                            .width(gridWidthDp)
                             .padding(top = captionGap),
                     )
                 }
@@ -453,7 +761,7 @@ fun GitHeatmap7x12Card(
         return
     }
 
-    // 记录页带轻卡片容器形态（同样零空方格描边、零未来虚线框、0dp 跳动原地摘要）
+    // 记录页带轻卡片容器形态（单 Canvas 整数像素等宽 + 周轴精确行中心对齐 + 滑扫预览）
     Column(modifier = modifier.fillMaxWidth()) {
         Row(
             modifier = Modifier
@@ -506,32 +814,61 @@ fun GitHeatmap7x12Card(
                 contentAlignment = Alignment.Center,
             ) {
                 val weekCount = weeks.size.coerceAtLeast(1)
+                val rowCount = weeks.firstOrNull()?.size?.coerceAtLeast(1) ?: 7
                 val labelColumnWidth = 14.dp
                 val labelGap = if (compact) 6.dp else 7.dp
-                val gap = tileGap ?: if (compact) 3.5.dp else 4.5.dp
-                val capCell = maxCellSize ?: if (compact) 15.dp else 21.dp
-                val usableWidth = (maxWidth - labelColumnWidth - labelGap - 6.dp - gap * (weekCount - 1))
-                    .coerceAtLeast(weekCount.dp * 6f)
-                val cellSize = (usableWidth / weekCount).coerceIn(8.dp, capCell)
-                val gridTotalWidth = labelColumnWidth + labelGap + cellSize * weekCount + gap * (weekCount - 1)
+                val labelColumnWidthPx = with(density) { labelColumnWidth.roundToPx() }
+                val labelGapPx = with(density) { labelGap.roundToPx() }
+                val edgePaddingPx = with(density) { ceil(3.5.dp.toPx()).toInt() }
+                val preferredGapPx = with(density) {
+                    (tileGap ?: if (compact) 3.5.dp else 4.5.dp).toPx().roundToInt().coerceAtLeast(1)
+                }
+                val minCellPx = with(density) { 8.dp.toPx().roundToInt().coerceAtLeast(1) }
+                val maxCellPx = with(density) {
+                    (maxCellSize ?: if (compact) 15.dp else 21.dp).toPx().roundToInt().coerceAtLeast(minCellPx)
+                }
+
+                val availableForGridPx = (constraints.maxWidth - labelColumnWidthPx - labelGapPx)
+                    .coerceAtLeast(weekCount + edgePaddingPx * 2)
+
+                val metrics = computeHeatmapGridPixelMetrics(
+                    availableWidthPx = availableForGridPx,
+                    columns = weekCount,
+                    rows = rowCount,
+                    preferredGapPx = preferredGapPx,
+                    minCellPx = minCellPx,
+                    maxCellPx = maxCellPx,
+                    edgePaddingPx = edgePaddingPx,
+                )
+
+                val cellHeightDp = with(density) { metrics.cellPx.toDp() }
+                val rowGapDp = with(density) { metrics.gapPx.toDp() }
+                val edgePadDp = with(density) { metrics.edgePaddingPx.toDp() }
+                val totalContentWidthDp = with(density) {
+                    (labelColumnWidthPx + labelGapPx + metrics.canvasWidthPx).toDp()
+                }
+                val captionWidthDp = with(density) {
+                    (labelColumnWidthPx + labelGapPx + metrics.gridWidthPx).toDp()
+                }
 
                 Column(
-                    modifier = Modifier.width(gridTotalWidth + 6.dp),
+                    modifier = Modifier.width(totalContentWidthDp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
                     Row(
-                        modifier = Modifier.padding(3.dp),
-                        verticalAlignment = Alignment.CenterVertically,
+                        verticalAlignment = Alignment.Top,
                         horizontalArrangement = Arrangement.spacedBy(labelGap),
                     ) {
                         Column(
-                            modifier = Modifier.width(labelColumnWidth),
-                            verticalArrangement = Arrangement.spacedBy(gap),
+                            modifier = Modifier
+                                .width(labelColumnWidth)
+                                .padding(vertical = edgePadDp),
+                            verticalArrangement = Arrangement.spacedBy(rowGapDp),
                             horizontalAlignment = Alignment.CenterHorizontally,
                         ) {
                             ISO_DAY_LABELS.forEach { dayLabel ->
                                 Box(
-                                    modifier = Modifier.height(cellSize),
+                                    modifier = Modifier.height(cellHeightDp),
                                     contentAlignment = Alignment.Center,
                                 ) {
                                     if (dayLabel.isNotEmpty()) {
@@ -550,40 +887,42 @@ fun GitHeatmap7x12Card(
                             }
                         }
 
-                        Row(horizontalArrangement = Arrangement.spacedBy(gap)) {
-                            weeks.forEach { weekColumn ->
-                                Column(verticalArrangement = Arrangement.spacedBy(gap)) {
-                                    weekColumn.forEach { cell ->
-                                        HeatmapSquareCell(
-                                            cell = cell,
-                                            isSelected = !cell.isFuture && cell.date == selectedDate,
-                                            isRunningToday = cell.isToday && isRunning,
-                                            isQueuedToday = cell.isToday && isQueued,
-                                            hasAccountAlertToday = cell.isToday && snapshot.hasAttention,
-                                            size = cellSize,
-                                            heatmap = heatmapColors,
-                                            dangerColor = semantics.danger,
-                                            warningColor = semantics.warning,
-                                            canvasRingColor = palette.surface,
-                                            onElevatedSurface = true,
-                                            interactive = !cell.isFuture,
-                                            onClick = { onSelectCell(cell) },
-                                        )
-                                    }
-                                }
-                            }
-                        }
+                        HeatmapGridCanvas(
+                            columnsData = weeks,
+                            metrics = metrics,
+                            highlightedDate = highlightedDate,
+                            isScrubbing = scrubbingCell != null,
+                            isRunning = isRunning,
+                            isQueued = isQueued,
+                            hasAccountAlertToday = snapshot.hasAttention,
+                            heatmap = heatmapColors,
+                            dangerColor = semantics.danger,
+                            warningColor = semantics.warning,
+                            canvasRingColor = palette.surface,
+                            onElevatedSurface = true,
+                            interactive = true,
+                            enableScrubPreview = true,
+                            accessibilityLabel = accessibilityLabel,
+                            accessibilityState = accessibilityState,
+                            onTapCell = { cell ->
+                                scrubbingCell = null
+                                onSelectCell(cell)
+                            },
+                            onScrubCell = { cell -> scrubbingCell = cell },
+                            onScrubFinish = commitScrubSelection,
+                            onScrubCancel = { scrubbingCell = null },
+                        )
                     }
 
                     if (showInspector) {
                         HeatmapInPlaceCaption(
-                            selectedCell = selectedCell,
+                            selectedCell = inspectedCell,
                             accountNamePrefix = null,
-                            defaultText = "点任意方格按日期筛选",
+                            defaultText = "点选或横滑方格按日期筛选",
                             accentColor = heatmapColors.accent,
                             onOpenHistory = onOpenHistory,
                             modifier = Modifier
-                                .width(gridTotalWidth)
+                                .width(captionWidthDp)
                                 .padding(top = 9.dp),
                         )
                     }
@@ -594,11 +933,7 @@ fun GitHeatmap7x12Card(
 }
 
 /**
- * 方案 B · 多号丝带：多账号近 14 天无框横条直切热力带（2+ 账号）。
- * - 零 1px 边框；当前选中行仅用极轻 tonal 底色区分；
- * - 未选中行：点行任意处直接切换账号（防误触）；
- * - 已选中行：点方格原地 0dp 跳动替换底行单日摘要；
- * - 账号数 >= 5 时展示前 3 条 + `+N 个账号 · 全部 ›`。
+ * 方案 B · 多号丝带：多账号近 14 天无框横条直切热力带（2+ 账号），同样使用整数像素单 Canvas 渲染与滑扫预览。
  */
 @Composable
 fun MultiAccountHeatmapRowsBand(
@@ -619,6 +954,7 @@ fun MultiAccountHeatmapRowsBand(
     val semantics = FlameThemeTokens.semanticColors
     val heatmap = FlameThemeTokens.heatmapColors
     val isDark = FlameThemeTokens.isDark
+    val density = LocalDensity.current
     val haptics = LocalHapticFeedback.current
     val reducedMotion = rememberReducedMotion()
     val animMs = if (reducedMotion) 0 else 150
@@ -638,7 +974,14 @@ fun MultiAccountHeatmapRowsBand(
         )
     }
 
-    val inspectedPair = remember(snapshots, selectedCellPair, activeAccountId) {
+    var scrubbingPair by remember(activeAccountId) { mutableStateOf<Pair<String, HeatmapDayCell>?>(null) }
+
+    val inspectedPair = remember(snapshots, selectedCellPair, scrubbingPair, activeAccountId) {
+        val activeScrub = scrubbingPair
+        if (activeScrub != null && activeScrub.first == activeAccountId) {
+            val snap = snapshots.firstOrNull { it.accountId == activeAccountId }
+            if (snap != null) return@remember snap.displayName to activeScrub.second
+        }
         val pair = selectedCellPair ?: return@remember null
         if (pair.first != activeAccountId) return@remember null
         val snap = snapshots.firstOrNull { it.accountId == pair.first } ?: return@remember null
@@ -686,6 +1029,7 @@ fun MultiAccountHeatmapRowsBand(
                                 role = Role.Button,
                                 onClick = {
                                     if (!isActive) {
+                                        scrubbingPair = null
                                         haptics.performFlameLightTick()
                                         onSwitchAccount(snap.accountId)
                                     }
@@ -743,37 +1087,62 @@ fun MultiAccountHeatmapRowsBand(
                         ) {
                             val days = snap.recent14Days
                             val count = days.size.coerceAtLeast(1)
-                            val gap = tileGap ?: if (compact) 4.dp else 3.5.dp
-                            val capCell = maxCellSize ?: if (compact) 16.dp else 14.5.dp
-                            val cellSize = ((maxWidth - 6.dp - gap * (count - 1)) / count)
-                                .coerceIn(7.5.dp, capCell)
-
-                            Row(
-                                modifier = Modifier.padding(horizontal = 3.dp),
-                                horizontalArrangement = Arrangement.spacedBy(gap),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                days.forEach { cell ->
-                                    val isCellSelected = isActive &&
-                                        selectedCellPair?.first == snap.accountId &&
-                                        selectedCellPair.second == cell.date
-                                    HeatmapSquareCell(
-                                        cell = cell,
-                                        isSelected = isCellSelected,
-                                        isRunningToday = cell.isToday && isRunning,
-                                        isQueuedToday = cell.isToday && isQueued,
-                                        hasAccountAlertToday = cell.isToday && snap.hasAttention,
-                                        size = cellSize,
-                                        heatmap = heatmap,
-                                        dangerColor = semantics.danger,
-                                        warningColor = semantics.warning,
-                                        canvasRingColor = if (isActive) activeRowCompositeRing else palette.canvas,
-                                        onElevatedSurface = false,
-                                        interactive = isActive && !cell.isFuture,
-                                        onClick = { onSelectCell(snap.accountId, cell) },
-                                    )
-                                }
+                            val edgePaddingPx = with(density) { ceil(3.dp.toPx()).toInt() }
+                            val preferredGapPx = with(density) {
+                                (tileGap ?: if (compact) 4.dp else 3.5.dp).toPx().roundToInt().coerceAtLeast(1)
                             }
+                            val minCellPx = with(density) { 7.5.dp.toPx().roundToInt().coerceAtLeast(1) }
+                            val maxCellPx = with(density) {
+                                (maxCellSize ?: if (compact) 16.dp else 14.5.dp).toPx().roundToInt().coerceAtLeast(minCellPx)
+                            }
+                            val metrics = computeHeatmapGridPixelMetrics(
+                                availableWidthPx = constraints.maxWidth,
+                                columns = count,
+                                rows = 1,
+                                preferredGapPx = preferredGapPx,
+                                minCellPx = minCellPx,
+                                maxCellPx = maxCellPx,
+                                edgePaddingPx = edgePaddingPx,
+                            )
+                            val ribbonColumns = remember(days) { days.map { listOf(it) } }
+                            val highlightedDate = when {
+                                isActive && scrubbingPair?.first == snap.accountId -> scrubbingPair?.second?.date
+                                isActive && selectedCellPair?.first == snap.accountId -> selectedCellPair.second
+                                else -> null
+                            }
+
+                            HeatmapGridCanvas(
+                                columnsData = ribbonColumns,
+                                metrics = metrics,
+                                highlightedDate = highlightedDate,
+                                isScrubbing = isActive && scrubbingPair?.first == snap.accountId,
+                                isRunning = isRunning,
+                                isQueued = isQueued,
+                                hasAccountAlertToday = snap.hasAttention,
+                                heatmap = heatmap,
+                                dangerColor = semantics.danger,
+                                warningColor = semantics.warning,
+                                canvasRingColor = if (isActive) activeRowCompositeRing else palette.canvas,
+                                onElevatedSurface = false,
+                                interactive = isActive,
+                                enableScrubPreview = isActive,
+                                accessibilityLabel = "${snap.displayName} 近 14 天热力带",
+                                accessibilityState = "",
+                                onTapCell = { cell ->
+                                    scrubbingPair = null
+                                    onSelectCell(snap.accountId, cell)
+                                },
+                                onScrubCell = { cell -> scrubbingPair = snap.accountId to cell },
+                                onScrubFinish = { committed ->
+                                    scrubbingPair = null
+                                    if (committed != null &&
+                                        (selectedCellPair?.first != snap.accountId || selectedCellPair.second != committed.date)
+                                    ) {
+                                        onSelectCell(snap.accountId, committed)
+                                    }
+                                },
+                                onScrubCancel = { scrubbingPair = null },
+                            )
                         }
                     }
                 }
@@ -796,7 +1165,7 @@ fun MultiAccountHeatmapRowsBand(
 }
 
 /**
- * 方案 C · 单行焰迹：大数字下方的单条 1×14 无框方格丝带 + 0dp 跳动原地摘要。
+ * 方案 C · 单行焰迹：大数字下方的单条 1×14 整数像素单 Canvas 无框方格丝带 + 滑扫预览。
  */
 @Composable
 fun SingleAccount14DayRibbon(
@@ -814,73 +1183,101 @@ fun SingleAccount14DayRibbon(
     val palette = FlameThemeTokens.palette
     val semantics = FlameThemeTokens.semanticColors
     val heatmap = FlameThemeTokens.heatmapColors
+    val density = LocalDensity.current
     val days = snapshot.recent14Days
     if (days.isEmpty()) return
+
+    var scrubbingCell by remember(snapshot.accountId) { mutableStateOf<HeatmapDayCell?>(null) }
 
     val selectedCell = remember(days, selectedDate) {
         if (selectedDate == null) null else days.firstOrNull { !it.isFuture && it.date == selectedDate }
     }
+    val inspectedCell = scrubbingCell ?: selectedCell
     val activeDays14 = remember(days) {
         days.count { !it.isFuture && it.displayTotalCount > 0 }
     }
     val isRunning = execution.isRunning
     val isQueued = !isRunning && (execution.isQueued || execution.isSubmitting)
+    val ribbonColumns = remember(days) { days.map { listOf(it) } }
 
     BoxWithConstraints(
         modifier = modifier.fillMaxWidth(),
         contentAlignment = if (centered) Alignment.Center else Alignment.CenterStart,
     ) {
         val count = days.size.coerceAtLeast(1)
-        val cellSize = ((maxWidth - 6.dp - tileGap * (count - 1)) / count)
-            .coerceIn(8.dp, maxCellSize)
-        val stripWidth = cellSize * count + tileGap * (count - 1)
+        val edgePaddingPx = with(density) { ceil(3.dp.toPx()).toInt() }
+        val preferredGapPx = with(density) { tileGap.toPx().roundToInt().coerceAtLeast(1) }
+        val minCellPx = with(density) { 8.dp.toPx().roundToInt().coerceAtLeast(1) }
+        val maxCellPx = with(density) { maxCellSize.toPx().roundToInt().coerceAtLeast(minCellPx) }
+
+        val metrics = computeHeatmapGridPixelMetrics(
+            availableWidthPx = constraints.maxWidth,
+            columns = count,
+            rows = 1,
+            preferredGapPx = preferredGapPx,
+            minCellPx = minCellPx,
+            maxCellPx = maxCellPx,
+            edgePaddingPx = edgePaddingPx,
+        )
+        val stripWidthDp = with(density) { metrics.gridWidthPx.toDp() }
+        val canvasWidthDp = with(density) { metrics.canvasWidthPx.toDp() }
+        val edgePadDp = with(density) { metrics.edgePaddingPx.toDp() }
 
         Column(
-            modifier = Modifier.width(stripWidth + 6.dp),
+            modifier = Modifier.width(canvasWidthDp),
             horizontalAlignment = if (centered) Alignment.CenterHorizontally else Alignment.Start,
             verticalArrangement = Arrangement.spacedBy(9.dp),
         ) {
-            Row(
-                modifier = Modifier.padding(3.dp),
-                horizontalArrangement = Arrangement.spacedBy(tileGap),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                days.forEach { cell ->
-                    HeatmapSquareCell(
-                        cell = cell,
-                        isSelected = !cell.isFuture && cell.date == selectedDate,
-                        isRunningToday = cell.isToday && isRunning,
-                        isQueuedToday = cell.isToday && isQueued,
-                        hasAccountAlertToday = cell.isToday && snapshot.hasAttention,
-                        size = cellSize,
-                        heatmap = heatmap,
-                        dangerColor = semantics.danger,
-                        warningColor = semantics.warning,
-                        canvasRingColor = palette.canvas,
-                        onElevatedSurface = false,
-                        interactive = !cell.isFuture,
-                        onClick = { onSelectCell(cell) },
-                    )
-                }
-            }
+            HeatmapGridCanvas(
+                columnsData = ribbonColumns,
+                metrics = metrics,
+                highlightedDate = inspectedCell?.date,
+                isScrubbing = scrubbingCell != null,
+                isRunning = isRunning,
+                isQueued = isQueued,
+                hasAccountAlertToday = snapshot.hasAttention,
+                heatmap = heatmap,
+                dangerColor = semantics.danger,
+                warningColor = semantics.warning,
+                canvasRingColor = palette.canvas,
+                onElevatedSurface = false,
+                interactive = true,
+                enableScrubPreview = true,
+                accessibilityLabel = "近 14 天续火丝带，共 $activeDays14 天点亮，支持点击或横向滑动预览",
+                accessibilityState = inspectedCell?.let {
+                    "${if (it.isToday) "今日" else it.shortDateLabel}，完成 ${it.displayTotalCount} 位"
+                }.orEmpty(),
+                onTapCell = { cell ->
+                    scrubbingCell = null
+                    onSelectCell(cell)
+                },
+                onScrubCell = { cell -> scrubbingCell = cell },
+                onScrubFinish = { committed ->
+                    scrubbingCell = null
+                    if (committed != null && committed.date != selectedDate) {
+                        onSelectCell(committed)
+                    }
+                },
+                onScrubCancel = { scrubbingCell = null },
+            )
 
             HeatmapInPlaceCaption(
-                selectedCell = selectedCell,
+                selectedCell = inspectedCell,
                 accountNamePrefix = null,
                 defaultText = "近 14 天 · $activeDays14 天",
                 accentColor = heatmap.accent,
                 onOpenHistory = onOpenHistory,
                 centered = centered,
                 modifier = Modifier
-                    .width(stripWidth)
-                    .padding(horizontal = if (centered) 0.dp else 3.dp),
+                    .width(stripWidthDp)
+                    .padding(horizontal = if (centered) 0.dp else edgePadDp),
             )
         }
     }
 }
 
 /**
- * 紧凑 14 天只读迷你热力条（用于多账号管理面板）。
+ * 紧凑 14 天只读迷你热力条（用于多账号管理面板，同样使用单 Canvas 整数像素无裁切渲染）。
  */
 @Composable
 fun CompactAccount14DayStrip(
@@ -893,34 +1290,45 @@ fun CompactAccount14DayStrip(
     gap: Dp = 3.dp,
     onElevatedSurface: Boolean = true,
 ) {
+    if (days.isEmpty()) return
     val palette = FlameThemeTokens.palette
     val semantics = FlameThemeTokens.semanticColors
+    val density = LocalDensity.current
     val isRunning = execution.isRunning
     val isQueued = !isRunning && (execution.isQueued || execution.isSubmitting)
+    val ribbonColumns = remember(days) { days.map { listOf(it) } }
 
-    Row(
+    val cellPx = with(density) { cellSize.toPx().roundToInt().coerceAtLeast(1) }
+    val gapPx = with(density) { gap.toPx().roundToInt().coerceAtLeast(1) }
+    val edgePadPx = with(density) { ceil(2.5.dp.toPx()).toInt() }
+    val metrics = HeatmapGridPixelMetrics(
+        columns = days.size,
+        rows = 1,
+        cellPx = cellPx,
+        gapPx = gapPx,
+        edgePaddingPx = edgePadPx,
+    )
+
+    HeatmapGridCanvas(
+        columnsData = ribbonColumns,
+        metrics = metrics,
+        highlightedDate = null,
+        isScrubbing = false,
+        isRunning = isRunning,
+        isQueued = isQueued,
+        hasAccountAlertToday = hasAttention,
+        heatmap = heatmap,
+        dangerColor = semantics.danger,
+        warningColor = semantics.warning,
+        canvasRingColor = palette.surfaceSubtle,
+        onElevatedSurface = onElevatedSurface,
+        interactive = false,
+        enableScrubPreview = false,
+        accessibilityLabel = "账号近 14 天活跃热力条",
+        accessibilityState = "",
+        onTapCell = {},
         modifier = modifier,
-        horizontalArrangement = Arrangement.spacedBy(gap),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        days.forEach { cell ->
-            HeatmapSquareCell(
-                cell = cell,
-                isSelected = false,
-                isRunningToday = cell.isToday && isRunning,
-                isQueuedToday = cell.isToday && isQueued,
-                hasAccountAlertToday = cell.isToday && hasAttention,
-                size = cellSize,
-                heatmap = heatmap,
-                dangerColor = semantics.danger,
-                warningColor = semantics.warning,
-                canvasRingColor = palette.surfaceSubtle,
-                onElevatedSurface = onElevatedSurface,
-                interactive = false,
-                onClick = {},
-            )
-        }
-    }
+    )
 }
 
 /**
@@ -1011,7 +1419,7 @@ fun HeatmapLegendRow(
 }
 
 /**
- * 0dp 跳动原地单行摘要：默认态显示轻提示，点选方格后原地切换为日期详情 + `记录 ›`。
+ * 0dp 跳动原地单行摘要：默认态显示轻提示，点选或滑扫方格后原地切换为日期详情 + `记录 ›`。
  */
 @Composable
 private fun HeatmapInPlaceCaption(
@@ -1159,142 +1567,6 @@ private fun HeatmapInPlaceCaption(
                     )
                 }
             }
-        }
-    }
-}
-
-@Composable
-private fun HeatmapSquareCell(
-    cell: HeatmapDayCell,
-    isSelected: Boolean,
-    isRunningToday: Boolean,
-    isQueuedToday: Boolean,
-    hasAccountAlertToday: Boolean,
-    size: Dp,
-    heatmap: FlameHeatmapColors,
-    dangerColor: Color,
-    warningColor: Color,
-    canvasRingColor: Color,
-    onElevatedSurface: Boolean,
-    interactive: Boolean,
-    onClick: () -> Unit,
-) {
-    if (cell.isFuture) {
-        // 真实 GitHub 尾周风格：未来日期自然留白，零虚线铁丝框
-        Spacer(modifier = Modifier.size(size))
-        return
-    }
-
-    val isDark = FlameThemeTokens.isDark
-    val haptics = LocalHapticFeedback.current
-    val pulse = rememberPulseProgress(isRunningToday)
-    val radius = tileCornerRadius(size)
-    val shape = RoundedCornerShape(radius)
-
-    val showCenterDangerDot = !cell.isToday &&
-        (cell.unknownCount > 0 || (cell.localEffectiveCount == 0 && cell.failedCount > 0))
-    val showTodayAlertPip = cell.isToday && (hasAccountAlertToday || cell.unknownCount > 0)
-    val todayPipColor = if (cell.unknownCount > 0) dangerColor else warningColor
-
-    val fillColor = when {
-        isRunningToday -> heatmap.accent
-        isQueuedToday -> heatmap.colorForLevel(1, onElevatedSurface = onElevatedSurface)
-        else -> heatmap.colorForLevel(cell.level, onElevatedSurface = onElevatedSurface)
-    }
-    val showPeakGlow = isDark && !isRunningToday && !isSelected && cell.level >= 3
-
-    val clickModifier = if (interactive) {
-        Modifier
-            .clickable(
-                interactionSource = remember(cell.dateIso) { MutableInteractionSource() },
-                indication = null,
-                role = Role.Button,
-                onClick = {
-                    haptics.performFlameLightTick()
-                    onClick()
-                },
-            )
-            .semantics {
-                contentDescription = "${if (cell.isToday) "今日" else cell.shortDateLabel}，完成 ${cell.displayTotalCount} 位"
-            }
-    } else {
-        Modifier
-    }
-
-    Box(
-        modifier = Modifier
-            .size(size)
-            .then(clickModifier)
-            .drawBehind {
-                val cornerPx = radius.toPx()
-                if (isRunningToday) {
-                    val spread = (1.5.dp + 2.2.dp * pulse).toPx()
-                    drawRoundRect(
-                        color = heatmap.ring.copy(alpha = heatmap.ring.alpha * (0.4f + 0.6f * pulse)),
-                        topLeft = Offset(-spread, -spread),
-                        size = Size(this.size.width + spread * 2f, this.size.height + spread * 2f),
-                        cornerRadius = CornerRadius(cornerPx + spread * 0.55f, cornerPx + spread * 0.55f),
-                    )
-                } else if (showPeakGlow) {
-                    drawCircle(
-                        brush = Brush.radialGradient(
-                            colors = listOf(heatmap.glow, Color.Transparent),
-                            center = center,
-                            radius = this.size.maxDimension * 0.92f,
-                        ),
-                        radius = this.size.maxDimension * 0.92f,
-                        center = center,
-                    )
-                }
-
-                if (isSelected) {
-                    val gapPx = 1.4.dp.toPx()
-                    val strokePx = 1.4.dp.toPx()
-                    val outerOffset = gapPx + strokePx / 2f
-                    drawRoundRect(
-                        color = canvasRingColor,
-                        topLeft = Offset(-gapPx, -gapPx),
-                        size = Size(this.size.width + gapPx * 2f, this.size.height + gapPx * 2f),
-                        cornerRadius = CornerRadius(cornerPx + gapPx * 0.55f, cornerPx + gapPx * 0.55f),
-                    )
-                    drawRoundRect(
-                        color = heatmap.selectedRing,
-                        topLeft = Offset(-outerOffset, -outerOffset),
-                        size = Size(this.size.width + outerOffset * 2f, this.size.height + outerOffset * 2f),
-                        cornerRadius = CornerRadius(cornerPx + outerOffset * 0.55f, cornerPx + outerOffset * 0.55f),
-                        style = Stroke(width = strokePx),
-                    )
-                }
-            },
-        contentAlignment = Alignment.Center,
-    ) {
-        Box(
-            modifier = Modifier
-                .size(size)
-                .clip(shape)
-                .background(fillColor),
-        )
-
-        if (showCenterDangerDot) {
-            val dotSize = (size * 0.28f).coerceIn(3.dp, 5.dp)
-            Box(
-                modifier = Modifier
-                    .size(dotSize)
-                    .clip(CircleShape)
-                    .background(dangerColor.copy(alpha = 0.85f)),
-            )
-        }
-
-        if (showTodayAlertPip) {
-            Box(
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .offset(x = 1.dp, y = (-1).dp)
-                    .size(4.2.dp)
-                    .clip(CircleShape)
-                    .background(todayPipColor)
-                    .border(0.7.dp, canvasRingColor, CircleShape),
-            )
         }
     }
 }

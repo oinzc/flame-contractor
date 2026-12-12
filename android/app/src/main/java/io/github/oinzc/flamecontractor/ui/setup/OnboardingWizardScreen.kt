@@ -89,6 +89,7 @@ import androidx.compose.material3.RadioButtonDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -130,6 +131,9 @@ import io.github.oinzc.flamecontractor.ui.components.rememberReducedMotion
 import io.github.oinzc.flamecontractor.ui.components.resolveFlameToneColors
 import io.github.oinzc.flamecontractor.ui.settings.RomSurvivalChecker
 import io.github.oinzc.flamecontractor.ui.theme.FlameThemeTokens
+import io.github.oinzc.flamecontractor.ui.theme.liquidglass.LiquidGlassSlideToConfirm
+import io.github.oinzc.flamecontractor.ui.theme.liquidglass.LocalLiquidGlassBackdrop
+import io.github.oinzc.flamecontractor.ui.theme.liquidglass.rememberAmbientFlameBackdrop
 
 enum class OnboardingEntryMode {
     FIRST_RUN,
@@ -617,6 +621,13 @@ fun OnboardingWizardScreen(
     )
 
     val layout = LocalFlameWindowLayout.current
+    val isDark = FlameThemeTokens.isDark
+    val wizardBackdrop = rememberAmbientFlameBackdrop(
+        isDark = isDark,
+        baseColor = palette.surface,
+        accentColor = FlameThemeTokens.heatmapColors.accent,
+    )
+    CompositionLocalProvider(LocalLiquidGlassBackdrop provides wizardBackdrop) {
     Surface(
         modifier = modifier.fillMaxSize(),
         color = palette.canvas,
@@ -1356,28 +1367,16 @@ fun OnboardingWizardScreen(
                             }
 
                             currentStep == OnboardingStep.CHOOSE_MODE -> {
-                                Button(
-                                    onClick = {
-                                        haptics.performFlameLightTick()
-                                        onFinishToToday()
-                                    },
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .heightIn(min = 46.dp),
-                                    shape = RoundedCornerShape(12.dp),
-                                    colors = ButtonDefaults.buttonColors(
-                                        containerColor = palette.monoCtaContainer,
-                                        contentColor = palette.monoCtaContent,
-                                    ),
-                                ) {
-                                    Text(
-                                        text = "完成设置，进入应用",
-                                        style = MaterialTheme.typography.labelLarge,
-                                        fontWeight = FontWeight.SemiBold,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
+                                LiquidGlassSlideToConfirm(
+                                    label = "右滑完成并开启",
+                                    confirmedLabel = "已就绪，正在进入首页…",
+                                    accentColor = FlameThemeTokens.heatmapColors.accent,
+                                    leadingIcon = Icons.Filled.LocalFireDepartment,
+                                    trackHeight = 52.dp,
+                                    resetKey = launchNonce,
+                                    onConfirmed = onFinishToToday,
+                                    modifier = Modifier.weight(1f),
+                                )
                             }
 
                             isResumeMode && nextStepIfCompleted == null -> {
@@ -1478,6 +1477,7 @@ fun OnboardingWizardScreen(
                 }
             }
         }
+    }
     }
 
     if (showSkipConfirmSheet) {
