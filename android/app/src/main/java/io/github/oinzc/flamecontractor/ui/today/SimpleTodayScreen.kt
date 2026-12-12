@@ -67,8 +67,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
@@ -723,40 +721,14 @@ fun SimpleTodayScreen(
     }
 
     val homeBackdrop = rememberLayerLiquidBackdrop()
-    val isDark = FlameThemeTokens.isDark
-    val heatmapAccent = FlameThemeTokens.heatmapColors.accent
 
     Box(modifier = modifier.fillMaxSize()) {
-        // 极简低噪声光学环境底板（与前景分离，供所有液态玻璃胶囊实时硬件折射且零自递归）
+        // 保持纯净中性画布（与顶栏零断层，且确保深色模式 12 列空灰热力格均匀高对比）
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .liquidBackdropSource(homeBackdrop)
-                .background(palette.canvas)
-                .drawBehind {
-                    val w = size.width.coerceAtLeast(1f)
-                    val h = size.height.coerceAtLeast(1f)
-                    drawRect(
-                        brush = Brush.radialGradient(
-                            colors = listOf(
-                                heatmapAccent.copy(alpha = if (isDark) 0.085f else 0.055f),
-                                Color.Transparent,
-                            ),
-                            center = Offset(w * 0.5f, h * 0.14f),
-                            radius = maxOf(w, h) * 0.72f,
-                        ),
-                    )
-                    drawRect(
-                        brush = Brush.radialGradient(
-                            colors = listOf(
-                                heatmapAccent.copy(alpha = if (isDark) 0.07f else 0.045f),
-                                Color.Transparent,
-                            ),
-                            center = Offset(w * 0.5f, h * 0.88f),
-                            radius = maxOf(w, h) * 0.58f,
-                        ),
-                    )
-                },
+                .background(palette.canvas),
         )
 
         CompositionLocalProvider(LocalLiquidGlassBackdrop provides homeBackdrop) {
