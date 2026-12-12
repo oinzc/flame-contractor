@@ -33,6 +33,10 @@ import {
   type FeedbackThreadDetail,
   type LocalFeedbackThread,
 } from './feedback.ts'
+import {
+  renderFeedbackMarkdownDom,
+  stripMarkdownForPreview,
+} from './feedbackMarkdown.ts'
 
 declare global {
   interface Window {
@@ -641,11 +645,14 @@ function renderThreadsList(): void {
     card.appendChild(titleEl)
 
     if (thread.latestOtherCommentPreview) {
-      const previewEl = document.createElement('div')
-      previewEl.className = 'fb-thread-preview'
-      const rolePrefix = thread.latestOtherCommentRole === 'maintainer' ? '作者回复：' : '最新评论：'
-      previewEl.textContent = `${rolePrefix}${thread.latestOtherCommentPreview}`
-      card.appendChild(previewEl)
+      const cleanPreview = stripMarkdownForPreview(thread.latestOtherCommentPreview)
+      if (cleanPreview) {
+        const previewEl = document.createElement('div')
+        previewEl.className = 'fb-thread-preview'
+        const rolePrefix = thread.latestOtherCommentRole === 'maintainer' ? '作者回复：' : '最新评论：'
+        previewEl.textContent = `${rolePrefix}${cleanPreview}`
+        card.appendChild(previewEl)
+      }
     }
 
     const foot = document.createElement('div')
@@ -685,8 +692,8 @@ function renderMessageCard(opts: {
 
   if (opts.bodyText) {
     const body = document.createElement('div')
-    body.className = 'fb-msg-body'
-    body.textContent = opts.bodyText
+    body.className = 'fb-msg-body fb-md'
+    renderFeedbackMarkdownDom(body, opts.bodyText)
     item.appendChild(body)
   }
 

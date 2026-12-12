@@ -647,11 +647,86 @@ export function parseCommentItem(comment, repo = DEFAULT_REPO) {
   }
 }
 
+function stripMarkdownLinksInLine(line) {
+  if (!line.includes('](')) return line
+  const n = line.length
+  const closeMap = new Int32Array(n).fill(-1)
+  const stack = []
+  for (let k = 0; k < n; k += 1) {
+    const ch = line[k]
+    if (/\s/.test(ch)) {
+      stack.length = 0
+    } else if (ch === '(') {
+      stack.push(k)
+    } else if (ch === ')' && stack.length > 0) {
+      closeMap[stack.pop()] = k
+    }
+  }
+  let out = ''
+  let i = 0
+  let nextRight = -1
+  let nextOpen = -1
+  while (i < n) {
+    if (line[i] === '[') {
+      if (nextRight <= i) {
+        const found = line.indexOf(']', i + 1)
+        nextRight = found < 0 ? n : found
+      }
+      if (nextOpen <= i) {
+        const found = line.indexOf('[', i + 1)
+        nextOpen = found < 0 ? n : found
+      }
+      if (
+        nextRight > i + 1 &&
+        nextRight < nextOpen &&
+        nextRight + 1 < n &&
+        line[nextRight + 1] === '('
+      ) {
+        const closeParen = closeMap[nextRight + 1]
+        if (closeParen > nextRight + 2) {
+          const url = line.slice(nextRight + 2, closeParen).trim().toLowerCase()
+          if (url.startsWith('https://') || url.startsWith('http://')) {
+            out += line.slice(i + 1, nextRight)
+            i = closeParen + 1
+            continue
+          }
+        }
+      }
+    }
+    out += line[i]
+    i += 1
+  }
+  return out
+}
+
+function stripMarkdownForRelayPreview(rawText) {
+  const normalized = String(rawText || '').replace(/\r\n/g, '\n').replace(/\r/g, '\n')
+  if (!normalized.trim()) return ''
+  const bounded = normalized.length > 4096 ? normalized.slice(0, 4096) : normalized
+  const parts = []
+  for (const rawLine of bounded.split('\n')) {
+    const trimmed = rawLine.trim()
+    if (!trimmed || /^`{3,}/.test(trimmed) || /^(?:-{3,}|\*{3,}|_{3,})$/.test(trimmed)) {
+      continue
+    }
+    let line = trimmed
+      .replace(/^#{1,6}\s+/, '')
+      .replace(/^>\s?/, '')
+      .replace(/^[-*•]\s+/, '')
+    line = stripMarkdownLinksInLine(line)
+      .replace(/\*\*|__|`/g, '')
+      .replace(/\s+/g, ' ')
+      .trim()
+    if (line) parts.push(line)
+  }
+  return parts.join(' ').replace(/\s+/g, ' ').trim()
+}
+
 function buildCommentPreview(parsedComment) {
   if (!parsedComment) return null
-  const flat = String(parsedComment.bodyText || '').replace(/\s+/g, ' ').trim()
+  const flat = stripMarkdownForRelayPreview(parsedComment.bodyText)
   if (flat) {
-    return flat.length > 80 ? `${flat.slice(0, 80)}…` : flat
+    return flat.length > 80 ? `${flat.slice(0, 80).trimEnd()}…` : flat
   }
   if (Array.isArray(parsedComment.images) && parsedComment.images.length > 0) {
     return '[附图]'

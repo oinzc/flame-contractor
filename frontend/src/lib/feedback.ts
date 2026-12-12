@@ -1,3 +1,5 @@
+import { stripMarkdownForPreview } from './feedbackMarkdown.ts'
+
 export type FeedbackKind = 'bug' | 'feature' | 'question'
 
 export interface FeedbackKindMeta {
@@ -1107,7 +1109,7 @@ export function applyFeedbackThreadDetailToStore(
     latestOtherCommentId: latestOtherId,
     latestOtherCommentRole: latestOther?.authorRole ?? existing?.latestOtherCommentRole ?? null,
     latestOtherCommentPreview:
-      latestOther?.bodyText.replace(/\s+/g, ' ').trim().slice(0, 140) ||
+      (latestOther ? stripMarkdownForPreview(latestOther.bodyText, 140) : '') ||
       existing?.latestOtherCommentPreview ||
       null,
     latestOtherCommentAt: latestOther?.createdAt ?? existing?.latestOtherCommentAt ?? null,

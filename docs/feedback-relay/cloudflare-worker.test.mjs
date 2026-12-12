@@ -1713,3 +1713,60 @@ test('上游 GitHub 超时（TimeoutError）返回 504 且保留已上传图片�
     },
   )
 })
+
+test('POST /v1/feedback/sync 摘要先清洗完整正文 Markdown 再截断，避免露出 ** 或半截链接', async () => {
+  resetRelayCachesForTest()
+  const env = { GITHUB_TOKEN: 'ghp_test_md_preview', THREAD_TOKEN_SECRET: 'secret-md' }
+  const token52 = await createThreadToken(52, env)
+
+  await withMockFetch(
+    async (url) => {
+      if (url.endsWith('/issues/52')) {
+        return new Response(
+          JSON.stringify({
+            number: 52,
+            title: '[Bug] 排版测试',
+            state: 'open',
+            locked: false,
+            labels: [{ name: 'in-app-feedback' }],
+          }),
+          { status: 200 },
+        )
+      }
+      if (url.endsWith('/issues/52/comments?per_page=100')) {
+        return new Response(
+          JSON.stringify([
+            {
+              id: 801,
+              user: { login: 'oinzc' },
+              author_association: 'OWNER',
+              created_at: '2026-12-12T10:00:00Z',
+              body: '### 已修复\n\n原因查清楚了，已在刚刚发布的 **[v0.11.4](https://github.com/oinzc/flame-contractor/releases/tag/v0.11.4)** 中彻底修好！参考 [维基说明](https://example.com/wiki/Foo_(bar)) 并进入 `设置 → 应用版本与更新`。',
+            },
+          ]),
+          { status: 200 },
+        )
+      }
+      return new Response(JSON.stringify({ message: 'Not Found' }), { status: 404 })
+    },
+    async () => {
+      const resp = await worker.fetch(
+        new Request('https://feedback.example.com/v1/feedback/sync', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': nextClientIp() },
+          body: JSON.stringify({ items: [{ issueNumber: 52, threadToken: token52 }] }),
+        }),
+        env,
+      )
+      assert.equal(resp.status, 200)
+      const data = await resp.json()
+      const preview = data.items[0]?.latestOtherCommentPreview || ''
+      assert.equal(preview.includes('###'), false)
+      assert.equal(preview.includes('**'), false)
+      assert.equal(preview.includes('`'), false)
+      assert.equal(preview.includes('https://'), false)
+      assert.equal(preview.includes('bar)'), false)
+      assert.ok(preview.includes('已修复 原因查清楚了，已在刚刚发布的 v0.11.4 中彻底修好！参考 维基说明'))
+    },
+  )
+})

@@ -2629,10 +2629,142 @@ a.fc-btn {
 .fc-thread-body {
   margin: 0;
   font-size: 13px;
-  line-height: 1.55;
+  line-height: 1.62;
   color: var(--ink);
-  white-space: pre-wrap;
   word-break: break-word;
+}
+
+.fc-md {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.fc-md-h2,
+.fc-md-h3 {
+  margin: 0;
+  color: var(--ink);
+  line-height: 1.45;
+}
+
+.fc-md-h2 {
+  font-size: 14.5px;
+  font-weight: 700;
+}
+
+.fc-md-h3 {
+  font-size: 13.5px;
+  font-weight: 600;
+}
+
+.fc-md > .fc-md-h2:not(:first-child),
+.fc-md > .fc-md-h3:not(:first-child) {
+  margin-top: 6px;
+}
+
+.fc-md-p {
+  margin: 0;
+  white-space: pre-wrap;
+}
+
+.fc-md strong {
+  font-weight: 650;
+  color: var(--ink);
+}
+
+.fc-md-li {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  padding-left: 2px;
+}
+
+.fc-md-li-marker {
+  flex: 0 0 auto;
+  color: var(--muted);
+  font-weight: 600;
+}
+
+.fc-thread-comment.role-maintainer .fc-md-li-marker {
+  color: var(--ember);
+}
+
+.fc-md-li-marker.is-ordered {
+  font-variant-numeric: tabular-nums;
+}
+
+.fc-md-li-text {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.fc-md-code {
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
+  font-size: 12px;
+  font-weight: 500;
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--ink) 8%, transparent);
+  color: var(--ink);
+}
+
+.fc-md-link {
+  color: var(--ember);
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.fc-md-external-text {
+  color: var(--ink);
+  font-weight: 500;
+  user-select: text;
+}
+
+.fc-md-external-url {
+  color: var(--ink-muted);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 400;
+  word-break: break-all;
+}
+
+.fc-md-quote {
+  margin: 2px 0;
+  padding: 7px 10px;
+  border-left: 3px solid color-mix(in srgb, var(--ember) 70%, transparent);
+  border-radius: 0 8px 8px 0;
+  background: color-mix(in srgb, var(--ink) 4%, transparent);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  color: var(--muted);
+  font-size: 12.5px;
+}
+
+.fc-md-quote-line {
+  margin: 0;
+}
+
+.fc-md-pre {
+  margin: 2px 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--hairline);
+  background: color-mix(in srgb, var(--ink) 5%, transparent);
+  overflow-x: auto;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.fc-md-pre code {
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
+}
+
+.fc-md-hr {
+  border: 0;
+  border-top: 1px solid var(--hairline);
+  margin: 4px 0;
 }
 
 .fc-thread-image-row {

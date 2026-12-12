@@ -79,7 +79,10 @@ class FeedbackThreadManager(
                         syncedAtEpochMs = clockMs(),
                     )
                     for (thread in newlyNotifiable) {
-                        val preview = thread.latestOtherCommentPreview ?: "收到新的回复，点击查看详情"
+                        val preview = thread.latestOtherCommentPreview
+                            ?.let(::stripMarkdownForPreview)
+                            ?.takeIf { it.isNotBlank() }
+                            ?: "收到新的回复，点击查看详情"
                         onNotifyReply(thread.issueNumber, thread.title, preview)
                     }
                 }

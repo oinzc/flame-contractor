@@ -115,6 +115,50 @@ export async function openDesktopDataDir(): Promise<void> {
   await invoke('open_data_dir')
 }
 
+function matchesPrefixWithBoundary(url: string, prefix: string): boolean {
+  if (!url.startsWith(prefix)) return false
+  const next = url[prefix.length]
+  return next === undefined || next === '/' || next === '?' || next === '#'
+}
+
+/**
+ * 与桌面壳 Rust `is_allowed_project_url` 对齐的受控外链白名单检查，避免在桌面端把白名单外地址渲染成无效可点链接。
+ */
+export function isAllowedDesktopProjectUrl(rawUrl: string): boolean {
+  const trimmed = rawUrl.trim()
+  if (!trimmed || trimmed.includes('..')) return false
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const code = trimmed.charCodeAt(i)
+    if (code <= 0x20 || code === 0x7f) return false
+    const ch = trimmed[i]
+    if (ch === '"' || ch === "'" || ch === '`' || ch === '|') return false
+  }
+  if (matchesPrefixWithBoundary(trimmed, 'https://github.com/oinzc/flame-contractor')) {
+    return true
+  }
+  if (matchesPrefixWithBoundary(trimmed, 'https://flame.20190415.cloud')) {
+    return true
+  }
+  try {
+    const parsed = new URL(trimmed)
+    if (
+      parsed.protocol === 'https:' &&
+      parsed.hostname === 'dl.20190415.cloud' &&
+      !parsed.port &&
+      parsed.pathname.startsWith('/windows/') &&
+      !parsed.search &&
+      !parsed.hash &&
+      !parsed.username &&
+      !parsed.password
+    ) {
+      return true
+    }
+  } catch {
+    return false
+  }
+  return false
+}
+
 /**
  * 桌面端通过系统默认浏览器打开项目外链；普通浏览器模式返回 false 以沿用原生 <a> 跳转。
  */
