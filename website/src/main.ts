@@ -1,5 +1,7 @@
 import { initHeroWater } from './hero-water.ts'
 import { initHeroParticles } from './hero-particles.ts'
+import { initIntroCurtain } from './intro-curtain.ts'
+import { mountAllGlassHosts, mountGlassLensTabs } from './liquid-glass/index.ts'
 import {
   DEFAULT_RELEASE,
   applyReleaseToDom,
@@ -42,6 +44,8 @@ declare global {
   interface Window {
     __heroWaterMode?: string | null
     __heroParticleCount?: number
+    __liquidGlassMode?: string | null
+    __introActive?: boolean
   }
 }
 
@@ -82,10 +86,12 @@ const PLATFORM_TIPS: Record<
   },
 }
 
-// 2. Hero stage switcher (Android Phone default)
+// 2. Hero stage switcher (Android Phone default) + Liquid Glass sliding lens
 const stageImg = document.getElementById('hero-stage-img') as HTMLImageElement | null
+const stageBar = document.getElementById('hero-stage-bar')
 const stageTabs = [...document.querySelectorAll<HTMLButtonElement>('[data-stage]')]
 let activeStage: HeroStage = 'android-phone'
+let stageLens: ReturnType<typeof mountGlassLensTabs> | null = null
 
 function getStageAsset(stage: HeroStage): { src: string; caption: string } {
   if (stage === 'android-phone') {
@@ -126,6 +132,7 @@ function renderHeroStage(stage: HeroStage, animate = true): void {
     btn.classList.toggle('is-active', selected)
     btn.setAttribute('aria-selected', String(selected))
   })
+  stageLens?.sync(animate)
   if (!stageImg) return
   if (stageImg.getAttribute('src') === asset.src) {
     stageImg.alt = asset.caption
@@ -151,12 +158,74 @@ stageTabs.forEach((btn) => {
   })
 })
 
-// 3. Theme toggle + WebGL Optical Water Surface + Flame Digitile Particles
+stageBar?.addEventListener('keydown', (e) => {
+  if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft') return
+  const idx = stageTabs.findIndex((b) => b.getAttribute('data-stage') === activeStage)
+  if (idx < 0 || !stageTabs.length) return
+  e.preventDefault()
+  const delta = e.key === 'ArrowRight' ? 1 : -1
+  const nextBtn = stageTabs[(idx + delta + stageTabs.length) % stageTabs.length]
+  const nextStage = nextBtn?.getAttribute('data-stage') as HeroStage | null
+  if (nextStage) {
+    renderHeroStage(nextStage, true)
+    nextBtn.focus()
+  }
+})
+
+// 3. Theme toggle + WebGL Optical Water Surface + Flame Digitile Particles + Liquid Glass & Intro Curtain
 const themeBtn = document.getElementById('theme-toggle')
-const heroWater = initHeroWater()
+const startWithIntro = root.dataset.introActive === 'true'
+const heroWater = initHeroWater({ startPaused: startWithIntro })
 window.__heroWaterMode = heroWater ? heroWater.mode : null
-const heroParticles = initHeroParticles()
+const heroParticles = initHeroParticles({ startPaused: startWithIntro })
 window.__heroParticleCount = heroParticles ? heroParticles.pointCount : 0
+
+let glassRegistry: ReturnType<typeof mountAllGlassHosts> | null = null
+const ensureMainGlassMounted = () => {
+  if (!glassRegistry) {
+    glassRegistry = mountAllGlassHosts(document)
+    window.__liquidGlassMode = glassRegistry.mode
+  }
+  if (!stageLens && stageBar) {
+    stageLens = mountGlassLensTabs(stageBar)
+  }
+}
+
+if (!startWithIntro) {
+  ensureMainGlassMounted()
+} else {
+  window.__liquidGlassMode = 'pending-intro'
+}
+
+const introCurtain = initIntroCurtain({
+  onShow() {
+    window.__introActive = true
+    heroWater?.pause()
+    heroParticles?.pause()
+  },
+  onReveal() {
+    window.__introActive = false
+    heroWater?.resume()
+    heroWater?.drop(0.5, 0.54, 0.28)
+    heroParticles?.resume()
+    window.requestAnimationFrame(() => {
+      ensureMainGlassMounted()
+      glassRegistry?.refreshAll()
+      stageLens?.refresh()
+    })
+  },
+})
+window.__introActive = introCurtain.isOpen()
+if (!introCurtain.isOpen()) {
+  ensureMainGlassMounted()
+}
+
+document.querySelectorAll<HTMLElement>('[data-replay-intro]').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    setMenuOpen(false)
+    introCurtain.open(true)
+  })
+})
 
 function applyTheme(theme: 'dark' | 'light'): void {
   root.dataset.theme = theme
@@ -173,6 +242,10 @@ function applyTheme(theme: 'dark' | 'light'): void {
   }
   heroWater?.setTheme(theme === 'light')
   heroParticles?.setTheme(theme === 'light')
+  window.requestAnimationFrame(() => {
+    glassRegistry?.refreshAll()
+    stageLens?.refresh()
+  })
 }
 
 renderHeroStage(activeStage, false)
@@ -258,9 +331,11 @@ function closeAllModals(): void {
   document.querySelectorAll<HTMLElement>('.modal-backdrop').forEach((m) => {
     m.hidden = true
   })
-  document.body.style.overflow = ''
-  heroWater?.resume()
-  heroParticles?.resume()
+  if (!introCurtain.isOpen()) {
+    document.body.style.overflow = ''
+    heroWater?.resume()
+    heroParticles?.resume()
+  }
   if (lastTrigger && typeof lastTrigger.focus === 'function') {
     lastTrigger.focus()
   }
@@ -276,7 +351,7 @@ document.querySelectorAll('[data-close-modal]').forEach((btn) => {
   btn.addEventListener('click', closeAllModals)
 })
 document.addEventListener('keydown', (e) => {
-  if (e.key === 'Escape') {
+  if (e.key === 'Escape' && !introCurtain.isOpen()) {
     setMenuOpen(false)
     closeAllModals()
   }

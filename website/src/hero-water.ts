@@ -27,7 +27,11 @@ interface PendingDrop {
   strength: number
 }
 
-export function initHeroWater(): HeroWaterHandle | null {
+export interface HeroWaterOptions {
+  startPaused?: boolean
+}
+
+export function initHeroWater(options: HeroWaterOptions = {}): HeroWaterHandle | null {
   const hero = document.querySelector<HTMLElement>('.hero')
   const canvas = document.getElementById('hero-water') as HTMLCanvasElement | null
   if (!hero || !canvas) return null
@@ -38,6 +42,7 @@ export function initHeroWater(): HeroWaterHandle | null {
       antialias: false,
       depth: false,
       stencil: false,
+      preserveDrawingBuffer: true,
       powerPreference: 'default',
     }) ||
     canvas.getContext('webgl', {
@@ -45,6 +50,7 @@ export function initHeroWater(): HeroWaterHandle | null {
       antialias: false,
       depth: false,
       stencil: false,
+      preserveDrawingBuffer: true,
       powerPreference: 'default',
     })
 
@@ -502,7 +508,7 @@ export function initHeroWater(): HeroWaterHandle | null {
   let height = 1
   let aspect = 1.6
   let visible = true
-  let paused = false
+  let paused = Boolean(options.startPaused)
   let rafId = 0
   let sceneTime = 0
   let lastTs: number | null = null
@@ -776,8 +782,10 @@ export function initHeroWater(): HeroWaterHandle | null {
   })
 
   resize()
-  queueDrop(0.36, 0.56, 0.36, 0.56, 0.052, 0.24)
-  start()
+  if (!paused) {
+    queueDrop(0.36, 0.56, 0.36, 0.56, 0.052, 0.24)
+    start()
+  }
 
   return {
     get mode() {
@@ -792,6 +800,7 @@ export function initHeroWater(): HeroWaterHandle | null {
     resume() {
       if (!paused) return
       paused = false
+      resize()
       start()
     },
     setTheme(isLight: boolean) {

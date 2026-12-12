@@ -128,7 +128,11 @@ function sampleFlamePoints(): FlamePoint[] {
   return points
 }
 
-export function initHeroParticles(): HeroParticlesHandle | null {
+export interface HeroParticlesOptions {
+  startPaused?: boolean
+}
+
+export function initHeroParticles(options: HeroParticlesOptions = {}): HeroParticlesHandle | null {
   const hero = document.querySelector<HTMLElement>('.hero')
   const canvas = document.getElementById('hero-particles') as HTMLCanvasElement | null
   if (!hero || !canvas) return null
@@ -144,7 +148,7 @@ export function initHeroParticles(): HeroParticlesHandle | null {
   let height = 1
   let dpr = 1
   let visible = true
-  let paused = false
+  let paused = Boolean(options.startPaused)
   let heroPageX = 0
   let heroPageY = 0
   let rafId = 0
@@ -507,7 +511,7 @@ export function initHeroParticles(): HeroParticlesHandle | null {
   }
 
   resize()
-  start()
+  if (!paused) start()
 
   return {
     pointCount: points.length,

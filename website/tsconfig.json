@@ -14,5 +14,5 @@
     "skipLibCheck": true,
     "types": ["vite/client", "node"]
   },
-  "include": ["src", "tests/feedback-client.test.ts", "vite.config.ts"]
+  "include": ["src", "tests/feedback-client.test.ts", "tests/liquid-glass.test.ts", "vite.config.ts"]
 }
