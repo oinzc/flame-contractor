@@ -12,6 +12,8 @@ import type {
   MessageTemplate,
   SendSchedule,
 } from '../../types.ts'
+import { GlassButton } from '../liquid-glass/glass-button.tsx'
+import { useGlassToast } from '../liquid-glass/glass-toast.tsx'
 import { AccountHeader } from '../shell/AccountHeader.tsx'
 import { NeedsYouBanner } from '../shell/NeedsYouBanner.tsx'
 import { PlusIcon } from '../ui/Icons.tsx'
@@ -48,12 +50,12 @@ export function TargetsWorkspaceView({
   onOpenDrawer,
   onChanged,
 }: TargetsWorkspaceViewProps) {
+  const toast = useGlassToast()
   const [filter, setFilter] = useState<TargetFilterKey>('all')
   const [search, setSearch] = useState('')
   const [page, setPage] = useState(1)
   const [togglingAccount, setTogglingAccount] = useState(false)
   const [busyTargetId, setBusyTargetId] = useState<string | null>(null)
-  const [actionError, setActionError] = useState<string | null>(null)
 
   const templatesById = useMemo(
     () => new Map(templates.map((tpl) => [tpl.id, tpl])),
@@ -168,13 +170,14 @@ export function TargetsWorkspaceView({
                   每个抖音账号拥有独立浏览器 Profile；创建后在右侧抽屉扫码即可持久化登录态。
                 </p>
               </div>
-              <button
+              <GlassButton
                 type="button"
+                material="tinted"
                 className="fc-btn fc-btn-primary fc-btn-sm"
                 onClick={() => onOpenDrawer({ kind: 'create-account' })}
               >
                 <PlusIcon /> 新增首个抖音账号
-              </button>
+              </GlassButton>
             </li>
 
             <li className="fc-onboarding-step">
@@ -207,12 +210,16 @@ export function TargetsWorkspaceView({
   async function handleToggleAccount(next: boolean) {
     if (!account) return
     setTogglingAccount(true)
-    setActionError(null)
     try {
       await api.patchAccount(account.id, { enabled: next })
+      toast.push({
+        tone: 'ok',
+        message: next ? `已开启「${account.displayName}」自动续火` : `已暂停「${account.displayName}」自动续火`,
+      })
       await onChanged()
     } catch (err) {
-      setActionError(err instanceof ApiError ? err.message : '更新账号状态失败')
+      const msg = err instanceof ApiError ? err.message : '更新账号状态失败'
+      toast.push({ tone: 'error', message: msg })
     } finally {
       setTogglingAccount(false)
     }
@@ -220,12 +227,16 @@ export function TargetsWorkspaceView({
 
   async function handleToggleTarget(target: ContractTarget, next: boolean) {
     setBusyTargetId(target.id)
-    setActionError(null)
     try {
       await api.patchTarget(target.id, { enabled: next })
+      toast.push({
+        tone: 'ok',
+        message: next ? `已启用好友「${target.nicknameSnapshot}」` : `已停用好友「${target.nicknameSnapshot}」`,
+      })
       await onChanged()
     } catch (err) {
-      setActionError(err instanceof ApiError ? err.message : '更新好友启用状态失败')
+      const msg = err instanceof ApiError ? err.message : '更新好友启用状态失败'
+      toast.push({ tone: 'error', message: msg })
     } finally {
       setBusyTargetId(null)
     }
@@ -289,8 +300,6 @@ export function TargetsWorkspaceView({
       </div>
 
       <div className="fc-stage">
-        {actionError && <div className="fc-alert is-error">{actionError}</div>}
-
         {activeTargets.length === 0 ? (
           <div className="fc-empty">
             <h2 style={{ fontSize: 16, fontWeight: 600 }}>当前账号还没有续火好友</h2>
@@ -298,13 +307,14 @@ export function TargetsWorkspaceView({
               推荐先点击右上角「扫描对账」自动读取抖音会话列表并勾选导入，也可以手动添加精确会话名称。
             </p>
             <div style={{ display: 'flex', gap: 8, marginTop: 8 }}>
-              <button
+              <GlassButton
                 type="button"
+                material="tinted"
                 className="fc-btn fc-btn-primary"
                 onClick={() => onOpenDrawer({ kind: 'scan-reconcile' })}
               >
                 打开扫描对账
-              </button>
+              </GlassButton>
               <button
                 type="button"
                 className="fc-btn fc-btn-secondary"

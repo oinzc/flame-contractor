@@ -4,6 +4,7 @@ import {
   SCHEDULE_STATUS_LABELS,
 } from '../../lib/format.ts'
 import type { Account, DrawerState, SendSchedule } from '../../types.ts'
+import { GlassButton } from '../liquid-glass/glass-button.tsx'
 import { QrIcon, ScanIcon, SendIcon } from '../ui/Icons.tsx'
 import { StatusPill } from '../ui/StatusPill.tsx'
 import { Switch } from '../ui/Switch.tsx'
@@ -106,13 +107,14 @@ export function AccountHeader({
         >
           <ScanIcon /> 扫描对账
         </button>
-        <button
+        <GlassButton
           type="button"
+          material="tinted"
           className="fc-btn fc-btn-primary"
           onClick={() => onOpenDrawer({ kind: 'send-account' })}
         >
           <SendIcon /> 今日群发预览
-        </button>
+        </GlassButton>
       </div>
     </header>
   )

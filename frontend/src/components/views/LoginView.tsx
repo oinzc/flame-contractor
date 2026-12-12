@@ -1,12 +1,19 @@
-import { useEffect, useState, type FormEvent } from 'react'
+import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { api, ApiError, setToken } from '../../api.ts'
 import type { ThemePreference } from '../../lib/theme.ts'
+import type { User } from '../../types.ts'
+import { GlassButton } from '../liquid-glass/glass-button.tsx'
+import type * as SweepModule from '../liquid-glass/glass-sweep.ts'
 import { ThemeSwitcher } from '../ui/ThemeSwitcher.tsx'
 
 export interface LoginViewProps {
   themePreference: ThemePreference
   onChangeTheme: (next: ThemePreference) => void
-  onAuthed: () => void
+  onAuthed: (
+    user?: User,
+    sourceElement?: HTMLElement | null,
+    loadedSweep?: typeof SweepModule | null,
+  ) => void
 }
 
 export function LoginView({
@@ -26,6 +33,28 @@ export function LoginView({
   const [recoveryOpen, setRecoveryOpen] = useState(false)
   const [recoveryNotice, setRecoveryNotice] = useState<string | null>(null)
   const [recoveryBusy, setRecoveryBusy] = useState(false)
+  const submitButtonRef = useRef<HTMLButtonElement>(null)
+  const sweepModuleRef = useRef<typeof SweepModule | null>(null)
+
+  useEffect(() => {
+    const button = submitButtonRef.current
+    if (!button || needsSetup === null) return undefined
+    let active = true
+    let cancelWarm: (() => void) | undefined
+    void import('../liquid-glass/glass-sweep.ts')
+      .then((mod) => {
+        if (!active) return
+        sweepModuleRef.current = mod
+        cancelWarm = mod.warmSweep(button, 'center')
+      })
+      .catch(() => {
+        /* graceful fallback */
+      })
+    return () => {
+      active = false
+      cancelWarm?.()
+    }
+  }, [needsSetup])
 
   useEffect(() => {
     let active = true
@@ -64,6 +93,7 @@ export function LoginView({
     }
 
     setSubmitting(true)
+    let succeeded = false
     try {
       const auth = needsSetup
         ? await api.authInitialize({
@@ -73,7 +103,8 @@ export function LoginView({
           })
         : await api.authLogin({ username: cleanUser, password })
       setToken(auth.token)
-      onAuthed()
+      succeeded = true
+      onAuthed(auth.user, submitButtonRef.current, sweepModuleRef.current)
     } catch (err) {
       if (needsSetup && err instanceof ApiError && err.status === 409) {
         setNeedsSetup(false)
@@ -82,7 +113,7 @@ export function LoginView({
       }
       setError(err instanceof ApiError ? err.message : '登录操作失败，请重试')
     } finally {
-      setSubmitting(false)
+      if (!succeeded) setSubmitting(false)
     }
   }
 
@@ -217,14 +248,16 @@ export function LoginView({
             </div>
           )}
 
-          <button
+          <GlassButton
+            ref={submitButtonRef}
             type="submit"
+            material="tinted"
             className="fc-btn fc-btn-primary"
             style={{ width: '100%', marginTop: 4 }}
             disabled={needsSetup === null || submitting}
           >
             {submitting ? '正在验证…' : needsSetup ? '创建管理员并进入' : '登录'}
-          </button>
+          </GlassButton>
         </form>
 
         {needsSetup === false && (

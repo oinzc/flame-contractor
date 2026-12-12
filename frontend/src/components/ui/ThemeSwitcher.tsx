@@ -1,4 +1,6 @@
+import { useMemo } from 'react'
 import type { ThemePreference } from '../../lib/theme.ts'
+import { GlassTabs, type GlassTabOption } from '../liquid-glass/glass-tabs.tsx'
 import { MonitorIcon, MoonIcon, SunIcon } from './Icons.tsx'
 
 export interface ThemeSwitcherProps {
@@ -19,29 +21,27 @@ const OPTIONS: {
 ]
 
 export function ThemeSwitcher({ value, onChange, compact = false }: ThemeSwitcherProps) {
+  const items = useMemo<GlassTabOption<ThemePreference>[]>(
+    () =>
+      OPTIONS.map(({ key, label, shortLabel, Icon }) => ({
+        key,
+        label: compact ? shortLabel : label,
+        icon: <Icon width={13.5} height={13.5} />,
+        title: `切换主题：${label}`,
+      })),
+    [compact],
+  )
+
   return (
-    <div
-      className={`fc-theme-switcher${compact ? ' is-compact' : ''}`}
+    <GlassTabs<ThemePreference>
       role="radiogroup"
-      aria-label="界面主题切换"
-    >
-      {OPTIONS.map(({ key, label, shortLabel, Icon }) => {
-        const active = value === key
-        return (
-          <button
-            key={key}
-            type="button"
-            role="radio"
-            aria-checked={active}
-            title={`切换主题：${label}`}
-            className={`fc-theme-btn${active ? ' is-active' : ''}`}
-            onClick={() => onChange(key)}
-          >
-            <Icon width={13.5} height={13.5} />
-            <span>{compact ? shortLabel : label}</span>
-          </button>
-        )
-      })}
-    </div>
+      ariaLabel="界面主题切换"
+      items={items}
+      value={value}
+      onChange={onChange}
+      size={compact ? 'compact' : 'sm'}
+      fullWidth={compact}
+      className={`fc-theme-switcher-glass${compact ? ' is-compact' : ''}`}
+    />
   )
 }

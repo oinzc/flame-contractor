@@ -3,6 +3,8 @@ import { api, ApiError } from '../../api.ts'
 import { paginateItems } from '../../lib/pagination.ts'
 import type { AccountAttentionItem } from '../../lib/workspace.ts'
 import type { DrawerState } from '../../types.ts'
+import { GlassButton } from '../liquid-glass/glass-button.tsx'
+import { useGlassToast } from '../liquid-glass/glass-toast.tsx'
 import { PaginationBar } from '../ui/PaginationBar.tsx'
 
 export interface NeedsYouBannerProps {
@@ -12,6 +14,7 @@ export interface NeedsYouBannerProps {
 }
 
 export function NeedsYouBanner({ items, onOpenDrawer, onChanged }: NeedsYouBannerProps) {
+  const toast = useGlassToast()
   const [busyJobId, setBusyJobId] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [page, setPage] = useState(1)
@@ -25,9 +28,12 @@ export function NeedsYouBanner({ items, onOpenDrawer, onChanged }: NeedsYouBanne
     setError(null)
     try {
       await api.confirmJobSent(jobId)
+      toast.push({ tone: 'ok', message: '已人工确认该条续火任务发送成功' })
       await onChanged()
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : '确认失败，请重试')
+      const msg = err instanceof ApiError ? err.message : '确认失败，请重试'
+      setError(msg)
+      toast.push({ tone: 'error', message: msg })
     } finally {
       setBusyJobId(null)
     }
@@ -38,9 +44,12 @@ export function NeedsYouBanner({ items, onOpenDrawer, onChanged }: NeedsYouBanne
     setError(null)
     try {
       await api.releaseJob(jobId)
+      toast.push({ tone: 'info', message: '已释放复核锁定，可重新评估今日发送' })
       await onChanged()
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : '放行失败，请重试')
+      const msg = err instanceof ApiError ? err.message : '放行失败，请重试'
+      setError(msg)
+      toast.push({ tone: 'error', message: msg })
     } finally {
       setBusyJobId(null)
     }
@@ -57,13 +66,14 @@ export function NeedsYouBanner({ items, onOpenDrawer, onChanged }: NeedsYouBanne
                 <span className="fc-nav-badge is-warn">账号需处理</span>
                 <span>{item.message}</span>
               </div>
-              <button
+              <GlassButton
                 type="button"
+                material="tinted"
                 className="fc-btn fc-btn-primary fc-btn-sm"
                 onClick={() => onOpenDrawer({ kind: 'account-manage' })}
               >
                 去扫码处理
-              </button>
+              </GlassButton>
             </div>
           )
         }
@@ -96,14 +106,15 @@ export function NeedsYouBanner({ items, onOpenDrawer, onChanged }: NeedsYouBanne
               >
                 释放重算
               </button>
-              <button
+              <GlassButton
                 type="button"
+                material="tinted"
                 className="fc-btn fc-btn-primary fc-btn-sm"
                 disabled={busy}
                 onClick={() => void handleConfirm(item.job.id)}
               >
                 确认已发
-              </button>
+              </GlassButton>
             </div>
           </div>
         )

@@ -14,6 +14,7 @@ import type {
   JobsCleanupInput,
   JobsCleanupResult,
 } from '../../types.ts'
+import { GlassSlideToConfirm } from '../liquid-glass/glass-slide-to-confirm.tsx'
 import { DrawerShell } from '../ui/DrawerShell.tsx'
 import { PillTabs, type PillTabItem } from '../ui/PillTabs.tsx'
 import { TrashIcon } from '../ui/Icons.tsx'
@@ -161,7 +162,31 @@ function JobsCleanupForm({
     selectedStatuses.length > 0 &&
     Boolean(preview && preview.matchedCount > 0)
 
-  const footer = (
+  const footer = canExecute && preview ? (
+    <div className="fc-drawer-footer-row" style={{ gap: 10 }}>
+      <button
+        type="button"
+        className="fc-btn fc-btn-secondary"
+        disabled={executing}
+        onClick={onClose}
+      >
+        取消
+      </button>
+      <div style={{ flex: 1, minWidth: 0 }}>
+        <GlassSlideToConfirm
+          size="sm"
+          tone="danger"
+          disabled={!canExecute}
+          pendingLabel="清理中…"
+          successLabel="已完成清理"
+          errorLabel="清理失败，请重试"
+          onConfirm={handleConfirmCleanup}
+        >
+          {`右滑确认清理 ${preview.matchedCount} 条历史`}
+        </GlassSlideToConfirm>
+      </div>
+    </div>
+  ) : (
     <>
       <button
         type="button"
@@ -174,15 +199,10 @@ function JobsCleanupForm({
       <button
         type="button"
         className="fc-btn fc-btn-danger"
-        disabled={!canExecute}
-        onClick={() => void handleConfirmCleanup()}
+        disabled
       >
         <TrashIcon width={14} height={14} />
-        {executing
-          ? '清理中…'
-          : preview && preview.matchedCount > 0
-            ? `确认清理 ${preview.matchedCount} 条历史`
-            : '无可清理记录'}
+        {executing ? '清理中…' : '无可清理记录'}
       </button>
     </>
   )

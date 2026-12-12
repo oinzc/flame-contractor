@@ -13,6 +13,9 @@ import { paginateItems } from '../../lib/pagination.ts'
 import { previewTemplateForTarget, renderTemplateVariables } from '../../lib/preview.ts'
 import { formatJobTemplateLabel, type TargetDaySummary } from '../../lib/workspace.ts'
 import type { Account, ContractTarget, MessageTemplate, SendJob } from '../../types.ts'
+import { GlassButton } from '../liquid-glass/glass-button.tsx'
+import { GlassSlideToConfirm } from '../liquid-glass/glass-slide-to-confirm.tsx'
+import { useGlassToast } from '../liquid-glass/glass-toast.tsx'
 import { DrawerShell } from '../ui/DrawerShell.tsx'
 import { TrashIcon } from '../ui/Icons.tsx'
 import { PaginationBar } from '../ui/PaginationBar.tsx'
@@ -65,6 +68,7 @@ function TargetDetailForm({
   onClose,
   onChanged,
 }: Omit<TargetDetailDrawerProps, 'target'> & { target: ContractTarget }) {
+  const toast = useGlassToast()
   const lifetime = useDrawerLifetime()
   const serverTemplateId = target.templateId ?? ''
   const serverSendTime = target.sendTimeHhmm ?? ''
@@ -158,7 +162,8 @@ function TargetDetailForm({
       if (signal.aborted) return
       setSavedRule(JSON.stringify([templateId, cleanTime]))
       setSendTimeHhmm((draft) => draft === sendTimeHhmm ? cleanTime : draft)
-      setNotice('好友规则已保存')
+      setNotice(null)
+      toast.push({ tone: 'ok', message: `已保存「${target.nicknameSnapshot}」的续火规则` })
       await onChanged()
     } catch (err) {
       if (!signal.aborted) setError(err instanceof ApiError ? err.message : '保存规则失败')
@@ -187,10 +192,11 @@ function TargetDetailForm({
     }
   }
 
-  async function handleSingleSend() {
+  async function handleSingleSend(skipConfirm = false) {
     const signal = lifetime.current
     if (!signal || signal.aborted || !canSend) return
     if (
+      !skipConfirm &&
       repeatToday &&
       !window.confirm(
         `「${target.nicknameSnapshot}」今日已有成功发送记录，确定要再次额外发送一条消息吗？`,
@@ -209,12 +215,18 @@ function TargetDetailForm({
       const res = await tasks.runTargetSend(account.id, target, payload)
       if (signal.aborted) return
       if (res?.overall === 'ok') {
-        setNotice('单人消息已投递完成')
+        toast.push({ tone: 'ok', message: `已向「${target.nicknameSnapshot}」投递消息` })
       } else if (res) {
-        setError(res.detail ?? '投递结束，部分状态需在发送记录中人工核对')
+        const msg = res.detail ?? '投递结束，部分状态需在发送记录中人工核对'
+        setError(msg)
+        toast.push({ tone: 'warn', message: msg })
       }
     } catch (err) {
-      if (!signal.aborted) setError(err instanceof ApiError ? err.message : '投递失败')
+      if (!signal.aborted) {
+        const msg = err instanceof ApiError ? err.message : '投递失败'
+        setError(msg)
+        toast.push({ tone: 'error', message: msg })
+      }
     } finally {
       if (!signal.aborted) setSendingNow(false)
     }
@@ -238,25 +250,44 @@ function TargetDetailForm({
 
   const footer =
     activeTab === 'config' ? (
-      <>
-        <span style={{ fontSize: 12, color: reviewBlocked ? 'var(--warn)' : 'var(--muted)' }}>
-          {reviewBlocked
-            ? '存在待人工复核任务，禁止盲目重发'
-            : pausedBlocked
-              ? '请先启用当前账号与该好友'
-              : repeatToday
-                ? '今日已成功发送过，再次点击需二次确认'
+      repeatToday ? (
+        <div className="fc-drawer-footer-stack">
+          <span style={{ fontSize: 12, color: 'var(--warn)' }}>
+            今日已成功发送过，右滑确认再次额外发送一条消息
+          </span>
+          <GlassSlideToConfirm
+            size="sm"
+            tone="ember"
+            disabled={!canSend}
+            resetAfter={1800}
+            pendingLabel="正在投递…"
+            successLabel="已再次投递"
+            errorLabel="投递失败，请重试"
+            onConfirm={() => handleSingleSend(true)}
+          >
+            右滑确认今日再次发送
+          </GlassSlideToConfirm>
+        </div>
+      ) : (
+        <>
+          <span style={{ fontSize: 12, color: reviewBlocked ? 'var(--warn)' : 'var(--muted)' }}>
+            {reviewBlocked
+              ? '存在待人工复核任务，禁止盲目重发'
+              : pausedBlocked
+                ? '请先启用当前账号与该好友'
                 : '发送结果将写入今日幂等记录'}
-        </span>
-        <button
-          type="button"
-          className="fc-btn fc-btn-primary"
-          disabled={!canSend}
-          onClick={() => void handleSingleSend()}
-        >
-          {sendingNow ? '发送中…' : repeatToday ? '今日已发 · 再次发送' : '立即发给 TA'}
-        </button>
-      </>
+          </span>
+          <GlassButton
+            type="button"
+            material="tinted"
+            className="fc-btn fc-btn-primary"
+            disabled={!canSend}
+            onClick={() => void handleSingleSend(false)}
+          >
+            {sendingNow ? '发送中…' : '立即发给 TA'}
+          </GlassButton>
+        </>
+      )
     ) : undefined
 
   return (

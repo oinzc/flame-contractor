@@ -41,6 +41,8 @@ import {
 } from '../../lib/workspace.ts'
 import type { AppUpdateController } from '../../hooks/useAppUpdate.ts'
 import type { Account, AuthSessionRead, SchedulerStatus, User } from '../../types.ts'
+import { GlassButton } from '../liquid-glass/glass-button.tsx'
+import { useGlassToast } from '../liquid-glass/glass-toast.tsx'
 import { FeedbackComposer } from '../shell/FeedbackComposer.tsx'
 import { FeedbackThreadsPanel } from '../shell/FeedbackThreadsPanel.tsx'
 import {
@@ -90,6 +92,7 @@ export function SettingsView({
   onChanged,
   onLogout,
 }: SettingsViewProps) {
+  const toast = useGlassToast()
   const isDesktop = Boolean(desktopBootstrap?.desktopMode)
   const appVersionLabel = formatProjectVersion(desktopBootstrap?.version ?? packageMeta.version)
   const feedbackEndpoint = useMemo(() => getConfiguredFeedbackEndpoint(), [])
@@ -171,6 +174,18 @@ export function SettingsView({
 
   const [notice, setNotice] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
+
+  useEffect(() => {
+    if (!notice) return
+    toast.push({ tone: 'ok', message: notice })
+    setNotice(null)
+  }, [notice, toast])
+
+  useEffect(() => {
+    if (!error) return
+    toast.push({ tone: 'error', message: error })
+    setError(null)
+  }, [error, toast])
 
   // Local backup & restore (.zip / .json)
   const [backupAction, setBackupAction] = useState<'idle' | 'export-zip' | 'export-json' | 'import'>('idle')
@@ -540,9 +555,6 @@ export function SettingsView({
       </div>
 
       <div className="fc-stage is-settings">
-        {error && <div className="fc-alert is-error">{error}</div>}
-        {notice && <div className="fc-alert is-ok">{notice}</div>}
-
         {tab === 'scheduler' && (
           <div className="fc-settings-grid">
             {/* Left: Global Scheduler + Desktop Runtime + Backup */}
@@ -639,13 +651,14 @@ export function SettingsView({
                   </div>
 
                   <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
-                    <button
+                    <GlassButton
                       type="submit"
+                      material="tinted"
                       className="fc-btn fc-btn-primary fc-btn-sm"
                       disabled={savingScheduler}
                     >
                       {savingScheduler ? '保存中…' : '保存调度设置'}
-                    </button>
+                    </GlassButton>
                   </div>
                 </form>
 
@@ -736,15 +749,16 @@ export function SettingsView({
                 </div>
 
                 <div className="fc-backup-actions">
-                  <button
+                  <GlassButton
                     type="button"
+                    material="tinted"
                     className="fc-btn fc-btn-primary fc-btn-sm"
                     disabled={backupBusy}
                     onClick={() => void handleExportBackupArchive()}
                   >
                     <DownloadIcon />
                     {backupAction === 'export-zip' ? '打包导出中…' : '导出完整备份 (.zip 含图)'}
-                  </button>
+                  </GlassButton>
                   <button
                     type="button"
                     className="fc-btn fc-btn-secondary fc-btn-sm"
