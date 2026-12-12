@@ -3,6 +3,8 @@ package io.github.oinzc.flamecontractor.execution
 import io.github.oinzc.flamecontractor.domain.AuthProbeOutcome
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class DouyinAuthNetworkRetryTest {
@@ -95,5 +97,154 @@ class DouyinAuthNetworkRetryTest {
             wait = {},
         )
         assertEquals(NetworkReadinessResult.Offline(wifiDisabled = false, waitedMs = 6_000L), result)
+    }
+
+    @Test fun doesNotReloadTooEarlyBeforeSkeletonHydrationWindow() {
+        assertTrue(DouyinWebExecutor.AUTH_WAIT_TIMEOUT_MS >= 30_000L)
+
+        // 真机亮屏常态约 5.5~6.0s，6s 或 11.9s 时绝不能过早 reload 打断水合
+        assertFalse(
+            DouyinWebExecutor.shouldReloadForMissingSkeleton(
+                hasUserInfo = true,
+                isChatRoute = true,
+                pageFinished = true,
+                elapsedMs = 6_000L,
+                remainingMs = 24_000L,
+                reloadedSkeletonOnce = false,
+                reloadedNetworkErrorOnce = false,
+            ),
+        )
+        assertFalse(
+            DouyinWebExecutor.shouldReloadForMissingSkeleton(
+                hasUserInfo = true,
+                isChatRoute = true,
+                pageFinished = true,
+                elapsedMs = 11_999L,
+                remainingMs = 18_001L,
+                reloadedSkeletonOnce = false,
+                reloadedNetworkErrorOnce = false,
+            ),
+        )
+
+        // pageFinished 且达到 12s，且剩余窗口充足时允许兜底重刷一次
+        assertTrue(
+            DouyinWebExecutor.shouldReloadForMissingSkeleton(
+                hasUserInfo = true,
+                isChatRoute = true,
+                pageFinished = true,
+                elapsedMs = 12_000L,
+                remainingMs = 18_000L,
+                reloadedSkeletonOnce = false,
+                reloadedNetworkErrorOnce = false,
+            ),
+        )
+
+        // 页面尚未 pageFinished 时，12s 仍继续等待；满 16s 才重刷
+        assertFalse(
+            DouyinWebExecutor.shouldReloadForMissingSkeleton(
+                hasUserInfo = true,
+                isChatRoute = true,
+                pageFinished = false,
+                elapsedMs = 12_000L,
+                remainingMs = 18_000L,
+                reloadedSkeletonOnce = false,
+                reloadedNetworkErrorOnce = false,
+            ),
+        )
+        assertTrue(
+            DouyinWebExecutor.shouldReloadForMissingSkeleton(
+                hasUserInfo = true,
+                isChatRoute = true,
+                pageFinished = false,
+                elapsedMs = 16_000L,
+                remainingMs = 14_000L,
+                reloadedSkeletonOnce = false,
+                reloadedNetworkErrorOnce = false,
+            ),
+        )
+
+        // 已重刷过或剩余时间不足时不重复打断
+        assertFalse(
+            DouyinWebExecutor.shouldReloadForMissingSkeleton(
+                hasUserInfo = true,
+                isChatRoute = true,
+                pageFinished = true,
+                elapsedMs = 15_000L,
+                remainingMs = 5_000L,
+                reloadedSkeletonOnce = false,
+                reloadedNetworkErrorOnce = false,
+            ),
+        )
+        assertFalse(
+            DouyinWebExecutor.shouldReloadForMissingSkeleton(
+                hasUserInfo = true,
+                isChatRoute = true,
+                pageFinished = true,
+                elapsedMs = 15_000L,
+                remainingMs = 15_000L,
+                reloadedSkeletonOnce = true,
+                reloadedNetworkErrorOnce = false,
+            ),
+        )
+    }
+
+    @Test fun classifiesAuthTimeoutAsNetworkErrorWhenDeviceOfflineOrDocumentStillLoading() {
+        val cachedChatShell = mapOf<String, Any?>(
+            "isDouyinHost" to true,
+            "isBlankPage" to false,
+            "isErrorPage" to false,
+            "isChatRoute" to true,
+            "readyState" to "complete",
+            "verificationRequired" to false,
+            "hasLocalStorageUserInfo" to true,
+            "hasQrOrLoginSignal" to false,
+        )
+
+        // 超时瞬间设备已无可用网络：不得误判为骨架缺失或登录失效
+        val offlineTimeout = DouyinWebExecutor.classifyAuthTimeout(
+            probe = cachedChatShell,
+            mainErr = null,
+            httpErr = null,
+            webViewVersion = "157.0.8103.50",
+            pageFinished = true,
+            deviceNetworkUsable = false,
+        )
+        assertEquals(AuthProbeOutcome.NETWORK_ERROR, offlineTimeout.outcome)
+        assertFalse(offlineTimeout.skeletonMissingDespiteSession)
+
+        // 主文档仍在 loading 且未 pageFinished：属于网络/加载阻塞，不得判为 DOM 改版
+        val loadingTimeout = DouyinWebExecutor.classifyAuthTimeout(
+            probe = cachedChatShell + ("readyState" to "loading"),
+            mainErr = null,
+            httpErr = null,
+            webViewVersion = "157.0.8103.50",
+            pageFinished = false,
+            deviceNetworkUsable = true,
+        )
+        assertEquals(AuthProbeOutcome.NETWORK_ERROR, loadingTimeout.outcome)
+        assertFalse(loadingTimeout.skeletonMissingDespiteSession)
+
+        // 网络正常且页面已加载完成但仍无会话列表骨架：保留 skeletonMissingDespiteSession = true 交给二次复判门禁
+        val completedSkeletonMissing = DouyinWebExecutor.classifyAuthTimeout(
+            probe = cachedChatShell,
+            mainErr = null,
+            httpErr = null,
+            webViewVersion = "157.0.8103.50",
+            pageFinished = true,
+            deviceNetworkUsable = true,
+        )
+        assertEquals(AuthProbeOutcome.UNAUTHENTICATED, completedSkeletonMissing.outcome)
+        assertTrue(completedSkeletonMissing.skeletonMissingDespiteSession)
+
+        // 即使网络瞬断，如果已明确渲染验证码弹窗仍优先返回 VERIFICATION_REQUIRED
+        val verifyWhileOffline = DouyinWebExecutor.classifyAuthTimeout(
+            probe = cachedChatShell + ("verificationRequired" to true),
+            mainErr = null,
+            httpErr = null,
+            webViewVersion = "157.0.8103.50",
+            pageFinished = true,
+            deviceNetworkUsable = false,
+        )
+        assertEquals(AuthProbeOutcome.VERIFICATION_REQUIRED, verifyWhileOffline.outcome)
     }
 }

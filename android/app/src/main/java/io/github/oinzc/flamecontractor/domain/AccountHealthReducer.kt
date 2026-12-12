@@ -16,6 +16,7 @@ data class AuthTransitionResult(
     val account: AccountEntity,
     val scheduleRecheckIn10Min: Boolean = false,
     val shouldNotifyUrgent: Boolean = false,
+    val triggeredDomBroken: Boolean = false,
 )
 
 data class BatchTargetOutcome(
@@ -41,6 +42,7 @@ object AccountHealthReducer {
         account: AccountEntity,
         outcome: AuthProbeOutcome,
         nowEpochMs: Long = System.currentTimeMillis(),
+        skeletonMissingDespiteSession: Boolean = false,
     ): AuthTransitionResult =
         when (outcome) {
             AuthProbeOutcome.NETWORK_ERROR -> AuthTransitionResult(
@@ -61,20 +63,34 @@ object AccountHealthReducer {
             AuthProbeOutcome.UNAUTHENTICATED -> {
                 val nextFailCount = account.authFailCount + 1
                 val reachedThreshold = nextFailCount >= AUTH_CHECK_TOLERANCE
-                val nextStatus = when {
-                    reachedThreshold -> AccountStatus.AUTH_EXPIRED
-                    account.status == AccountStatus.RUNNING -> AccountStatus.HEALTHY
-                    else -> account.status
+                if (reachedThreshold && skeletonMissingDespiteSession) {
+                    AuthTransitionResult(
+                        account = account.copy(
+                            status = AccountStatus.DOM_BROKEN,
+                            authFailCount = 0,
+                            updatedAt = nowEpochMs,
+                        ),
+                        scheduleRecheckIn10Min = false,
+                        shouldNotifyUrgent = true,
+                        triggeredDomBroken = true,
+                    )
+                } else {
+                    val nextStatus = when {
+                        reachedThreshold -> AccountStatus.AUTH_EXPIRED
+                        account.status == AccountStatus.RUNNING -> AccountStatus.HEALTHY
+                        else -> account.status
+                    }
+                    AuthTransitionResult(
+                        account = account.copy(
+                            status = nextStatus,
+                            authFailCount = nextFailCount,
+                            updatedAt = nowEpochMs,
+                        ),
+                        scheduleRecheckIn10Min = !reachedThreshold,
+                        shouldNotifyUrgent = reachedThreshold,
+                        triggeredDomBroken = false,
+                    )
                 }
-                AuthTransitionResult(
-                    account = account.copy(
-                        status = nextStatus,
-                        authFailCount = nextFailCount,
-                        updatedAt = nowEpochMs,
-                    ),
-                    scheduleRecheckIn10Min = !reachedThreshold,
-                    shouldNotifyUrgent = reachedThreshold,
-                )
             }
 
             AuthProbeOutcome.AUTHENTICATED -> {

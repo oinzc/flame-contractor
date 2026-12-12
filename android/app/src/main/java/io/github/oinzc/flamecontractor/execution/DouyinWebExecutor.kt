@@ -73,6 +73,7 @@ sealed class ScanExecutionResult {
     data class AuthOrGateFailure(
         val outcome: AuthProbeOutcome,
         val detail: String,
+        val skeletonMissingDespiteSession: Boolean = false,
     ) : ScanExecutionResult()
 
     data class Error(
@@ -847,7 +848,7 @@ class DouyinWebExecutor(
                     return@withOffscreenSession SendExecutionResult(
                         jobStatus = JobStatus.FAILED_RETRYABLE,
                         failureClass = authOutcomeToFailureClass(auth.outcome),
-                        coreSkeletonBroken = auth.skeletonMissingDespiteSession,
+                        coreSkeletonBroken = false,
                         summaryDetail = auth.detail ?: "登录态或网络检查未通过",
                     )
                 }
@@ -890,7 +891,7 @@ class DouyinWebExecutor(
                     return@withOffscreenSession SendExecutionResult(
                         jobStatus = JobStatus.FAILED_RETRYABLE,
                         failureClass = authOutcomeToFailureClass(auth.outcome),
-                        coreSkeletonBroken = auth.skeletonMissingDespiteSession,
+                        coreSkeletonBroken = false,
                         summaryDetail = auth.detail ?: "登录态或网络检查未通过",
                     )
                 }
@@ -939,7 +940,7 @@ class DouyinWebExecutor(
                     return@withOffscreenSession SendExecutionResult(
                         jobStatus = JobStatus.FAILED_RETRYABLE,
                         failureClass = authOutcomeToFailureClass(auth.outcome),
-                        coreSkeletonBroken = auth.skeletonMissingDespiteSession,
+                        coreSkeletonBroken = false,
                         summaryDetail = auth.detail ?: "登录态或网络检查未通过",
                     )
                 }
@@ -1631,7 +1632,7 @@ class DouyinWebExecutor(
         reloadedNetworkErrorOnce: Boolean,
     ): AuthCheckResult {
         val startMs = SystemClock.elapsedRealtime()
-        val deadline = startMs + timeoutMs
+        var deadline = startMs + timeoutMs
         var reloadedSkeletonOnce = false
         var consecutiveVerificationSignals = 0
         var consecutiveLoginSignals = 0
@@ -1646,6 +1647,8 @@ class DouyinWebExecutor(
             elapsedMs: Long,
             mainErr: Pair<Int, String>?,
             httpErr: Pair<Int, String>?,
+            pageFinished: Boolean = session.pageFinished.get(),
+            deviceNetworkUsable: Boolean? = null,
         ) {
             val route = sanitizeRouteFeature(probe?.stringOrNull("originPath"))
             val isChatRoute = probe?.boolOrDefault("isChatRoute", false) ?: false
@@ -1654,6 +1657,10 @@ class DouyinWebExecutor(
             val hasUserInfo = probe?.boolOrDefault("hasLocalStorageUserInfo", false) ?: false
             val convCount = probe?.intOrNull("conversationCount") ?: 0
             val titleLen = probe?.intOrNull("pageTitleLen") ?: 0
+            val readyState = when (probe?.stringOrNull("readyState")?.lowercase()) {
+                "loading", "interactive", "complete" -> probe.stringOrNull("readyState")!!.lowercase()
+                else -> "unknown"
+            }
             val detail = buildString {
                 append("outcome=").append(result.outcome.name)
                 append(" elapsedMs=").append(elapsedMs)
@@ -1664,7 +1671,10 @@ class DouyinWebExecutor(
                 append(" userInfo=").append(hasUserInfo)
                 append(" convs=").append(convCount)
                 append(" titleLen=").append(titleLen)
+                append(" pageFin=").append(pageFinished)
+                append(" ready=").append(readyState)
                 append(" skelMiss=").append(result.skeletonMissingDespiteSession)
+                if (deviceNetworkUsable != null) append(" netOk=").append(deviceNetworkUsable)
                 if (reloadedSkeletonOnce) append(" reloaded=true")
                 if (mainErr != null) append(" mainErr=").append(mainErr.first)
                 if (httpErr != null) append(" httpErr=").append(httpErr.first)
@@ -1773,11 +1783,27 @@ class DouyinWebExecutor(
                 AuthPollDecision.CONTINUE -> {
                     val hasUserInfo = probe?.boolOrDefault("hasLocalStorageUserInfo", false) == true
                     val isChatRoute = probe?.boolOrDefault("isChatRoute", true) == true
-                    if (hasUserInfo && isChatRoute && !reloadedSkeletonOnce && !reloadedNetworkErrorOnce && elapsed >= 6_000L) {
+                    val remainingMs = deadline - nowMs
+                    if (
+                        shouldReloadForMissingSkeleton(
+                            hasUserInfo = hasUserInfo,
+                            isChatRoute = isChatRoute,
+                            pageFinished = session.pageFinished.get(),
+                            elapsedMs = elapsed,
+                            remainingMs = remainingMs,
+                            reloadedSkeletonOnce = reloadedSkeletonOnce,
+                            reloadedNetworkErrorOnce = reloadedNetworkErrorOnce,
+                        )
+                    ) {
                         reloadedSkeletonOnce = true
                         withContext(Dispatchers.Main) {
+                            session.mainFrameError.set(null)
+                            session.httpError.set(null)
+                            session.pageFinished.set(false)
+                            session.fallbackHookInjected = false
                             session.webView.reload()
                         }
+                        deadline = maxOf(deadline, SystemClock.elapsedRealtime() + SKELETON_RELOAD_MIN_REMAINING_MS)
                         delay(2_500L)
                         continue
                     }
@@ -1785,14 +1811,28 @@ class DouyinWebExecutor(
             }
 
             if (SystemClock.elapsedRealtime() >= deadline) {
+                val pageFinishedNow = session.pageFinished.get()
+                val deviceNetworkUsable = DeviceNetworkReadiness.snapshot(appContext).usable
                 val result = classifyAuthTimeout(
                     probe = probe,
                     mainErr = mainErr,
                     httpErr = httpErr,
                     webViewVersion = session.webViewVersion,
+                    pageFinished = pageFinishedNow,
+                    deviceNetworkUsable = deviceNetworkUsable,
                 )
                 if (result.outcome != AuthProbeOutcome.NETWORK_ERROR || reloadedNetworkErrorOnce) {
-                    recordAuthOutcome("auth_timeout", "WARN", result, probe, elapsed, mainErr, httpErr)
+                    recordAuthOutcome(
+                        event = "auth_timeout",
+                        level = "WARN",
+                        result = result,
+                        probe = probe,
+                        elapsedMs = elapsed,
+                        mainErr = mainErr,
+                        httpErr = httpErr,
+                        pageFinished = pageFinishedNow,
+                        deviceNetworkUsable = deviceNetworkUsable,
+                    )
                 }
                 return result
             }
@@ -1815,6 +1855,7 @@ class DouyinWebExecutor(
                 return ScanExecutionResult.AuthOrGateFailure(
                     outcome = checked.outcome,
                     detail = checked.detail ?: "未登录或网络不可用，无法扫描会话",
+                    skeletonMissingDespiteSession = checked.skeletonMissingDespiteSession,
                 )
             }
             checked
@@ -3158,7 +3199,10 @@ class DouyinWebExecutor(
                 matchDetail = fallbackDetail,
             )
         }
-        private const val AUTH_WAIT_TIMEOUT_MS = 20_000L
+        internal const val AUTH_WAIT_TIMEOUT_MS = 30_000L
+        internal const val SKELETON_RELOAD_AFTER_PAGE_FINISHED_MS = 12_000L
+        internal const val SKELETON_RELOAD_UNFINISHED_MS = 16_000L
+        internal const val SKELETON_RELOAD_MIN_REMAINING_MS = 12_000L
         private const val CONVERSATION_LIST_HYDRATION_DELAY_MS = 1_000L
         private const val OPEN_INITIAL_SYNC_SETTLE_TIMEOUT_MS = 2_500L
         private const val SEARCH_INITIAL_WAIT_MS = 1_200L
@@ -3983,11 +4027,34 @@ class DouyinWebExecutor(
             return poll(12_000L, true)
         }
 
+        internal fun shouldReloadForMissingSkeleton(
+            hasUserInfo: Boolean,
+            isChatRoute: Boolean,
+            pageFinished: Boolean,
+            elapsedMs: Long,
+            remainingMs: Long,
+            reloadedSkeletonOnce: Boolean,
+            reloadedNetworkErrorOnce: Boolean,
+        ): Boolean {
+            if (!hasUserInfo || !isChatRoute || reloadedSkeletonOnce || reloadedNetworkErrorOnce) {
+                return false
+            }
+            if (remainingMs < 10_000L) return false
+            val thresholdMs = if (pageFinished) {
+                SKELETON_RELOAD_AFTER_PAGE_FINISHED_MS
+            } else {
+                SKELETON_RELOAD_UNFINISHED_MS
+            }
+            return elapsedMs >= thresholdMs
+        }
+
         internal fun classifyAuthTimeout(
             probe: Map<String, Any?>?,
             mainErr: Pair<Int, String>?,
             httpErr: Pair<Int, String>?,
             webViewVersion: String,
+            pageFinished: Boolean = true,
+            deviceNetworkUsable: Boolean = true,
         ): AuthCheckResult {
             val isBlank = probe?.boolOrDefault("isBlankPage", false) == true
             if (mainErr != null || (httpErr != null && httpErr.first >= 500) || probe == null ||
@@ -4006,6 +4073,22 @@ class DouyinWebExecutor(
                     detail = "检测到抖音安全验证弹窗，请在页面内完成验证",
                 )
             }
+            val hasLoginSignal = probe.boolOrDefault("hasQrOrLoginSignal", false)
+            if (!deviceNetworkUsable && !hasLoginSignal) {
+                return AuthCheckResult(
+                    outcome = AuthProbeOutcome.NETWORK_ERROR,
+                    webViewVersion = webViewVersion,
+                    detail = "等待抖音聊天页加载期间网络不可用",
+                )
+            }
+            val readyState = probe.stringOrNull("readyState")
+            if (!pageFinished && readyState.equals("loading", ignoreCase = true) && !hasLoginSignal) {
+                return AuthCheckResult(
+                    outcome = AuthProbeOutcome.NETWORK_ERROR,
+                    webViewVersion = webViewVersion,
+                    detail = "抖音聊天页加载超时（页面尚未加载完成）",
+                )
+            }
             val isChatRoute = probe.boolOrDefault("isChatRoute", true)
             if (!isChatRoute) {
                 return AuthCheckResult(
@@ -4015,8 +4098,7 @@ class DouyinWebExecutor(
                     detail = "页面已跳离聊天页，请重新登录或查看网页",
                 )
             }
-            val skeletonBroken = probe.boolOrDefault("hasLocalStorageUserInfo", false) &&
-                !probe.boolOrDefault("hasQrOrLoginSignal", false)
+            val skeletonBroken = probe.boolOrDefault("hasLocalStorageUserInfo", false) && !hasLoginSignal
             return AuthCheckResult(
                 outcome = AuthProbeOutcome.UNAUTHENTICATED,
                 webViewVersion = webViewVersion,

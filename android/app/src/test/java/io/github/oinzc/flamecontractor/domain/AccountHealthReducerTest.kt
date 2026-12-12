@@ -102,6 +102,63 @@ class AccountHealthReducerTest {
     }
 
     @Test
+    fun requiresTwoConsecutiveSkeletonMissingFailuresForDomBroken() {
+        val initial = account(status = AccountStatus.HEALTHY, authFailCount = 0)
+
+        // 第 1 次已留会话信息但未渲染骨架（常见于息屏唤醒或 SPA 加载慢）：不立刻锁死 DOM_BROKEN，预约 10 分钟复判
+        val firstMiss = AccountHealthReducer.onAuthProbeResult(
+            account = initial,
+            outcome = AuthProbeOutcome.UNAUTHENTICATED,
+            nowEpochMs = 2_000L,
+            skeletonMissingDespiteSession = true,
+        )
+        assertEquals(AccountStatus.HEALTHY, firstMiss.account.status)
+        assertEquals(1, firstMiss.account.authFailCount)
+        assertTrue(firstMiss.scheduleRecheckIn10Min)
+        assertFalse(firstMiss.shouldNotifyUrgent)
+        assertFalse(firstMiss.triggeredDomBroken)
+
+        // 10 分钟后复判通过：清零计数并保持 HEALTHY
+        val recovered = AccountHealthReducer.onAuthProbeResult(
+            account = firstMiss.account,
+            outcome = AuthProbeOutcome.AUTHENTICATED,
+            nowEpochMs = 602_000L,
+        )
+        assertEquals(AccountStatus.HEALTHY, recovered.account.status)
+        assertEquals(0, recovered.account.authFailCount)
+        assertFalse(recovered.triggeredDomBroken)
+
+        // 连续第 2 次仍未渲染骨架：正式锁定 DOM_BROKEN 并清零 authFailCount（避免手动体检恢复后残留计数卡死调度）
+        val secondMiss = AccountHealthReducer.onAuthProbeResult(
+            account = firstMiss.account,
+            outcome = AuthProbeOutcome.UNAUTHENTICATED,
+            nowEpochMs = 602_000L,
+            skeletonMissingDespiteSession = true,
+        )
+        assertEquals(AccountStatus.DOM_BROKEN, secondMiss.account.status)
+        assertEquals(0, secondMiss.account.authFailCount)
+        assertFalse(secondMiss.scheduleRecheckIn10Min)
+        assertTrue(secondMiss.shouldNotifyUrgent)
+        assertTrue(secondMiss.triggeredDomBroken)
+
+        val manuallyRecovered = AccountHealthReducer.recoverFromDomBroken(secondMiss.account, nowEpochMs = 700_000L)
+        assertEquals(AccountStatus.HEALTHY, manuallyRecovered.status)
+        assertEquals(0, manuallyRecovered.authFailCount)
+
+        // 第 1 次骨架超时、第 2 次复判明确出现未登录（非骨架缺失）：按 AUTH_EXPIRED 处理
+        val secondRegularUnauth = AccountHealthReducer.onAuthProbeResult(
+            account = firstMiss.account,
+            outcome = AuthProbeOutcome.UNAUTHENTICATED,
+            nowEpochMs = 602_000L,
+            skeletonMissingDespiteSession = false,
+        )
+        assertEquals(AccountStatus.AUTH_EXPIRED, secondRegularUnauth.account.status)
+        assertEquals(2, secondRegularUnauth.account.authFailCount)
+        assertTrue(secondRegularUnauth.shouldNotifyUrgent)
+        assertFalse(secondRegularUnauth.triggeredDomBroken)
+    }
+
+    @Test
     fun triggersVerificationRequiredImmediatelyWithoutTolerance() {
         val initial = account(status = AccountStatus.HEALTHY, authFailCount = 0)
 
