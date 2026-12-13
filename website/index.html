@@ -33,92 +33,14 @@
           document.documentElement.style.colorScheme = theme
           var meta = document.querySelector('meta[name="theme-color"]')
           if (meta) meta.setAttribute('content', theme === 'dark' ? '#0f1012' : '#fbfaf8')
-          var reduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches
-          var qs = window.location.search || ''
-          var params = typeof URLSearchParams === 'function' ? new URLSearchParams(qs) : null
-          var introOverride = params ? params.get('intro') : null
-          var seen = false
-          try {
-            seen = sessionStorage.getItem('flame_site_intro_seen_v1') === '1'
-          } catch (e2) {}
-          var shouldShowIntro =
-            !reduced &&
-            introOverride !== '0' &&
-            introOverride !== 'false' &&
-            introOverride !== 'skip' &&
-            (introOverride === '1' || introOverride === 'true' || introOverride === 'force' || !seen)
-          if (shouldShowIntro) {
-            document.documentElement.dataset.introActive = 'true'
-          }
         } catch (e) {}
       })()
     </script>
     <link rel="stylesheet" href="/src/styles/main.css" />
   </head>
   <body>
-    <!-- FULLSCREEN LIQUID GLASS INTRO CURTAIN (ONCE PER SESSION, SEO-SAFE OVERLAY) -->
-    <div
-      class="intro-curtain"
-      id="intro-curtain"
-      role="dialog"
-      aria-modal="true"
-      aria-label="焰之契约者开场幕布"
-      data-glass-skip=""
-      hidden
-    >
-      <canvas class="intro-dust" id="intro-dust" aria-hidden="true"></canvas>
-
-      <div class="intro-chrome">
-        <div class="intro-top-bar">
-          <div class="intro-brand">
-            <img class="intro-brand-icon" src="/assets/brand-icon.webp" width="26" height="26" alt="" />
-            <span class="intro-brand-name">焰之契约者</span>
-            <span class="intro-brand-sep" aria-hidden="true">·</span>
-            <span class="intro-brand-sub">Flame Contractor</span>
-          </div>
-
-          <button class="intro-skip-btn" id="intro-skip" type="button" aria-label="跳过开场动画，直接进入官网">
-            <span>跳过</span>
-            <kbd aria-hidden="true">ESC</kbd>
-          </button>
-        </div>
-
-        <div class="intro-center">
-          <p class="intro-kicker intro-enter" style="--d: 0.02s; --rise: 10px">
-            <span class="intro-kicker-dot" aria-hidden="true"></span>
-            <span>本机优先 · 零云端 · 多端离线守护</span>
-          </p>
-
-          <p class="intro-title intro-enter" style="--d: 0.06s; --rise: 16%" role="heading" aria-level="1">
-            焰不可熄。
-          </p>
-
-          <p class="intro-subtitle intro-enter" style="--d: 0.14s; --rise: 12px">
-            本机优先的多端抖音续火工作台 · 三端离线守护
-          </p>
-
-          <div class="intro-slide-stage intro-enter" style="--d: 0.2s; --rise: 12px">
-            <div class="intro-slide-keep" data-sweep-keep="">
-              <div id="intro-slide-host"></div>
-            </div>
-            <p class="intro-slide-hint">向右拖动液态玻璃球开启官网，或按 Enter / Esc 直接进入</p>
-          </div>
-        </div>
-
-        <div class="intro-foot intro-enter-fade" style="--d: 0.3s">
-          <span>Android 手机四屏</span>
-          <span aria-hidden="true">·</span>
-          <span>平板横屏双栏</span>
-          <span aria-hidden="true">·</span>
-          <span>5 款原生桌面小组件</span>
-          <span aria-hidden="true">·</span>
-          <span>Windows &amp; Docker</span>
-        </div>
-      </div>
-    </div>
-
     <header class="site-header">
-      <div class="header-inner header-pill" id="site-header-pill" data-glass-host="" data-glass-preset="header">
+      <div class="header-inner">
         <a class="brand" href="#top" aria-label="焰之契约者 Flame Contractor 首页">
           <img
             class="brand-icon"
@@ -131,7 +53,7 @@
             <strong>焰之契约者</strong>
             <span class="brand-sub">Flame Contractor</span>
           </span>
-          <span class="version-pill" id="nav-version">v0.11.4</span>
+          <span class="version-pill" id="nav-version">v0.11.5</span>
         </a>
 
         <nav class="nav-links" aria-label="主导航">
@@ -143,20 +65,6 @@
         </nav>
 
         <div class="nav-actions">
-          <button
-            class="nav-replay-btn"
-            id="replay-intro-btn"
-            type="button"
-            data-replay-intro=""
-            aria-label="重播液态玻璃开场动画"
-            title="重播开场动画"
-          >
-            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M10 3.2 11.7 7.6 16.2 9.3 11.7 11 10 15.5 8.3 11 3.8 9.3 8.3 7.6 10 3.2Z" />
-            </svg>
-            <span class="nav-replay-label">重播开场</span>
-          </button>
-
           <button
             class="icon-btn"
             id="theme-toggle"
@@ -217,7 +125,7 @@
 
             <div class="hero-cta-row">
               <div class="download-split" id="hero-download">
-                <div class="download-split-main glass-cta-split" data-glass-host="" data-glass-preset="cta-primary">
+                <div class="download-split-main">
                   <button
                     class="btn btn-primary download-primary-btn"
                     id="hero-primary-download"
@@ -290,12 +198,10 @@
               </div>
 
               <a
-                class="btn btn-ghost glass-cta-secondary"
+                class="btn btn-ghost"
                 href="https://github.com/oinzc/flame-contractor"
                 target="_blank"
                 rel="noopener noreferrer"
-                data-glass-host=""
-                data-glass-preset="cta-secondary"
               >
                 <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
                   <path
@@ -303,7 +209,7 @@
                   />
                 </svg>
                 <span>查看 GitHub</span>
-                <span class="meta-chip" id="hero-version-tag">v0.11.4</span>
+                <span class="meta-chip" id="hero-version-tag">v0.11.5</span>
                 <span class="meta-chip" id="hero-stars" hidden></span>
               </a>
             </div>
@@ -349,14 +255,7 @@
               </button>
             </div>
 
-            <div
-              class="stage-bar"
-              id="hero-stage-bar"
-              role="tablist"
-              aria-label="切换展示实拍画面"
-              data-glass-host=""
-              data-glass-lens-host=""
-            >
+            <div class="stage-bar" role="tablist" aria-label="切换展示实拍画面">
               <button
                 class="stage-tab is-active"
                 type="button"
@@ -364,8 +263,7 @@
                 aria-selected="true"
                 data-stage="android-phone"
               >
-                <span class="stage-tab-highlight" data-glass-highlight="" aria-hidden="true"></span>
-                <span class="stage-tab-label">Android 手机四屏</span>
+                <span>Android 手机四屏</span>
               </button>
               <button
                 class="stage-tab"
@@ -374,7 +272,7 @@
                 aria-selected="false"
                 data-stage="android-tablet"
               >
-                <span class="stage-tab-label">平板横屏双栏</span>
+                <span>平板横屏双栏</span>
               </button>
               <button
                 class="stage-tab"
@@ -383,7 +281,7 @@
                 aria-selected="false"
                 data-stage="android-widgets"
               >
-                <span class="stage-tab-label">5 款桌面小组件</span>
+                <span>5 款桌面小组件</span>
               </button>
               <button
                 class="stage-tab"
@@ -392,7 +290,7 @@
                 aria-selected="false"
                 data-stage="desktop"
               >
-                <span class="stage-tab-label">Windows 控制台</span>
+                <span>Windows 控制台</span>
               </button>
             </div>
           </div>
@@ -705,7 +603,7 @@
             <div class="section-eyebrow">下载与获取</div>
             <h2>立即安装 焰之契约者</h2>
             <p class="section-desc">
-              始终指向最新发布版本（当前 <code id="dl-version-text">v0.11.4</code>），支持国内直连流式下载，所有安装包均附带官方 SHA-256 校验清单。
+              始终指向最新发布版本（当前 <code id="dl-version-text">v0.11.5</code>），支持国内直连流式下载，所有安装包均附带官方 SHA-256 校验清单。
             </p>
           </div>
 
@@ -724,22 +622,16 @@
               </div>
 
               <div class="dl-file-row">
-                <p class="dl-file" data-asset-name="android">FlameContractor-0.11.4-android-universal-release.apk</p>
+                <p class="dl-file" data-asset-name="android">FlameContractor-0.11.5-android-universal-release.apk</p>
                 <span class="meta-size" data-asset-size="android" hidden></span>
               </div>
 
               <div class="android-dl-actions">
-                <button
-                  class="btn btn-primary android-dl-primary glass-cta-btn"
-                  type="button"
-                  data-download-trigger="android"
-                  data-glass-host=""
-                  data-glass-preset="cta-primary"
-                >
+                <button class="btn btn-primary android-dl-primary" type="button" data-download-trigger="android">
                   <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                     <path d="M10 3v9.5M6.2 9.2 10 13l3.8-3.8M3.5 15.8h13" />
                   </svg>
-                  <span id="dl-android-btn-label">国内直连下载 APK（v0.11.4）</span>
+                  <span id="dl-android-btn-label">国内直连下载 APK（v0.11.5）</span>
                 </button>
                 <a
                   class="btn btn-secondary"
@@ -787,21 +679,15 @@
                 </div>
                 <p class="dl-arch">Windows 10 / 11 x64 · 免 Docker，自动复用本机 Edge / Chrome</p>
                 <p class="dl-file">
-                  <span data-asset-name="windows">Flame.Contractor_0.11.4_x64-setup.exe</span>
+                  <span data-asset-name="windows">Flame.Contractor_0.11.5_x64-setup.exe</span>
                   <span class="meta-size" data-asset-size="windows" hidden></span><br />
-                  <span data-asset-name="windows-portable">FlameContractor-0.11.4-windows-x64-portable.zip</span>
+                  <span data-asset-name="windows-portable">FlameContractor-0.11.5-windows-x64-portable.zip</span>
                   <span class="meta-size" data-asset-size="windows-portable" hidden></span>
                 </p>
               </div>
 
               <div class="win-btn-row">
-                <button
-                  class="btn btn-primary glass-cta-btn"
-                  type="button"
-                  data-download-trigger="windows"
-                  data-glass-host=""
-                  data-glass-preset="cta-primary"
-                >
+                <button class="btn btn-primary" type="button" data-download-trigger="windows">
                   <span>下载安装版 (.exe)</span>
                   <span aria-hidden="true">↓</span>
                 </button>
@@ -966,7 +852,6 @@ docker compose up -d</code></pre>
             <div class="footer-col">
               <h4>支持与社区</h4>
               <button class="footer-link-btn" type="button" data-open-feedback>免代理问题反馈</button>
-              <button class="footer-link-btn" type="button" data-replay-intro="">重播开场动画</button>
               <a href="https://github.com/oinzc/flame-contractor/discussions" target="_blank" rel="noopener noreferrer">GitHub Discussions</a>
               <a href="https://github.com/oinzc/flame-contractor/issues" target="_blank" rel="noopener noreferrer">GitHub Issues</a>
               <a href="https://github.com/oinzc/flame-contractor/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">PolyForm 1.0.0 许可</a>
