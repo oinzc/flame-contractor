@@ -9,6 +9,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -51,6 +52,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -60,6 +62,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -73,6 +77,8 @@ import io.github.oinzc.flamecontractor.ui.theme.liquidglass.LocalLiquidGlassBack
 import io.github.oinzc.flamecontractor.ui.theme.liquidglass.blur
 import io.github.oinzc.flamecontractor.ui.theme.liquidglass.drawLiquidBackdrop
 import io.github.oinzc.flamecontractor.ui.theme.liquidglass.lens
+import io.github.oinzc.flamecontractor.ui.theme.liquidglass.liquidCrystalSurface
+import io.github.oinzc.flamecontractor.ui.theme.liquidglass.liquidFocusRing
 import io.github.oinzc.flamecontractor.ui.theme.liquidglass.liquidGlassRimOverlay
 import io.github.oinzc.flamecontractor.ui.theme.liquidglass.rememberAmbientFlameBackdrop
 import io.github.oinzc.flamecontractor.ui.theme.liquidglass.vibrancy
@@ -475,72 +481,74 @@ fun FlameSearchPill(
     modifier: Modifier = Modifier,
 ) {
     val palette = FlameThemeTokens.palette
-    Surface(
+    val isDark = FlameThemeTokens.isDark
+    val pillShape = RoundedCornerShape(999.dp)
+    Row(
         modifier = modifier
             .fillMaxWidth()
-            .heightIn(min = 42.dp),
-        shape = RoundedCornerShape(999.dp),
-        color = palette.surfaceSubtle,
-        border = BorderStroke(1.dp, palette.hairline),
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 13.dp, vertical = 9.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Icon(
-                imageVector = Icons.Outlined.Search,
-                contentDescription = null,
-                tint = palette.inkTertiary,
-                modifier = Modifier.size(18.dp),
+            .heightIn(min = 44.dp)
+            .liquidCrystalSurface(
+                shape = pillShape,
+                isDark = isDark,
+                baseColor = if (isDark) Color(0xFF141821) else Color(0xFFFFFFFF),
+                elevated = false,
+                shadowElevation = if (isDark) 0.dp else 3.dp,
             )
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Icon(
+            imageVector = Icons.Outlined.Search,
+            contentDescription = null,
+            tint = palette.inkTertiary,
+            modifier = Modifier.size(18.dp),
+        )
+        Box(
+            modifier = Modifier.weight(1f),
+            contentAlignment = Alignment.CenterStart,
+        ) {
+            BasicTextField(
+                value = query,
+                onValueChange = onQueryChange,
+                singleLine = true,
+                textStyle = MaterialTheme.typography.bodyMedium.copy(color = palette.ink),
+                cursorBrush = SolidColor(palette.ember),
+                modifier = Modifier.fillMaxWidth(),
+                decorationBox = { innerTextField ->
+                    if (query.isEmpty()) {
+                        Text(
+                            text = placeholder,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = palette.inkTertiary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    innerTextField()
+                },
+            )
+        }
+        AnimatedVisibility(
+            visible = query.isNotEmpty(),
+            enter = fadeIn(animationSpec = tween(140, easing = FastOutSlowInEasing)),
+            exit = fadeOut(animationSpec = tween(140, easing = FastOutSlowInEasing)),
+        ) {
             Box(
-                modifier = Modifier.weight(1f),
-                contentAlignment = Alignment.CenterStart,
+                modifier = Modifier
+                    .size(22.dp)
+                    .clip(CircleShape)
+                    .background(palette.surfacePress)
+                    .liquidGlassRimOverlay(shape = CircleShape, isDark = isDark, borderWidth = 0.75.dp)
+                    .clickable { onQueryChange("") },
+                contentAlignment = Alignment.Center,
             ) {
-                BasicTextField(
-                    value = query,
-                    onValueChange = onQueryChange,
-                    singleLine = true,
-                    textStyle = MaterialTheme.typography.bodyMedium.copy(color = palette.ink),
-                    cursorBrush = SolidColor(palette.monoCtaContainer),
-                    modifier = Modifier.fillMaxWidth(),
-                    decorationBox = { innerTextField ->
-                        if (query.isEmpty()) {
-                            Text(
-                                text = placeholder,
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = palette.inkTertiary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                        innerTextField()
-                    },
+                Icon(
+                    imageVector = Icons.Outlined.Close,
+                    contentDescription = "清空搜索",
+                    tint = palette.inkSecondary,
+                    modifier = Modifier.size(14.dp),
                 )
-            }
-            AnimatedVisibility(
-                visible = query.isNotEmpty(),
-                enter = fadeIn(animationSpec = tween(140, easing = FastOutSlowInEasing)),
-                exit = fadeOut(animationSpec = tween(140, easing = FastOutSlowInEasing)),
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(22.dp)
-                        .clip(CircleShape)
-                        .background(palette.surfacePress)
-                        .clickable { onQueryChange("") },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(
-                        imageVector = Icons.Outlined.Close,
-                        contentDescription = "清空搜索",
-                        tint = palette.inkSecondary,
-                        modifier = Modifier.size(14.dp),
-                    )
-                }
             }
         }
     }
@@ -554,6 +562,9 @@ fun FlameFilterChipRow(
     modifier: Modifier = Modifier,
 ) {
     val palette = FlameThemeTokens.palette
+    val isDark = FlameThemeTokens.isDark
+    val haptics = LocalHapticFeedback.current
+    val pillShape = RoundedCornerShape(999.dp)
     LazyRow(
         modifier = modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -561,37 +572,63 @@ fun FlameFilterChipRow(
     ) {
         items(items = items, key = { it.key }) { item ->
             val selected = item.key == selectedKey
+            val interaction = remember { MutableInteractionSource() }
             val containerColor by animateColorAsState(
-                targetValue = if (selected) palette.monoCtaContainer else palette.surface,
-                animationSpec = tween(durationMillis = 160, easing = FastOutSlowInEasing),
+                targetValue = when {
+                    selected && isDark -> Color(0xFF282F3E)
+                    selected -> Color(0xFF141720)
+                    isDark -> Color(0xFF12151C)
+                    else -> Color(0xFFFFFFFF)
+                },
+                animationSpec = tween(durationMillis = 170, easing = FlameMotionSpec.easeOut),
                 label = "filter_chip_bg",
             )
             val contentColor by animateColorAsState(
-                targetValue = if (selected) palette.monoCtaContent else palette.inkSecondary,
-                animationSpec = tween(durationMillis = 160, easing = FastOutSlowInEasing),
+                targetValue = when {
+                    selected -> Color.White
+                    else -> palette.inkSecondary
+                },
+                animationSpec = tween(durationMillis = 170, easing = FlameMotionSpec.easeOut),
                 label = "filter_chip_fg",
             )
-            val borderColor by animateColorAsState(
-                targetValue = if (selected) palette.monoCtaContainer else palette.hairline,
-                animationSpec = tween(durationMillis = 160, easing = FastOutSlowInEasing),
-                label = "filter_chip_border",
-            )
+            val accentBorder = if (selected) {
+                if (isDark) Color.White.copy(alpha = 0.42f) else Color(0xFF0F172A).copy(alpha = 0.30f)
+            } else {
+                null
+            }
             val text = if (item.count != null) "${item.label} ${item.count}" else item.label
 
-            Surface(
-                onClick = { onSelect(item.key) },
-                shape = RoundedCornerShape(999.dp),
-                color = containerColor,
-                contentColor = contentColor,
-                border = BorderStroke(1.dp, borderColor),
+            Box(
+                modifier = Modifier
+                    .flamePressScale(interactionSource = interaction)
+                    .liquidCrystalSurface(
+                        shape = pillShape,
+                        isDark = if (selected && !isDark) true else isDark,
+                        baseColor = containerColor,
+                        elevated = selected,
+                        accentBorder = accentBorder,
+                        shadowElevation = if (selected && !isDark) 4.dp else 0.dp,
+                    )
+                    .liquidFocusRing(interactionSource = interaction, shape = pillShape, isDark = isDark)
+                    .clickable(
+                        interactionSource = interaction,
+                        indication = null,
+                        role = Role.Tab,
+                        onClick = {
+                            haptics.performFlameLightTick()
+                            onSelect(item.key)
+                        },
+                    )
+                    .padding(horizontal = 13.dp, vertical = 7.dp),
+                contentAlignment = Alignment.Center,
             ) {
                 Text(
                     text = text,
                     style = MaterialTheme.typography.labelMedium,
                     fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                    color = contentColor,
                     maxLines = 1,
                     softWrap = false,
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
                 )
             }
         }
@@ -890,64 +927,78 @@ fun FlameSheetActionRow(
 ) {
     val palette = FlameThemeTokens.palette
     val semantics = FlameThemeTokens.semanticColors
+    val isDark = FlameThemeTokens.isDark
+    val haptics = LocalHapticFeedback.current
+    val interaction = remember { MutableInteractionSource() }
+    val rowShape = RoundedCornerShape(16.dp)
     val containerColor = when {
         !enabled -> palette.surfaceSubtle
         danger && primary -> semantics.danger
         danger -> semantics.dangerContainer
-        primary -> palette.monoCtaContainer
+        primary && isDark -> Color(0xFF283040)
+        primary -> Color(0xFF141720)
         else -> palette.surfaceSubtle
     }
     val contentColor = when {
         !enabled -> palette.inkTertiary
-        danger && primary -> MaterialTheme.colorScheme.onError
+        danger && primary -> Color.White
         danger -> semantics.danger
-        primary -> palette.monoCtaContent
+        primary -> Color.White
         else -> palette.ink
     }
-    val borderColor = when {
-        !enabled -> palette.hairline
-        danger && primary -> semantics.danger
+    val accentBorder = when {
+        !enabled -> null
         danger -> semantics.dangerBorder
-        primary -> palette.monoCtaContainer
-        else -> palette.hairline
+        primary && isDark -> Color.White.copy(alpha = 0.38f)
+        else -> null
     }
 
-    Surface(
-        onClick = onClick,
-        enabled = enabled,
+    Row(
         modifier = modifier
             .fillMaxWidth()
-            .heightIn(min = 46.dp),
-        shape = RoundedCornerShape(14.dp),
-        color = containerColor,
-        contentColor = contentColor,
-        border = BorderStroke(1.dp, borderColor),
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Text(
-                text = text,
-                style = MaterialTheme.typography.labelLarge,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
+            .heightIn(min = 48.dp)
+            .flamePressScale(interactionSource = interaction, enabled = enabled)
+            .liquidCrystalSurface(
+                shape = rowShape,
+                isDark = if (primary || danger) true else isDark,
+                baseColor = containerColor,
+                elevated = primary,
+                accentBorder = accentBorder,
+                shadowElevation = if (primary && !isDark) 4.dp else 0.dp,
             )
-            if (!trailingText.isNullOrBlank()) {
-                Spacer(modifier = Modifier.width(4.dp))
-                Text(
-                    text = trailingText,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = contentColor.copy(alpha = 0.78f),
-                    maxLines = 1,
-                    softWrap = false,
-                )
-            }
+            .liquidFocusRing(interactionSource = interaction, shape = rowShape, isDark = isDark)
+            .clickable(
+                enabled = enabled,
+                interactionSource = interaction,
+                indication = null,
+                role = Role.Button,
+                onClick = {
+                    haptics.performFlameLightTick()
+                    onClick()
+                },
+            )
+            .padding(horizontal = 15.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Text(
+            text = text,
+            style = MaterialTheme.typography.labelLarge,
+            fontWeight = FontWeight.SemiBold,
+            color = contentColor,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        if (!trailingText.isNullOrBlank()) {
+            Spacer(modifier = Modifier.width(4.dp))
+            Text(
+                text = trailingText,
+                style = MaterialTheme.typography.bodySmall,
+                color = contentColor.copy(alpha = 0.78f),
+                maxLines = 1,
+                softWrap = false,
+            )
         }
     }
 }

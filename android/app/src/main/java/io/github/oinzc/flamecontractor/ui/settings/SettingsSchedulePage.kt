@@ -51,7 +51,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
+import io.github.oinzc.flamecontractor.ui.theme.liquidglass.LiquidGlassSwitch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -249,10 +249,9 @@ internal fun SettingsSchedulePage(
                         }
                     },
                     trailing = {
-                        Switch(
+                        LiquidGlassSwitch(
                             checked = uiState.enabledInput,
                             onCheckedChange = onAccountEnabledChanged,
-                            colors = settingsSwitchColors(),
                         )
                     },
                     showDivider = true,
@@ -274,10 +273,10 @@ internal fun SettingsSchedulePage(
                         }
                     },
                     trailing = {
-                        Switch(
+                        LiquidGlassSwitch(
                             checked = uiState.skipScheduledOfficialLitInput,
                             onCheckedChange = onSkipScheduledOfficialLitChanged,
-                            colors = settingsSwitchColors(),
+                            accentColor = FlameThemeTokens.heatmapColors.accent,
                         )
                     },
                     showDivider = true,
@@ -690,10 +689,9 @@ internal fun SettingsSchedulePage(
                         }
                     },
                     trailing = {
-                        Switch(
+                        LiquidGlassSwitch(
                             checked = uiState.autoScanEnabledInput,
                             onCheckedChange = onAutoScanEnabledChanged,
-                            colors = settingsSwitchColors(),
                         )
                     },
                     showDivider = true,

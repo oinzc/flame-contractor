@@ -16,6 +16,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
@@ -106,12 +108,16 @@ import io.github.oinzc.flamecontractor.ui.shell.MainTab
 import io.github.oinzc.flamecontractor.ui.shell.SettingsSection
 import io.github.oinzc.flamecontractor.ui.shell.accountStatusStyle
 import io.github.oinzc.flamecontractor.ui.theme.FlameThemeTokens
+import io.github.oinzc.flamecontractor.ui.theme.liquidglass.LiquidGlassButtonGroup
 import io.github.oinzc.flamecontractor.ui.theme.liquidglass.LiquidGlassDefaults
+import io.github.oinzc.flamecontractor.ui.theme.liquidglass.LiquidGlassGroupDivider
 import io.github.oinzc.flamecontractor.ui.theme.liquidglass.LocalLiquidGlassBackdrop
 import io.github.oinzc.flamecontractor.ui.theme.liquidglass.blur
 import io.github.oinzc.flamecontractor.ui.theme.liquidglass.drawLiquidBackdrop
 import io.github.oinzc.flamecontractor.ui.theme.liquidglass.lens
 import io.github.oinzc.flamecontractor.ui.theme.liquidglass.liquidBackdropSource
+import io.github.oinzc.flamecontractor.ui.theme.liquidglass.liquidCrystalSurface
+import io.github.oinzc.flamecontractor.ui.theme.liquidglass.liquidFocusRing
 import io.github.oinzc.flamecontractor.ui.theme.liquidglass.liquidGlassRimOverlay
 import io.github.oinzc.flamecontractor.ui.theme.liquidglass.rememberAmbientFlameBackdrop
 import io.github.oinzc.flamecontractor.ui.theme.liquidglass.rememberLayerLiquidBackdrop
@@ -2328,13 +2334,15 @@ private fun SimpleBottomPrimaryButton(
     val targetContainer = when {
         isDanger -> Color(0xDFDC2626)
         actionState is SimpleActionState.Executing -> heatmap.softBg.copy(alpha = if (isDark) 0.86f else 0.90f)
-        isSolidPrimary -> palette.monoCtaContainer.copy(alpha = if (isDark) 0.90f else 0.88f)
+        isSolidPrimary && isDark -> Color(0xCC242B3A)
+        isSolidPrimary -> Color(0xE8131722)
         else -> quietGlassBg
     }
     val targetFallbackContainer = when {
         isDanger -> Color(0xFFDC2626)
         actionState is SimpleActionState.Executing -> heatmap.softBg
-        isSolidPrimary -> palette.monoCtaContainer
+        isSolidPrimary && isDark -> Color(0xFF212836)
+        isSolidPrimary -> Color(0xFF131722)
         else -> quietFallbackBg
     }
     val targetContent = when (actionState) {
@@ -2343,10 +2351,10 @@ private fun SimpleBottomPrimaryButton(
         is SimpleActionState.Executing -> heatmap.accent
         is SimpleActionState.NeedsUnknownReview -> Color.White
         is SimpleActionState.AllCompletedToday -> quietFg
-        is SimpleActionState.ReadyToSend -> palette.monoCtaContent
+        is SimpleActionState.ReadyToSend -> Color.White
         is SimpleActionState.Guided -> when (actionState.action) {
             SimpleGuidedAction.OPEN_DIAGNOSTICS -> Color.White
-            else -> palette.monoCtaContent
+            else -> Color.White
         }
     }
 
@@ -2367,9 +2375,10 @@ private fun SimpleBottomPrimaryButton(
     )
 
     val accentBorder = when {
-        isDanger -> Color(0x88FCA5A5)
-        actionState is SimpleActionState.Executing -> heatmap.accent.copy(alpha = 0.40f)
-        actionState is SimpleActionState.ReadyToSend -> heatmap.accent.copy(alpha = if (isDark) 0.34f else 0.28f)
+        isDanger -> Color(0x99FCA5A5)
+        actionState is SimpleActionState.Executing -> heatmap.accent.copy(alpha = 0.52f)
+        actionState is SimpleActionState.ReadyToSend -> heatmap.accent.copy(alpha = if (isDark) 0.56f else 0.45f)
+        isSolidPrimary -> Color.White.copy(alpha = if (isDark) 0.42f else 0.34f)
         else -> null
     }
 
@@ -2411,37 +2420,52 @@ private fun SimpleBottomPrimaryButton(
                 layerBlock = if (enabled) interactiveHighlight.createJellyLayerBlock(maxBoostDp = 3.8f) else null,
                 onDrawSurface = {
                     drawRect(containerColor)
-                    // 顶部柔和镜面高光带，提升液态通透感且保持字色锐利
+                    // 雕塑感晶体顶部镜面高光月牙 + 底部微反光，复刻 liquidglass.onemorethink.dev 曜石玻璃按钮质感
                     drawRect(
                         brush = Brush.verticalGradient(
                             colors = listOf(
-                                Color.White.copy(alpha = if (isSolidPrimary && !isDark) 0.16f else 0.20f),
+                                Color.White.copy(alpha = if (isSolidPrimary) 0.28f else 0.16f),
+                                Color.White.copy(alpha = if (isSolidPrimary) 0.06f else 0.03f),
                                 Color.Transparent,
                             ),
-                            endY = size.height * 0.52f,
+                            endY = size.height * 0.56f,
                         ),
                     )
+                    if (isSolidPrimary) {
+                        drawRect(
+                            brush = Brush.verticalGradient(
+                                colors = listOf(
+                                    Color.Transparent,
+                                    Color.White.copy(alpha = 0.09f),
+                                ),
+                                startY = size.height * 0.72f,
+                                endY = size.height,
+                            ),
+                        )
+                    }
                 },
                 onDrawFallbackSurface = {
                     drawRect(fallbackContainerColor)
                     drawRect(
                         brush = Brush.verticalGradient(
                             colors = listOf(
-                                Color.White.copy(alpha = if (isSolidPrimary && !isDark) 0.12f else 0.18f),
+                                Color.White.copy(alpha = if (isSolidPrimary) 0.24f else 0.14f),
                                 Color.Transparent,
                             ),
-                            endY = size.height * 0.48f,
+                            endY = size.height * 0.52f,
                         ),
                     )
                 },
             )
             .liquidGlassRimOverlay(
                 shape = capsuleShape,
-                isDark = isDark || (isSolidPrimary && !isDark),
+                isDark = isDark || isSolidPrimary,
                 accentBorder = accentBorder,
+                borderWidth = if (isSolidPrimary) 1.25.dp else 1.dp,
             )
             .then(if (enabled) interactiveHighlight.drawModifier else Modifier)
             .then(if (enabled) interactiveHighlight.gestureModifier else Modifier)
+            .liquidFocusRing(interactionSource = interaction, shape = capsuleShape, isDark = isDark || isSolidPrimary)
             .clickable(
                 enabled = enabled,
                 interactionSource = interaction,
@@ -2549,6 +2573,7 @@ private fun SimpleBottomPrimaryButton(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun SimpleQuietFooterLinks(
     enabledTargetCount: Int,
@@ -2561,22 +2586,24 @@ private fun SimpleQuietFooterLinks(
     onReloginClick: () -> Unit,
 ) {
     val palette = FlameThemeTokens.palette
+    val isDark = FlameThemeTokens.isDark
     val haptics = LocalHapticFeedback.current
+    val density = LocalDensity.current
     val targetsInteraction = remember { MutableInteractionSource() }
     val templatesInteraction = remember { MutableInteractionSource() }
     val historyInteraction = remember { MutableInteractionSource() }
     val reloginInteraction = remember { MutableInteractionSource() }
-    val textStyle = MaterialTheme.typography.bodySmall.copy(
-        fontSize = if (largerTouchTargets) 13.sp else 12.5.sp,
-        fontWeight = FontWeight.Normal,
+    val textStyle = MaterialTheme.typography.labelLarge.copy(
+        fontSize = if (largerTouchTargets) 13.5.sp else 12.5.sp,
+        fontWeight = FontWeight.Medium,
         fontFeatureSettings = "tnum",
     )
     val linkMinHeight = if (largerTouchTargets) 40.dp else 36.dp
-    val separatorColor = palette.inkTertiary.copy(alpha = 0.48f)
+    val pillShape = RoundedCornerShape(999.dp)
 
-    val friendsLabel = remember(enabledTargetCount, palette.inkSecondary, palette.inkTertiary) {
+    val friendsLabel = remember(enabledTargetCount, palette.ink, palette.inkTertiary) {
         buildAnnotatedString {
-            withStyle(SpanStyle(color = palette.inkSecondary)) {
+            withStyle(SpanStyle(color = palette.ink.copy(alpha = 0.90f))) {
                 append("好友")
             }
             if (enabledTargetCount > 0) {
@@ -2587,101 +2614,164 @@ private fun SimpleQuietFooterLinks(
         }
     }
 
-    Row(
+    BoxWithConstraints(
         modifier = if (leftAligned) Modifier else Modifier.fillMaxWidth(),
-        horizontalArrangement = if (leftAligned) Arrangement.Start else Arrangement.Center,
-        verticalAlignment = Alignment.CenterVertically,
+        contentAlignment = if (leftAligned) Alignment.CenterStart else Alignment.Center,
     ) {
-        Box(
-            modifier = Modifier
-                .flamePressScale(interactionSource = targetsInteraction)
-                .clip(RoundedCornerShape(999.dp))
-                .clickable(
-                    interactionSource = targetsInteraction,
-                    indication = null,
-                    role = Role.Button,
-                    onClick = {
-                        haptics.performFlameLightTick()
-                        onOpenTargets()
-                    },
-                )
-                .heightIn(min = linkMinHeight)
-                .padding(
-                    start = if (leftAligned) 4.dp else 10.dp,
-                    end = 10.dp,
-                    top = 6.dp,
-                    bottom = 6.dp,
-                ),
-            contentAlignment = Alignment.Center,
-        ) {
-            Text(text = friendsLabel, style = textStyle, maxLines = 1)
-        }
+        val fontFactor = density.fontScale.coerceAtLeast(1f)
+        val singleRowNeededDp = (if (showReloginHint) 332.dp else 248.dp) * fontFactor
+        val useWrappedPills = maxWidth < singleRowNeededDp
 
-        Text(text = "·", style = textStyle, color = separatorColor)
-
-        if (showReloginHint) {
-            Box(
-                modifier = Modifier
-                    .flamePressScale(interactionSource = reloginInteraction)
-                    .clip(RoundedCornerShape(999.dp))
-                    .clickable(
-                        interactionSource = reloginInteraction,
-                        indication = null,
-                        role = Role.Button,
-                        onClick = {
-                            haptics.performFlameLightTick()
-                            onReloginClick()
-                        },
-                    )
-                    .heightIn(min = linkMinHeight)
-                    .padding(horizontal = 10.dp, vertical = 6.dp),
-                contentAlignment = Alignment.Center,
+        if (useWrappedPills) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp, if (leftAligned) Alignment.Start else Alignment.CenterHorizontally),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Text(text = "重登", style = textStyle, color = palette.inkSecondary, maxLines = 1)
+                @Composable
+                fun StandaloneNavPill(
+                    interaction: MutableInteractionSource,
+                    onClick: () -> Unit,
+                    content: @Composable () -> Unit,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .flamePressScale(interactionSource = interaction)
+                            .liquidCrystalSurface(
+                                shape = pillShape,
+                                isDark = isDark,
+                                baseColor = if (isDark) Color(0xFF151923) else Color(0xFFFFFFFF),
+                                elevated = true,
+                                shadowElevation = if (isDark) 0.dp else 3.dp,
+                            )
+                            .liquidFocusRing(interactionSource = interaction, shape = pillShape, isDark = isDark)
+                            .clickable(
+                                interactionSource = interaction,
+                                indication = null,
+                                role = Role.Button,
+                                onClick = {
+                                    haptics.performFlameLightTick()
+                                    onClick()
+                                },
+                            )
+                            .heightIn(min = linkMinHeight)
+                            .padding(horizontal = 14.dp, vertical = 6.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        content()
+                    }
+                }
+
+                StandaloneNavPill(targetsInteraction, onOpenTargets) {
+                    Text(text = friendsLabel, style = textStyle, maxLines = 1)
+                }
+                if (showReloginHint) {
+                    StandaloneNavPill(reloginInteraction, onReloginClick) {
+                        Text(text = "重登", style = textStyle, color = palette.ink.copy(alpha = 0.88f), maxLines = 1)
+                    }
+                }
+                StandaloneNavPill(templatesInteraction, onOpenTemplates) {
+                    Text(text = "模板", style = textStyle, color = palette.ink.copy(alpha = 0.88f), maxLines = 1)
+                }
+                StandaloneNavPill(historyInteraction, onOpenHistory) {
+                    Text(text = "记录", style = textStyle, color = palette.ink.copy(alpha = 0.88f), maxLines = 1)
+                }
             }
-            Text(text = "·", style = textStyle, color = separatorColor)
-        }
+        } else {
+            LiquidGlassButtonGroup(
+                height = linkMinHeight + 2.dp,
+                horizontalPadding = 6.dp,
+            ) {
+                Box(
+                    modifier = Modifier
+                        .flamePressScale(interactionSource = targetsInteraction)
+                        .clip(pillShape)
+                        .liquidFocusRing(interactionSource = targetsInteraction, shape = pillShape, isDark = isDark)
+                        .clickable(
+                            interactionSource = targetsInteraction,
+                            indication = null,
+                            role = Role.Button,
+                            onClick = {
+                                haptics.performFlameLightTick()
+                                onOpenTargets()
+                            },
+                        )
+                        .heightIn(min = linkMinHeight)
+                        .padding(horizontal = 14.dp, vertical = 6.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(text = friendsLabel, style = textStyle, maxLines = 1)
+                }
 
-        Box(
-            modifier = Modifier
-                .flamePressScale(interactionSource = templatesInteraction)
-                .clip(RoundedCornerShape(999.dp))
-                .clickable(
-                    interactionSource = templatesInteraction,
-                    indication = null,
-                    role = Role.Button,
-                    onClick = {
-                        haptics.performFlameLightTick()
-                        onOpenTemplates()
-                    },
-                )
-                .heightIn(min = linkMinHeight)
-                .padding(horizontal = 10.dp, vertical = 6.dp),
-            contentAlignment = Alignment.Center,
-        ) {
-            Text(text = "模板", style = textStyle, color = palette.inkSecondary, maxLines = 1)
-        }
+                LiquidGlassGroupDivider(height = 16.dp)
 
-        Text(text = "·", style = textStyle, color = separatorColor)
+                if (showReloginHint) {
+                    Box(
+                        modifier = Modifier
+                            .flamePressScale(interactionSource = reloginInteraction)
+                            .clip(pillShape)
+                            .liquidFocusRing(interactionSource = reloginInteraction, shape = pillShape, isDark = isDark)
+                            .clickable(
+                                interactionSource = reloginInteraction,
+                                indication = null,
+                                role = Role.Button,
+                                onClick = {
+                                    haptics.performFlameLightTick()
+                                    onReloginClick()
+                                },
+                            )
+                            .heightIn(min = linkMinHeight)
+                            .padding(horizontal = 14.dp, vertical = 6.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(text = "重登", style = textStyle, color = palette.ink.copy(alpha = 0.88f), maxLines = 1)
+                    }
+                    LiquidGlassGroupDivider(height = 16.dp)
+                }
 
-        Box(
-            modifier = Modifier
-                .flamePressScale(interactionSource = historyInteraction)
-                .clip(RoundedCornerShape(999.dp))
-                .clickable(
-                    interactionSource = historyInteraction,
-                    indication = null,
-                    role = Role.Button,
-                    onClick = {
-                        haptics.performFlameLightTick()
-                        onOpenHistory()
-                    },
-                )
-                .heightIn(min = linkMinHeight)
-                .padding(horizontal = 10.dp, vertical = 6.dp),
-            contentAlignment = Alignment.Center,
-        ) {
-            Text(text = "记录", style = textStyle, color = palette.inkSecondary, maxLines = 1)
+                Box(
+                    modifier = Modifier
+                        .flamePressScale(interactionSource = templatesInteraction)
+                        .clip(pillShape)
+                        .liquidFocusRing(interactionSource = templatesInteraction, shape = pillShape, isDark = isDark)
+                        .clickable(
+                            interactionSource = templatesInteraction,
+                            indication = null,
+                            role = Role.Button,
+                            onClick = {
+                                haptics.performFlameLightTick()
+                                onOpenTemplates()
+                            },
+                        )
+                        .heightIn(min = linkMinHeight)
+                        .padding(horizontal = 14.dp, vertical = 6.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(text = "模板", style = textStyle, color = palette.ink.copy(alpha = 0.88f), maxLines = 1)
+                }
+
+                LiquidGlassGroupDivider(height = 16.dp)
+
+                Box(
+                    modifier = Modifier
+                        .flamePressScale(interactionSource = historyInteraction)
+                        .clip(pillShape)
+                        .liquidFocusRing(interactionSource = historyInteraction, shape = pillShape, isDark = isDark)
+                        .clickable(
+                            interactionSource = historyInteraction,
+                            indication = null,
+                            role = Role.Button,
+                            onClick = {
+                                haptics.performFlameLightTick()
+                                onOpenHistory()
+                            },
+                        )
+                        .heightIn(min = linkMinHeight)
+                        .padding(horizontal = 14.dp, vertical = 6.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(text = "记录", style = textStyle, color = palette.ink.copy(alpha = 0.88f), maxLines = 1)
+                }
+            }
         }
     }
 }

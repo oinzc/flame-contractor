@@ -69,6 +69,7 @@ import io.github.oinzc.flamecontractor.ui.components.LocalFlameWindowLayout
 import io.github.oinzc.flamecontractor.ui.components.ProvideFlameWindowLayout
 import io.github.oinzc.flamecontractor.ui.components.rememberFlameToastHostState
 import io.github.oinzc.flamecontractor.ui.components.rememberReducedMotion
+import io.github.oinzc.flamecontractor.ui.theme.liquidglass.LiquidGlassIntroCurtain
 import io.github.oinzc.flamecontractor.ui.theme.liquidglass.liquidBackdropSource
 import io.github.oinzc.flamecontractor.ui.theme.liquidglass.rememberLayerLiquidBackdrop
 import io.github.oinzc.flamecontractor.ui.history.HistoryRoute
@@ -174,6 +175,7 @@ class MainActivity : AppCompatActivity(), ApkInstallLauncherHost {
                     var isFullscreenEditorOpen by rememberSaveable { mutableStateOf(false) }
                     var showAccountManagerSheet by rememberSaveable { mutableStateOf(false) }
                     var showOnboardingWizard by rememberSaveable { mutableStateOf(false) }
+                    var showLiquidIntroCurtain by remember { mutableStateOf(false) }
                     var hasEvaluatedAutoOnboarding by rememberSaveable { mutableStateOf(false) }
                     var onboardingInitialStep by rememberSaveable { mutableStateOf(0) }
                     var onboardingEntryMode by rememberSaveable { mutableStateOf(OnboardingEntryMode.FIRST_RUN) }
@@ -623,6 +625,15 @@ class MainActivity : AppCompatActivity(), ApkInstallLauncherHost {
                                 onExternalLeaveCancelled = {
                                     pendingGuardedLeaveAction = null
                                 },
+                                onReplayIntroCurtain = {
+                                    showLiquidIntroCurtain = true
+                                },
+                                onPreviewGlassToast = {
+                                    toastHostState.show(
+                                        text = "硬件级液态玻璃折射已开启 · 0dp 零跳动悬浮提示",
+                                        tone = FlameToastTone.SUCCESS,
+                                    )
+                                },
                             )
                         }
                     }
@@ -908,10 +919,18 @@ class MainActivity : AppCompatActivity(), ApkInstallLauncherHost {
                             backdrop = rootToastBackdrop,
                             postUpgradeVersion = updateUiState.postUpgradeBannerVersion,
                             onDismissPostUpgrade = container.appUpdateManager::dismissPostUpgradeBanner,
-                            suspendPostUpgradeTimer = showOnboardingWizard,
+                            suspendPostUpgradeTimer = showOnboardingWizard || showLiquidIntroCurtain,
                             modifier = Modifier
                                 .align(Alignment.TopCenter)
                                 .zIndex(60f),
+                        )
+
+                        LiquidGlassIntroCurtain(
+                            visible = showLiquidIntroCurtain,
+                            onDismissed = { showLiquidIntroCurtain = false },
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .zIndex(80f),
                         )
                     }
 

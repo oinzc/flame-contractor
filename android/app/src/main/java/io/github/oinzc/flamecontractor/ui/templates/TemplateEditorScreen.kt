@@ -55,7 +55,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
+import io.github.oinzc.flamecontractor.ui.theme.liquidglass.LiquidGlassSwitch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -282,7 +282,7 @@ fun TemplateEditorScreen(
                             )
                         }
                         Spacer(modifier = Modifier.width(12.dp))
-                        Switch(
+                        LiquidGlassSwitch(
                             checked = editor.enabled,
                             enabled = !busy,
                             onCheckedChange = onEnabledChanged,
@@ -600,7 +600,7 @@ private fun PoolTemplateEditorSection(
                         tone = FlameTone.NEUTRAL,
                     )
                     Spacer(modifier = Modifier.weight(1f))
-                    Switch(
+                    LiquidGlassSwitch(
                         checked = draft.enabled,
                         onCheckedChange = { onTogglePoolDraftEnabled(idx, it) },
                     )

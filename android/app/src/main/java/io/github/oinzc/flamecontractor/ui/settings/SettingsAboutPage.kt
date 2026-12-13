@@ -71,7 +71,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
+import io.github.oinzc.flamecontractor.ui.theme.liquidglass.LiquidGlassSwitch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -986,14 +986,13 @@ internal fun SettingsAboutPage(
                                 color = palette.inkSecondary,
                             )
                         }
-                        Switch(
+                        LiquidGlassSwitch(
                             checked = includeEnv,
                             enabled = !submitting,
                             onCheckedChange = { next ->
                                 includeEnv = next
                                 persistTextDraft(env = next)
                             },
-                            colors = settingsSwitchColors(),
                         )
                     }
 
@@ -1030,14 +1029,13 @@ internal fun SettingsAboutPage(
                                     color = palette.inkSecondary,
                                 )
                             }
-                            Switch(
+                            LiquidGlassSwitch(
                                 checked = includeDiagnosticLog,
                                 enabled = !submitting,
                                 onCheckedChange = { next ->
                                     includeDiagnosticLog = next
                                     persistTextDraft(diagnosticLog = next)
                                 },
-                                colors = settingsSwitchColors(),
                             )
                         }
 

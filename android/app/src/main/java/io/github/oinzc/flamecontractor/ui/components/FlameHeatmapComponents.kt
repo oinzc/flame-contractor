@@ -93,6 +93,7 @@ import io.github.oinzc.flamecontractor.execution.AccountExecutionSnapshot
 import io.github.oinzc.flamecontractor.execution.ExecutionSnapshot
 import io.github.oinzc.flamecontractor.ui.theme.FlameHeatmapColors
 import io.github.oinzc.flamecontractor.ui.theme.FlameThemeTokens
+import io.github.oinzc.flamecontractor.ui.theme.liquidglass.liquidCrystalSurface
 import java.time.LocalDate
 import kotlin.math.ceil
 import kotlin.math.roundToInt
@@ -768,6 +769,10 @@ fun GitHeatmap7x12Card(
     }
 
     if (frameless) {
+        val isDark = FlameThemeTokens.isDark
+        val cardShape = RoundedCornerShape(24.dp)
+        val cardHPad = if (compact) 14.dp else 18.dp
+        val cardVPad = if (compact) 13.dp else 16.dp
         BoxWithConstraints(
             modifier = modifier.fillMaxWidth(),
             contentAlignment = Alignment.Center,
@@ -775,19 +780,20 @@ fun GitHeatmap7x12Card(
             val weekCount = weeks.size.coerceAtLeast(1)
             val rowCount = weeks.firstOrNull()?.size?.coerceAtLeast(1) ?: 7
             val edgePaddingPx = with(density) { ceil(3.5.dp.toPx()).toInt() }
+            val cardHPadPx = with(density) { cardHPad.roundToPx() }
             val preferredGapPx = with(density) { (tileGap ?: 5.dp).toPx().roundToInt().coerceAtLeast(1) }
             val minCellPx = with(density) { 8.dp.toPx().roundToInt().coerceAtLeast(1) }
             val maxCellPx = with(density) { (maxCellSize ?: 21.dp).toPx().roundToInt().coerceAtLeast(minCellPx) }
 
             val boundedHeightPx = if (constraints.hasBoundedHeight && maxHeight < 480.dp) {
-                val captionAllowancePx = with(density) { (if (showInspector) 34.dp else 0.dp).roundToPx() }
+                val captionAllowancePx = with(density) { (if (showInspector) 34.dp else 0.dp).roundToPx() + cardVPad.roundToPx() * 2 }
                 (constraints.maxHeight - captionAllowancePx).coerceAtLeast(rowCount + edgePaddingPx * 2)
             } else {
                 null
             }
 
             val metrics = computeHeatmapGridPixelMetrics(
-                availableWidthPx = constraints.maxWidth,
+                availableWidthPx = (constraints.maxWidth - cardHPadPx * 2).coerceAtLeast(weekCount + edgePaddingPx * 2),
                 availableHeightPx = boundedHeightPx,
                 columns = weekCount,
                 rows = rowCount,
@@ -801,7 +807,15 @@ fun GitHeatmap7x12Card(
             val captionGap = if (compact) 11.dp else 10.dp
 
             Column(
-                modifier = Modifier.width(canvasWidthDp),
+                modifier = Modifier
+                    .liquidCrystalSurface(
+                        shape = cardShape,
+                        isDark = isDark,
+                        baseColor = if (isDark) Color(0xFF10131A) else Color(0xFFFFFFFF),
+                        elevated = false,
+                        shadowElevation = if (isDark) 0.dp else 6.dp,
+                    )
+                    .padding(horizontal = cardHPad, vertical = cardVPad),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
                 if (showInspector && captionAbove) {
@@ -817,31 +831,33 @@ fun GitHeatmap7x12Card(
                     )
                 }
 
-                HeatmapGridCanvas(
-                    columnsData = weeks,
-                    metrics = metrics,
-                    highlightedDate = highlightedDate,
-                    isScrubbing = scrubbingCell != null,
-                    isRunning = isRunning,
-                    isQueued = isQueued,
-                    hasAccountAlertToday = snapshot.hasAttention,
-                    heatmap = heatmapColors,
-                    dangerColor = semantics.danger,
-                    warningColor = semantics.warning,
-                    canvasRingColor = palette.canvas,
-                    onElevatedSurface = false,
-                    interactive = true,
-                    enableScrubPreview = true,
-                    accessibilityLabel = accessibilityLabel,
-                    accessibilityState = accessibilityState,
-                    onTapCell = { cell ->
-                        scrubbingCell = null
-                        onSelectCell(cell)
-                    },
-                    onScrubCell = { cell -> scrubbingCell = cell },
-                    onScrubFinish = commitScrubSelection,
-                    onScrubCancel = { scrubbingCell = null },
-                )
+                Box(modifier = Modifier.width(canvasWidthDp)) {
+                    HeatmapGridCanvas(
+                        columnsData = weeks,
+                        metrics = metrics,
+                        highlightedDate = highlightedDate,
+                        isScrubbing = scrubbingCell != null,
+                        isRunning = isRunning,
+                        isQueued = isQueued,
+                        hasAccountAlertToday = snapshot.hasAttention,
+                        heatmap = heatmapColors,
+                        dangerColor = semantics.danger,
+                        warningColor = semantics.warning,
+                        canvasRingColor = if (isDark) Color(0xFF10131A) else Color.White,
+                        onElevatedSurface = true,
+                        interactive = true,
+                        enableScrubPreview = true,
+                        accessibilityLabel = accessibilityLabel,
+                        accessibilityState = accessibilityState,
+                        onTapCell = { cell ->
+                            scrubbingCell = null
+                            onSelectCell(cell)
+                        },
+                        onScrubCell = { cell -> scrubbingCell = cell },
+                        onScrubFinish = commitScrubSelection,
+                        onScrubCancel = { scrubbingCell = null },
+                    )
+                }
 
                 if (showInspector && !captionAbove) {
                     HeatmapInPlaceCaption(
@@ -897,21 +913,23 @@ fun GitHeatmap7x12Card(
 
         Spacer(modifier = Modifier.height(if (compact) 5.dp else 7.dp))
 
-        Surface(
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(16.dp),
-            color = palette.surface,
-            border = BorderStroke(1.dp, palette.hairline),
+        val isDark = FlameThemeTokens.isDark
+        BoxWithConstraints(
+            modifier = Modifier
+                .fillMaxWidth()
+                .liquidCrystalSurface(
+                    shape = RoundedCornerShape(22.dp),
+                    isDark = isDark,
+                    baseColor = palette.surface,
+                    elevated = false,
+                    shadowElevation = if (isDark) 0.dp else 4.dp,
+                )
+                .padding(
+                    horizontal = if (compact) 12.dp else 14.dp,
+                    vertical = if (compact) 10.dp else 13.dp,
+                ),
+            contentAlignment = Alignment.Center,
         ) {
-            BoxWithConstraints(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(
-                        horizontal = if (compact) 12.dp else 14.dp,
-                        vertical = if (compact) 10.dp else 13.dp,
-                    ),
-                contentAlignment = Alignment.Center,
-            ) {
                 val weekCount = weeks.size.coerceAtLeast(1)
                 val rowCount = weeks.firstOrNull()?.size?.coerceAtLeast(1) ?: 7
                 val labelColumnWidth = 14.dp
@@ -1029,7 +1047,6 @@ fun GitHeatmap7x12Card(
             }
         }
     }
-}
 
 /**
  * 方案 B · 多号丝带：多账号近 14 天无框横条直切热力带（2+ 账号），同样使用整数像素单 Canvas 渲染与滑扫预览。

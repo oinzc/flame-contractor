@@ -23,6 +23,8 @@ import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -56,18 +58,14 @@ import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.WarningAmber
-import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
-import androidx.compose.material3.SwitchColors
-import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextFieldColors
@@ -83,12 +81,19 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import io.github.oinzc.flamecontractor.ui.components.flamePressScale
+import io.github.oinzc.flamecontractor.ui.components.performFlameLightTick
+import io.github.oinzc.flamecontractor.ui.theme.liquidglass.liquidCrystalSurface
+import io.github.oinzc.flamecontractor.ui.theme.liquidglass.liquidFocusRing
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -178,6 +183,8 @@ fun SettingsRoute(
     onUnsavedScheduleGuardActiveChanged: (Boolean) -> Unit = {},
     onExternalLeaveApproved: () -> Unit = {},
     onExternalLeaveCancelled: () -> Unit = {},
+    onReplayIntroCurtain: () -> Unit = {},
+    onPreviewGlassToast: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val resolvedAccountId = accountId.trim().ifEmpty { DEFAULT_ACCOUNT_ID }
@@ -506,6 +513,8 @@ fun SettingsRoute(
                 onSelectHeatmapPalette = resolvedThemeStore::setHeatmapPalette,
                 onSelectHomeHeatmapStyle = resolvedThemeStore::setHomeHeatmapStyle,
                 onOpenWidgets = { onSelectSection(SettingsSection.WIDGETS) },
+                onReplayIntroCurtain = onReplayIntroCurtain,
+                onPreviewGlassToast = onPreviewGlassToast,
                 onBack = onBack,
                 embeddedInSplitPane = embeddedInSplitPane,
             )
@@ -1068,30 +1077,61 @@ internal fun SettingsPrimaryButton(
     leadingIcon: ImageVector? = null,
 ) {
     val palette = FlameThemeTokens.palette
-    Button(
-        onClick = onClick,
-        enabled = enabled,
-        modifier = modifier.heightIn(min = 42.dp),
-        shape = RoundedCornerShape(12.dp),
-        colors = ButtonDefaults.buttonColors(
-            containerColor = palette.monoCtaContainer,
-            contentColor = palette.monoCtaContent,
-            disabledContainerColor = palette.monoCtaContainer.copy(alpha = 0.35f),
-            disabledContentColor = palette.monoCtaContent.copy(alpha = 0.72f),
-        ),
-        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 9.dp),
+    val isDark = FlameThemeTokens.isDark
+    val haptics = LocalHapticFeedback.current
+    val interaction = remember { MutableInteractionSource() }
+    val shape = RoundedCornerShape(999.dp)
+    val baseColor = when {
+        !enabled -> palette.surfaceSubtle
+        isDark -> Color(0xFF283041)
+        else -> Color(0xFF131722)
+    }
+    val contentColor = if (enabled) Color.White else palette.inkTertiary
+    val accentBorder = if (enabled) {
+        if (isDark) Color.White.copy(alpha = 0.44f) else Color(0xFF0F172A).copy(alpha = 0.34f)
+    } else {
+        null
+    }
+
+    Row(
+        modifier = modifier
+            .flamePressScale(interactionSource = interaction, enabled = enabled)
+            .heightIn(min = 42.dp)
+            .liquidCrystalSurface(
+                shape = shape,
+                isDark = if (enabled) true else isDark,
+                baseColor = baseColor,
+                elevated = enabled,
+                accentBorder = accentBorder,
+                shadowElevation = if (enabled && !isDark) 5.dp else 0.dp,
+            )
+            .liquidFocusRing(interactionSource = interaction, shape = shape, isDark = isDark)
+            .clickable(
+                enabled = enabled,
+                interactionSource = interaction,
+                indication = null,
+                role = Role.Button,
+                onClick = {
+                    haptics.performFlameLightTick()
+                    onClick()
+                },
+            )
+            .padding(horizontal = 16.dp, vertical = 9.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.Center,
     ) {
         if (loading) {
             CircularProgressIndicator(
                 modifier = Modifier.size(15.dp),
                 strokeWidth = 2.dp,
-                color = palette.monoCtaContent,
+                color = contentColor,
             )
             Spacer(modifier = Modifier.width(6.dp))
         } else if (leadingIcon != null) {
             Icon(
                 imageVector = leadingIcon,
                 contentDescription = null,
+                tint = contentColor,
                 modifier = Modifier.size(16.dp),
             )
             Spacer(modifier = Modifier.width(6.dp))
@@ -1100,6 +1140,7 @@ internal fun SettingsPrimaryButton(
             text = text,
             style = MaterialTheme.typography.labelLarge,
             fontWeight = FontWeight.SemiBold,
+            color = contentColor,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
@@ -1116,31 +1157,55 @@ internal fun SettingsSecondaryButton(
     leadingIcon: ImageVector? = null,
 ) {
     val palette = FlameThemeTokens.palette
-    OutlinedButton(
-        onClick = onClick,
-        enabled = enabled,
-        modifier = modifier.heightIn(min = 42.dp),
-        shape = RoundedCornerShape(12.dp),
-        border = BorderStroke(1.dp, if (enabled) palette.hairlineStrong else palette.hairline),
-        colors = ButtonDefaults.outlinedButtonColors(
-            containerColor = palette.surface,
-            contentColor = palette.ink,
-            disabledContainerColor = palette.surfaceSubtle,
-            disabledContentColor = palette.inkTertiary,
-        ),
-        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 9.dp),
+    val isDark = FlameThemeTokens.isDark
+    val haptics = LocalHapticFeedback.current
+    val interaction = remember { MutableInteractionSource() }
+    val shape = RoundedCornerShape(999.dp)
+    val baseColor = when {
+        !enabled -> palette.surfaceSubtle
+        isDark -> Color(0xFF151923)
+        else -> Color(0xFFFFFFFF)
+    }
+    val contentColor = if (enabled) palette.ink else palette.inkTertiary
+
+    Row(
+        modifier = modifier
+            .flamePressScale(interactionSource = interaction, enabled = enabled)
+            .heightIn(min = 42.dp)
+            .liquidCrystalSurface(
+                shape = shape,
+                isDark = isDark,
+                baseColor = baseColor,
+                elevated = enabled,
+                shadowElevation = if (enabled && !isDark) 3.dp else 0.dp,
+            )
+            .liquidFocusRing(interactionSource = interaction, shape = shape, isDark = isDark)
+            .clickable(
+                enabled = enabled,
+                interactionSource = interaction,
+                indication = null,
+                role = Role.Button,
+                onClick = {
+                    haptics.performFlameLightTick()
+                    onClick()
+                },
+            )
+            .padding(horizontal = 15.dp, vertical = 9.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.Center,
     ) {
         if (loading) {
             CircularProgressIndicator(
                 modifier = Modifier.size(15.dp),
                 strokeWidth = 2.dp,
-                color = palette.ink,
+                color = contentColor,
             )
             Spacer(modifier = Modifier.width(6.dp))
         } else if (leadingIcon != null) {
             Icon(
                 imageVector = leadingIcon,
                 contentDescription = null,
+                tint = contentColor,
                 modifier = Modifier.size(16.dp),
             )
             Spacer(modifier = Modifier.width(6.dp))
@@ -1149,6 +1214,7 @@ internal fun SettingsSecondaryButton(
             text = text,
             style = MaterialTheme.typography.labelLarge,
             fontWeight = FontWeight.Medium,
+            color = contentColor,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
@@ -1182,24 +1248,6 @@ internal fun SettingsDangerTextButton(
             overflow = TextOverflow.Ellipsis,
         )
     }
-}
-
-@Composable
-internal fun settingsSwitchColors(): SwitchColors {
-    val palette = FlameThemeTokens.palette
-    return SwitchDefaults.colors(
-        checkedThumbColor = palette.monoCtaContent,
-        checkedTrackColor = palette.monoCtaContainer,
-        checkedBorderColor = palette.monoCtaContainer,
-        uncheckedThumbColor = palette.surface,
-        uncheckedTrackColor = palette.hairlineStrong,
-        uncheckedBorderColor = palette.hairlineStrong,
-        disabledCheckedThumbColor = palette.monoCtaContent.copy(alpha = 0.6f),
-        disabledCheckedTrackColor = palette.monoCtaContainer.copy(alpha = 0.35f),
-        disabledUncheckedThumbColor = palette.surface.copy(alpha = 0.7f),
-        disabledUncheckedTrackColor = palette.surfaceSubtle,
-        disabledUncheckedBorderColor = palette.hairline,
-    )
 }
 
 @Composable

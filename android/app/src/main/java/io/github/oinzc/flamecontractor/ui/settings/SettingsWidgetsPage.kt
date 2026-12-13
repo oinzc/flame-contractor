@@ -41,7 +41,7 @@ import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
+import io.github.oinzc.flamecontractor.ui.theme.liquidglass.LiquidGlassSwitch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -428,13 +428,12 @@ internal fun SettingsWidgetsPage(
                                 color = palette.inkSecondary,
                             )
                         }
-                        Switch(
+                        LiquidGlassSwitch(
                             checked = widgetPrefs.hideFriendNames,
                             onCheckedChange = { hide ->
                                 widgetPrefsStore.setHideFriendNames(hide)
                                 FlameStatusWidgetUpdater.requestUpdateAll(context)
                             },
-                            colors = settingsSwitchColors(),
                         )
                     }
                 }
