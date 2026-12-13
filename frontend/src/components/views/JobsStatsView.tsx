@@ -18,6 +18,7 @@ import type {
   SendJob,
   StatsSummary,
 } from '../../types.ts'
+import { GlassButtonGroup } from '../liquid-glass/glass-button-group.tsx'
 import { useGlassToast } from '../liquid-glass/glass-toast.tsx'
 import { DownloadIcon, TrashIcon } from '../ui/Icons.tsx'
 import { PaginationBar } from '../ui/PaginationBar.tsx'
@@ -233,24 +234,26 @@ export function JobsStatsView({
         </div>
 
         <div className="fc-page-actions">
-          <button
-            type="button"
-            className="fc-btn fc-btn-secondary"
-            onClick={() => {
-              setError(null)
-              onOpenCleanup(scope)
-            }}
-          >
-            <TrashIcon width={14} height={14} /> 清理历史记录
-          </button>
-          <button
-            type="button"
-            className="fc-btn fc-btn-secondary"
-            disabled={exporting}
-            onClick={() => void handleExportCsv()}
-          >
-            <DownloadIcon /> {exporting ? '导出中…' : '导出全站 CSV'}
-          </button>
+          <GlassButtonGroup variant="attached" aria-label="记录清理与导出">
+            <button
+              type="button"
+              className="fc-btn fc-btn-secondary"
+              onClick={() => {
+                setError(null)
+                onOpenCleanup(scope)
+              }}
+            >
+              <TrashIcon width={14} height={14} /> 清理历史记录
+            </button>
+            <button
+              type="button"
+              className="fc-btn fc-btn-secondary"
+              disabled={exporting}
+              onClick={() => void handleExportCsv()}
+            >
+              <DownloadIcon /> {exporting ? '导出中…' : '导出全站 CSV'}
+            </button>
+          </GlassButtonGroup>
         </div>
       </header>
 

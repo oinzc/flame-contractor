@@ -12,6 +12,7 @@ import { evaluateSendOutcome } from '../liquid-glass/policy.ts'
 import { DrawerShell } from '../ui/DrawerShell.tsx'
 import { PaginationBar } from '../ui/PaginationBar.tsx'
 import { StatusPill } from '../ui/StatusPill.tsx'
+import { Switch } from '../ui/Switch.tsx'
 
 export interface SendAccountDrawerProps {
   open: boolean
@@ -138,12 +139,22 @@ function SendAccountContent({
   const footer = force ? (
     <div className="fc-drawer-footer-stack">
       <div className="fc-drawer-footer-row">
-        <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12.5, cursor: 'pointer' }}>
-          <input
-            type="checkbox"
+        <label
+          htmlFor="fc-force-resend-switch"
+          style={{
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: 8,
+            fontSize: 12.5,
+            cursor: submitting ? 'default' : 'pointer',
+          }}
+        >
+          <Switch
+            id="fc-force-resend-switch"
             checked={force}
             disabled={submitting}
-            onChange={(e) => setForce(e.target.checked)}
+            label="强制重发（忽略今日已成功记录）"
+            onChange={setForce}
           />
           <span>强制重发（忽略今日已成功记录）</span>
         </label>
@@ -163,12 +174,22 @@ function SendAccountContent({
     </div>
   ) : (
     <>
-      <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12.5, cursor: 'pointer' }}>
-        <input
-          type="checkbox"
+      <label
+        htmlFor="fc-force-resend-switch"
+        style={{
+          display: 'inline-flex',
+          alignItems: 'center',
+          gap: 8,
+          fontSize: 12.5,
+          cursor: submitting ? 'default' : 'pointer',
+        }}
+      >
+        <Switch
+          id="fc-force-resend-switch"
           checked={force}
           disabled={submitting}
-          onChange={(e) => setForce(e.target.checked)}
+          label="强制重发（忽略今日已成功记录）"
+          onChange={setForce}
         />
         <span>强制重发（忽略今日已成功记录）</span>
       </label>

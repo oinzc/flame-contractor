@@ -24,6 +24,7 @@ export {
 } from './glass-layer.tsx'
 export { GlassLens, type GlassLensProps } from './glass-lens.tsx'
 export { GlassButton, type GlassButtonProps } from './glass-button.tsx'
+export { GlassButtonGroup, type GlassButtonGroupProps } from './glass-button-group.tsx'
 export { GlassTabs, type GlassTabsProps, type GlassTabOption } from './glass-tabs.tsx'
 export {
   GlassSlideToConfirm,

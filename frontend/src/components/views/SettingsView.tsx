@@ -41,8 +41,12 @@ import {
 } from '../../lib/workspace.ts'
 import type { AppUpdateController } from '../../hooks/useAppUpdate.ts'
 import type { Account, AuthSessionRead, SchedulerStatus, User } from '../../types.ts'
+import { getGlassEngine } from '../liquid-glass/engine.ts'
 import { GlassButton } from '../liquid-glass/glass-button.tsx'
+import { GlassButtonGroup } from '../liquid-glass/glass-button-group.tsx'
+import { GlassTabs, type GlassTabOption } from '../liquid-glass/glass-tabs.tsx'
 import { useGlassToast } from '../liquid-glass/glass-toast.tsx'
+import { FLAME_SWEEP_COLORS, canTriggerLoginSweep } from '../liquid-glass/policy.ts'
 import { FeedbackComposer } from '../shell/FeedbackComposer.tsx'
 import { FeedbackThreadsPanel } from '../shell/FeedbackThreadsPanel.tsx'
 import {
@@ -101,11 +105,145 @@ export function SettingsView({
   const [selectedFeedbackIssue, setSelectedFeedbackIssue] = useState<number | null>(null)
   const [copiedRepoUrl, setCopiedRepoUrl] = useState(false)
   const copyRepoTimerRef = useRef<number | null>(null)
+  const sweepPreviewBtnRef = useRef<HTMLButtonElement | null>(null)
+  const sweepResetTimerRef = useRef<number | null>(null)
+  const mountedRef = useRef(true)
+  const [previewingSweep, setPreviewingSweep] = useState(false)
+
+  const feedbackCardTabs = useMemo<GlassTabOption<'compose' | 'threads'>[]>(
+    () => [
+      { key: 'compose', label: '提交新反馈' },
+      {
+        key: 'threads',
+        label: (
+          <>
+            <span>我的反馈</span>
+            {unreadFeedbackCount > 0 && (
+              <span className="fc-feedback-tab-badge">
+                {unreadFeedbackCount > 99 ? '99+' : unreadFeedbackCount}
+              </span>
+            )}
+          </>
+        ),
+      },
+    ],
+    [unreadFeedbackCount],
+  )
+
+  function handlePreviewGlassToast() {
+    toast.push({
+      dedupeKey: 'settings-glass-preview',
+      tone: 'info',
+      message: '液态玻璃悬浮提示预览',
+      detail: `当前为${resolvedTheme === 'dark' ? '曜石深色' : '柔光浅色'}玻璃模式，支持减弱动态自动降级`,
+    })
+  }
+
+  async function handlePreviewFlameSweep() {
+    const source = sweepPreviewBtnRef.current
+    if (previewingSweep || !source || !mountedRef.current) return
+    const reducedMotion =
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    const supportsViewTransitions =
+      typeof document !== 'undefined' &&
+      typeof document.startViewTransition === 'function'
+    const ready = canTriggerLoginSweep({
+      webgl2Supported: Boolean(getGlassEngine()),
+      reducedMotion,
+      supportsViewTransitions,
+      documentHidden: typeof document !== 'undefined' ? document.hidden : true,
+      hasSourceElement: source.isConnected,
+    })
+    if (!ready) {
+      toast.push({
+        dedupeKey: 'settings-sweep-fallback',
+        tone: 'info',
+        message: reducedMotion
+          ? '当前已开启「减弱动态」，炽焰光波转场已自动静默降级'
+          : '当前浏览器环境不支持 WebGL2 光波转场，已保持轻量静态过渡',
+      })
+      return
+    }
+    setPreviewingSweep(true)
+    let played = false
+    try {
+      const mod = await import('../liquid-glass/glass-sweep.ts')
+      const currentSource = sweepPreviewBtnRef.current
+      if (
+        !mountedRef.current ||
+        !currentSource ||
+        currentSource !== source ||
+        !currentSource.isConnected ||
+        document.hidden
+      ) {
+        return
+      }
+      played = mod.sweepPage({
+        ...mod.sweepFrom(currentSource, 'center'),
+        from: 'center',
+        colors: FLAME_SWEEP_COLORS,
+        tune: {
+          wave: {
+            anticipation: 0.14,
+            travel: 1.2,
+            rimFade: 1.2,
+            hairlineLinger: 0.35,
+            aberration: 0.65,
+            strength: 0.8,
+            rimStrength: 0.72,
+          },
+        },
+        work: Promise.resolve(),
+        change: () => {
+          // Non-destructive visual preview on the current settings stage
+        },
+      })
+      if (!played && mountedRef.current) {
+        toast.push({
+          dedupeKey: 'settings-sweep-fallback',
+          tone: 'info',
+          message: '炽焰光波转场暂不可用，请稍后重试',
+        })
+      }
+    } catch {
+      if (mountedRef.current) {
+        toast.push({
+          dedupeKey: 'settings-sweep-fallback',
+          tone: 'info',
+          message: '炽焰光波转场暂不可用，请稍后重试',
+        })
+      }
+    } finally {
+      if (sweepResetTimerRef.current !== null) {
+        window.clearTimeout(sweepResetTimerRef.current)
+        sweepResetTimerRef.current = null
+      }
+      if (mountedRef.current) {
+        if (played) {
+          sweepResetTimerRef.current = window.setTimeout(() => {
+            sweepResetTimerRef.current = null
+            if (mountedRef.current) setPreviewingSweep(false)
+          }, 900)
+        } else {
+          setPreviewingSweep(false)
+        }
+      }
+    }
+  }
 
   useEffect(() => {
+    mountedRef.current = true
     return () => {
+      mountedRef.current = false
       if (copyRepoTimerRef.current !== null) {
         window.clearTimeout(copyRepoTimerRef.current)
+        copyRepoTimerRef.current = null
+      }
+      if (sweepResetTimerRef.current !== null) {
+        window.clearTimeout(sweepResetTimerRef.current)
+        sweepResetTimerRef.current = null
       }
     }
   }, [])
@@ -759,24 +897,26 @@ export function SettingsView({
                     <DownloadIcon />
                     {backupAction === 'export-zip' ? '打包导出中…' : '导出完整备份 (.zip 含图)'}
                   </GlassButton>
-                  <button
-                    type="button"
-                    className="fc-btn fc-btn-secondary fc-btn-sm"
-                    disabled={backupBusy}
-                    onClick={() => void handleExportBackupJson()}
-                  >
-                    <DownloadIcon />
-                    {backupAction === 'export-json' ? '导出中…' : '仅导出 JSON'}
-                  </button>
-                  <button
-                    type="button"
-                    className="fc-btn fc-btn-secondary fc-btn-sm"
-                    disabled={backupBusy}
-                    onClick={() => backupFileInputRef.current?.click()}
-                  >
-                    <UploadIcon />
-                    {backupAction === 'import' ? '正在导入恢复…' : '导入备份恢复'}
-                  </button>
+                  <GlassButtonGroup variant="attached" size="sm" aria-label="其他备份操作">
+                    <button
+                      type="button"
+                      className="fc-btn fc-btn-secondary fc-btn-sm"
+                      disabled={backupBusy}
+                      onClick={() => void handleExportBackupJson()}
+                    >
+                      <DownloadIcon />
+                      {backupAction === 'export-json' ? '导出中…' : '仅导出 JSON'}
+                    </button>
+                    <button
+                      type="button"
+                      className="fc-btn fc-btn-secondary fc-btn-sm"
+                      disabled={backupBusy}
+                      onClick={() => backupFileInputRef.current?.click()}
+                    >
+                      <UploadIcon />
+                      {backupAction === 'import' ? '正在导入恢复…' : '导入备份恢复'}
+                    </button>
+                  </GlassButtonGroup>
                   <input
                     ref={backupFileInputRef}
                     type="file"
@@ -837,10 +977,39 @@ export function SettingsView({
                   <div>
                     <h2 style={{ fontSize: 15.5, fontWeight: 600 }}>界面外观主题</h2>
                     <p className="fc-hint">
-                      浅色、深色或跟随系统（当前生效：{resolvedTheme === 'dark' ? '深色' : '浅色'}）
+                      浅色、深色或跟随系统（当前生效：{resolvedTheme === 'dark' ? '曜石深色' : '柔光浅色'}）
                     </p>
                   </div>
                   <ThemeSwitcher value={themePreference} onChange={onChangeTheme} />
+                </div>
+
+                <div className="fc-settings-row" style={{ flexWrap: 'wrap' }}>
+                  <div>
+                    <div style={{ fontSize: 13.5, fontWeight: 500, color: 'var(--ink)' }}>
+                      液态玻璃交互预览
+                    </div>
+                    <p className="fc-hint">
+                      随时试看悬浮提示胶囊与登录炽焰光波转场（遵循系统减弱动态设置）
+                    </p>
+                  </div>
+                  <GlassButtonGroup variant="attached" size="sm" aria-label="液态玻璃交互预览">
+                    <button
+                      type="button"
+                      className="fc-btn fc-btn-secondary fc-btn-sm"
+                      onClick={handlePreviewGlassToast}
+                    >
+                      预览玻璃提示
+                    </button>
+                    <button
+                      ref={sweepPreviewBtnRef}
+                      type="button"
+                      className="fc-btn fc-btn-secondary fc-btn-sm"
+                      disabled={previewingSweep}
+                      onClick={() => void handlePreviewFlameSweep()}
+                    >
+                      {previewingSweep ? '光波演示中…' : '预览炽焰光波'}
+                    </button>
+                  </GlassButtonGroup>
                 </div>
               </section>
 
@@ -1073,33 +1242,18 @@ export function SettingsView({
                   </div>
                 </div>
 
-                <div className="fc-feedback-tabs-bar is-embedded" role="tablist" aria-label="设置页反馈切换">
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={feedbackCardTab === 'compose'}
-                    className={`fc-feedback-tab-btn${feedbackCardTab === 'compose' ? ' is-active' : ''}`}
-                    onClick={() => setFeedbackCardTab('compose')}
-                  >
-                    提交新反馈
-                  </button>
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={feedbackCardTab === 'threads'}
-                    className={`fc-feedback-tab-btn${feedbackCardTab === 'threads' ? ' is-active' : ''}`}
-                    onClick={() => {
-                      setFeedbackCardTab('threads')
-                      setSelectedFeedbackIssue(null)
+                <div className="fc-feedback-tabs-bar is-embedded">
+                  <GlassTabs<'compose' | 'threads'>
+                    items={feedbackCardTabs}
+                    value={feedbackCardTab}
+                    onChange={(next) => {
+                      setFeedbackCardTab(next)
+                      if (next === 'threads') setSelectedFeedbackIssue(null)
                     }}
-                  >
-                    <span>我的反馈</span>
-                    {unreadFeedbackCount > 0 && (
-                      <span className="fc-feedback-tab-badge">
-                        {unreadFeedbackCount > 99 ? '99+' : unreadFeedbackCount}
-                      </span>
-                    )}
-                  </button>
+                    ariaLabel="设置页反馈切换"
+                    size="sm"
+                    fullWidth
+                  />
                 </div>
 
                 {feedbackCardTab === 'compose' ? (
@@ -1375,13 +1529,24 @@ export function SettingsView({
                     onChange={(e) => setNewUserPw(e.target.value)}
                   />
                 </div>
-                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, height: 36, fontSize: 12.5 }}>
-                  <input
-                    type="checkbox"
+                <label
+                  htmlFor="fc-new-user-super"
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 8,
+                    height: 36,
+                    fontSize: 12.5,
+                    cursor: 'pointer',
+                  }}
+                >
+                  <Switch
+                    id="fc-new-user-super"
                     checked={newUserSuper}
-                    onChange={(e) => setNewUserSuper(e.target.checked)}
+                    label="设为超级管理员"
+                    onChange={setNewUserSuper}
                   />
-                  超管
+                  <span>超管</span>
                 </label>
                 <button type="submit" className="fc-btn fc-btn-secondary">
                   创建用户

@@ -137,33 +137,33 @@ export function LoginView({
   return (
     <main className="fc-auth-shell">
       <section className="fc-auth-card" aria-labelledby="auth-heading">
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+        <div className="fc-auth-header-row">
           <div className="fc-auth-brand">
             <span className="fc-auth-mark">
               <img
                 src={`${import.meta.env.BASE_URL}brand-icon-512.png`}
                 alt="焰之契约者品牌图标"
                 className="fc-auth-mark-img"
-                width={38}
-                height={38}
+                width={42}
+                height={42}
                 decoding="async"
               />
             </span>
             <div>
-              <div style={{ fontWeight: 600, fontSize: 15, letterSpacing: '-0.01em' }}>
+              <div style={{ fontWeight: 650, fontSize: 15, letterSpacing: '-0.015em', color: 'var(--ink)' }}>
                 Flame Contractor
               </div>
               <div style={{ fontSize: 12, color: 'var(--muted)' }}>本机续火工作台</div>
             </div>
           </div>
-          <ThemeSwitcher value={themePreference} onChange={onChangeTheme} />
+          <ThemeSwitcher value={themePreference} onChange={onChangeTheme} compact fullWidth={false} />
         </div>
 
         <div>
-          <h1 id="auth-heading" style={{ fontSize: 20, fontWeight: 600, letterSpacing: '-0.02em' }}>
+          <h1 id="auth-heading" className="fc-auth-title">
             {needsSetup === null ? '正在连接控制面…' : needsSetup ? '初始化本机管理员' : '登录控制台'}
           </h1>
-          <p style={{ fontSize: 13, color: 'var(--muted)', marginTop: 4 }}>
+          <p className="fc-auth-subtitle">
             {needsSetup
               ? '首次启动，请创建用于访问本机续火工作台的管理员账号。'
               : '进入单账号续火工作台，查看今日待发与复核状态。'}
@@ -286,10 +286,19 @@ export function LoginView({
           </div>
         )}
 
-        <div className="fc-auth-trust">
-          <span>· 仅监听 127.0.0.1</span>
-          <span>· 数据存本机 SQLite</span>
-          <span>· 待复核不自动重发</span>
+        <div className="fc-auth-trust" aria-label="本机安全运行承诺">
+          <span className="fc-auth-trust-pill">
+            <span className="fc-auth-trust-dot" aria-hidden="true" />
+            仅监听 127.0.0.1
+          </span>
+          <span className="fc-auth-trust-pill">
+            <span className="fc-auth-trust-dot" aria-hidden="true" />
+            数据存本机 SQLite
+          </span>
+          <span className="fc-auth-trust-pill">
+            <span className="fc-auth-trust-dot is-ember" aria-hidden="true" />
+            待复核不自动重发
+          </span>
         </div>
       </section>
     </main>

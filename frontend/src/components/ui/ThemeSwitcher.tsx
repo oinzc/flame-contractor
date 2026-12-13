@@ -7,6 +7,7 @@ export interface ThemeSwitcherProps {
   value: ThemePreference
   onChange: (next: ThemePreference) => void
   compact?: boolean
+  fullWidth?: boolean
 }
 
 const OPTIONS: {
@@ -20,7 +21,13 @@ const OPTIONS: {
   { key: 'system', label: '跟随系统', shortLabel: '系统', Icon: MonitorIcon },
 ]
 
-export function ThemeSwitcher({ value, onChange, compact = false }: ThemeSwitcherProps) {
+export function ThemeSwitcher({
+  value,
+  onChange,
+  compact = false,
+  fullWidth,
+}: ThemeSwitcherProps) {
+  const isFullWidth = fullWidth ?? compact
   const items = useMemo<GlassTabOption<ThemePreference>[]>(
     () =>
       OPTIONS.map(({ key, label, shortLabel, Icon }) => ({
@@ -40,7 +47,7 @@ export function ThemeSwitcher({ value, onChange, compact = false }: ThemeSwitche
       value={value}
       onChange={onChange}
       size={compact ? 'compact' : 'sm'}
-      fullWidth={compact}
+      fullWidth={isFullWidth}
       className={`fc-theme-switcher-glass${compact ? ' is-compact' : ''}`}
     />
   )

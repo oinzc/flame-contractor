@@ -4,6 +4,7 @@ import { paginateItems } from '../../lib/pagination.ts'
 import type { AccountAttentionItem } from '../../lib/workspace.ts'
 import type { DrawerState } from '../../types.ts'
 import { GlassButton } from '../liquid-glass/glass-button.tsx'
+import { GlassButtonGroup } from '../liquid-glass/glass-button-group.tsx'
 import { useGlassToast } from '../liquid-glass/glass-toast.tsx'
 import { PaginationBar } from '../ui/PaginationBar.tsx'
 
@@ -85,27 +86,29 @@ export function NeedsYouBanner({ items, onOpenDrawer, onChanged }: NeedsYouBanne
               <span className="fc-nav-badge is-warn">待人工复核</span>
               <span>{item.message}</span>
             </div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-              <button
-                type="button"
-                className="fc-btn fc-btn-secondary fc-btn-sm"
-                onClick={() =>
-                  onOpenDrawer({
-                    kind: 'job-detail',
-                    jobId: item.job.id,
-                  })
-                }
-              >
-                核对记录
-              </button>
-              <button
-                type="button"
-                className="fc-btn fc-btn-secondary fc-btn-sm"
-                disabled={busy}
-                onClick={() => void handleRelease(item.job.id)}
-              >
-                释放重算
-              </button>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+              <GlassButtonGroup variant="attached" size="sm" aria-label="人工复核操作">
+                <button
+                  type="button"
+                  className="fc-btn fc-btn-secondary fc-btn-sm"
+                  onClick={() =>
+                    onOpenDrawer({
+                      kind: 'job-detail',
+                      jobId: item.job.id,
+                    })
+                  }
+                >
+                  核对记录
+                </button>
+                <button
+                  type="button"
+                  className="fc-btn fc-btn-secondary fc-btn-sm"
+                  disabled={busy}
+                  onClick={() => void handleRelease(item.job.id)}
+                >
+                  释放重算
+                </button>
+              </GlassButtonGroup>
               <GlassButton
                 type="button"
                 material="tinted"

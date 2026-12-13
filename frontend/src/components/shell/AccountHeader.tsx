@@ -5,6 +5,7 @@ import {
 } from '../../lib/format.ts'
 import type { Account, DrawerState, SendSchedule } from '../../types.ts'
 import { GlassButton } from '../liquid-glass/glass-button.tsx'
+import { GlassButtonGroup } from '../liquid-glass/glass-button-group.tsx'
 import { QrIcon, ScanIcon, SendIcon } from '../ui/Icons.tsx'
 import { StatusPill } from '../ui/StatusPill.tsx'
 import { Switch } from '../ui/Switch.tsx'
@@ -86,27 +87,29 @@ export function AccountHeader({
       </div>
 
       <div className="fc-page-actions">
-        <button
-          type="button"
-          className="fc-btn fc-btn-secondary"
-          onClick={() => onOpenDrawer({ kind: 'account-manage' })}
-        >
-          <QrIcon /> 账号与扫码
-        </button>
-        <button
-          type="button"
-          className="fc-btn fc-btn-secondary"
-          onClick={() => onOpenDrawer({ kind: 'dry-run' })}
-        >
-          演练检查
-        </button>
-        <button
-          type="button"
-          className="fc-btn fc-btn-secondary"
-          onClick={() => onOpenDrawer({ kind: 'scan-reconcile' })}
-        >
-          <ScanIcon /> 扫描对账
-        </button>
+        <GlassButtonGroup variant="attached" aria-label="账号快捷操作">
+          <button
+            type="button"
+            className="fc-btn fc-btn-secondary"
+            onClick={() => onOpenDrawer({ kind: 'account-manage' })}
+          >
+            <QrIcon /> 账号与扫码
+          </button>
+          <button
+            type="button"
+            className="fc-btn fc-btn-secondary"
+            onClick={() => onOpenDrawer({ kind: 'dry-run' })}
+          >
+            演练检查
+          </button>
+          <button
+            type="button"
+            className="fc-btn fc-btn-secondary"
+            onClick={() => onOpenDrawer({ kind: 'scan-reconcile' })}
+          >
+            <ScanIcon /> 扫描对账
+          </button>
+        </GlassButtonGroup>
         <GlassButton
           type="button"
           material="tinted"

@@ -1,6 +1,7 @@
 import type React from 'react'
 
 export interface SwitchProps {
+  id?: string
   checked: boolean
   disabled?: boolean
   label: string
@@ -9,6 +10,7 @@ export interface SwitchProps {
 }
 
 export function Switch({
+  id,
   checked,
   disabled = false,
   label,
@@ -23,6 +25,7 @@ export function Switch({
 
   return (
     <button
+      id={id}
       type="button"
       role="switch"
       aria-checked={checked}

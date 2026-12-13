@@ -1,3 +1,5 @@
+import { GlassButtonGroup } from '../liquid-glass/glass-button-group.tsx'
+
 export interface PaginationBarProps {
   page: number
   totalPages: number
@@ -48,7 +50,12 @@ export function PaginationBar({
         第 {rangeStart}–{rangeEnd} 项 · 共 {totalItems} 项（{page}/{totalPages} 页）
       </span>
 
-      <div className="fc-pagination-controls">
+      <GlassButtonGroup
+        variant="spaced"
+        size="sm"
+        className="fc-pagination-controls"
+        aria-label="翻页控制"
+      >
         <button
           type="button"
           className="fc-btn fc-btn-secondary fc-btn-sm"
@@ -84,7 +91,7 @@ export function PaginationBar({
         >
           下一页
         </button>
-      </div>
+      </GlassButtonGroup>
     </div>
   )
 }
