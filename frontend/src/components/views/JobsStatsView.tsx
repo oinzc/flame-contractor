@@ -18,8 +18,6 @@ import type {
   SendJob,
   StatsSummary,
 } from '../../types.ts'
-import { GlassButtonGroup } from '../liquid-glass/glass-button-group.tsx'
-import { useGlassToast } from '../liquid-glass/glass-toast.tsx'
 import { DownloadIcon, TrashIcon } from '../ui/Icons.tsx'
 import { PaginationBar } from '../ui/PaginationBar.tsx'
 import { PillTabs, type PillTabItem } from '../ui/PillTabs.tsx'
@@ -55,7 +53,6 @@ export function JobsStatsView({
   onJobDeleted,
   onChanged,
 }: JobsStatsViewProps) {
-  const toast = useGlassToast()
   const [scope, setScope] = useState<ScopeKey>(selectedAccount ? 'current' : 'all')
   const [statusFilter, setStatusFilter] = useState<StatusFilterKey>('')
   const effectiveAccountId =
@@ -74,14 +71,15 @@ export function JobsStatsView({
   const [loading, setLoading] = useState(true)
   const [exporting, setExporting] = useState(false)
   const [deletingJobId, setDeletingJobId] = useState<string | null>(null)
+  const [notice, setNotice] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
 
   useEffect(() => {
     if (externalNotice) {
       setError(null)
-      toast.push({ tone: 'ok', message: externalNotice.text })
+      setNotice(externalNotice.text)
     }
-  }, [externalNotice, toast])
+  }, [externalNotice])
 
   const { cardRef, pageSize, showPagination, measured } = useCardPaginationCapacity(
     jobsData?.total ?? null,
@@ -179,13 +177,11 @@ export function JobsStatsView({
   async function handleExportCsv() {
     setExporting(true)
     setError(null)
+    setNotice(null)
     try {
       await api.downloadStatsCsv()
-      toast.push({ tone: 'ok', message: '已开始下载全站 CSV 统计报表' })
     } catch (err) {
-      const msg = err instanceof ApiError ? err.message : '导出 CSV 失败'
-      setError(msg)
-      toast.push({ tone: 'error', message: msg })
+      setError(err instanceof ApiError ? err.message : '导出 CSV 失败')
     } finally {
       setExporting(false)
     }
@@ -201,15 +197,14 @@ export function JobsStatsView({
     }
     setDeletingJobId(job.id)
     setError(null)
+    setNotice(null)
     try {
       await api.deleteJob(job.id)
       onJobDeleted?.(job.id)
-      toast.push({ tone: 'ok', message: `已删除 ${job.businessDate.slice(0, 10)} 的历史记录` })
+      setNotice(`已删除 ${job.businessDate.slice(0, 10)} 的历史记录`)
       await onChanged()
     } catch (err) {
-      const msg = err instanceof ApiError ? err.message : '删除历史记录失败'
-      setError(msg)
-      toast.push({ tone: 'error', message: msg })
+      setError(err instanceof ApiError ? err.message : '删除历史记录失败')
     } finally {
       setDeletingJobId(null)
     }
@@ -234,26 +229,25 @@ export function JobsStatsView({
         </div>
 
         <div className="fc-page-actions">
-          <GlassButtonGroup variant="attached" aria-label="记录清理与导出">
-            <button
-              type="button"
-              className="fc-btn fc-btn-secondary"
-              onClick={() => {
-                setError(null)
-                onOpenCleanup(scope)
-              }}
-            >
-              <TrashIcon width={14} height={14} /> 清理历史记录
-            </button>
-            <button
-              type="button"
-              className="fc-btn fc-btn-secondary"
-              disabled={exporting}
-              onClick={() => void handleExportCsv()}
-            >
-              <DownloadIcon /> {exporting ? '导出中…' : '导出全站 CSV'}
-            </button>
-          </GlassButtonGroup>
+          <button
+            type="button"
+            className="fc-btn fc-btn-secondary"
+            onClick={() => {
+              setError(null)
+              setNotice(null)
+              onOpenCleanup(scope)
+            }}
+          >
+            <TrashIcon width={14} height={14} /> 清理历史记录
+          </button>
+          <button
+            type="button"
+            className="fc-btn fc-btn-secondary"
+            disabled={exporting}
+            onClick={() => void handleExportCsv()}
+          >
+            <DownloadIcon /> {exporting ? '导出中…' : '导出全站 CSV'}
+          </button>
         </div>
       </header>
 
@@ -284,6 +278,7 @@ export function JobsStatsView({
 
       <div className="fc-stage">
         {error && <div className="fc-alert is-error">{error}</div>}
+        {notice && <div className="fc-alert is-ok">{notice}</div>}
 
         <div className="fc-stats-grid">
           <div className="fc-stat-card">

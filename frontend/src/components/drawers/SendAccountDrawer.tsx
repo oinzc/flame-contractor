@@ -5,14 +5,9 @@ import { useDrawerLifetime } from '../../hooks/useDrawerLifetime.ts'
 import { paginateItems } from '../../lib/pagination.ts'
 import { mergeAccountSendPreview, type TargetDaySummary } from '../../lib/workspace.ts'
 import type { Account, ContractTarget, SendPreviewRead } from '../../types.ts'
-import { GlassButton } from '../liquid-glass/glass-button.tsx'
-import { GlassSlideToConfirm } from '../liquid-glass/glass-slide-to-confirm.tsx'
-import { useGlassToast } from '../liquid-glass/glass-toast.tsx'
-import { evaluateSendOutcome } from '../liquid-glass/policy.ts'
 import { DrawerShell } from '../ui/DrawerShell.tsx'
 import { PaginationBar } from '../ui/PaginationBar.tsx'
 import { StatusPill } from '../ui/StatusPill.tsx'
-import { Switch } from '../ui/Switch.tsx'
 
 export interface SendAccountDrawerProps {
   open: boolean
@@ -35,7 +30,6 @@ function SendAccountContent({
   tasks,
   onClose,
 }: Omit<SendAccountDrawerProps, 'account'> & { account: Account }) {
-  const toast = useGlassToast()
   const lifetime = useDrawerLifetime()
   const [preview, setPreview] = useState<SendPreviewRead | null>(null)
   const [loading, setLoading] = useState(true)
@@ -81,129 +75,20 @@ function SendAccountContent({
   const canStart =
     account.enabled && account.status === 'healthy' && !loading && willSendCount > 0 && !submitting
 
-  async function handleStartSend(throwOnNonOk = false) {
+  function handleStartSend() {
     const signal = lifetime.current
-    if (!signal || signal.aborted || !canStart) {
-      if (throwOnNonOk) throw new Error('当前不可发起发送')
-      return
-    }
+    if (!signal || signal.aborted || !canStart) return
     setSubmitting(true)
-    setError(null)
-    toast.push({
-      tone: force ? 'warn' : 'info',
-      message: force
-        ? `已受理「${account.displayName}」全量强制重发（${willSendCount} 位），正在执行…`
-        : `已发起「${account.displayName}」今日群发（${willSendCount} 位）`,
-    })
-    if (!force) {
-      void tasks.runAccountSend(accountId, false)
-        .catch((err) => {
-          if (!signal.aborted) {
-            const msg = err instanceof ApiError ? err.message : '发起发送失败'
-            setError(msg)
-            toast.push({ tone: 'error', message: msg })
-          }
-        })
-        .finally(() => {
-          if (!signal.aborted) setSubmitting(false)
-        })
-      onClose()
-      return
-    }
-    try {
-      const res = await tasks.runAccountSend(accountId, true)
-      if (signal.aborted) return
-      const outcome = evaluateSendOutcome(res, 'account', account.displayName)
-      if (outcome.delivered) {
-        toast.push({ tone: 'ok', message: outcome.message })
-        window.setTimeout(() => {
-          if (!signal.aborted) onClose()
-        }, 520)
-        return
-      }
-      setError(outcome.message)
-      toast.push({ tone: outcome.tone, message: outcome.message })
-      if (throwOnNonOk) throw new Error(outcome.message)
-    } catch (err) {
-      if (!signal.aborted) {
-        const msg = err instanceof ApiError || err instanceof Error ? err.message : '发起强制重发失败'
-        setError(msg)
-        toast.push({ tone: 'error', message: msg })
-      }
-      if (throwOnNonOk) throw err
-    } finally {
-      if (!signal.aborted) setSubmitting(false)
-    }
+    // Start root-level send task; user may keep drawer open or close it freely
+    void tasks.runAccountSend(accountId, force)
+      .catch((err) => {
+        if (!signal.aborted) setError(err instanceof ApiError ? err.message : '发起发送失败')
+      })
+      .finally(() => {
+        if (!signal.aborted) setSubmitting(false)
+      })
+    onClose()
   }
-
-  const footer = force ? (
-    <div className="fc-drawer-footer-stack">
-      <div className="fc-drawer-footer-row">
-        <label
-          htmlFor="fc-force-resend-switch"
-          style={{
-            display: 'inline-flex',
-            alignItems: 'center',
-            gap: 8,
-            fontSize: 12.5,
-            cursor: submitting ? 'default' : 'pointer',
-          }}
-        >
-          <Switch
-            id="fc-force-resend-switch"
-            checked={force}
-            disabled={submitting}
-            label="强制重发（忽略今日已成功记录）"
-            onChange={setForce}
-          />
-          <span>强制重发（忽略今日已成功记录）</span>
-        </label>
-        <span className="fc-hint fc-tabular">本次 {willSendCount} 位</span>
-      </div>
-      <GlassSlideToConfirm
-        size="sm"
-        tone="ember"
-        disabled={!canStart && !submitting}
-        pendingLabel="正在执行强制重发…"
-        successLabel="强制重发已完成"
-        errorLabel="发送未全部成功，请核对"
-        onConfirm={() => handleStartSend(true)}
-      >
-        {canStart ? `右滑确认全量强制重发 (${willSendCount} 位)` : '当前无可强制重发好友'}
-      </GlassSlideToConfirm>
-    </div>
-  ) : (
-    <>
-      <label
-        htmlFor="fc-force-resend-switch"
-        style={{
-          display: 'inline-flex',
-          alignItems: 'center',
-          gap: 8,
-          fontSize: 12.5,
-          cursor: submitting ? 'default' : 'pointer',
-        }}
-      >
-        <Switch
-          id="fc-force-resend-switch"
-          checked={force}
-          disabled={submitting}
-          label="强制重发（忽略今日已成功记录）"
-          onChange={setForce}
-        />
-        <span>强制重发（忽略今日已成功记录）</span>
-      </label>
-      <GlassButton
-        type="button"
-        material="tinted"
-        className="fc-btn fc-btn-primary"
-        disabled={!canStart}
-        onClick={() => handleStartSend()}
-      >
-        确认发送 ({willSendCount})
-      </GlassButton>
-    </>
-  )
 
   return (
     <DrawerShell
@@ -211,7 +96,26 @@ function SendAccountContent({
       title={`${account.displayName} · 今日群发预览`}
       subtitle="发送前逐位核对今日命中内容与幂等跳过原因"
       onClose={onClose}
-      footer={footer}
+      footer={
+        <>
+          <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12.5, cursor: 'pointer' }}>
+            <input
+              type="checkbox"
+              checked={force}
+              onChange={(e) => setForce(e.target.checked)}
+            />
+            <span>强制重发（忽略今日已成功记录）</span>
+          </label>
+          <button
+            type="button"
+            className="fc-btn fc-btn-primary"
+            disabled={!canStart}
+            onClick={() => void handleStartSend()}
+          >
+            确认发送 ({willSendCount})
+          </button>
+        </>
+      }
     >
       {!account.enabled && (
         <div className="fc-alert is-warn">当前抖音账号处于暂停状态，请先在顶部开关启用后再群发。</div>

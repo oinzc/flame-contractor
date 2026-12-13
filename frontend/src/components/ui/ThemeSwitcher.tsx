@@ -1,13 +1,10 @@
-import { useMemo } from 'react'
 import type { ThemePreference } from '../../lib/theme.ts'
-import { GlassTabs, type GlassTabOption } from '../liquid-glass/glass-tabs.tsx'
 import { MonitorIcon, MoonIcon, SunIcon } from './Icons.tsx'
 
 export interface ThemeSwitcherProps {
   value: ThemePreference
   onChange: (next: ThemePreference) => void
   compact?: boolean
-  fullWidth?: boolean
 }
 
 const OPTIONS: {
@@ -21,34 +18,30 @@ const OPTIONS: {
   { key: 'system', label: '跟随系统', shortLabel: '系统', Icon: MonitorIcon },
 ]
 
-export function ThemeSwitcher({
-  value,
-  onChange,
-  compact = false,
-  fullWidth,
-}: ThemeSwitcherProps) {
-  const isFullWidth = fullWidth ?? compact
-  const items = useMemo<GlassTabOption<ThemePreference>[]>(
-    () =>
-      OPTIONS.map(({ key, label, shortLabel, Icon }) => ({
-        key,
-        label: compact ? shortLabel : label,
-        icon: <Icon width={13.5} height={13.5} />,
-        title: `切换主题：${label}`,
-      })),
-    [compact],
-  )
-
+export function ThemeSwitcher({ value, onChange, compact = false }: ThemeSwitcherProps) {
   return (
-    <GlassTabs<ThemePreference>
+    <div
+      className={`fc-theme-switcher${compact ? ' is-compact' : ''}`}
       role="radiogroup"
-      ariaLabel="界面主题切换"
-      items={items}
-      value={value}
-      onChange={onChange}
-      size={compact ? 'compact' : 'sm'}
-      fullWidth={isFullWidth}
-      className={`fc-theme-switcher-glass${compact ? ' is-compact' : ''}`}
-    />
+      aria-label="界面主题切换"
+    >
+      {OPTIONS.map(({ key, label, shortLabel, Icon }) => {
+        const active = value === key
+        return (
+          <button
+            key={key}
+            type="button"
+            role="radio"
+            aria-checked={active}
+            title={`切换主题：${label}`}
+            className={`fc-theme-btn${active ? ' is-active' : ''}`}
+            onClick={() => onChange(key)}
+          >
+            <Icon width={13.5} height={13.5} />
+            <span>{compact ? shortLabel : label}</span>
+          </button>
+        )
+      })}
+    </div>
   )
 }

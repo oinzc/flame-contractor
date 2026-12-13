@@ -4,8 +4,6 @@ import { useCardPaginationCapacity } from '../../hooks/useViewportPageSize.ts'
 import { paginateItems } from '../../lib/pagination.ts'
 import { extractTemplateDeleteReferences } from '../../lib/workspace.ts'
 import type { DrawerState, MessageTemplate, TemplateDeleteReferences } from '../../types.ts'
-import { GlassButton } from '../liquid-glass/glass-button.tsx'
-import { useGlassToast } from '../liquid-glass/glass-toast.tsx'
 import { PlusIcon, TrashIcon } from '../ui/Icons.tsx'
 import { PaginationBar } from '../ui/PaginationBar.tsx'
 import { StatusPill } from '../ui/StatusPill.tsx'
@@ -46,8 +44,9 @@ export function TemplatesView({
   onOpenDrawer,
   onChanged,
 }: TemplatesViewProps) {
-  const toast = useGlassToast()
   const [busyId, setBusyId] = useState<string | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  const [notice, setNotice] = useState<string | null>(null)
   const [forcePrompt, setForcePrompt] = useState<ForceDeletePromptState | null>(null)
   const [page, setPage] = useState(1)
 
@@ -66,15 +65,13 @@ export function TemplatesView({
 
   async function handleToggle(tpl: MessageTemplate, next: boolean) {
     setBusyId(tpl.id)
+    setError(null)
+    setNotice(null)
     try {
       await api.patchTemplate(tpl.id, { enabled: next })
-      toast.push({
-        tone: 'ok',
-        message: next ? `已启用模板「${tpl.name}」` : `已停用模板「${tpl.name}」`,
-      })
       await onChanged()
     } catch (err) {
-      toast.push({ tone: 'error', message: err instanceof ApiError ? err.message : '切换模板状态失败' })
+      setError(err instanceof ApiError ? err.message : '切换模板状态失败')
     } finally {
       setBusyId(null)
     }
@@ -85,13 +82,15 @@ export function TemplatesView({
       return
     }
     setBusyId(tpl.id)
+    setError(null)
+    setNotice(null)
     setForcePrompt(null)
     try {
       await api.deleteTemplate(tpl.id)
       if (drawer.kind === 'template-editor' && drawer.templateId === tpl.id) {
         onOpenDrawer({ kind: 'closed' })
       }
-      toast.push({ tone: 'ok', message: `已删除模板「${tpl.name}」` })
+      setNotice(`已删除模板「${tpl.name}」`)
       await onChanged()
     } catch (err) {
       if (err instanceof ApiError && err.status === 409 && err.code === 'template_in_use') {
@@ -101,7 +100,7 @@ export function TemplatesView({
           references: extractTemplateDeleteReferences(err.payload),
         })
       } else {
-        toast.push({ tone: 'error', message: err instanceof ApiError ? err.message : '删除模板失败' })
+        setError(err instanceof ApiError ? err.message : '删除模板失败')
       }
     } finally {
       setBusyId(null)
@@ -112,19 +111,18 @@ export function TemplatesView({
     if (!forcePrompt) return
     const { template } = forcePrompt
     setBusyId(template.id)
+    setError(null)
+    setNotice(null)
     try {
       await api.deleteTemplate(template.id, { force: true })
       setForcePrompt(null)
       if (drawer.kind === 'template-editor' && drawer.templateId === template.id) {
         onOpenDrawer({ kind: 'closed' })
       }
-      toast.push({
-        tone: 'ok',
-        message: `已强制删除模板「${template.name}」，关联好友已解绑，历史记录已保留`,
-      })
+      setNotice(`已强制删除模板「${template.name}」，关联好友已解绑，历史发送记录已保留。`)
       await onChanged()
     } catch (err) {
-      toast.push({ tone: 'error', message: err instanceof ApiError ? err.message : '强制删除模板失败' })
+      setError(err instanceof ApiError ? err.message : '强制删除模板失败')
     } finally {
       setBusyId(null)
     }
@@ -144,18 +142,20 @@ export function TemplatesView({
         </div>
 
         <div className="fc-page-actions">
-          <GlassButton
+          <button
             type="button"
-            material="tinted"
             className="fc-btn fc-btn-primary"
             onClick={() => onOpenDrawer({ kind: 'template-editor', templateId: null })}
           >
             <PlusIcon /> 新建模板
-          </GlassButton>
+          </button>
         </div>
       </header>
 
       <div className="fc-stage" style={{ paddingTop: 14 }}>
+        {error && <div className="fc-alert is-error">{error}</div>}
+        {notice && <div className="fc-alert is-ok">{notice}</div>}
+
         {forcePrompt && (
           <section className="fc-force-delete-panel" role="alertdialog" aria-label="确认强制删除模板">
             <div className="fc-force-delete-head">
@@ -211,15 +211,14 @@ export function TemplatesView({
           <div className="fc-empty">
             <h2 style={{ fontSize: 16, fontWeight: 600 }}>还没有消息模板</h2>
             <p className="fc-hint">新建文字、文案池、原生表情或图片模板后即可绑定给任意好友。</p>
-            <GlassButton
+            <button
               type="button"
-              material="tinted"
               className="fc-btn fc-btn-primary"
               style={{ marginTop: 6 }}
               onClick={() => onOpenDrawer({ kind: 'template-editor', templateId: null })}
             >
               <PlusIcon /> 创建第一个模板
-            </GlassButton>
+            </button>
           </div>
         ) : (
           <div className="fc-paged-card" ref={cardRef}>

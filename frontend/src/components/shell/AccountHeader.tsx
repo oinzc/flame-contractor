@@ -4,8 +4,6 @@ import {
   SCHEDULE_STATUS_LABELS,
 } from '../../lib/format.ts'
 import type { Account, DrawerState, SendSchedule } from '../../types.ts'
-import { GlassButton } from '../liquid-glass/glass-button.tsx'
-import { GlassButtonGroup } from '../liquid-glass/glass-button-group.tsx'
 import { QrIcon, ScanIcon, SendIcon } from '../ui/Icons.tsx'
 import { StatusPill } from '../ui/StatusPill.tsx'
 import { Switch } from '../ui/Switch.tsx'
@@ -87,37 +85,34 @@ export function AccountHeader({
       </div>
 
       <div className="fc-page-actions">
-        <GlassButtonGroup variant="attached" aria-label="账号快捷操作">
-          <button
-            type="button"
-            className="fc-btn fc-btn-secondary"
-            onClick={() => onOpenDrawer({ kind: 'account-manage' })}
-          >
-            <QrIcon /> 账号与扫码
-          </button>
-          <button
-            type="button"
-            className="fc-btn fc-btn-secondary"
-            onClick={() => onOpenDrawer({ kind: 'dry-run' })}
-          >
-            演练检查
-          </button>
-          <button
-            type="button"
-            className="fc-btn fc-btn-secondary"
-            onClick={() => onOpenDrawer({ kind: 'scan-reconcile' })}
-          >
-            <ScanIcon /> 扫描对账
-          </button>
-        </GlassButtonGroup>
-        <GlassButton
+        <button
           type="button"
-          material="tinted"
+          className="fc-btn fc-btn-secondary"
+          onClick={() => onOpenDrawer({ kind: 'account-manage' })}
+        >
+          <QrIcon /> 账号与扫码
+        </button>
+        <button
+          type="button"
+          className="fc-btn fc-btn-secondary"
+          onClick={() => onOpenDrawer({ kind: 'dry-run' })}
+        >
+          演练检查
+        </button>
+        <button
+          type="button"
+          className="fc-btn fc-btn-secondary"
+          onClick={() => onOpenDrawer({ kind: 'scan-reconcile' })}
+        >
+          <ScanIcon /> 扫描对账
+        </button>
+        <button
+          type="button"
           className="fc-btn fc-btn-primary"
           onClick={() => onOpenDrawer({ kind: 'send-account' })}
         >
           <SendIcon /> 今日群发预览
-        </GlassButton>
+        </button>
       </div>
     </header>
   )

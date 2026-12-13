@@ -22,10 +22,8 @@ import {
   ATTENTION_ACCOUNT_STATUSES,
   JOB_STATUS_LABELS,
   JOB_STATUS_LIGHT_TONES,
-  parseBackendTime,
   type StatusTone,
 } from './format.ts'
-import { dateInAccountTimezone } from './date.ts'
 import { sparkKindDisplayName } from './spark.ts'
 
 export type SingleSendGuard = 'ready' | 'blocked_disabled' | 'blocked_review' | 'confirm_repeat'
@@ -73,21 +71,6 @@ function sortJobsNewestFirst(jobs: SendJob[]): SendJob[] {
     const tb = Date.parse(b.updatedAt || b.createdAt) || 0
     return tb - ta
   })
-}
-
-/**
- * 基于目标记录自带的 `lastConfirmedAt` 判断当天是否已有确认送达记录：
- * 即使账号当日发送任务超过首屏 100 条分页上限，仍能稳定识别“今日已成功”并强制走滑动再次确认。
- */
-export function isTargetConfirmedOnBusinessDate(
-  target: Pick<ContractTarget, 'lastConfirmedAt'>,
-  todayBusinessDate: string,
-  accountTimezone: string,
-): boolean {
-  if (!target.lastConfirmedAt) return false
-  const confirmed = parseBackendTime(target.lastConfirmedAt)
-  if (Number.isNaN(confirmed.getTime())) return false
-  return dateInAccountTimezone(confirmed, accountTimezone) === todayBusinessDate
 }
 
 export function deriveTargetDayMap(

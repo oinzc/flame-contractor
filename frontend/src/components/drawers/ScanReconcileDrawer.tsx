@@ -21,7 +21,6 @@ import type {
   ScanReconciliationCategory,
   TargetBatchResult,
 } from '../../types.ts'
-import { GlassButtonGroup } from '../liquid-glass/glass-button-group.tsx'
 import { DrawerShell } from '../ui/DrawerShell.tsx'
 import { PaginationBar } from '../ui/PaginationBar.tsx'
 import { PillTabs, type PillTabItem } from '../ui/PillTabs.tsx'
@@ -476,24 +475,22 @@ function ScanReconcileContent({
               </select>
 
               <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                <GlassButtonGroup variant="attached" size="sm" aria-label="快捷勾选">
-                  <button
-                    type="button"
-                    className="fc-btn fc-btn-secondary fc-btn-sm"
-                    disabled={autoSparkTitles.length === 0 || batchSubmitting}
-                    onClick={() => setSelectedNewTitles(new Set(autoSparkTitles))}
-                  >
-                    仅选有火花 ({autoSparkTitles.length})
-                  </button>
-                  <button
-                    type="button"
-                    className="fc-btn fc-btn-secondary fc-btn-sm"
-                    disabled={selectedNewTitles.size === 0 || batchSubmitting}
-                    onClick={() => setSelectedNewTitles(new Set())}
-                  >
-                    清空勾选
-                  </button>
-                </GlassButtonGroup>
+                <button
+                  type="button"
+                  className="fc-btn fc-btn-secondary fc-btn-sm"
+                  disabled={autoSparkTitles.length === 0 || batchSubmitting}
+                  onClick={() => setSelectedNewTitles(new Set(autoSparkTitles))}
+                >
+                  仅选有火花 ({autoSparkTitles.length})
+                </button>
+                <button
+                  type="button"
+                  className="fc-btn fc-btn-secondary fc-btn-sm"
+                  disabled={selectedNewTitles.size === 0 || batchSubmitting}
+                  onClick={() => setSelectedNewTitles(new Set())}
+                >
+                  清空勾选
+                </button>
                 <button
                   type="button"
                   className="fc-btn fc-btn-primary fc-btn-sm"
@@ -554,7 +551,6 @@ function ScanReconcileContent({
                         {category === 'new' && (
                           <input
                             type="checkbox"
-                            className="fc-checkbox"
                             checked={selectable && selectedNewTitles.has(item.title)}
                             disabled={!selectable}
                             onChange={() => toggleSelectTitle(item.title)}

@@ -1,7 +1,6 @@
 package io.github.oinzc.flamecontractor.ui.theme.liquidglass
 
 import android.os.Build
-import androidx.compose.ui.graphics.Color
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -82,14 +81,5 @@ class LiquidGlassEngineTest {
         assertFalse(shouldRecordLiquidBackdrop(renderEffectSupported = false, activeConsumerCount = 3))
         assertFalse(shouldRecordLiquidBackdrop(renderEffectSupported = true, activeConsumerCount = 0))
         assertTrue(shouldRecordLiquidBackdrop(renderEffectSupported = true, activeConsumerCount = 1))
-    }
-
-    @Test
-    fun `intro wave spectrum matches canonical 4-stop ember-amber-gold-violet brand palette`() {
-        assertEquals(4, FLAME_WAVE_SPECTRUM.size)
-        assertEquals(Color(0xFFFF5A1F), FLAME_WAVE_SPECTRUM[0])
-        assertEquals(Color(0xFFFF8C2A), FLAME_WAVE_SPECTRUM[1])
-        assertEquals(Color(0xFFFFC46B), FLAME_WAVE_SPECTRUM[2])
-        assertEquals(Color(0xFF7C5CFF), FLAME_WAVE_SPECTRUM[3])
     }
 }

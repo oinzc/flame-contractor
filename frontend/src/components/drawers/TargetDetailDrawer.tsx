@@ -9,19 +9,10 @@ import {
   JOB_STATUS_LIGHT_TONES,
   formatDateTime,
 } from '../../lib/format.ts'
-import { dateInAccountTimezone } from '../../lib/date.ts'
 import { paginateItems } from '../../lib/pagination.ts'
 import { previewTemplateForTarget, renderTemplateVariables } from '../../lib/preview.ts'
-import {
-  formatJobTemplateLabel,
-  isTargetConfirmedOnBusinessDate,
-  type TargetDaySummary,
-} from '../../lib/workspace.ts'
+import { formatJobTemplateLabel, type TargetDaySummary } from '../../lib/workspace.ts'
 import type { Account, ContractTarget, MessageTemplate, SendJob } from '../../types.ts'
-import { GlassButton } from '../liquid-glass/glass-button.tsx'
-import { GlassSlideToConfirm } from '../liquid-glass/glass-slide-to-confirm.tsx'
-import { useGlassToast } from '../liquid-glass/glass-toast.tsx'
-import { evaluateSendOutcome } from '../liquid-glass/policy.ts'
 import { DrawerShell } from '../ui/DrawerShell.tsx'
 import { TrashIcon } from '../ui/Icons.tsx'
 import { PaginationBar } from '../ui/PaginationBar.tsx'
@@ -39,7 +30,6 @@ export interface TargetDetailDrawerProps {
   daySummary: TargetDaySummary | undefined
   accountJobs: SendJob[]
   unresolvedReviewJobs: SendJob[]
-  jobsReady?: boolean
   activeTab: 'config' | 'history'
   tasks: BackgroundTasksController
   onTabChange: (tab: 'config' | 'history') => void
@@ -68,7 +58,6 @@ function TargetDetailForm({
   daySummary,
   accountJobs,
   unresolvedReviewJobs,
-  jobsReady = true,
   activeTab,
   tasks,
   onTabChange,
@@ -76,7 +65,6 @@ function TargetDetailForm({
   onClose,
   onChanged,
 }: Omit<TargetDetailDrawerProps, 'target'> & { target: ContractTarget }) {
-  const toast = useGlassToast()
   const lifetime = useDrawerLifetime()
   const serverTemplateId = target.templateId ?? ''
   const serverSendTime = target.sendTimeHhmm ?? ''
@@ -144,14 +132,8 @@ function TargetDetailForm({
 
   const pausedBlocked = !account.enabled || !target.enabled
   const reviewBlocked = Boolean(daySummary?.hasUnresolvedReview)
-  const todayBusinessDate = dateInAccountTimezone(new Date(), account.timezone)
-  const confirmedToday = Boolean(
-    daySummary?.todaySucceeded ||
-      isTargetConfirmedOnBusinessDate(target, todayBusinessDate, account.timezone),
-  )
-  const repeatToday = Boolean(jobsReady && confirmedToday && !reviewBlocked && !pausedBlocked)
+  const repeatToday = Boolean(daySummary?.todaySucceeded && !reviewBlocked && !pausedBlocked)
   const canSend =
-    jobsReady &&
     !pausedBlocked &&
     !reviewBlocked &&
     !sendingNow &&
@@ -176,8 +158,7 @@ function TargetDetailForm({
       if (signal.aborted) return
       setSavedRule(JSON.stringify([templateId, cleanTime]))
       setSendTimeHhmm((draft) => draft === sendTimeHhmm ? cleanTime : draft)
-      setNotice(null)
-      toast.push({ tone: 'ok', message: `已保存「${target.nicknameSnapshot}」的续火规则` })
+      setNotice('好友规则已保存')
       await onChanged()
     } catch (err) {
       if (!signal.aborted) setError(err instanceof ApiError ? err.message : '保存规则失败')
@@ -206,14 +187,10 @@ function TargetDetailForm({
     }
   }
 
-  async function handleSingleSend(skipConfirm = false, throwOnNonOk = false) {
+  async function handleSingleSend() {
     const signal = lifetime.current
-    if (!signal || signal.aborted || !canSend) {
-      if (throwOnNonOk) throw new Error('当前状态暂不可发送')
-      return
-    }
+    if (!signal || signal.aborted || !canSend) return
     if (
-      !skipConfirm &&
       repeatToday &&
       !window.confirm(
         `「${target.nicknameSnapshot}」今日已有成功发送记录，确定要再次额外发送一条消息吗？`,
@@ -231,21 +208,13 @@ function TargetDetailForm({
     try {
       const res = await tasks.runTargetSend(account.id, target, payload)
       if (signal.aborted) return
-      const outcome = evaluateSendOutcome(res, 'single', target.nicknameSnapshot)
-      if (outcome.delivered) {
-        toast.push({ tone: 'ok', message: outcome.message })
-        return
+      if (res?.overall === 'ok') {
+        setNotice('单人消息已投递完成')
+      } else if (res) {
+        setError(res.detail ?? '投递结束，部分状态需在发送记录中人工核对')
       }
-      setError(outcome.message)
-      toast.push({ tone: outcome.tone, message: outcome.message })
-      if (throwOnNonOk) throw new Error(outcome.message)
     } catch (err) {
-      if (!signal.aborted) {
-        const msg = err instanceof ApiError || err instanceof Error ? err.message : '投递失败'
-        setError(msg)
-        toast.push({ tone: 'error', message: msg })
-      }
-      if (throwOnNonOk) throw err
+      if (!signal.aborted) setError(err instanceof ApiError ? err.message : '投递失败')
     } finally {
       if (!signal.aborted) setSendingNow(false)
     }
@@ -269,46 +238,25 @@ function TargetDetailForm({
 
   const footer =
     activeTab === 'config' ? (
-      repeatToday ? (
-        <div className="fc-drawer-footer-stack">
-          <span style={{ fontSize: 12, color: 'var(--warn)' }}>
-            今日已成功发送过，右滑确认再次额外发送一条消息
-          </span>
-          <GlassSlideToConfirm
-            size="sm"
-            tone="ember"
-            disabled={!canSend}
-            resetAfter={1800}
-            pendingLabel="正在投递…"
-            successLabel="已再次投递"
-            errorLabel="投递失败，请重试"
-            onConfirm={() => handleSingleSend(true, true)}
-          >
-            右滑确认今日再次发送
-          </GlassSlideToConfirm>
-        </div>
-      ) : (
-        <>
-          <span style={{ fontSize: 12, color: reviewBlocked ? 'var(--warn)' : 'var(--muted)' }}>
-            {!jobsReady
-              ? '正在同步今日发送与复核记录…'
-              : reviewBlocked
-                ? '存在待人工复核任务，禁止盲目重发'
-                : pausedBlocked
-                  ? '请先启用当前账号与该好友'
-                  : '发送结果将写入今日幂等记录'}
-          </span>
-          <GlassButton
-            type="button"
-            material="tinted"
-            className="fc-btn fc-btn-primary"
-            disabled={!canSend}
-            onClick={() => void handleSingleSend(false)}
-          >
-            {sendingNow ? '发送中…' : '立即发给 TA'}
-          </GlassButton>
-        </>
-      )
+      <>
+        <span style={{ fontSize: 12, color: reviewBlocked ? 'var(--warn)' : 'var(--muted)' }}>
+          {reviewBlocked
+            ? '存在待人工复核任务，禁止盲目重发'
+            : pausedBlocked
+              ? '请先启用当前账号与该好友'
+              : repeatToday
+                ? '今日已成功发送过，再次点击需二次确认'
+                : '发送结果将写入今日幂等记录'}
+        </span>
+        <button
+          type="button"
+          className="fc-btn fc-btn-primary"
+          disabled={!canSend}
+          onClick={() => void handleSingleSend()}
+        >
+          {sendingNow ? '发送中…' : repeatToday ? '今日已发 · 再次发送' : '立即发给 TA'}
+        </button>
+      </>
     ) : undefined
 
   return (

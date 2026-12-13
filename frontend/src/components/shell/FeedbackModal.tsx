@@ -1,7 +1,6 @@
-import { useEffect, useMemo, useRef, useState, type MouseEvent } from 'react'
+import { useEffect, useRef, useState, type MouseEvent } from 'react'
 import { isTauriDesktop, openDesktopExternalUrl } from '../../lib/desktop.ts'
 import { PROJECT_LINKS } from '../../lib/links.ts'
-import { GlassTabs, type GlassTabOption } from '../liquid-glass/glass-tabs.tsx'
 import { CloseIcon, ExternalLinkIcon, FeedbackIcon, GithubIcon } from '../ui/Icons.tsx'
 import { StatusPill } from '../ui/StatusPill.tsx'
 import { FeedbackComposer } from './FeedbackComposer.tsx'
@@ -107,26 +106,6 @@ export function FeedbackModal({
     }
   }, [open])
 
-  const modalTabs = useMemo<GlassTabOption<FeedbackModalTab>[]>(
-    () => [
-      { key: 'compose', label: '提交新反馈' },
-      {
-        key: 'threads',
-        label: (
-          <>
-            <span>我的反馈</span>
-            {unreadFeedbackCount > 0 && (
-              <span className="fc-feedback-tab-badge">
-                {unreadFeedbackCount > 99 ? '99+' : unreadFeedbackCount}
-              </span>
-            )}
-          </>
-        ),
-      },
-    ],
-    [unreadFeedbackCount],
-  )
-
   if (!open) return null
 
   function handleExternalClick(event: MouseEvent<HTMLAnchorElement>, url: string) {
@@ -188,18 +167,33 @@ export function FeedbackModal({
           </button>
         </header>
 
-        <div className="fc-feedback-tabs-bar">
-          <GlassTabs<FeedbackModalTab>
-            items={modalTabs}
-            value={tab}
-            onChange={(next) => {
-              setTab(next)
-              if (next === 'threads') setSelectedIssueNumber(null)
+        <div className="fc-feedback-tabs-bar" role="tablist" aria-label="反馈功能切换">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === 'compose'}
+            className={`fc-feedback-tab-btn${tab === 'compose' ? ' is-active' : ''}`}
+            onClick={() => setTab('compose')}
+          >
+            提交新反馈
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === 'threads'}
+            className={`fc-feedback-tab-btn${tab === 'threads' ? ' is-active' : ''}`}
+            onClick={() => {
+              setTab('threads')
+              setSelectedIssueNumber(null)
             }}
-            ariaLabel="反馈功能切换"
-            size="sm"
-            fullWidth
-          />
+          >
+            <span>我的反馈</span>
+            {unreadFeedbackCount > 0 && (
+              <span className="fc-feedback-tab-badge">
+                {unreadFeedbackCount > 99 ? '99+' : unreadFeedbackCount}
+              </span>
+            )}
+          </button>
         </div>
 
         <div className="fc-modal-body">

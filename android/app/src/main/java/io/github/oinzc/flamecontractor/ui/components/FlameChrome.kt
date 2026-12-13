@@ -74,8 +74,6 @@ import io.github.oinzc.flamecontractor.ui.theme.liquidglass.blur
 import io.github.oinzc.flamecontractor.ui.theme.liquidglass.drawLiquidBackdrop
 import io.github.oinzc.flamecontractor.ui.theme.liquidglass.lens
 import io.github.oinzc.flamecontractor.ui.theme.liquidglass.liquidBackdropSource
-import io.github.oinzc.flamecontractor.ui.theme.liquidglass.liquidCrystalSurface
-import io.github.oinzc.flamecontractor.ui.theme.liquidglass.liquidFocusRing
 import io.github.oinzc.flamecontractor.ui.theme.liquidglass.liquidGlassRimOverlay
 import io.github.oinzc.flamecontractor.ui.theme.liquidglass.rememberAmbientFlameBackdrop
 import io.github.oinzc.flamecontractor.ui.theme.liquidglass.rememberLayerLiquidBackdrop
@@ -232,85 +230,69 @@ fun FlameTopPillButton(
     leadingIcon: ImageVector? = null,
 ) {
     val palette = FlameThemeTokens.palette
-    val isDark = FlameThemeTokens.isDark
     val haptics = LocalHapticFeedback.current
     val interactionSource = remember { MutableInteractionSource() }
-    val pillShape = RoundedCornerShape(999.dp)
     val targetContainer = when {
-        !enabled && primary -> palette.surfaceSubtle
+        !enabled && primary -> palette.monoCtaContainer.copy(alpha = 0.38f)
         !enabled -> palette.surfaceSubtle
-        primary && isDark -> Color(0xFF293142)
-        primary -> Color(0xFF13161F)
-        isDark -> Color(0xFF151923)
-        else -> Color(0xFFFFFFFF)
+        primary -> palette.monoCtaContainer
+        else -> palette.surface
     }
     val targetContent = when {
+        !enabled && primary -> palette.monoCtaContent.copy(alpha = 0.72f)
         !enabled -> palette.inkTertiary
-        primary -> Color.White
+        primary -> palette.monoCtaContent
         else -> palette.ink
     }
     val containerColor by animateColorAsState(
         targetValue = targetContainer,
-        animationSpec = tween(durationMillis = 170, easing = FlameMotionSpec.easeOut),
+        animationSpec = tween(durationMillis = 160, easing = FastOutSlowInEasing),
         label = "flame_top_pill_bg",
     )
     val contentColor by animateColorAsState(
         targetValue = targetContent,
-        animationSpec = tween(durationMillis = 170, easing = FlameMotionSpec.easeOut),
+        animationSpec = tween(durationMillis = 160, easing = FastOutSlowInEasing),
         label = "flame_top_pill_fg",
     )
-    val accentBorder = when {
-        !enabled -> null
-        primary && isDark -> Color.White.copy(alpha = 0.44f)
-        primary -> Color(0xFF0F172A).copy(alpha = 0.34f)
-        else -> null
-    }
+    val borderStroke = if (primary) null else BorderStroke(1.dp, palette.hairline)
 
-    Row(
+    Surface(
+        onClick = {
+            haptics.performFlameLightTick()
+            onClick()
+        },
+        enabled = enabled,
+        interactionSource = interactionSource,
         modifier = modifier
             .flamePressScale(interactionSource = interactionSource, enabled = enabled)
-            .heightIn(min = 38.dp)
-            .liquidCrystalSurface(
-                shape = pillShape,
-                isDark = if (primary) true else isDark,
-                baseColor = containerColor,
-                elevated = primary || enabled,
-                accentBorder = accentBorder,
-                shadowElevation = if (enabled && !isDark) (if (primary) 5.dp else 3.dp) else 0.dp,
-            )
-            .liquidFocusRing(interactionSource = interactionSource, shape = pillShape, isDark = isDark)
-            .clickable(
-                enabled = enabled,
-                interactionSource = interactionSource,
-                indication = null,
-                role = Role.Button,
-                onClick = {
-                    haptics.performFlameLightTick()
-                    onClick()
-                },
-            )
-            .padding(horizontal = 13.dp, vertical = 7.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.Center,
+            .heightIn(min = 36.dp),
+        shape = RoundedCornerShape(999.dp),
+        color = containerColor,
+        contentColor = contentColor,
+        border = borderStroke,
     ) {
-        if (leadingIcon != null) {
-            Icon(
-                imageVector = leadingIcon,
-                contentDescription = null,
-                tint = contentColor,
-                modifier = Modifier.size(15.dp),
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center,
+        ) {
+            if (leadingIcon != null) {
+                Icon(
+                    imageVector = leadingIcon,
+                    contentDescription = null,
+                    modifier = Modifier.size(15.dp),
+                )
+                Spacer(modifier = Modifier.width(4.dp))
+            }
+            Text(
+                text = text,
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis,
             )
-            Spacer(modifier = Modifier.width(5.dp))
         }
-        Text(
-            text = text,
-            style = MaterialTheme.typography.labelLarge,
-            fontWeight = FontWeight.SemiBold,
-            color = contentColor,
-            maxLines = 1,
-            softWrap = false,
-            overflow = TextOverflow.Ellipsis,
-        )
     }
 }
 
@@ -323,50 +305,41 @@ fun FlameIconButton(
     showBadge: Boolean = false,
 ) {
     val palette = FlameThemeTokens.palette
-    val isDark = FlameThemeTokens.isDark
     val semantics = FlameThemeTokens.semanticColors
     val haptics = LocalHapticFeedback.current
     val interactionSource = remember { MutableInteractionSource() }
     Box(modifier = modifier) {
-        Box(
+        Surface(
+            onClick = {
+                haptics.performFlameLightTick()
+                onClick()
+            },
+            interactionSource = interactionSource,
             modifier = Modifier
                 .flamePressScale(interactionSource = interactionSource)
-                .size(38.dp)
-                .liquidCrystalSurface(
-                    shape = CircleShape,
-                    isDark = isDark,
-                    baseColor = if (isDark) Color(0xFF151923) else Color(0xFFFFFFFF),
-                    elevated = true,
-                    shadowElevation = if (isDark) 0.dp else 3.dp,
-                )
-                .liquidFocusRing(interactionSource = interactionSource, shape = CircleShape, isDark = isDark)
-                .clickable(
-                    interactionSource = interactionSource,
-                    indication = null,
-                    role = Role.Button,
-                    onClick = {
-                        haptics.performFlameLightTick()
-                        onClick()
-                    },
-                ),
-            contentAlignment = Alignment.Center,
+                .size(38.dp),
+            shape = CircleShape,
+            color = palette.surface,
+            contentColor = palette.ink,
+            border = BorderStroke(1.dp, palette.hairline),
         ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = contentDescription,
-                tint = palette.ink,
-                modifier = Modifier.size(19.dp),
-            )
+            Box(contentAlignment = Alignment.Center) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = contentDescription,
+                    modifier = Modifier.size(19.dp),
+                )
+            }
         }
         if (showBadge) {
             Box(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
-                    .offset(x = (-1).dp, y = 1.dp)
+                    .offset(x = (-2).dp, y = 2.dp)
                     .size(8.dp)
                     .clip(CircleShape)
                     .background(semantics.danger)
-                    .border(1.5.dp, palette.canvas, CircleShape),
+                    .border(1.5.dp, palette.surface, CircleShape),
             )
         }
     }
@@ -594,17 +567,11 @@ fun FlameSubpageScaffold(
         },
         bottomBar = bottomBar,
         topBar = {
-            val isDark = FlameThemeTokens.isDark
-            val glassDividerColor = if (isDark) {
-                Color.White.copy(alpha = 0.08f)
-            } else {
-                Color(0xFF0F172A).copy(alpha = 0.08f)
-            }
             if (embeddedInSplitPane) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .background(palette.canvas),
+                        .background(palette.surface),
                 ) {
                     Row(
                         modifier = Modifier
@@ -634,27 +601,29 @@ fun FlameSubpageScaffold(
                             content = trailingAction,
                         )
                     }
-                    HorizontalDivider(thickness = 1.dp, color = glassDividerColor)
+                    HorizontalDivider(thickness = 1.dp, color = palette.hairline)
                 }
             } else {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .background(palette.canvas)
+                        .background(palette.surface)
                         .statusBarsPadding(),
                 ) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                            .padding(start = 6.dp, end = 14.dp, top = 6.dp, bottom = 6.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        FlameIconButton(
-                            icon = Icons.AutoMirrored.Outlined.ArrowBack,
-                            contentDescription = "返回",
-                            onClick = onBack,
-                        )
+                        IconButton(onClick = onBack) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Outlined.ArrowBack,
+                                contentDescription = "返回",
+                                tint = palette.ink,
+                            )
+                        }
                         Text(
                             text = title,
                             style = MaterialTheme.typography.titleLarge,
@@ -669,7 +638,7 @@ fun FlameSubpageScaffold(
                             content = trailingAction,
                         )
                     }
-                    HorizontalDivider(thickness = 1.dp, color = glassDividerColor)
+                    HorizontalDivider(thickness = 1.dp, color = palette.hairline)
                 }
             }
         },

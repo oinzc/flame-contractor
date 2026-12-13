@@ -38,7 +38,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
-import io.github.oinzc.flamecontractor.ui.theme.liquidglass.LiquidGlassSwitch
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -665,10 +665,11 @@ private fun AppUpdateSectionCard(
                         color = palette.inkSecondary,
                     )
                 }
-                LiquidGlassSwitch(
+                Switch(
                     checked = autoCheckEnabled,
                     enabled = canManageUpdates,
                     onCheckedChange = onAutoCheckChanged,
+                    colors = settingsSwitchColors(),
                 )
             }
 
@@ -702,10 +703,11 @@ private fun AppUpdateSectionCard(
                             color = palette.inkSecondary,
                         )
                     }
-                    LiquidGlassSwitch(
+                    Switch(
                         checked = wifiPreDownloadEnabled,
                         enabled = canManageUpdates,
                         onCheckedChange = onWifiPreDownloadChanged,
+                        colors = settingsSwitchColors(),
                     )
                 }
             }

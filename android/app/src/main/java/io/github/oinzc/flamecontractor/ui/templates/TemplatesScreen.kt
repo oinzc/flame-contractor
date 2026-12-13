@@ -61,7 +61,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
-import io.github.oinzc.flamecontractor.ui.theme.liquidglass.LiquidGlassSwitch
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -1252,7 +1252,7 @@ private fun TemplateGalleryCard(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
-                        LiquidGlassSwitch(
+                        Switch(
                             checked = tpl.enabled,
                             onCheckedChange = onToggleEnabled,
                         )
@@ -1650,7 +1650,7 @@ private fun TemplateLivePreviewPanel(
                         )
                     }
 
-                    LiquidGlassSwitch(
+                    Switch(
                         checked = tpl.enabled,
                         onCheckedChange = { enabled -> onToggleEnabled(tpl, enabled) },
                     )
@@ -1917,7 +1917,7 @@ private fun TemplateListItemRow(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(2.dp),
             ) {
-                LiquidGlassSwitch(
+                Switch(
                     checked = tpl.enabled,
                     onCheckedChange = onToggleEnabled,
                 )

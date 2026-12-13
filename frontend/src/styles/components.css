@@ -1,8 +1,8 @@
-/* Liquid Glass Buttons & Capsules */
+/* Buttons */
 .fc-btn {
   height: 36px;
-  padding: 0 15px;
-  border-radius: var(--radius-pill);
+  padding: 0 14px;
+  border-radius: var(--radius-md);
   border: 1px solid transparent;
   font-size: 13px;
   font-weight: 600;
@@ -12,139 +12,83 @@
   gap: 6px;
   cursor: pointer;
   white-space: nowrap;
-  background-color: var(--glass-bg);
+  background: var(--canvas);
   color: var(--ink);
   transition:
     background-color var(--dur-fast) var(--ease-out-quart),
     border-color var(--dur-fast) var(--ease-out-quart),
     color var(--dur-fast) var(--ease-out-quart),
-    box-shadow var(--dur-fast) var(--ease-out-quart),
-    transform var(--dur-fast) var(--ease-out-quart),
     opacity var(--dur-fast) var(--ease-out-quart);
-}
-
-.fc-btn:active:not(:disabled) {
-  transform: scale(0.975);
 }
 
 .fc-btn-sm {
   height: 30px;
-  padding: 0 12px;
+  padding: 0 10px;
   font-size: 12px;
-  border-radius: var(--radius-pill);
+  border-radius: var(--radius-sm);
 }
 
 .fc-btn-icon {
-  width: 32px;
-  height: 32px;
+  width: 30px;
+  height: 30px;
   padding: 0;
-  border-radius: 50%;
+  border-radius: var(--radius-sm);
 }
 
 .fc-btn-primary {
-  background-color: var(--ink);
+  background: var(--ink);
   color: var(--on-primary);
-  border-color: transparent;
-  box-shadow:
-    0 5px 16px rgba(15, 23, 42, 0.16),
-    0 1px 2px rgba(15, 23, 42, 0.12),
-    inset 0 1px 0 rgba(255, 255, 255, 0.24);
-}
-
-:root[data-theme='dark'] .fc-btn-primary {
-  box-shadow:
-    0 6px 20px rgba(0, 0, 0, 0.5),
-    0 1px 2px rgba(0, 0, 0, 0.34),
-    inset 0 1px 0 rgba(255, 255, 255, 0.85);
 }
 
 .fc-btn-primary:active:not(:disabled) {
-  background-color: var(--primary-active);
+  background: var(--primary-active);
 }
 
 .fc-btn-secondary {
-  background-color: var(--glass-bg);
-  background-image: var(--glass-sheen);
-  backdrop-filter: var(--glass-blur-subtle);
-  -webkit-backdrop-filter: var(--glass-blur-subtle);
+  background: var(--canvas);
   color: var(--ink);
-  border-color: var(--glass-rim-side);
-  border-top-color: var(--glass-rim-top);
-  border-bottom-color: var(--glass-rim-bottom);
-  box-shadow: var(--glass-shadow-pill);
+  border-color: var(--hairline);
 }
 
 .fc-btn-ghost {
-  background-color: transparent;
-  background-image: none;
+  background: transparent;
   color: var(--muted);
-  box-shadow: none;
 }
 
 .fc-btn-danger {
-  background-color: var(--err-bg);
-  background-image: var(--glass-sheen);
-  backdrop-filter: var(--glass-blur-subtle);
-  -webkit-backdrop-filter: var(--glass-blur-subtle);
+  background: var(--err-bg);
   color: var(--err);
   border-color: var(--err-border);
-  box-shadow: var(--glass-shadow-pill);
 }
 
 .fc-btn:disabled {
-  background-color: var(--glass-bg-inset);
-  background-image: none;
+  background: var(--surface-card);
   color: var(--muted-soft);
-  border-color: var(--glass-divider);
-  box-shadow: none;
+  border-color: var(--hairline);
   cursor: not-allowed;
 }
 
-/* Liquid Glass Switch (Frosted Capsule Track + Luminous Specular Glass Thumb Orb) */
+/* Switch */
 .fc-switch {
-  position: relative;
-  width: 40px;
-  height: 22px;
+  width: 34px;
+  height: 20px;
   border-radius: var(--radius-pill);
-  background-color: var(--switch-off);
-  border: 1px solid var(--switch-off-border);
-  box-shadow: var(--glass-shadow-inset);
+  background: var(--switch-off);
+  border: none;
   padding: 2px;
   cursor: pointer;
   display: inline-flex;
   align-items: center;
   flex-shrink: 0;
-  transition:
-    background-color var(--dur-base) var(--ease-out-quart),
-    border-color var(--dur-base) var(--ease-out-quart),
-    box-shadow var(--dur-base) var(--ease-out-quart),
-    opacity var(--dur-fast) var(--ease-out-quart);
+  transition: background-color var(--dur-fast) var(--ease-out-quart);
 }
 
 .fc-switch.is-on {
-  background-color: var(--switch-on);
-  border-color: var(--switch-on-border);
-  box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.34),
-    0 2px 8px rgba(15, 23, 42, 0.16);
-}
-
-:root[data-theme='dark'] .fc-switch.is-on {
-  box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.85),
-    0 2px 10px rgba(0, 0, 0, 0.45);
-}
-
-.fc-switch:active:not(:disabled) .fc-switch-thumb {
-  transform: translateX(0) scale(0.92);
-}
-
-.fc-switch.is-on:active:not(:disabled) .fc-switch-thumb {
-  transform: translateX(18px) scale(0.92);
+  background: var(--ink);
 }
 
 .fc-switch:disabled {
-  opacity: 0.45;
+  opacity: 0.5;
   cursor: not-allowed;
 }
 
@@ -152,125 +96,13 @@
   width: 16px;
   height: 16px;
   border-radius: 50%;
-  background: var(--switch-thumb-bg);
-  box-shadow: var(--switch-thumb-shadow);
+  background: var(--switch-thumb);
   transform: translateX(0);
-  transition:
-    transform 210ms var(--ease-spring),
-    box-shadow var(--dur-fast) var(--ease-out-quart);
+  transition: transform var(--dur-fast) var(--ease-out-quart);
 }
 
 .fc-switch.is-on .fc-switch-thumb {
-  transform: translateX(18px);
-}
-
-:root[data-theme='dark'] .fc-switch.is-on .fc-switch-thumb {
-  background: radial-gradient(
-    circle at 35% 28%,
-    #252a36 0%,
-    #11141c 62%,
-    #07080b 100%
-  );
-  box-shadow:
-    0 1px 4px rgba(0, 0, 0, 0.6),
-    inset 0 1px 0 rgba(255, 255, 255, 0.32);
-}
-
-/* Liquid Glass Checkbox (recessed crystal square + crisp animated specular tick) */
-.fc-checkbox,
-.fc-cleanup-status-item input[type='checkbox'],
-.fc-feedback-env-check input[type='checkbox'],
-.fc-glass-check input[type='checkbox'] {
-  appearance: none;
-  -webkit-appearance: none;
-  position: relative;
-  width: 18px;
-  height: 18px;
-  margin: 0;
-  border-radius: 6px;
-  border: 1px solid var(--glass-rim-side);
-  border-top-color: var(--glass-divider-strong);
-  border-bottom-color: var(--glass-rim-bottom);
-  background-color: var(--glass-bg-inset);
-  box-shadow: var(--glass-shadow-inset);
-  cursor: pointer;
-  display: inline-grid;
-  place-content: center;
-  flex-shrink: 0;
-  transition:
-    background-color var(--dur-fast) var(--ease-out-quart),
-    border-color var(--dur-fast) var(--ease-out-quart),
-    box-shadow var(--dur-fast) var(--ease-out-quart),
-    transform var(--dur-fast) var(--ease-out-quart);
-}
-
-.fc-checkbox::after,
-.fc-cleanup-status-item input[type='checkbox']::after,
-.fc-feedback-env-check input[type='checkbox']::after,
-.fc-glass-check input[type='checkbox']::after {
-  content: '';
-  width: 5px;
-  height: 9px;
-  border: solid var(--on-primary);
-  border-width: 0 2px 2px 0;
-  margin-bottom: 2px;
-  opacity: 0;
-  transform: rotate(45deg) scale(0.75);
-  transition:
-    opacity var(--dur-fast) var(--ease-out-quart),
-    transform var(--dur-fast) var(--ease-out-quart);
-}
-
-.fc-checkbox:checked,
-.fc-cleanup-status-item input[type='checkbox']:checked,
-.fc-feedback-env-check input[type='checkbox']:checked,
-.fc-glass-check input[type='checkbox']:checked {
-  background-color: var(--ink);
-  border-color: var(--ink);
-  box-shadow:
-    0 2px 8px rgba(15, 23, 42, 0.16),
-    inset 0 1px 0 rgba(255, 255, 255, 0.28);
-}
-
-:root[data-theme='dark'] .fc-checkbox:checked,
-:root[data-theme='dark'] .fc-cleanup-status-item input[type='checkbox']:checked,
-:root[data-theme='dark'] .fc-feedback-env-check input[type='checkbox']:checked,
-:root[data-theme='dark'] .fc-glass-check input[type='checkbox']:checked {
-  box-shadow:
-    0 2px 10px rgba(0, 0, 0, 0.45),
-    inset 0 1px 0 rgba(255, 255, 255, 0.85);
-}
-
-.fc-checkbox:checked::after,
-.fc-cleanup-status-item input[type='checkbox']:checked::after,
-.fc-feedback-env-check input[type='checkbox']:checked::after,
-.fc-glass-check input[type='checkbox']:checked::after {
-  opacity: 1;
-  transform: rotate(45deg) scale(1);
-}
-
-.fc-checkbox:focus-visible,
-.fc-cleanup-status-item input[type='checkbox']:focus-visible,
-.fc-feedback-env-check input[type='checkbox']:focus-visible,
-.fc-glass-check input[type='checkbox']:focus-visible {
-  outline: none;
-  border-color: var(--glass-focus-border);
-  box-shadow: 0 0 0 3px var(--glass-focus-ring);
-}
-
-.fc-checkbox:disabled,
-.fc-cleanup-status-item input[type='checkbox']:disabled,
-.fc-feedback-env-check input[type='checkbox']:disabled,
-.fc-glass-check input[type='checkbox']:disabled {
-  opacity: 0.45;
-  cursor: not-allowed;
-}
-
-.fc-checkbox:active:not(:disabled),
-.fc-cleanup-status-item input[type='checkbox']:active:not(:disabled),
-.fc-feedback-env-check input[type='checkbox']:active:not(:disabled),
-.fc-glass-check input[type='checkbox']:active:not(:disabled) {
-  transform: scale(0.93);
+  transform: translateX(14px);
 }
 
 /* Cal.com Pill Tab Group */
@@ -315,46 +147,40 @@
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 2.5px 9px;
+  padding: 2px 9px;
   border-radius: var(--radius-pill);
   font-size: 12px;
   font-weight: 500;
-  border: 1px solid var(--glass-divider);
+  border: 1px solid transparent;
   white-space: nowrap;
-  backdrop-filter: var(--glass-blur-subtle);
-  -webkit-backdrop-filter: var(--glass-blur-subtle);
 }
 
 .fc-status-pill.tone-neutral {
-  background-color: var(--glass-bg-soft);
+  background: var(--surface-card);
   color: var(--body);
-  border-color: var(--glass-rim-side);
 }
 
 .fc-status-pill.tone-ok {
-  background-color: var(--ok-bg);
+  background: var(--ok-bg);
   color: var(--ok);
-  border-color: var(--ok-border);
 }
 
 .fc-status-pill.tone-warn {
-  background-color: var(--warn-bg);
+  background: var(--warn-bg);
   color: var(--warn);
   border-color: var(--warn-border);
 }
 
 .fc-status-pill.tone-err {
-  background-color: var(--err-bg);
+  background: var(--err-bg);
   color: var(--err);
   border-color: var(--err-border);
 }
 
 .fc-status-pill.tone-spark {
-  background-color: var(--ember-bg);
-  background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.16) 0%, transparent 100%);
+  background: var(--ember-bg);
   color: var(--ember);
   border-color: var(--ember-border);
-  box-shadow: inset 0 1px 0 rgba(255, 196, 140, 0.28);
   font-weight: 600;
 }
 
@@ -370,24 +196,20 @@
 .fc-dot.tone-warn { background: #d97706; }
 .fc-dot.tone-err { background: var(--err); }
 .fc-dot.tone-neutral { background: var(--muted-soft); }
-.fc-dot.tone-spark { background: var(--ember-vivid); }
+.fc-dot.tone-spark { background: var(--ember); }
 
 .fc-nav-badge {
-  font-size: 11px;
+  font-size: 11.5px;
   font-variant-numeric: tabular-nums;
-  padding: 1.5px 7px;
+  padding: 1px 7px;
   border-radius: var(--radius-pill);
-  background-color: var(--glass-bg-inset);
-  border: 1px solid var(--glass-divider);
+  background: var(--surface-card);
   color: var(--muted);
-  font-weight: 550;
-  white-space: nowrap;
-  flex-shrink: 0;
+  font-weight: 500;
 }
 
 .fc-nav-badge.is-warn {
-  background-color: var(--warn-bg);
-  border-color: var(--warn-border);
+  background: var(--warn-bg);
   color: var(--warn);
   font-weight: 600;
 }
@@ -400,13 +222,8 @@
 
 .fc-acct-trigger {
   width: 100%;
-  background-color: var(--glass-bg);
-  background-image: var(--glass-sheen);
-  backdrop-filter: var(--glass-blur-subtle);
-  -webkit-backdrop-filter: var(--glass-blur-subtle);
-  border: 1px solid var(--glass-rim-side);
-  border-top-color: var(--glass-rim-top);
-  border-bottom-color: var(--glass-rim-bottom);
+  background: var(--canvas);
+  border: 1px solid var(--hairline);
   border-radius: var(--radius-md);
   padding: 8px 10px;
   display: flex;
@@ -414,16 +231,7 @@
   gap: 9px;
   cursor: pointer;
   text-align: left;
-  box-shadow: var(--glass-shadow-pill);
-  transition:
-    background-color var(--dur-fast) var(--ease-out-quart),
-    border-color var(--dur-fast) var(--ease-out-quart),
-    box-shadow var(--dur-fast) var(--ease-out-quart),
-    transform var(--dur-fast) var(--ease-out-quart);
-}
-
-.fc-acct-trigger:active {
-  transform: scale(0.985);
+  box-shadow: var(--shadow-xs);
 }
 
 .fc-acct-avatar {
@@ -432,11 +240,10 @@
   border-radius: var(--radius-pill);
   background: var(--ink);
   color: var(--on-primary);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.28);
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  font-weight: 650;
+  font-weight: 600;
   font-size: 12px;
   flex-shrink: 0;
 }
@@ -468,18 +275,13 @@
 
 .fc-acct-popover {
   position: absolute;
-  top: calc(100% + 7px);
+  top: calc(100% + 6px);
   left: 0;
   right: 0;
-  background-color: var(--glass-bg-elevated);
-  background-image: var(--glass-sheen-strong);
-  backdrop-filter: var(--glass-blur-heavy);
-  -webkit-backdrop-filter: var(--glass-blur-heavy);
-  border: 1px solid var(--glass-rim-side);
-  border-top-color: var(--glass-rim-top);
-  border-bottom-color: var(--glass-rim-bottom);
-  border-radius: var(--radius-lg);
-  box-shadow: var(--glass-shadow-float);
+  background: var(--canvas);
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-sm);
   padding: 5px;
   z-index: 45;
   transform-origin: top center;
@@ -489,7 +291,7 @@
 @keyframes fc-pop-in {
   from {
     opacity: 0;
-    transform: translateY(-4px) scale(0.97);
+    transform: translateY(-4px) scale(0.98);
   }
   to {
     opacity: 1;
@@ -499,10 +301,10 @@
 
 .fc-acct-option {
   width: 100%;
-  border: 1px solid transparent;
+  border: none;
   background: transparent;
   border-radius: var(--radius-sm);
-  padding: 7px 9px;
+  padding: 7px 8px;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -510,35 +312,26 @@
   cursor: pointer;
   text-align: left;
   font-size: 13px;
-  transition:
-    background-color var(--dur-fast) var(--ease-out-quart),
-    border-color var(--dur-fast) var(--ease-out-quart);
 }
 
 .fc-acct-option.is-selected {
-  background-color: var(--glass-bg-selected);
-  border-color: var(--glass-divider-strong);
+  background: var(--surface-card);
   font-weight: 600;
 }
 
 .fc-acct-divider {
   height: 1px;
-  background: var(--glass-divider);
-  margin: 4px 2px;
+  background: var(--hairline-soft);
+  margin: 4px 0;
 }
 
-/* Needs You Banner & Inline Crystal Alerts */
+/* Needs You Banner & Inline Alerts */
 .fc-needs-you {
   margin: 12px 24px 0;
-  background-color: var(--warn-bg);
-  background-image: var(--glass-sheen);
-  backdrop-filter: var(--glass-blur);
-  -webkit-backdrop-filter: var(--glass-blur);
+  background: var(--warn-bg);
   border: 1px solid var(--warn-border);
-  border-top-color: var(--glass-rim-top);
   border-radius: var(--radius-lg);
-  padding: 11px 15px;
-  box-shadow: var(--glass-shadow-card);
+  padding: 10px 14px;
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -556,47 +349,37 @@
 }
 
 .fc-alert {
-  padding: 10px 13px;
+  padding: 10px 12px;
   border-radius: var(--radius-md);
   font-size: 13px;
-  border: 1px solid var(--glass-rim-side);
-  border-top-color: var(--glass-rim-top);
-  background-color: var(--glass-bg-soft);
-  background-image: var(--glass-sheen);
-  backdrop-filter: var(--glass-blur-subtle);
-  -webkit-backdrop-filter: var(--glass-blur-subtle);
+  border: 1px solid var(--hairline);
+  background: var(--surface-soft);
 }
 
 .fc-alert.is-error {
-  background-color: var(--err-bg);
+  background: var(--err-bg);
   border-color: var(--err-border);
   color: var(--err);
 }
 
 .fc-alert.is-ok {
-  background-color: var(--ok-bg);
+  background: var(--ok-bg);
   border-color: var(--ok-border);
   color: var(--ok);
 }
 
 .fc-alert.is-warn {
-  background-color: var(--warn-bg);
+  background: var(--warn-bg);
   border-color: var(--warn-border);
-  color: var(--warn-ink);
+  color: var(--warn);
 }
 
-/* Continuous Hairline Crystal Data Table */
+/* Continuous Hairline Data Table */
 .fc-table-wrap {
-  border: 1px solid var(--glass-rim-side);
-  border-top-color: var(--glass-rim-top);
-  border-bottom-color: var(--glass-rim-bottom);
+  border: 1px solid var(--hairline);
   border-radius: var(--radius-lg);
   overflow-x: auto;
-  background-color: var(--glass-bg);
-  background-image: var(--glass-sheen);
-  backdrop-filter: var(--glass-blur);
-  -webkit-backdrop-filter: var(--glass-blur);
-  box-shadow: var(--glass-shadow-card);
+  background: var(--canvas);
 }
 
 .fc-table {
@@ -609,25 +392,23 @@
   position: sticky;
   top: 0;
   z-index: 2;
-  background-color: var(--glass-bg-soft);
-  backdrop-filter: var(--glass-blur);
-  -webkit-backdrop-filter: var(--glass-blur);
+  background: var(--surface-soft);
   text-align: left;
-  height: 38px;
-  padding: 0 15px;
+  height: 36px;
+  padding: 0 14px;
   box-sizing: border-box;
   font-size: 12px;
-  font-weight: 550;
+  font-weight: 500;
   color: var(--muted);
-  border-bottom: 1px solid var(--glass-divider-strong);
+  border-bottom: 1px solid var(--hairline);
   white-space: nowrap;
 }
 
 .fc-table td {
   height: 46px;
-  padding: 4px 15px;
+  padding: 4px 14px;
   box-sizing: border-box;
-  border-bottom: 1px solid var(--glass-divider);
+  border-bottom: 1px solid var(--hairline-soft);
   font-size: 13.5px;
   vertical-align: middle;
   white-space: nowrap;
@@ -643,10 +424,10 @@
 }
 
 .fc-row-clickable.is-selected {
-  background-color: var(--glass-bg-selected);
+  background: var(--surface-selected);
 }
 
-/* Recessed Frosted Crystal Forms & Inputs */
+/* Forms & Inputs */
 .fc-field {
   display: flex;
   flex-direction: column;
@@ -673,69 +454,31 @@
 .fc-textarea {
   width: 100%;
   height: 36px;
-  padding: 0 12px;
-  border: 1px solid var(--glass-rim-side);
-  border-top-color: var(--glass-divider-strong);
-  border-bottom-color: var(--glass-rim-bottom);
+  padding: 0 11px;
+  border: 1px solid var(--hairline);
   border-radius: var(--radius-md);
-  background-color: var(--glass-bg-inset);
-  backdrop-filter: var(--glass-blur-subtle);
-  -webkit-backdrop-filter: var(--glass-blur-subtle);
-  box-shadow: var(--glass-shadow-inset);
+  background: var(--canvas);
   color: var(--ink);
-  transition:
-    border-color var(--dur-fast) var(--ease-out-quart),
-    background-color var(--dur-fast) var(--ease-out-quart),
-    box-shadow var(--dur-fast) var(--ease-out-quart);
-}
-
-.fc-input::placeholder,
-.fc-textarea::placeholder {
-  color: var(--muted-soft);
-}
-
-.fc-select {
-  appearance: none;
-  -webkit-appearance: none;
-  padding-right: 32px;
-  cursor: pointer;
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='%2364748b' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
-  background-repeat: no-repeat;
-  background-position: right 10px center;
-  background-size: 14px 14px;
-}
-
-:root[data-theme='dark'] .fc-select {
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='%2398a2b3' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+  transition: border-color var(--dur-fast) var(--ease-out-quart);
 }
 
 .fc-input-search {
-  width: 230px;
+  width: 220px;
   height: 34px;
-  border-radius: var(--radius-pill);
-  padding: 0 14px;
 }
 
 .fc-textarea {
   height: auto;
   min-height: 86px;
-  padding: 10px 12px;
+  padding: 9px 11px;
   resize: vertical;
   line-height: 1.5;
 }
 
 .fc-input:focus,
 .fc-select:focus,
-.fc-textarea:focus,
-.fc-input:focus-visible,
-.fc-select:focus-visible,
-.fc-textarea:focus-visible {
-  background-color: var(--glass-bg);
-  border-color: var(--glass-focus-border);
-  border-top-color: var(--glass-focus-rim-top);
-  box-shadow:
-    0 0 0 3px var(--glass-focus-ring),
-    inset 0 1px 0 var(--glass-focus-rim-top);
+.fc-textarea:focus {
+  border-color: var(--ink);
   outline: none;
 }
 
@@ -754,24 +497,13 @@
 }
 
 .fc-var-chip {
-  padding: 3px 9px;
-  border-radius: var(--radius-pill);
-  border: 1px solid var(--glass-rim-side);
-  border-top-color: var(--glass-rim-top);
-  background-color: var(--glass-bg);
-  background-image: var(--glass-sheen);
-  box-shadow: var(--glass-shadow-pill);
+  padding: 2px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--hairline);
+  background: var(--surface-card);
   font-size: 11.5px;
   color: var(--body);
   cursor: pointer;
-  transition:
-    border-color var(--dur-fast) var(--ease-out-quart),
-    color var(--dur-fast) var(--ease-out-quart),
-    transform var(--dur-fast) var(--ease-out-quart);
-}
-
-.fc-var-chip:active {
-  transform: scale(0.96);
 }
 
 .fc-slash-menu {
@@ -779,16 +511,11 @@
   left: 0;
   right: 0;
   top: 100%;
-  margin-top: 5px;
-  background-color: var(--glass-bg-elevated);
-  background-image: var(--glass-sheen-strong);
-  backdrop-filter: var(--glass-blur-heavy);
-  -webkit-backdrop-filter: var(--glass-blur-heavy);
-  border: 1px solid var(--glass-rim-side);
-  border-top-color: var(--glass-rim-top);
-  border-bottom-color: var(--glass-rim-bottom);
+  margin-top: 4px;
+  background: var(--canvas);
+  border: 1px solid var(--hairline);
   border-radius: var(--radius-md);
-  box-shadow: var(--glass-shadow-float);
+  box-shadow: var(--shadow-sm);
   padding: 4px;
   z-index: 50;
 }
@@ -805,26 +532,19 @@
   font-size: 12.5px;
   cursor: pointer;
   text-align: left;
-  transition: background-color var(--dur-fast) var(--ease-out-quart);
 }
 
 .fc-slash-option.is-active {
-  background-color: var(--glass-bg-selected);
+  background: var(--surface-card);
   font-weight: 600;
 }
 
-/* Stripe-style Live Preview Stage (Frosted Crystal Panel) */
+/* Stripe-style Live Preview Stage */
 .fc-preview-stage {
-  background-color: var(--glass-bg-soft);
-  background-image: var(--glass-sheen);
-  backdrop-filter: var(--glass-blur-subtle);
-  -webkit-backdrop-filter: var(--glass-blur-subtle);
-  border: 1px solid var(--glass-rim-side);
-  border-top-color: var(--glass-rim-top);
-  border-bottom-color: var(--glass-rim-bottom);
+  background: var(--surface-soft);
+  border: 1px solid var(--hairline);
   border-radius: var(--radius-lg);
   padding: 13px 14px;
-  box-shadow: var(--shadow-xs);
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -841,34 +561,28 @@
 }
 
 .fc-chat-bubble {
-  background-color: var(--glass-bg-elevated);
-  background-image: var(--glass-sheen);
-  border: 1px solid var(--glass-rim-side);
-  border-top-color: var(--glass-rim-top);
-  border-radius: 14px 14px 5px 14px;
+  background: var(--canvas);
+  border: 1px solid var(--hairline);
+  border-radius: 12px 12px 4px 12px;
   padding: 10px 13px;
   font-size: 13.5px;
   color: var(--ink);
-  box-shadow: var(--glass-shadow-pill);
+  box-shadow: var(--shadow-xs);
   white-space: pre-wrap;
   word-break: break-word;
 }
 
 /* KV List & Rule Cards */
 .fc-kv-list {
-  border: 1px solid var(--glass-rim-side);
-  border-top-color: var(--glass-rim-top);
-  border-bottom-color: var(--glass-rim-bottom);
+  border: 1px solid var(--hairline);
   border-radius: var(--radius-md);
-  background-color: var(--glass-bg);
-  background-image: var(--glass-sheen);
-  box-shadow: var(--shadow-xs);
+  background: var(--canvas);
   overflow: hidden;
 }
 
 .fc-kv-row {
-  padding: 9px 13px;
-  border-bottom: 1px solid var(--glass-divider);
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--hairline-soft);
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -881,15 +595,9 @@
 }
 
 .fc-rule-list {
-  border: 1px solid var(--glass-rim-side);
-  border-top-color: var(--glass-rim-top);
-  border-bottom-color: var(--glass-rim-bottom);
+  border: 1px solid var(--hairline);
   border-radius: var(--radius-lg);
-  background-color: var(--glass-bg);
-  background-image: var(--glass-sheen);
-  backdrop-filter: var(--glass-blur);
-  -webkit-backdrop-filter: var(--glass-blur);
-  box-shadow: var(--glass-shadow-card);
+  background: var(--canvas);
   overflow: hidden;
 }
 
@@ -897,7 +605,7 @@
   height: 64px;
   padding: 10px 18px;
   box-sizing: border-box;
-  border-bottom: 1px solid var(--glass-divider);
+  border-bottom: 1px solid var(--hairline);
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -912,7 +620,7 @@
 }
 
 .fc-rule-card.is-selected {
-  background-color: var(--glass-bg-selected);
+  background: var(--surface-selected);
 }
 
 /* Weekday Pool Pills */
@@ -925,90 +633,65 @@
 .fc-day-btn {
   width: 28px;
   height: 28px;
-  border-radius: var(--radius-pill);
-  border: 1px solid var(--glass-rim-side);
-  border-top-color: var(--glass-rim-top);
-  background-color: var(--glass-bg);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--hairline);
+  background: var(--canvas);
   font-size: 12px;
   font-weight: 500;
   cursor: pointer;
-  transition:
-    background-color var(--dur-fast) var(--ease-out-quart),
-    border-color var(--dur-fast) var(--ease-out-quart),
-    color var(--dur-fast) var(--ease-out-quart),
-    transform var(--dur-fast) var(--ease-out-quart);
-}
-
-.fc-day-btn:active {
-  transform: scale(0.94);
 }
 
 .fc-day-btn.is-on {
-  background-color: var(--ink);
+  background: var(--ink);
   color: var(--on-primary);
   border-color: var(--ink);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.25);
 }
 
-/* Bento KPI Strip & Crystal Settings Cards */
+/* Stats Strip & Settings Cards */
 .fc-stats-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
-  gap: 12px;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 10px;
   flex-shrink: 0;
 }
 
 .fc-stat-card {
-  border: 1px solid var(--glass-rim-side);
-  border-top-color: var(--glass-rim-top);
-  border-bottom-color: var(--glass-rim-bottom);
+  border: 1px solid var(--hairline);
   border-radius: var(--radius-lg);
-  padding: 13px 16px;
-  background-color: var(--glass-bg);
-  background-image: var(--glass-sheen);
-  backdrop-filter: var(--glass-blur);
-  -webkit-backdrop-filter: var(--glass-blur);
-  box-shadow: var(--glass-shadow-card);
-  transition:
-    border-color var(--dur-base) var(--ease-out-quart),
-    box-shadow var(--dur-base) var(--ease-out-quart),
-    transform var(--dur-base) var(--ease-out-quart);
+  padding: 10px 14px;
+  background: var(--surface-soft);
 }
 
 .fc-stat-label {
   font-size: 12px;
-  font-weight: 500;
   color: var(--muted);
 }
 
 .fc-stat-value {
-  margin-top: 4px;
-  font-size: 22px;
-  font-weight: 650;
-  letter-spacing: -0.03em;
+  margin-top: 2px;
+  font-size: 19px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
   font-variant-numeric: tabular-nums;
-  color: var(--ink);
 }
 
 .fc-mini-bars {
   display: flex;
   align-items: flex-end;
   gap: 3px;
-  height: 30px;
-  margin-top: 6px;
+  height: 28px;
+  margin-top: 4px;
 }
 
 .fc-mini-bar {
   flex: 1;
   min-width: 4px;
-  border-radius: 3px 3px 1.5px 1.5px;
-  background: linear-gradient(180deg, var(--ink) 0%, color-mix(in srgb, var(--ink) 52%, transparent) 100%);
-  opacity: 0.86;
+  border-radius: 2px;
+  background: var(--ink);
 }
 
 .fc-mini-bar.has-issue {
-  background: linear-gradient(180deg, var(--ember-vivid) 0%, rgba(251, 146, 60, 0.55) 100%);
-  opacity: 0.96;
+  background: #d97706;
 }
 
 .fc-settings-stack {
@@ -1034,22 +717,13 @@
 }
 
 .fc-card {
-  border: 1px solid var(--glass-rim-side);
-  border-top-color: var(--glass-rim-top);
-  border-bottom-color: var(--glass-rim-bottom);
+  border: 1px solid var(--hairline);
   border-radius: var(--radius-lg);
-  padding: 17px 19px;
-  background-color: var(--glass-bg);
-  background-image: var(--glass-sheen);
-  backdrop-filter: var(--glass-blur);
-  -webkit-backdrop-filter: var(--glass-blur);
-  box-shadow: var(--glass-shadow-card);
+  padding: 16px 18px;
+  background: var(--canvas);
   display: flex;
   flex-direction: column;
   gap: 12px;
-  transition:
-    border-color var(--dur-base) var(--ease-out-quart),
-    box-shadow var(--dur-base) var(--ease-out-quart);
 }
 
 .fc-settings-row {
@@ -1057,8 +731,8 @@
   align-items: center;
   justify-content: space-between;
   gap: 16px;
-  padding-bottom: 11px;
-  border-bottom: 1px solid var(--glass-divider);
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--hairline-soft);
 }
 
 .fc-settings-row:last-child {
@@ -1085,7 +759,7 @@
   gap: 10px;
   align-items: end;
   padding-top: 10px;
-  border-top: 1px solid var(--glass-divider);
+  border-top: 1px solid var(--hairline-soft);
 }
 
 .fc-form-grid-admin {
@@ -1095,15 +769,13 @@
   align-items: end;
 }
 
-/* Docked Crystal Pagination Bar */
+/* Docked Pagination Bar */
 .fc-pagination-bar {
-  height: 44px;
-  padding: 0 15px;
+  height: 42px;
+  padding: 0 14px;
   box-sizing: border-box;
-  border-top: 1px solid var(--glass-divider);
-  background-color: var(--glass-bg-soft);
-  backdrop-filter: var(--glass-blur-subtle);
-  -webkit-backdrop-filter: var(--glass-blur-subtle);
+  border-top: 1px solid var(--hairline);
+  background: var(--surface-soft);
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -1112,11 +784,10 @@
 }
 
 .fc-pagination-bar.is-compact {
-  height: 38px;
-  padding: 0 11px;
-  border: 1px solid var(--glass-rim-side);
-  border-top-color: var(--glass-rim-top);
-  border-radius: var(--radius-pill);
+  height: 36px;
+  padding: 0 10px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-md);
 }
 
 .fc-pagination-controls {
@@ -1128,8 +799,8 @@
 .fc-page-num {
   min-width: 28px;
   height: 28px;
-  padding: 0 8px;
-  border-radius: var(--radius-pill);
+  padding: 0 7px;
+  border-radius: var(--radius-sm);
   border: 1px solid transparent;
   background: transparent;
   color: var(--muted);
@@ -1143,22 +814,15 @@
   transition:
     background-color var(--dur-fast) var(--ease-out-quart),
     color var(--dur-fast) var(--ease-out-quart),
-    border-color var(--dur-fast) var(--ease-out-quart),
-    transform var(--dur-fast) var(--ease-out-quart);
-}
-
-.fc-page-num:active {
-  transform: scale(0.95);
+    border-color var(--dur-fast) var(--ease-out-quart);
 }
 
 .fc-page-num.is-active {
-  background-color: var(--glass-bg-elevated);
-  background-image: var(--glass-sheen);
+  background: var(--canvas);
   color: var(--ink);
-  border-color: var(--glass-rim-side);
-  border-top-color: var(--glass-rim-top);
-  font-weight: 650;
-  box-shadow: var(--glass-shadow-pill);
+  border-color: var(--hairline);
+  font-weight: 600;
+  box-shadow: var(--shadow-xs);
 }
 
 /* Folk-style Sidebar Background Task Stack */
@@ -1170,26 +834,21 @@
 }
 
 .fc-bg-card {
-  background-color: var(--glass-bg);
-  background-image: var(--glass-sheen);
-  backdrop-filter: var(--glass-blur-subtle);
-  -webkit-backdrop-filter: var(--glass-blur-subtle);
-  border: 1px solid var(--glass-rim-side);
-  border-top-color: var(--glass-rim-top);
-  border-bottom-color: var(--glass-rim-bottom);
+  background: var(--canvas);
+  border: 1px solid var(--hairline);
   border-radius: var(--radius-md);
   padding: 9px 10px;
-  box-shadow: var(--glass-shadow-pill);
+  box-shadow: var(--shadow-xs);
 }
 
 .fc-bg-card.is-error {
   border-color: var(--err-border);
-  background-color: var(--err-bg);
+  background: var(--err-bg);
 }
 
 .fc-bg-bar {
   height: 4px;
-  background: var(--glass-bg-inset);
+  background: var(--surface-card);
   border-radius: var(--radius-pill);
   overflow: hidden;
   margin-top: 6px;
@@ -1202,12 +861,12 @@
   transition: transform var(--dur-base) var(--ease-out-quart);
 }
 
-/* Theme Switcher (Fallback classes kept for compat) */
+/* Theme Switcher (Light / Dark / System) */
 .fc-theme-switcher {
   display: inline-flex;
   align-items: center;
-  background: var(--glass-bg-inset);
-  border: 1px solid var(--glass-rim-side);
+  background: var(--surface-card);
+  border: 1px solid var(--hairline);
   border-radius: var(--radius-pill);
   padding: 2px;
   gap: 2px;
@@ -1244,29 +903,26 @@
 }
 
 .fc-theme-btn.is-active {
-  background: var(--glass-bg-elevated);
+  background: var(--canvas);
   color: var(--ink);
   font-weight: 600;
-  box-shadow: var(--glass-shadow-pill);
+  box-shadow: var(--shadow-xs);
 }
 
 /* Diagnostic Screenshot Stage & Timeline */
 .fc-shot-stage {
-  border: 1px solid var(--glass-rim-side);
-  border-top-color: var(--glass-rim-top);
-  border-bottom-color: var(--glass-rim-bottom);
+  border: 1px solid var(--hairline);
   border-radius: var(--radius-lg);
-  background-color: var(--glass-bg-soft);
+  background: var(--surface-soft);
   overflow: hidden;
   display: flex;
   flex-direction: column;
 }
 
 .fc-shot-head {
-  padding: 9px 13px;
-  border-bottom: 1px solid var(--glass-divider);
-  background-color: var(--glass-bg);
-  background-image: var(--glass-sheen);
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--hairline);
+  background: var(--canvas);
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -1282,14 +938,14 @@
   align-items: center;
   justify-content: center;
   padding: 10px;
-  background-color: var(--glass-bg-inset);
+  background: var(--surface-soft);
 }
 
 .fc-shot-img-btn {
-  border: 1px solid var(--glass-rim-side);
+  border: 1px solid var(--hairline);
   border-radius: var(--radius-sm);
   padding: 0;
-  background: var(--glass-bg);
+  background: var(--canvas);
   cursor: zoom-in;
   overflow: hidden;
   max-width: 100%;
@@ -1320,18 +976,15 @@
 }
 
 .fc-attempt-list {
-  border: 1px solid var(--glass-rim-side);
-  border-top-color: var(--glass-rim-top);
-  border-bottom-color: var(--glass-rim-bottom);
+  border: 1px solid var(--hairline);
   border-radius: var(--radius-md);
-  background-color: var(--glass-bg);
-  background-image: var(--glass-sheen);
+  background: var(--canvas);
   overflow: hidden;
 }
 
 .fc-attempt-row {
   padding: 10px 12px;
-  border-bottom: 1px solid var(--glass-divider);
+  border-bottom: 1px solid var(--hairline-soft);
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -1344,7 +997,7 @@
 }
 
 .fc-attempt-row.is-selected {
-  background-color: var(--glass-bg-selected);
+  background: var(--surface-selected);
 }
 
 .fc-lightbox-backdrop {
@@ -1352,8 +1005,6 @@
   inset: 0;
   z-index: 90;
   background: var(--backdrop-dim);
-  backdrop-filter: blur(10px);
-  -webkit-backdrop-filter: blur(10px);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -1369,15 +1020,10 @@
 }
 
 .fc-lightbox-dialog {
-  background-color: var(--glass-bg-elevated);
-  background-image: var(--glass-sheen-strong);
-  backdrop-filter: var(--glass-blur-heavy);
-  -webkit-backdrop-filter: var(--glass-blur-heavy);
-  border: 1px solid var(--glass-rim-side);
-  border-top-color: var(--glass-rim-top);
-  border-bottom-color: var(--glass-rim-bottom);
-  border-radius: var(--radius-xl);
-  box-shadow: var(--glass-shadow-float);
+  background: var(--canvas);
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-sm);
   max-width: min(1160px, 94vw);
   max-height: 90vh;
   display: flex;
@@ -1398,8 +1044,8 @@
 }
 
 .fc-lightbox-header {
-  padding: 12px 16px;
-  border-bottom: 1px solid var(--glass-divider);
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--hairline);
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -1409,8 +1055,8 @@
 }
 
 .fc-lightbox-body {
-  padding: 14px;
-  background-color: var(--glass-bg-inset);
+  padding: 12px;
+  background: var(--surface-soft);
   overflow: auto;
   display: flex;
   align-items: center;
@@ -1422,20 +1068,16 @@
   max-width: 100%;
   max-height: calc(90vh - 76px);
   border-radius: var(--radius-sm);
-  border: 1px solid var(--glass-rim-side);
+  border: 1px solid var(--hairline);
 }
 
-/* Crystal Empty State & First-Run Onboarding */
+/* Empty State & First-Run Onboarding */
 .fc-empty {
-  border: 1px dashed var(--glass-divider-strong);
+  border: 1px dashed var(--hairline-strong);
   border-radius: var(--radius-lg);
   padding: 36px 24px;
   text-align: center;
-  background-color: var(--glass-bg);
-  background-image: var(--glass-sheen);
-  backdrop-filter: var(--glass-blur);
-  -webkit-backdrop-filter: var(--glass-blur);
-  box-shadow: var(--glass-shadow-card);
+  background: var(--surface-soft);
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -1459,7 +1101,7 @@
 
 .fc-onboarding-title {
   font-size: 17px;
-  font-weight: 650;
+  font-weight: 600;
   color: var(--ink);
 }
 
@@ -1477,26 +1119,22 @@
   align-items: center;
   gap: 14px;
   padding: 14px 16px;
-  border: 1px solid var(--glass-rim-side);
-  border-top-color: var(--glass-rim-top);
+  border: 1px solid var(--hairline);
   border-radius: var(--radius-md);
-  background-color: var(--glass-bg-soft);
-  background-image: var(--glass-sheen);
+  background: var(--surface-soft);
   flex-wrap: wrap;
 }
 
 .fc-onboarding-step.is-current {
-  background-color: var(--glass-bg-elevated);
-  border-color: var(--glass-rim-hover-side);
-  border-top-color: var(--glass-rim-hover-top);
-  box-shadow: var(--glass-shadow-pill);
+  background: var(--canvas);
+  border-color: var(--hairline-strong);
 }
 
 .fc-step-num {
   width: 26px;
   height: 26px;
   border-radius: 999px;
-  border: 1px solid var(--glass-divider-strong);
+  border: 1px solid var(--hairline-strong);
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -1507,9 +1145,9 @@
 }
 
 .fc-onboarding-step.is-current .fc-step-num {
-  background: var(--ink);
-  border-color: var(--ink);
-  color: var(--on-primary);
+  background: var(--primary);
+  border-color: var(--primary);
+  color: var(--primary-ink);
 }
 
 .fc-step-body {
@@ -1528,8 +1166,8 @@
   margin-top: 6px;
   font-size: 12px;
   color: var(--body);
-  background: var(--glass-bg-inset);
-  border: 1px solid var(--glass-divider);
+  background: var(--surface-soft);
+  border: 1px solid var(--hairline-soft);
   border-radius: var(--radius-sm);
   padding: 4px 8px;
   display: inline-block;
@@ -1542,7 +1180,7 @@
   flex-direction: column;
   gap: 10px;
   padding-top: 12px;
-  border-top: 1px solid var(--glass-divider);
+  border-top: 1px solid var(--hairline-soft);
 }
 
 .fc-bark-actions {
@@ -1555,10 +1193,10 @@
 
 .fc-bark-guide {
   margin-top: 10px;
-  border: 1px solid var(--glass-divider);
+  border: 1px solid var(--hairline-soft);
   border-radius: var(--radius-md);
-  background: var(--glass-bg-soft);
-  padding: 9px 12px;
+  background: var(--surface-soft);
+  padding: 8px 11px;
   font-size: 12px;
   color: var(--body);
 }
@@ -1585,8 +1223,8 @@
   font-size: 11px;
   padding: 1px 5px;
   border-radius: var(--radius-xs);
-  background: var(--glass-bg-inset);
-  border: 1px solid var(--glass-divider);
+  background: var(--canvas);
+  border: 1px solid var(--hairline);
   color: var(--ink);
 }
 
@@ -1672,8 +1310,8 @@
   font-weight: 500;
   padding: 1px 6px;
   border-radius: var(--radius-xs);
-  background: var(--glass-bg-inset);
-  border: 1px solid var(--glass-divider);
+  background: var(--canvas);
+  border: 1px solid var(--hairline);
   color: var(--body);
   word-break: break-all;
 }
@@ -1703,10 +1341,10 @@ a.fc-btn {
   justify-content: space-between;
   gap: 8px;
   flex-wrap: wrap;
-  padding: 8px 11px;
+  padding: 8px 10px;
   border-radius: var(--radius-md);
-  background-color: var(--glass-bg-inset);
-  border: 1px solid var(--glass-divider);
+  background: var(--surface-soft);
+  border: 1px solid var(--hairline);
 }
 
 .fc-support-repo-link {
@@ -1721,7 +1359,7 @@ a.fc-btn {
 }
 
 .fc-support-repo-link:focus-visible {
-  outline: 2px solid var(--glass-focus-rim-top);
+  outline: 2px solid var(--ink);
   outline-offset: 2px;
   border-radius: var(--radius-xs);
 }
@@ -1737,11 +1375,11 @@ a.fc-btn {
   margin-top: 2px;
   padding: 10px 12px;
   border-radius: var(--radius-md);
-  background-color: var(--glass-bg-soft);
-  border: 1px solid var(--glass-divider);
+  background: var(--surface-soft);
+  border: 1px solid var(--hairline);
   font-size: 12.5px;
   line-height: 1.55;
-  color: var(--body);
+  color: var(--ink-2);
 }
 
 .fc-support-license-notice strong {
@@ -1767,52 +1405,44 @@ a.fc-btn {
 }
 
 .fc-feedback-kind-pill {
-  border: 1px solid var(--glass-rim-side);
-  border-top-color: var(--glass-rim-top);
-  background-color: var(--glass-bg);
-  background-image: var(--glass-sheen);
+  border: 1px solid var(--hairline);
+  background: var(--surface-soft);
   color: var(--muted);
-  border-radius: var(--radius-pill);
-  padding: 5px 12px;
+  border-radius: 999px;
+  padding: 5px 11px;
   font-size: 12px;
   font-weight: 500;
   cursor: pointer;
-  box-shadow: var(--glass-shadow-pill);
   transition:
     background-color var(--dur-fast) var(--ease-out-quart),
     color var(--dur-fast) var(--ease-out-quart),
-    border-color var(--dur-fast) var(--ease-out-quart),
-    transform var(--dur-fast) var(--ease-out-quart);
-}
-
-.fc-feedback-kind-pill:active {
-  transform: scale(0.96);
+    border-color var(--dur-fast) var(--ease-out-quart);
 }
 
 .fc-feedback-kind-pill.is-active {
-  background-color: var(--ink);
-  background-image: none;
+  background: var(--ink);
   color: var(--on-primary);
   border-color: var(--ink);
   font-weight: 600;
 }
 
 .fc-feedback-kind-pill:focus-visible {
-  outline: 2px solid var(--glass-focus-rim-top);
+  outline: 2px solid var(--ink);
   outline-offset: 2px;
 }
 
 .fc-feedback-env-check {
   display: inline-flex;
   align-items: flex-start;
-  gap: 9px;
+  gap: 8px;
   font-size: 12.5px;
   color: var(--body);
   cursor: pointer;
 }
 
 .fc-feedback-env-check input {
-  margin-top: 1px;
+  margin-top: 2px;
+  accent-color: var(--ink);
 }
 
 .fc-feedback-diag {
@@ -1846,11 +1476,10 @@ a.fc-btn {
   align-items: center;
   gap: 4px;
   height: 24px;
-  padding: 0 9px;
-  border-radius: var(--radius-pill);
-  border: 1px solid var(--glass-rim-side);
-  border-top-color: var(--glass-rim-top);
-  background-color: var(--glass-bg);
+  padding: 0 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--hairline);
+  background: var(--surface-soft);
   color: var(--body);
   font-size: 11.5px;
   font-weight: 500;
@@ -1868,13 +1497,13 @@ a.fc-btn {
 }
 
 .fc-feedback-diag-btn:focus-visible {
-  outline: 2px solid var(--glass-focus-rim-top);
+  outline: 2px solid var(--ink);
   outline-offset: 2px;
 }
 
 .fc-feedback-diag-btn.is-active {
-  background-color: var(--glass-bg-elevated);
-  border-color: var(--glass-rim-hover-side);
+  background: var(--canvas);
+  border-color: var(--hairline-strong);
   color: var(--ink);
 }
 
@@ -1893,10 +1522,9 @@ a.fc-btn {
 }
 
 .fc-feedback-diag-panel {
-  border: 1px solid var(--glass-rim-side);
-  border-top-color: var(--glass-rim-top);
+  border: 1px solid var(--hairline);
   border-radius: var(--radius-md);
-  background-color: var(--glass-bg-soft);
+  background: var(--surface-soft);
   padding: 10px 11px;
   display: flex;
   flex-direction: column;
@@ -1926,8 +1554,8 @@ a.fc-btn {
   max-height: 118px;
   overflow-y: auto;
   border-radius: var(--radius-sm);
-  border: 1px solid var(--glass-divider);
-  background-color: var(--glass-bg-inset);
+  border: 1px solid var(--hairline-soft);
+  background: var(--canvas);
   color: var(--body);
   font-size: 11.5px;
   line-height: 1.5;
@@ -2034,9 +1662,9 @@ a.fc-btn {
 
 /* Feedback Screenshot Dropzone & Thumbnail Strip */
 .fc-feedback-dropzone {
-  border: 1px dashed var(--glass-divider-strong);
+  border: 1px dashed var(--hairline-strong);
   border-radius: var(--radius-md);
-  background-color: var(--glass-bg-inset);
+  background: var(--surface-soft);
   transition:
     background-color var(--dur-fast) var(--ease-out-quart),
     border-color var(--dur-fast) var(--ease-out-quart);
@@ -2044,13 +1672,13 @@ a.fc-btn {
 
 .fc-feedback-dropzone.is-dragover {
   border-style: solid;
-  border-color: var(--glass-focus-border);
-  background-color: var(--glass-bg-selected);
+  border-color: var(--ink);
+  background: var(--surface-selected);
 }
 
 .fc-feedback-dropzone.is-full {
   border-style: solid;
-  border-color: var(--glass-divider);
+  border-color: var(--hairline);
   opacity: 0.72;
 }
 
@@ -2077,7 +1705,7 @@ a.fc-btn {
 }
 
 .fc-feedback-dropzone-trigger:focus-visible {
-  outline: 2px solid var(--glass-focus-rim-top);
+  outline: 2px solid var(--ink);
   outline-offset: -2px;
 }
 
@@ -2085,9 +1713,8 @@ a.fc-btn {
   width: 32px;
   height: 32px;
   border-radius: var(--radius-sm);
-  border: 1px solid var(--glass-rim-side);
-  border-top-color: var(--glass-rim-top);
-  background-color: var(--glass-bg);
+  border: 1px solid var(--hairline);
+  background: var(--canvas);
   color: var(--body);
   display: inline-flex;
   align-items: center;
@@ -2117,11 +1744,10 @@ a.fc-btn {
 }
 
 .fc-feedback-kbd {
-  padding: 2px 7px;
+  padding: 2px 6px;
   border-radius: var(--radius-xs);
-  border: 1px solid var(--glass-rim-side);
-  border-top-color: var(--glass-rim-top);
-  background-color: var(--glass-bg);
+  border: 1px solid var(--hairline);
+  background: var(--canvas);
   color: var(--muted);
   font-size: 11px;
   font-weight: 500;
@@ -2154,10 +1780,9 @@ a.fc-btn {
 }
 
 .fc-feedback-thumb {
-  border: 1px solid var(--glass-rim-side);
-  border-top-color: var(--glass-rim-top);
+  border: 1px solid var(--hairline);
   border-radius: var(--radius-md);
-  background-color: var(--glass-bg);
+  background: var(--canvas);
   overflow: hidden;
   display: flex;
   flex-direction: column;
@@ -2257,18 +1882,16 @@ a.fc-btn {
   padding: 1px 6px;
   border-radius: var(--radius-xs);
   border: 1px solid var(--ok-border);
-  background: var(--glass-bg);
+  background: var(--canvas);
   color: var(--ok);
 }
 
-/* Global Frosted Crystal Feedback Modal */
+/* Global Feedback Modal */
 .fc-modal-backdrop {
   position: fixed;
   inset: 0;
   z-index: 80;
   background: var(--backdrop-dim);
-  backdrop-filter: blur(10px);
-  -webkit-backdrop-filter: blur(10px);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -2286,17 +1909,12 @@ a.fc-btn {
 }
 
 .fc-modal-dialog {
-  width: min(568px, 100%);
+  width: min(560px, 100%);
   max-height: min(92vh, 840px);
-  background-color: var(--glass-bg-elevated);
-  background-image: var(--glass-sheen-strong);
-  backdrop-filter: var(--glass-blur-heavy);
-  -webkit-backdrop-filter: var(--glass-blur-heavy);
-  border: 1px solid var(--glass-rim-side);
-  border-top-color: var(--glass-rim-top);
-  border-bottom-color: var(--glass-rim-bottom);
+  background: var(--canvas);
+  border: 1px solid var(--hairline);
   border-radius: var(--radius-xl);
-  box-shadow: var(--glass-shadow-float);
+  box-shadow: var(--shadow-sm);
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -2308,14 +1926,14 @@ a.fc-btn {
 }
 
 .fc-modal-dialog:focus-visible {
-  outline: 2px solid var(--glass-focus-rim-top);
+  outline: 2px solid var(--ink);
   outline-offset: 2px;
 }
 
 @keyframes fc-modal-enter {
   from {
     opacity: 0;
-    transform: scale(0.97) translateY(5px);
+    transform: scale(0.97) translateY(4px);
   }
   to {
     opacity: 1;
@@ -2324,9 +1942,8 @@ a.fc-btn {
 }
 
 .fc-modal-header {
-  padding: 16px 20px 13px;
-  border-bottom: 1px solid var(--glass-divider);
-  background-image: var(--glass-sheen-strong);
+  padding: 15px 18px 13px;
+  border-bottom: 1px solid var(--hairline);
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
@@ -2342,12 +1959,11 @@ a.fc-btn {
 }
 
 .fc-modal-title-icon {
-  width: 32px;
-  height: 32px;
+  width: 30px;
+  height: 30px;
   border-radius: var(--radius-md);
   background: var(--ink);
   color: var(--on-primary);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.28);
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -2364,8 +1980,8 @@ a.fc-btn {
 
 .fc-modal-title {
   font-size: 16px;
-  font-weight: 650;
-  letter-spacing: -0.02em;
+  font-weight: 600;
+  letter-spacing: -0.015em;
   color: var(--ink);
 }
 
@@ -2380,14 +1996,13 @@ a.fc-btn {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding: 13px 20px 16px;
+  padding: 12px 18px 14px;
 }
 
 .fc-modal-footer {
-  padding: 11px 20px;
-  border-top: 1px solid var(--glass-divider-strong);
-  background-color: var(--glass-bg-soft);
-  box-shadow: inset 0 1px 0 var(--glass-rim-top);
+  padding: 10px 18px;
+  border-top: 1px solid var(--hairline);
+  background: var(--surface-soft);
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -2403,10 +2018,8 @@ a.fc-btn {
 
 .fc-scan-search-input {
   flex: 1;
-  height: 34px;
+  height: 32px;
   font-size: 12.5px;
-  border-radius: var(--radius-pill);
-  padding: 0 14px;
 }
 
 @media (max-width: 960px) {
@@ -2469,63 +2082,42 @@ a.fc-btn {
   }
 }
 
-/* Fine-pointer hover states only (luminous glass rim lifts) */
+/* Fine-pointer hover states only */
 @media (hover: hover) and (pointer: fine) {
   .fc-nav-item:not(.is-active):hover {
-    background-color: var(--glass-bg-hover);
+    background: var(--surface-hover);
     color: var(--ink);
   }
 
   .fc-btn-primary:hover:not(:disabled) {
-    background-color: var(--primary-active);
-    box-shadow:
-      0 8px 22px rgba(15, 23, 42, 0.22),
-      0 1px 3px rgba(15, 23, 42, 0.14),
-      inset 0 1px 0 rgba(255, 255, 255, 0.34);
+    background: var(--primary-active);
   }
 
   .fc-btn-secondary:hover:not(:disabled) {
-    background-color: var(--glass-bg-hover);
-    border-color: var(--glass-rim-hover-side);
-    border-top-color: var(--glass-rim-hover-top);
-    box-shadow: var(--glass-shadow-card);
+    background: var(--surface-soft);
+    border-color: var(--hairline-strong);
   }
 
   .fc-btn-ghost:hover:not(:disabled) {
-    background-color: var(--glass-bg-hover);
+    background: var(--surface-card);
     color: var(--ink);
   }
 
-  .fc-acct-trigger:hover {
-    background-color: var(--glass-bg-hover);
-    border-color: var(--glass-rim-hover-side);
-    border-top-color: var(--glass-rim-hover-top);
-    box-shadow: var(--glass-shadow-card);
-  }
-
-  .fc-stat-card:hover {
-    border-color: var(--glass-rim-hover-side);
-    border-top-color: var(--glass-rim-hover-top);
-    box-shadow: var(--glass-shadow-card-hover);
-    transform: translateY(-1px);
-  }
-
   .fc-row-clickable:hover {
-    background-color: var(--glass-bg-hover);
+    background: var(--surface-soft);
   }
 
   .fc-rule-card:hover {
-    background-color: var(--glass-bg-hover);
+    background: var(--surface-soft);
   }
 
   .fc-acct-option:hover,
   .fc-slash-option:hover {
-    background-color: var(--glass-bg-hover);
+    background: var(--surface-hover);
   }
 
   .fc-var-chip:hover {
-    border-color: var(--glass-rim-hover-side);
-    border-top-color: var(--glass-rim-hover-top);
+    border-color: var(--ink);
     color: var(--ink);
   }
 
@@ -2534,24 +2126,22 @@ a.fc-btn {
   }
 
   .fc-page-num:not(.is-active):hover {
-    background-color: var(--glass-bg-hover);
+    background: var(--surface-card);
     color: var(--ink);
   }
 
   .fc-shot-img-btn:hover {
-    border-color: var(--glass-rim-hover-side);
+    border-color: var(--hairline-strong);
   }
 
   .fc-sidebar-ext-link:hover {
     color: var(--ink);
-    background-color: var(--glass-bg-hover);
+    background: var(--surface-hover);
   }
 
   .fc-sidebar-feedback-card:hover {
-    border-color: var(--glass-rim-hover-side);
-    border-top-color: var(--glass-rim-hover-top);
-    background-color: var(--glass-bg-hover);
-    box-shadow: var(--glass-shadow-card);
+    border-color: var(--hairline-strong);
+    background: var(--surface-hover);
   }
 
   .fc-sidebar-feedback-card:hover .fc-sidebar-feedback-arrow {
@@ -2565,23 +2155,22 @@ a.fc-btn {
   }
 
   .fc-feedback-kind-pill:not(.is-active):hover {
-    background-color: var(--glass-bg-hover);
-    border-color: var(--glass-rim-hover-side);
+    background: var(--surface-hover);
     color: var(--ink);
   }
 
   .fc-feedback-dropzone:not(.is-full):hover {
-    border-color: var(--glass-focus-border);
-    background-color: var(--glass-bg-hover);
+    border-color: var(--ink);
+    background: var(--surface-hover);
   }
 
   .fc-feedback-thumb-remove:hover:not(:disabled) {
-    background: rgba(15, 20, 29, 0.96);
+    background: rgba(17, 17, 17, 0.96);
   }
 
   .fc-feedback-diag-btn:hover:not(:disabled) {
-    background-color: var(--glass-bg-hover);
-    border-color: var(--glass-rim-hover-side);
+    background: var(--surface-hover);
+    border-color: var(--hairline-strong);
     color: var(--ink);
   }
 }
@@ -2633,25 +2222,16 @@ a.fc-btn {
   display: flex;
   align-items: center;
   gap: 6px;
-  padding: 4px 10px;
-  border: 1px solid var(--glass-rim-side);
-  border-top-color: var(--glass-divider-strong);
-  border-bottom-color: var(--glass-rim-bottom);
+  padding: 4px 8px;
+  border: 1px solid var(--hairline);
   border-radius: var(--radius-md);
-  background-color: var(--glass-bg-inset);
-  box-shadow: var(--glass-shadow-inset);
+  background: var(--surface-card);
   min-height: 38px;
-  transition:
-    border-color var(--dur-fast) var(--ease-out-quart),
-    box-shadow var(--dur-fast) var(--ease-out-quart),
-    background-color var(--dur-fast) var(--ease-out-quart);
 }
 
 .fc-time-pair:focus-within {
-  background-color: var(--glass-bg);
-  border-color: var(--glass-focus-border);
-  border-top-color: var(--glass-focus-rim-top);
-  box-shadow: 0 0 0 3px var(--glass-focus-ring);
+  border-color: var(--ink);
+  box-shadow: 0 0 0 2px var(--surface-soft);
 }
 
 .fc-time-select {
@@ -2682,48 +2262,38 @@ a.fc-btn {
 }
 
 .fc-time-preset-btn {
-  border: 1px solid var(--glass-rim-side);
-  border-top-color: var(--glass-rim-top);
-  background-color: var(--glass-bg);
-  background-image: var(--glass-sheen);
+  border: 1px solid var(--hairline);
+  background: var(--surface-soft);
   color: var(--muted);
-  border-radius: var(--radius-pill);
-  padding: 4px 11px;
+  border-radius: 999px;
+  padding: 4px 10px;
   font-size: 12px;
   line-height: 1.3;
   cursor: pointer;
-  box-shadow: var(--glass-shadow-pill);
   transition:
     border-color var(--dur-fast) var(--ease-out-quart),
     background-color var(--dur-fast) var(--ease-out-quart),
-    color var(--dur-fast) var(--ease-out-quart),
-    transform var(--dur-fast) var(--ease-out-quart);
-}
-
-.fc-time-preset-btn:active {
-  transform: scale(0.96);
+    color var(--dur-fast) var(--ease-out-quart);
 }
 
 .fc-time-preset-btn.is-active {
   border-color: var(--ink);
-  background-color: var(--ink);
-  background-image: none;
-  color: var(--on-primary);
+  background: var(--ink);
+  color: var(--canvas);
 }
 
 @media (hover: hover) and (pointer: fine) {
   .fc-time-preset-btn:not(.is-active):hover {
-    border-color: var(--glass-rim-hover-side);
-    border-top-color: var(--glass-rim-hover-top);
+    border-color: var(--hairline-strong);
     color: var(--ink);
   }
 }
 
 .fc-schedule-explain {
-  padding: 9px 12px;
+  padding: 9px 11px;
   border-radius: var(--radius-md);
-  border: 1px solid var(--glass-divider);
-  background-color: var(--glass-bg-soft);
+  border: 1px solid var(--hairline);
+  background: var(--surface-soft);
   color: var(--muted);
   font-size: 12.5px;
   line-height: 1.5;
@@ -2740,19 +2310,18 @@ a.fc-btn {
   display: flex;
   align-items: center;
   gap: 6px;
-  padding: 10px 20px;
-  border-bottom: 1px solid var(--glass-divider);
-  background-color: var(--glass-bg-soft);
+  padding: 10px 18px;
+  border-bottom: 1px solid var(--hairline);
+  background: var(--surface-soft);
   flex-shrink: 0;
 }
 
 .fc-feedback-tabs-bar.is-embedded {
-  border-radius: var(--radius-pill);
-  border: none;
-  background: transparent;
-  padding: 0;
-  margin-top: 4px;
-  margin-bottom: 4px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--hairline);
+  padding: 4px;
+  margin-top: 12px;
+  margin-bottom: 14px;
 }
 
 .fc-feedback-tab-btn {
@@ -2760,8 +2329,8 @@ a.fc-btn {
   align-items: center;
   justify-content: center;
   gap: 6px;
-  padding: 6px 13px;
-  border-radius: var(--radius-pill);
+  padding: 7px 12px;
+  border-radius: var(--radius-sm);
   border: 1px solid transparent;
   background: transparent;
   color: var(--muted);
@@ -2779,17 +2348,15 @@ a.fc-btn {
 }
 
 .fc-feedback-tab-btn.is-active {
-  background-color: var(--glass-bg-elevated);
-  background-image: var(--glass-sheen);
+  background: var(--canvas);
   color: var(--ink);
-  border-color: var(--glass-rim-side);
-  border-top-color: var(--glass-rim-top);
+  border-color: var(--hairline);
   font-weight: 600;
-  box-shadow: var(--glass-shadow-pill);
+  box-shadow: var(--shadow-xs);
 }
 
 .fc-feedback-tab-btn:focus-visible {
-  outline: 2px solid var(--glass-focus-rim-top);
+  outline: 2px solid var(--ink);
   outline-offset: 2px;
 }
 
@@ -3155,7 +2722,7 @@ a.fc-btn {
 }
 
 .fc-md-external-url {
-  color: var(--muted);
+  color: var(--ink-muted);
   font-family: var(--font-mono);
   font-size: 11.5px;
   font-weight: 400;
@@ -3211,8 +2778,8 @@ a.fc-btn {
   height: 72px;
   padding: 0;
   border-radius: var(--radius-md);
-  border: 1px solid var(--glass-rim-side);
-  background-color: var(--glass-bg);
+  border: 1px solid var(--hairline);
+  background: var(--canvas);
   overflow: hidden;
   cursor: pointer;
   transition: transform var(--dur-fast) var(--ease-out-quart);
@@ -3234,8 +2801,8 @@ a.fc-btn {
 .fc-thread-empty-comments {
   padding: 12px;
   border-radius: var(--radius-md);
-  border: 1px solid var(--glass-divider);
-  background-color: var(--glass-bg-soft);
+  border: 1px solid var(--hairline);
+  background: var(--canvas);
   color: var(--muted);
   font-size: 12.5px;
 }
@@ -3252,22 +2819,20 @@ a.fc-btn {
 .fc-thread-comment {
   padding: 11px 12px;
   border-radius: var(--radius-md);
-  border: 1px solid var(--glass-rim-side);
-  border-top-color: var(--glass-rim-top);
-  background-color: var(--glass-bg);
-  background-image: var(--glass-sheen);
+  border: 1px solid var(--hairline);
+  background: var(--canvas);
   display: flex;
   flex-direction: column;
   gap: 6px;
 }
 
 .fc-thread-comment.role-maintainer {
-  background-color: var(--ember-bg);
+  background: var(--ember-bg);
   border-color: var(--ember-border);
 }
 
 .fc-thread-comment.role-user {
-  background-color: var(--glass-bg-soft);
+  background: var(--surface-soft);
 }
 
 .fc-thread-comment-head {
@@ -3403,8 +2968,8 @@ a.fc-btn {
   gap: 8px 14px;
   padding: 8px 12px;
   border-radius: var(--radius-md);
-  border: 1px solid var(--glass-divider);
-  background-color: var(--glass-bg);
+  border: 1px solid var(--hairline);
+  background: var(--canvas);
   font-size: 12.5px;
   font-weight: 500;
   color: var(--ink);
@@ -3420,13 +2985,11 @@ a.fc-btn {
 .fc-cleanup-status-item {
   display: flex;
   align-items: flex-start;
-  gap: 11px;
-  padding: 10px 13px;
+  gap: 10px;
+  padding: 10px 12px;
   border-radius: var(--radius-md);
-  border: 1px solid var(--glass-rim-side);
-  border-top-color: var(--glass-rim-top);
-  background-color: var(--glass-bg);
-  background-image: var(--glass-sheen);
+  border: 1px solid var(--hairline);
+  background: var(--canvas);
   cursor: pointer;
   transition:
     background-color var(--dur-fast) var(--ease-out-quart),
@@ -3435,18 +2998,20 @@ a.fc-btn {
 
 .fc-cleanup-status-item input[type='checkbox'] {
   margin-top: 2px;
+  width: 15px;
+  height: 15px;
+  accent-color: var(--ink);
+  flex-shrink: 0;
 }
 
 .fc-cleanup-status-item.is-checked {
-  background-color: var(--glass-bg-selected);
-  border-color: var(--glass-rim-hover-side);
-  border-top-color: var(--glass-rim-hover-top);
+  background: var(--surface-soft);
+  border-color: var(--hairline-strong);
 }
 
 @media (hover: hover) and (pointer: fine) {
   .fc-cleanup-status-item:hover {
-    border-color: var(--glass-rim-hover-side);
-    border-top-color: var(--glass-rim-hover-top);
+    border-color: var(--hairline-strong);
   }
 }
 
@@ -3462,13 +3027,10 @@ a.fc-btn {
   align-items: center;
   gap: 6px;
   height: 26px;
-  padding: 0 10px;
-  border-radius: var(--radius-pill);
-  border: 1px solid var(--glass-rim-side);
-  border-top-color: var(--glass-rim-top);
-  background-color: var(--glass-bg);
-  background-image: var(--glass-sheen);
-  box-shadow: var(--glass-shadow-pill);
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px solid var(--hairline);
+  background: var(--surface-soft);
   color: var(--muted);
   font-size: 11.5px;
   font-weight: 500;
@@ -3477,23 +3039,18 @@ a.fc-btn {
   transition:
     background-color var(--dur-fast) var(--ease-out-quart),
     border-color var(--dur-fast) var(--ease-out-quart),
-    color var(--dur-fast) var(--ease-out-quart),
-    transform var(--dur-fast) var(--ease-out-quart);
-}
-
-.fc-sidebar-version-pill:active {
-  transform: scale(0.96);
+    color var(--dur-fast) var(--ease-out-quart);
 }
 
 .fc-sidebar-version-pill.has-update {
   border-color: var(--warn-border);
-  background-color: var(--warn-bg);
+  background: var(--warn-bg);
   color: var(--ink);
   font-weight: 600;
 }
 
 .fc-sidebar-version-pill:focus-visible {
-  outline: 2px solid var(--glass-focus-rim-top);
+  outline: 2px solid var(--ink);
   outline-offset: 2px;
 }
 
@@ -3501,7 +3058,7 @@ a.fc-btn {
   width: 6px;
   height: 6px;
   border-radius: 50%;
-  background: var(--ember-vivid);
+  background: var(--flame, #f97316);
   flex-shrink: 0;
 }
 
@@ -3512,14 +3069,10 @@ a.fc-btn {
 }
 
 .fc-update-hero {
-  border: 1px solid var(--glass-rim-side);
-  border-top-color: var(--glass-rim-top);
-  border-bottom-color: var(--glass-rim-bottom);
-  border-radius: var(--radius-lg);
-  background-color: var(--glass-bg);
-  background-image: var(--glass-sheen);
-  box-shadow: var(--glass-shadow-card);
-  padding: 15px 16px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-lg, 12px);
+  background: var(--surface-soft);
+  padding: 14px 16px;
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -3562,7 +3115,7 @@ a.fc-btn {
   font-size: 12px;
   color: var(--muted);
   padding-top: 8px;
-  border-top: 1px solid var(--glass-divider);
+  border-top: 1px solid var(--hairline-soft);
 }
 
 .fc-update-guard-banner {
@@ -3572,7 +3125,7 @@ a.fc-btn {
   padding: 11px 13px;
   border-radius: var(--radius-md);
   border: 1px solid var(--warn-border);
-  background-color: var(--warn-bg);
+  background: var(--warn-bg);
   color: var(--ink);
   font-size: 12.5px;
 }
@@ -3584,14 +3137,10 @@ a.fc-btn {
 }
 
 .fc-update-section {
-  border: 1px solid var(--glass-rim-side);
-  border-top-color: var(--glass-rim-top);
-  border-bottom-color: var(--glass-rim-bottom);
-  border-radius: var(--radius-lg);
-  background-color: var(--glass-bg);
-  background-image: var(--glass-sheen);
-  box-shadow: var(--shadow-xs);
-  padding: 15px 16px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-lg, 12px);
+  background: var(--canvas);
+  padding: 14px 16px;
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -3688,8 +3237,8 @@ a.fc-btn {
   display: block;
   padding: 6px 9px;
   border-radius: var(--radius-sm);
-  border: 1px solid var(--glass-divider);
-  background-color: var(--glass-bg-inset);
+  border: 1px solid var(--hairline-soft);
+  background: var(--canvas);
   color: var(--body);
   font-size: 11.5px;
   word-break: break-all;
@@ -3755,9 +3304,9 @@ a.fc-btn {
 }
 
 .fc-update-changelog-item {
-  border: 1px solid var(--glass-divider);
+  border: 1px solid var(--hairline-soft);
   border-radius: var(--radius-md);
-  background-color: var(--glass-bg-soft);
+  background: var(--surface-soft);
   padding: 10px 12px;
   display: flex;
   flex-direction: column;
@@ -3765,10 +3314,8 @@ a.fc-btn {
 }
 
 .fc-update-changelog-item.is-new {
-  border-color: var(--glass-rim-side);
-  border-top-color: var(--glass-rim-top);
-  background-color: var(--glass-bg-elevated);
-  background-image: var(--glass-sheen);
+  border-color: var(--hairline-strong);
+  background: var(--canvas);
 }
 
 .fc-update-changelog-head {

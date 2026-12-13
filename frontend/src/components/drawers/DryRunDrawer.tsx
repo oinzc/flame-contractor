@@ -332,7 +332,7 @@ function DryRunContent({
                           <span style={{ fontWeight: 600 }}>{item.label}</span>
                           <code
                             className="fc-mono"
-                            style={{ fontSize: 11.5, color: 'var(--muted)' }}
+                            style={{ fontSize: 11.5, color: 'var(--text-muted)' }}
                           >
                             {item.key}
                           </code>
@@ -342,7 +342,7 @@ function DryRunContent({
                             className="fc-mono"
                             style={{
                               fontSize: 11.5,
-                              color: 'var(--body)',
+                              color: 'var(--text-secondary)',
                               marginTop: 2,
                               wordBreak: 'break-all',
                             }}
@@ -362,8 +362,15 @@ function DryRunContent({
 
           {/* Persistent Selector Override Card */}
           <section
-            className="fc-card"
-            style={{ padding: '13px 15px', gap: 10 }}
+            style={{
+              border: '1px solid var(--hairline)',
+              borderRadius: 'var(--radius-md)',
+              padding: '12px 14px',
+              background: 'var(--surface-soft)',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 10,
+            }}
           >
             <div
               style={{

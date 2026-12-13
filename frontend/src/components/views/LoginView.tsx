@@ -1,19 +1,12 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react'
+import { useEffect, useState, type FormEvent } from 'react'
 import { api, ApiError, setToken } from '../../api.ts'
 import type { ThemePreference } from '../../lib/theme.ts'
-import type { User } from '../../types.ts'
-import { GlassButton } from '../liquid-glass/glass-button.tsx'
-import type * as SweepModule from '../liquid-glass/glass-sweep.ts'
 import { ThemeSwitcher } from '../ui/ThemeSwitcher.tsx'
 
 export interface LoginViewProps {
   themePreference: ThemePreference
   onChangeTheme: (next: ThemePreference) => void
-  onAuthed: (
-    user?: User,
-    sourceElement?: HTMLElement | null,
-    loadedSweep?: typeof SweepModule | null,
-  ) => void
+  onAuthed: () => void
 }
 
 export function LoginView({
@@ -33,28 +26,6 @@ export function LoginView({
   const [recoveryOpen, setRecoveryOpen] = useState(false)
   const [recoveryNotice, setRecoveryNotice] = useState<string | null>(null)
   const [recoveryBusy, setRecoveryBusy] = useState(false)
-  const submitButtonRef = useRef<HTMLButtonElement>(null)
-  const sweepModuleRef = useRef<typeof SweepModule | null>(null)
-
-  useEffect(() => {
-    const button = submitButtonRef.current
-    if (!button || needsSetup === null) return undefined
-    let active = true
-    let cancelWarm: (() => void) | undefined
-    void import('../liquid-glass/glass-sweep.ts')
-      .then((mod) => {
-        if (!active) return
-        sweepModuleRef.current = mod
-        cancelWarm = mod.warmSweep(button, 'center')
-      })
-      .catch(() => {
-        /* graceful fallback */
-      })
-    return () => {
-      active = false
-      cancelWarm?.()
-    }
-  }, [needsSetup])
 
   useEffect(() => {
     let active = true
@@ -93,7 +64,6 @@ export function LoginView({
     }
 
     setSubmitting(true)
-    let succeeded = false
     try {
       const auth = needsSetup
         ? await api.authInitialize({
@@ -103,8 +73,7 @@ export function LoginView({
           })
         : await api.authLogin({ username: cleanUser, password })
       setToken(auth.token)
-      succeeded = true
-      onAuthed(auth.user, submitButtonRef.current, sweepModuleRef.current)
+      onAuthed()
     } catch (err) {
       if (needsSetup && err instanceof ApiError && err.status === 409) {
         setNeedsSetup(false)
@@ -113,7 +82,7 @@ export function LoginView({
       }
       setError(err instanceof ApiError ? err.message : '登录操作失败，请重试')
     } finally {
-      if (!succeeded) setSubmitting(false)
+      setSubmitting(false)
     }
   }
 
@@ -137,33 +106,33 @@ export function LoginView({
   return (
     <main className="fc-auth-shell">
       <section className="fc-auth-card" aria-labelledby="auth-heading">
-        <div className="fc-auth-header-row">
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
           <div className="fc-auth-brand">
             <span className="fc-auth-mark">
               <img
                 src={`${import.meta.env.BASE_URL}brand-icon-512.png`}
                 alt="焰之契约者品牌图标"
                 className="fc-auth-mark-img"
-                width={42}
-                height={42}
+                width={38}
+                height={38}
                 decoding="async"
               />
             </span>
             <div>
-              <div style={{ fontWeight: 650, fontSize: 15, letterSpacing: '-0.015em', color: 'var(--ink)' }}>
+              <div style={{ fontWeight: 600, fontSize: 15, letterSpacing: '-0.01em' }}>
                 Flame Contractor
               </div>
               <div style={{ fontSize: 12, color: 'var(--muted)' }}>本机续火工作台</div>
             </div>
           </div>
-          <ThemeSwitcher value={themePreference} onChange={onChangeTheme} compact fullWidth={false} />
+          <ThemeSwitcher value={themePreference} onChange={onChangeTheme} />
         </div>
 
         <div>
-          <h1 id="auth-heading" className="fc-auth-title">
+          <h1 id="auth-heading" style={{ fontSize: 20, fontWeight: 600, letterSpacing: '-0.02em' }}>
             {needsSetup === null ? '正在连接控制面…' : needsSetup ? '初始化本机管理员' : '登录控制台'}
           </h1>
-          <p className="fc-auth-subtitle">
+          <p style={{ fontSize: 13, color: 'var(--muted)', marginTop: 4 }}>
             {needsSetup
               ? '首次启动，请创建用于访问本机续火工作台的管理员账号。'
               : '进入单账号续火工作台，查看今日待发与复核状态。'}
@@ -248,16 +217,14 @@ export function LoginView({
             </div>
           )}
 
-          <GlassButton
-            ref={submitButtonRef}
+          <button
             type="submit"
-            material="tinted"
             className="fc-btn fc-btn-primary"
             style={{ width: '100%', marginTop: 4 }}
             disabled={needsSetup === null || submitting}
           >
             {submitting ? '正在验证…' : needsSetup ? '创建管理员并进入' : '登录'}
-          </GlassButton>
+          </button>
         </form>
 
         {needsSetup === false && (
@@ -286,19 +253,10 @@ export function LoginView({
           </div>
         )}
 
-        <div className="fc-auth-trust" aria-label="本机安全运行承诺">
-          <span className="fc-auth-trust-pill">
-            <span className="fc-auth-trust-dot" aria-hidden="true" />
-            仅监听 127.0.0.1
-          </span>
-          <span className="fc-auth-trust-pill">
-            <span className="fc-auth-trust-dot" aria-hidden="true" />
-            数据存本机 SQLite
-          </span>
-          <span className="fc-auth-trust-pill">
-            <span className="fc-auth-trust-dot is-ember" aria-hidden="true" />
-            待复核不自动重发
-          </span>
+        <div className="fc-auth-trust">
+          <span>· 仅监听 127.0.0.1</span>
+          <span>· 数据存本机 SQLite</span>
+          <span>· 待复核不自动重发</span>
         </div>
       </section>
     </main>

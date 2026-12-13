@@ -1,11 +1,9 @@
-import { useRef, type KeyboardEvent, type MouseEvent } from 'react'
+import type { MouseEvent } from 'react'
 import type { BackgroundTasksController } from '../../hooks/useBackgroundTasks.ts'
 import { isTauriDesktop, openDesktopExternalUrl } from '../../lib/desktop.ts'
 import { PROJECT_LINKS } from '../../lib/links.ts'
 import type { ThemePreference } from '../../lib/theme.ts'
 import type { Account, WorkspaceView } from '../../types.ts'
-import { GlassLens } from '../liquid-glass/glass-lens.tsx'
-import { resolveNextTabValue } from '../liquid-glass/policy.ts'
 import {
   ChevronRightIcon,
   FeedbackIcon,
@@ -64,24 +62,9 @@ export function Sidebar({
   updateAvailableVersion = null,
   unreadFeedbackCount = 0,
 }: SidebarProps) {
-  const navRefs = useRef<Map<WorkspaceView, HTMLButtonElement | null>>(new Map())
-
   function navTo(next: WorkspaceView) {
     onSelectView(next)
     onCloseMobile()
-  }
-
-  function handleNavKeyDown(event: KeyboardEvent<HTMLButtonElement>) {
-    const next = resolveNextTabValue<WorkspaceView>(
-      [{ key: 'targets' }, { key: 'jobs' }, { key: 'templates' }, { key: 'settings' }],
-      view,
-      event.key,
-      'vertical',
-    )
-    if (!next || next === view) return
-    event.preventDefault()
-    navTo(next)
-    navRefs.current.get(next)?.focus()
   }
 
   function handleExternalClick(event: MouseEvent<HTMLAnchorElement>, url: string) {
@@ -116,103 +99,61 @@ export function Sidebar({
           }}
         />
 
-        <nav
-          className="fc-nav-glass-group"
-          role="tablist"
-          aria-label="主工作区功能切换"
-          aria-orientation="vertical"
-          data-glass-host=""
-        >
-          <GlassLens value={view} orientation="vertical" />
+        <div className="fc-nav-section-label">当前抖音号工作区</div>
+        <nav className="fc-nav-list" aria-label="当前账号功能">
+          <button
+            type="button"
+            className={`fc-nav-item${view === 'targets' ? ' is-active' : ''}`}
+            onClick={() => navTo('targets')}
+          >
+            <span className="fc-nav-item-main">
+              <FlameIcon />
+              <span>续火好友</span>
+            </span>
+            {attentionCount > 0 ? (
+              <span className="fc-nav-badge is-warn">{attentionCount} 待处理</span>
+            ) : (
+              <span className="fc-nav-badge">{enabledTargetsCount}</span>
+            )}
+          </button>
 
-          <div className="fc-nav-section-label" role="presentation">当前抖音号工作区</div>
-          <div className="fc-nav-list">
-            <button
-              ref={(el) => { navRefs.current.set('targets', el) }}
-              type="button"
-              role="tab"
-              aria-selected={view === 'targets'}
-              tabIndex={view === 'targets' ? 0 : -1}
-              className={`fc-nav-item${view === 'targets' ? ' is-active' : ''}`}
-              onClick={() => navTo('targets')}
-              onKeyDown={handleNavKeyDown}
-            >
-              {view === 'targets' && (
-                <span aria-hidden="true" data-glass-highlight="" className="fc-nav-item-highlight" />
-              )}
-              <span className="fc-nav-item-main">
-                <FlameIcon />
-                <span>续火好友</span>
-              </span>
-              {attentionCount > 0 ? (
-                <span className="fc-nav-badge is-warn">{attentionCount} 待处理</span>
-              ) : (
-                <span className="fc-nav-badge">{enabledTargetsCount}</span>
-              )}
-            </button>
+          <button
+            type="button"
+            className={`fc-nav-item${view === 'jobs' ? ' is-active' : ''}`}
+            onClick={() => navTo('jobs')}
+          >
+            <span className="fc-nav-item-main">
+              <HistoryIcon />
+              <span>记录与统计</span>
+            </span>
+            <span className="fc-nav-badge">本号</span>
+          </button>
+        </nav>
 
-            <button
-              ref={(el) => { navRefs.current.set('jobs', el) }}
-              type="button"
-              role="tab"
-              aria-selected={view === 'jobs'}
-              tabIndex={view === 'jobs' ? 0 : -1}
-              className={`fc-nav-item${view === 'jobs' ? ' is-active' : ''}`}
-              onClick={() => navTo('jobs')}
-              onKeyDown={handleNavKeyDown}
-            >
-              {view === 'jobs' && (
-                <span aria-hidden="true" data-glass-highlight="" className="fc-nav-item-highlight" />
-              )}
-              <span className="fc-nav-item-main">
-                <HistoryIcon />
-                <span>记录与统计</span>
-              </span>
-              <span className="fc-nav-badge">本号</span>
-            </button>
-          </div>
+        <div className="fc-nav-section-label">全局通用（跨号共享）</div>
+        <nav className="fc-nav-list" aria-label="全局功能">
+          <button
+            type="button"
+            className={`fc-nav-item${view === 'templates' ? ' is-active' : ''}`}
+            onClick={() => navTo('templates')}
+          >
+            <span className="fc-nav-item-main">
+              <TemplateIcon />
+              <span>模板库</span>
+            </span>
+            <span className="fc-nav-badge">{templatesCount}</span>
+          </button>
 
-          <div className="fc-nav-section-label" role="presentation">全局通用（跨号共享）</div>
-          <div className="fc-nav-list">
-            <button
-              ref={(el) => { navRefs.current.set('templates', el) }}
-              type="button"
-              role="tab"
-              aria-selected={view === 'templates'}
-              tabIndex={view === 'templates' ? 0 : -1}
-              className={`fc-nav-item${view === 'templates' ? ' is-active' : ''}`}
-              onClick={() => navTo('templates')}
-              onKeyDown={handleNavKeyDown}
-            >
-              {view === 'templates' && (
-                <span aria-hidden="true" data-glass-highlight="" className="fc-nav-item-highlight" />
-              )}
-              <span className="fc-nav-item-main">
-                <TemplateIcon />
-                <span>模板库</span>
-              </span>
-              <span className="fc-nav-badge">{templatesCount}</span>
-            </button>
-
-            <button
-              ref={(el) => { navRefs.current.set('settings', el) }}
-              type="button"
-              role="tab"
-              aria-selected={view === 'settings'}
-              tabIndex={view === 'settings' ? 0 : -1}
-              className={`fc-nav-item${view === 'settings' ? ' is-active' : ''}`}
-              onClick={() => navTo('settings')}
-              onKeyDown={handleNavKeyDown}
-            >
-              {view === 'settings' && (
-                <span aria-hidden="true" data-glass-highlight="" className="fc-nav-item-highlight" />
-              )}
-              <span className="fc-nav-item-main">
-                <SettingsIcon />
-                <span>系统与调度</span>
-              </span>
-            </button>
-          </div>
+          <button
+            type="button"
+            className={`fc-nav-item${view === 'settings' ? ' is-active' : ''}`}
+            onClick={() => navTo('settings')}
+          >
+            <span className="fc-nav-item-main">
+              <SettingsIcon />
+              <span>系统与调度</span>
+            </span>
+          </button>
         </nav>
 
         <div className="fc-sidebar-spacer" />

@@ -1,5 +1,4 @@
-import { useEffect, useMemo, type ReactNode } from 'react'
-import { GlassTabs, type GlassTabOption } from '../liquid-glass/glass-tabs.tsx'
+import { useEffect, type ReactNode } from 'react'
 import { CloseIcon } from './Icons.tsx'
 
 export interface DrawerTab<K extends string = string> {
@@ -45,11 +44,6 @@ export function DrawerShell<K extends string = string>({
     return () => window.removeEventListener('keydown', handleKeyDown)
   }, [open, onClose])
 
-  const tabOptions = useMemo<GlassTabOption<K>[]>(
-    () => (tabs ?? []).map((tab) => ({ key: tab.key, label: tab.label })),
-    [tabs],
-  )
-
   if (!open) return null
 
   return (
@@ -75,16 +69,23 @@ export function DrawerShell<K extends string = string>({
           </div>
         </header>
 
-        {tabOptions.length > 0 && onTabChange && (
-          <div className="fc-drawer-tabs">
-            <GlassTabs<K>
-              items={tabOptions}
-              value={activeTab ?? null}
-              onChange={onTabChange}
-              ariaLabel={`${title}视图切换`}
-              size="sm"
-              fullWidth
-            />
+        {tabs && tabs.length > 0 && onTabChange && (
+          <div className="fc-drawer-tabs" role="tablist">
+            {tabs.map((tab) => {
+              const active = tab.key === activeTab
+              return (
+                <button
+                  key={tab.key}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  className={`fc-drawer-tab${active ? ' is-active' : ''}`}
+                  onClick={() => onTabChange(tab.key)}
+                >
+                  {tab.label}
+                </button>
+              )
+            })}
           </div>
         )}
 

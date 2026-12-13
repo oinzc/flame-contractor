@@ -1,317 +1,114 @@
 :root {
-  /* Frosted Studio Light Mode — Obsidian-Crystal Liquid Glass System */
-  --canvas: #f1f3f8;
-  --canvas-ambient:
-    radial-gradient(1200px 680px at 14% -8%, rgba(255, 255, 255, 0.96) 0%, rgba(255, 255, 255, 0) 62%),
-    radial-gradient(920px 620px at 88% 8%, rgba(203, 214, 236, 0.36) 0%, rgba(203, 214, 236, 0) 58%),
-    radial-gradient(760px 520px at 78% 96%, rgba(255, 138, 76, 0.065) 0%, rgba(255, 138, 76, 0) 58%),
-    #f1f3f8;
-  --auth-stage-ambient:
-    radial-gradient(960px 560px at 50% 18%, rgba(255, 255, 255, 0.98) 0%, rgba(255, 255, 255, 0) 66%),
-    radial-gradient(720px 480px at 22% 82%, rgba(196, 210, 238, 0.38) 0%, rgba(196, 210, 238, 0) 60%),
-    radial-gradient(640px 440px at 82% 76%, rgba(255, 90, 31, 0.07) 0%, rgba(255, 90, 31, 0) 58%),
-    #f1f3f8;
-
-  /* Translucent Crystal Surfaces */
-  --glass-bg: rgba(255, 255, 255, 0.78);
-  --glass-bg-elevated: rgba(255, 255, 255, 0.88);
-  --glass-bg-soft: rgba(248, 250, 253, 0.68);
-  --glass-bg-inset: rgba(235, 239, 247, 0.66);
-  --glass-bg-hover: rgba(255, 255, 255, 0.92);
-  --glass-bg-selected: rgba(238, 243, 252, 0.94);
-
-  /* Optical Blur & Top-Down Specular Sheen */
-  --glass-blur: blur(18px) saturate(160%);
-  --glass-blur-heavy: blur(26px) saturate(175%);
-  --glass-blur-subtle: blur(12px) saturate(145%);
-  --glass-sheen: linear-gradient(
-    180deg,
-    rgba(255, 255, 255, 0.94) 0%,
-    rgba(255, 255, 255, 0.24) 38%,
-    rgba(255, 255, 255, 0) 100%
-  );
-  --glass-sheen-strong: linear-gradient(
-    180deg,
-    rgba(255, 255, 255, 0.98) 0%,
-    rgba(255, 255, 255, 0.42) 34%,
-    rgba(255, 255, 255, 0) 100%
-  );
-
-  /* Razor-Sharp 1px Directional Glass Rims & Dividers */
-  --glass-rim-top: rgba(255, 255, 255, 0.96);
-  --glass-rim-side: rgba(15, 23, 42, 0.09);
-  --glass-rim-bottom: rgba(15, 23, 42, 0.13);
-  --glass-rim-hover-top: rgba(255, 255, 255, 1);
-  --glass-rim-hover-side: rgba(15, 23, 42, 0.16);
-  --glass-divider: rgba(15, 23, 42, 0.07);
-  --glass-divider-strong: rgba(15, 23, 42, 0.12);
-
-  /* Focus Halo */
-  --glass-focus-border: rgba(15, 23, 42, 0.48);
-  --glass-focus-rim-top: rgba(15, 23, 42, 0.62);
-  --glass-focus-ring: rgba(15, 23, 42, 0.12);
-
-  /* Legacy-Compatible Semantic Surface Aliases */
-  --surface-soft: var(--glass-bg-soft);
-  --surface-card: var(--glass-bg-inset);
-  --surface-hover: var(--glass-bg-hover);
-  --surface-selected: var(--glass-bg-selected);
-  --surface-dark: #0f141d;
+  /* Light Mode Surfaces (Cal.com + Twenty) */
+  --canvas: #ffffff;
+  --surface-soft: #f8f9fa;
+  --surface-card: #f4f5f6;
+  --surface-hover: #f1f3f5;
+  --surface-selected: #f3f5f8;
+  --surface-dark: #111111;
 
   /* Borders */
-  --hairline: rgba(15, 23, 42, 0.09);
-  --hairline-strong: rgba(15, 23, 42, 0.16);
-  --hairline-soft: rgba(15, 23, 42, 0.065);
+  --hairline: #e5e7eb;
+  --hairline-strong: #d1d5db;
+  --hairline-soft: #f1f3f5;
 
   /* Typography & Monochrome Action Layer */
-  --ink: #0f141d;
-  --primary-active: #1e2533;
-  --body: #334155;
-  --muted: #5c687c;
-  --muted-soft: #8592a6;
+  --ink: #111111;
+  --primary-active: #262626;
+  --body: #374151;
+  --muted: #6b7280;
+  --muted-soft: #9ca3af;
   --on-primary: #ffffff;
 
-  /* Liquid Glass Controls & Overlays */
-  --switch-off: rgba(15, 23, 42, 0.13);
-  --switch-off-border: rgba(15, 23, 42, 0.12);
-  --switch-on: #121722;
-  --switch-on-border: rgba(255, 255, 255, 0.24);
+  /* Controls & Overlays */
+  --switch-off: #d1d5db;
   --switch-thumb: #ffffff;
-  --switch-thumb-bg: radial-gradient(
-    circle at 34% 26%,
-    #ffffff 0%,
-    #f6f8fc 58%,
-    #dde4f0 100%
-  );
-  --switch-thumb-shadow:
-    0 2px 6px rgba(15, 23, 42, 0.22),
-    0 1px 2px rgba(15, 23, 42, 0.14),
-    inset 0 1px 0 rgba(255, 255, 255, 0.98);
-  --backdrop-dim: rgba(15, 23, 42, 0.24);
-  --select-option-bg: #ffffff;
-  --select-option-ink: #0f141d;
+  --backdrop-dim: rgba(17, 17, 17, 0.22);
 
-  /* Signature Warmth: Restrained Ember Orange for Spark Badges & Active Flame Accents */
+  /* Single Signature Warmth: Official Spark Count Pill Only */
   --ember: #ea580c;
-  --ember-vivid: #ff5a1f;
-  --ember-bg: rgba(255, 90, 31, 0.09);
-  --ember-border: rgba(255, 90, 31, 0.28);
+  --ember-bg: #fff7ed;
+  --ember-border: #fed7aa;
 
-  /* Semantic Feedback (Refractive Tinted Glass) */
-  --ok: #047857;
-  --ok-bg: rgba(16, 185, 129, 0.11);
-  --ok-border: rgba(16, 185, 129, 0.28);
+  /* Semantic Feedback */
+  --ok: #059669;
+  --ok-bg: #ecfdf5;
+  --ok-border: #a7f3d0;
 
   --warn: #b45309;
-  --warn-ink: #78350f;
-  --warn-bg: rgba(245, 158, 11, 0.12);
-  --warn-border: rgba(217, 119, 6, 0.28);
+  --warn-ink: #92400e;
+  --warn-bg: #fffbeb;
+  --warn-border: #fde68a;
 
   --err: #dc2626;
-  --err-bg: rgba(239, 68, 68, 0.1);
-  --err-border: rgba(239, 68, 68, 0.26);
+  --err-bg: #fef2f2;
+  --err-border: #fecaca;
 
   /* Radii */
-  --radius-xs: 6px;
-  --radius-sm: 8px;
-  --radius-md: 11px;
-  --radius-lg: 16px;
-  --radius-xl: 22px;
+  --radius-xs: 4px;
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
+  --radius-xl: 16px;
   --radius-pill: 9999px;
 
-  /* Layered Crystal Elevation Shadows */
-  --shadow-xs:
-    0 1px 2px rgba(15, 23, 42, 0.06),
-    inset 0 1px 0 rgba(255, 255, 255, 0.92);
-  --shadow-sm:
-    0 8px 24px rgba(15, 23, 42, 0.08),
-    0 2px 6px rgba(15, 23, 42, 0.05),
-    inset 0 1px 0 rgba(255, 255, 255, 0.96);
-  --glass-shadow-card:
-    0 8px 24px rgba(15, 23, 42, 0.055),
-    0 1px 2px rgba(15, 23, 42, 0.05),
-    inset 0 1px 0 rgba(255, 255, 255, 0.96),
-    inset 0 -1px 0 rgba(15, 23, 42, 0.04);
-  --glass-shadow-card-hover:
-    0 12px 30px rgba(15, 23, 42, 0.085),
-    0 2px 6px rgba(15, 23, 42, 0.06),
-    inset 0 1px 0 rgba(255, 255, 255, 1),
-    inset 0 -1px 0 rgba(15, 23, 42, 0.05);
-  --glass-shadow-float:
-    0 24px 56px rgba(15, 23, 42, 0.13),
-    0 4px 14px rgba(15, 23, 42, 0.06),
-    inset 0 1px 0 rgba(255, 255, 255, 0.98),
-    inset 0 -1px 0 rgba(15, 23, 42, 0.05);
-  --shadow-drawer:
-    -14px 0 40px rgba(15, 23, 42, 0.1),
-    inset 1px 0 0 rgba(255, 255, 255, 0.92),
-    inset 0 1px 0 rgba(255, 255, 255, 0.96);
-  --glass-shadow-inset:
-    inset 0 1px 2px rgba(15, 23, 42, 0.06),
-    inset 0 -1px 0 rgba(255, 255, 255, 0.88);
-  --glass-shadow-pill:
-    0 2px 8px rgba(15, 23, 42, 0.06),
-    0 1px 2px rgba(15, 23, 42, 0.04),
-    inset 0 1px 0 rgba(255, 255, 255, 0.96),
-    inset 0 -1px 0 rgba(15, 23, 42, 0.04);
+  /* Shadows */
+  --shadow-xs: 0 1px 2px rgba(17, 17, 17, 0.04);
+  --shadow-sm: 0 4px 12px rgba(17, 17, 17, 0.07);
+  --shadow-drawer: -8px 0 28px rgba(17, 17, 17, 0.08);
 
   /* Motion (< 300ms ease-out only) */
   --ease-out-quart: cubic-bezier(0.16, 1, 0.3, 1);
-  --ease-spring: cubic-bezier(0.22, 1, 0.36, 1);
   --dur-fast: 140ms;
-  --dur-base: 200ms;
+  --dur-base: 190ms;
 
   /* Fonts */
   --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 }
 
-/* Pure Obsidian-Crystal Dark Mode (Apple iOS 26 Liquid Glass — zero muddy brown/neon) */
+/* Crisp Neutral Slate Dark Mode (Linear / Cal.com Dark — zero industrial mud) */
 :root[data-theme='dark'] {
-  --canvas: #07080b;
-  --canvas-ambient:
-    radial-gradient(1100px 620px at 18% -10%, rgba(190, 208, 245, 0.055) 0%, rgba(190, 208, 245, 0) 60%),
-    radial-gradient(840px 560px at 88% 6%, rgba(140, 162, 210, 0.04) 0%, rgba(140, 162, 210, 0) 58%),
-    radial-gradient(640px 440px at 86% 96%, rgba(255, 90, 31, 0.042) 0%, rgba(255, 90, 31, 0) 56%),
-    #07080b;
-  --auth-stage-ambient:
-    radial-gradient(860px 480px at 50% 18%, rgba(210, 224, 255, 0.075) 0%, rgba(210, 224, 255, 0) 64%),
-    radial-gradient(620px 420px at 20% 80%, rgba(148, 168, 214, 0.05) 0%, rgba(148, 168, 214, 0) 58%),
-    radial-gradient(540px 380px at 80% 78%, rgba(255, 90, 31, 0.065) 0%, rgba(255, 90, 31, 0) 58%),
-    #07080b;
+  --canvas: #0f1012;
+  --surface-soft: #16181c;
+  --surface-card: #1e2126;
+  --surface-hover: #252930;
+  --surface-selected: #1f252e;
+  --surface-dark: #090a0b;
 
-  /* Translucent Obsidian-Crystal Surfaces */
-  --glass-bg: rgba(19, 22, 29, 0.72);
-  --glass-bg-elevated: rgba(23, 27, 36, 0.82);
-  --glass-bg-soft: rgba(14, 17, 23, 0.62);
-  --glass-bg-inset: rgba(7, 9, 13, 0.56);
-  --glass-bg-hover: rgba(33, 38, 49, 0.78);
-  --glass-bg-selected: rgba(40, 47, 62, 0.76);
+  --hairline: #2a2e36;
+  --hairline-strong: #3b404b;
+  --hairline-soft: #1c1f25;
 
-  /* Optical Blur & Top-Down Specular Sheen */
-  --glass-blur: blur(18px) saturate(145%);
-  --glass-blur-heavy: blur(26px) saturate(155%);
-  --glass-blur-subtle: blur(12px) saturate(135%);
-  --glass-sheen: linear-gradient(
-    180deg,
-    rgba(255, 255, 255, 0.085) 0%,
-    rgba(255, 255, 255, 0.015) 38%,
-    rgba(255, 255, 255, 0) 100%
-  );
-  --glass-sheen-strong: linear-gradient(
-    180deg,
-    rgba(255, 255, 255, 0.13) 0%,
-    rgba(255, 255, 255, 0.03) 34%,
-    rgba(255, 255, 255, 0) 100%
-  );
+  --ink: #f4f4f5;
+  --primary-active: #e4e4e7;
+  --body: #d4d4d8;
+  --muted: #9ca3af;
+  --muted-soft: #71717a;
+  --on-primary: #111111;
 
-  /* Razor-Sharp 1px Directional Glass Rims & Dividers */
-  --glass-rim-top: rgba(255, 255, 255, 0.22);
-  --glass-rim-side: rgba(255, 255, 255, 0.08);
-  --glass-rim-bottom: rgba(255, 255, 255, 0.12);
-  --glass-rim-hover-top: rgba(255, 255, 255, 0.34);
-  --glass-rim-hover-side: rgba(255, 255, 255, 0.15);
-  --glass-divider: rgba(255, 255, 255, 0.07);
-  --glass-divider-strong: rgba(255, 255, 255, 0.13);
+  --switch-off: #3f3f46;
+  --switch-thumb: #0f1012;
+  --backdrop-dim: rgba(0, 0, 0, 0.58);
 
-  /* Focus Halo */
-  --glass-focus-border: rgba(255, 255, 255, 0.36);
-  --glass-focus-rim-top: rgba(255, 255, 255, 0.56);
-  --glass-focus-ring: rgba(255, 255, 255, 0.14);
-
-  /* Legacy-Compatible Semantic Surface Aliases */
-  --surface-soft: var(--glass-bg-soft);
-  --surface-card: var(--glass-bg-inset);
-  --surface-hover: var(--glass-bg-hover);
-  --surface-selected: var(--glass-bg-selected);
-  --surface-dark: #050608;
-
-  /* Borders */
-  --hairline: rgba(255, 255, 255, 0.085);
-  --hairline-strong: rgba(255, 255, 255, 0.16);
-  --hairline-soft: rgba(255, 255, 255, 0.065);
-
-  /* Crisp High-Contrast Typography */
-  --ink: #f5f7fa;
-  --primary-active: #e2e6ef;
-  --body: #d5dbe6;
-  --muted: #98a2b3;
-  --muted-soft: #6c7587;
-  --on-primary: #090b0f;
-
-  /* Liquid Glass Controls & Overlays */
-  --switch-off: rgba(255, 255, 255, 0.11);
-  --switch-off-border: rgba(255, 255, 255, 0.14);
-  --switch-on: rgba(244, 247, 252, 0.92);
-  --switch-on-border: rgba(255, 255, 255, 0.65);
-  --switch-thumb: #090b0f;
-  --switch-thumb-bg: radial-gradient(
-    circle at 34% 26%,
-    rgba(255, 255, 255, 0.98) 0%,
-    rgba(226, 232, 244, 0.9) 60%,
-    rgba(184, 194, 212, 0.85) 100%
-  );
-  --switch-thumb-shadow:
-    0 2px 8px rgba(0, 0, 0, 0.52),
-    0 1px 2px rgba(0, 0, 0, 0.38),
-    inset 0 1px 0 rgba(255, 255, 255, 0.95);
-  --backdrop-dim: rgba(3, 4, 7, 0.64);
-  --select-option-bg: #13161d;
-  --select-option-ink: #f5f7fa;
-
-  /* Signature Warmth: Restrained Ember Orange */
   --ember: #fb923c;
-  --ember-vivid: #ff5a1f;
-  --ember-bg: rgba(255, 90, 31, 0.15);
-  --ember-border: rgba(251, 146, 60, 0.34);
+  --ember-bg: rgba(234, 88, 12, 0.14);
+  --ember-border: rgba(251, 146, 60, 0.32);
 
-  /* Semantic Feedback */
   --ok: #34d399;
   --ok-bg: rgba(16, 185, 129, 0.14);
   --ok-border: rgba(52, 211, 153, 0.3);
 
   --warn: #fbbf24;
   --warn-ink: #fde68a;
-  --warn-bg: rgba(245, 158, 11, 0.14);
+  --warn-bg: rgba(245, 158, 11, 0.13);
   --warn-border: rgba(251, 191, 36, 0.28);
 
   --err: #f87171;
-  --err-bg: rgba(239, 68, 68, 0.15);
+  --err-bg: rgba(239, 68, 68, 0.14);
   --err-border: rgba(248, 113, 113, 0.3);
 
-  /* Layered Obsidian-Crystal Elevation Shadows */
-  --shadow-xs:
-    0 2px 6px rgba(0, 0, 0, 0.42),
-    inset 0 1px 0 rgba(255, 255, 255, 0.16);
-  --shadow-sm:
-    0 10px 28px rgba(0, 0, 0, 0.52),
-    0 2px 6px rgba(0, 0, 0, 0.38),
-    inset 0 1px 0 rgba(255, 255, 255, 0.2);
-  --glass-shadow-card:
-    0 12px 32px rgba(0, 0, 0, 0.44),
-    0 1px 2px rgba(0, 0, 0, 0.34),
-    inset 0 1px 0 rgba(255, 255, 255, 0.2),
-    inset 0 -1px 0 rgba(255, 255, 255, 0.06);
-  --glass-shadow-card-hover:
-    0 16px 40px rgba(0, 0, 0, 0.56),
-    0 2px 8px rgba(0, 0, 0, 0.42),
-    inset 0 1px 0 rgba(255, 255, 255, 0.3),
-    inset 0 -1px 0 rgba(255, 255, 255, 0.09);
-  --glass-shadow-float:
-    0 28px 64px rgba(0, 0, 0, 0.68),
-    0 6px 18px rgba(0, 0, 0, 0.46),
-    inset 0 1px 0 rgba(255, 255, 255, 0.24),
-    inset 0 -1px 0 rgba(255, 255, 255, 0.08);
-  --shadow-drawer:
-    -18px 0 52px rgba(0, 0, 0, 0.66),
-    inset 1px 0 0 rgba(255, 255, 255, 0.16),
-    inset 0 1px 0 rgba(255, 255, 255, 0.2);
-  --glass-shadow-inset:
-    inset 0 1px 3px rgba(0, 0, 0, 0.48),
-    inset 0 -1px 0 rgba(255, 255, 255, 0.07);
-  --glass-shadow-pill:
-    0 4px 12px rgba(0, 0, 0, 0.36),
-    0 1px 2px rgba(0, 0, 0, 0.28),
-    inset 0 1px 0 rgba(255, 255, 255, 0.18),
-    inset 0 -1px 0 rgba(255, 255, 255, 0.06);
+  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.38);
+  --shadow-sm: 0 6px 18px rgba(0, 0, 0, 0.48);
+  --shadow-drawer: -8px 0 28px rgba(0, 0, 0, 0.55);
 }

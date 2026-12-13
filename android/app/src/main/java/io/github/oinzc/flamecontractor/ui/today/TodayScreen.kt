@@ -178,10 +178,6 @@ import io.github.oinzc.flamecontractor.ui.shell.SettingsSection
 import io.github.oinzc.flamecontractor.ui.shell.accountStatusStyle
 import io.github.oinzc.flamecontractor.ui.shell.accountStatusTone
 import io.github.oinzc.flamecontractor.ui.theme.FlameThemeTokens
-import io.github.oinzc.flamecontractor.ui.theme.liquidglass.LiquidGlassButtonGroup
-import io.github.oinzc.flamecontractor.ui.theme.liquidglass.LiquidGlassGroupDivider
-import io.github.oinzc.flamecontractor.ui.theme.liquidglass.liquidCrystalSurface
-import io.github.oinzc.flamecontractor.ui.theme.liquidglass.liquidFocusRing
 import io.github.oinzc.flamecontractor.ui.theme.liquidglass.LiquidGlassSlideToConfirm
 import java.io.File
 import java.time.Instant
@@ -590,19 +586,10 @@ private fun TodayPersistentTopBar(
                 modifier = Modifier.weight(1f),
                 contentAlignment = Alignment.CenterStart,
             ) {
-                val isDark = FlameThemeTokens.isDark
-                val accountPillShape = RoundedCornerShape(999.dp)
                 Row(
                     modifier = Modifier
                         .flamePressScale(interactionSource = switcherInteraction)
-                        .liquidCrystalSurface(
-                            shape = accountPillShape,
-                            isDark = isDark,
-                            baseColor = if (isDark) Color(0xFF151923) else Color(0xFFFFFFFF),
-                            elevated = true,
-                            shadowElevation = if (isDark) 0.dp else 4.dp,
-                        )
-                        .liquidFocusRing(interactionSource = switcherInteraction, shape = accountPillShape, isDark = isDark)
+                        .clip(RoundedCornerShape(999.dp))
                         .clickable(
                             interactionSource = switcherInteraction,
                             indication = null,
@@ -612,18 +599,18 @@ private fun TodayPersistentTopBar(
                                 onOpenAccountSwitcher()
                             },
                         )
-                        .heightIn(min = if (isShortLandscape) 34.dp else 40.dp)
-                        .padding(start = 13.dp, end = 10.dp, top = 6.dp, bottom = 6.dp)
+                        .heightIn(min = iconButtonSize)
+                        .padding(start = 2.dp, end = 8.dp, top = 6.dp, bottom = 6.dp)
                         .semantics {
                             role = Role.Button
                             contentDescription = "当前账号 $displayName，点击切换或管理"
                         },
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(7.dp),
                 ) {
                     Box(
                         modifier = Modifier
-                            .size(7.dp)
+                            .size(6.5.dp)
                             .clip(CircleShape)
                             .background(dotColor),
                     )
@@ -640,7 +627,7 @@ private fun TodayPersistentTopBar(
                     Icon(
                         imageVector = Icons.Outlined.KeyboardArrowDown,
                         contentDescription = null,
-                        tint = palette.inkSecondary,
+                        tint = palette.inkTertiary,
                         modifier = Modifier.size(16.dp),
                     )
                 }
@@ -656,20 +643,10 @@ private fun TodayPersistentTopBar(
                 )
             } else if (!summaryPillText.isNullOrBlank()) {
                 val pillInteraction = remember { MutableInteractionSource() }
-                val isDark = FlameThemeTokens.isDark
-                val summaryShape = RoundedCornerShape(999.dp)
                 Row(
                     modifier = Modifier
                         .flamePressScale(interactionSource = pillInteraction)
-                        .liquidCrystalSurface(
-                            shape = summaryShape,
-                            isDark = isDark,
-                            baseColor = if (isDark) Color(0xFF151923) else Color(0xFFFFFFFF),
-                            elevated = true,
-                            accentBorder = if (hasRunningSummary) heatmap.accent.copy(alpha = 0.48f) else null,
-                            shadowElevation = if (isDark) 0.dp else 3.dp,
-                        )
-                        .liquidFocusRing(interactionSource = pillInteraction, shape = summaryShape, isDark = isDark)
+                        .clip(RoundedCornerShape(999.dp))
                         .clickable(
                             interactionSource = pillInteraction,
                             indication = null,
@@ -679,25 +656,25 @@ private fun TodayPersistentTopBar(
                                 onOpenAccountSwitcher()
                             },
                         )
-                        .heightIn(min = if (isShortLandscape) 34.dp else 40.dp)
-                        .padding(horizontal = 12.dp, vertical = 6.dp)
+                        .heightIn(min = iconButtonSize)
+                        .padding(horizontal = 8.dp, vertical = 6.dp)
                         .semantics {
                             role = Role.Button
                             contentDescription = "多账号执行状态：$summaryPillText，点击查看详情"
                         },
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
                 ) {
                     Box(
                         modifier = Modifier
-                            .size(6.dp)
+                            .size(5.5.dp)
                             .clip(CircleShape)
                             .background(if (hasRunningSummary) heatmap.accent else palette.inkTertiary),
                     )
                     Text(
                         text = summaryPillText,
                         style = MaterialTheme.typography.labelSmall,
-                        fontWeight = FontWeight.SemiBold,
+                        fontWeight = FontWeight.Medium,
                         color = if (hasRunningSummary) heatmap.accent else palette.inkSecondary,
                         maxLines = 1,
                         softWrap = false,
@@ -706,107 +683,98 @@ private fun TodayPersistentTopBar(
             }
         }
 
-        // 统一悬浮液态玻璃胶囊组（对标 liquidglass.onemorethink.dev GlassButtonGroup：反馈 | 设置）
+        // 无框 Ghost 反馈图标
         val feedbackInteraction = remember { MutableInteractionSource() }
-        val settingsInteraction = remember { MutableInteractionSource() }
         val normalizedUnread = unreadFeedbackCount.coerceAtLeast(0)
-        val groupButtonSize = if (isShortLandscape) 34.dp else 38.dp
-        LiquidGlassButtonGroup(
-            height = if (isShortLandscape) 36.dp else 42.dp,
-            horizontalPadding = 3.dp,
-        ) {
-            Box {
-                Box(
-                    modifier = Modifier
-                        .flamePressScale(interactionSource = feedbackInteraction)
-                        .size(groupButtonSize)
-                        .clip(CircleShape)
-                        .liquidFocusRing(interactionSource = feedbackInteraction, shape = CircleShape)
-                        .clickable(
-                            interactionSource = feedbackInteraction,
-                            indication = null,
-                            role = Role.Button,
-                            onClick = {
-                                haptics.performFlameLightTick()
-                                onOpenFeedback()
-                            },
-                        )
-                        .semantics {
-                            role = Role.Button
-                            contentDescription = if (normalizedUnread > 0) {
-                                "问题反馈，有 $normalizedUnread 条新回复"
-                            } else {
-                                "问题反馈"
-                            }
+        Box {
+            Box(
+                modifier = Modifier
+                    .flamePressScale(interactionSource = feedbackInteraction)
+                    .size(iconButtonSize)
+                    .clip(CircleShape)
+                    .clickable(
+                        interactionSource = feedbackInteraction,
+                        indication = null,
+                        role = Role.Button,
+                        onClick = {
+                            haptics.performFlameLightTick()
+                            onOpenFeedback()
                         },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(
-                        imageVector = Icons.Outlined.Feedback,
-                        contentDescription = null,
-                        tint = if (normalizedUnread > 0) heatmap.accent else palette.ink,
-                        modifier = Modifier.size(18.dp),
                     )
-                }
-                if (normalizedUnread > 0) {
-                    Box(
-                        modifier = Modifier
-                            .align(Alignment.TopEnd)
-                            .offset(x = (-6).dp, y = 6.dp)
-                            .size(6.5.dp)
-                            .clip(CircleShape)
-                            .background(heatmap.accent)
-                            .border(1.dp, palette.canvas, CircleShape),
-                    )
-                }
+                    .semantics {
+                        role = Role.Button
+                        contentDescription = if (normalizedUnread > 0) {
+                            "问题反馈，有 $normalizedUnread 条新回复"
+                        } else {
+                            "问题反馈"
+                        }
+                    },
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.Feedback,
+                    contentDescription = null,
+                    tint = iconTint,
+                    modifier = Modifier.size(18.dp),
+                )
             }
-
-            LiquidGlassGroupDivider(height = 18.dp)
-
-            Box {
+            if (normalizedUnread > 0) {
                 Box(
                     modifier = Modifier
-                        .flamePressScale(interactionSource = settingsInteraction)
-                        .size(groupButtonSize)
+                        .align(Alignment.TopEnd)
+                        .offset(x = (-6).dp, y = 6.dp)
+                        .size(6.dp)
                         .clip(CircleShape)
-                        .liquidFocusRing(interactionSource = settingsInteraction, shape = CircleShape)
-                        .clickable(
-                            interactionSource = settingsInteraction,
-                            indication = null,
-                            role = Role.Button,
-                            onClick = {
-                                haptics.performFlameLightTick()
-                                onOpenSettings()
-                            },
-                        )
-                        .semantics {
-                            role = Role.Button
-                            contentDescription = if (setupPendingCount > 0) {
-                                "设置与主题，还有 $setupPendingCount 项初始化待补齐"
-                            } else {
-                                "设置与主题"
-                            }
+                        .background(heatmap.accent)
+                        .border(1.dp, palette.canvas, CircleShape),
+                )
+            }
+        }
+
+        // 无框 Ghost 设置图标（有未完成初始化/权限项时附克制小圆点，不再挤占主画布）
+        val settingsInteraction = remember { MutableInteractionSource() }
+        Box {
+            Box(
+                modifier = Modifier
+                    .flamePressScale(interactionSource = settingsInteraction)
+                    .size(iconButtonSize)
+                    .clip(CircleShape)
+                    .clickable(
+                        interactionSource = settingsInteraction,
+                        indication = null,
+                        role = Role.Button,
+                        onClick = {
+                            haptics.performFlameLightTick()
+                            onOpenSettings()
                         },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(
-                        imageVector = Icons.Outlined.Settings,
-                        contentDescription = null,
-                        tint = palette.ink,
-                        modifier = Modifier.size(19.dp),
                     )
-                }
-                if (setupPendingCount > 0) {
-                    Box(
-                        modifier = Modifier
-                            .align(Alignment.TopEnd)
-                            .offset(x = (-6).dp, y = 6.dp)
-                            .size(6.dp)
-                            .clip(CircleShape)
-                            .background(if (setupRequiredPending) semantics.warning else palette.inkTertiary)
-                            .border(1.dp, palette.canvas, CircleShape),
-                    )
-                }
+                    .semantics {
+                        role = Role.Button
+                        contentDescription = if (setupPendingCount > 0) {
+                            "设置与主题，还有 $setupPendingCount 项初始化待补齐"
+                        } else {
+                            "设置与主题"
+                        }
+                    },
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.Settings,
+                    contentDescription = null,
+                    tint = iconTint,
+                    modifier = Modifier.size(19.dp),
+                )
+            }
+            if (setupPendingCount > 0) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .offset(x = (-6).dp, y = 6.dp)
+                        .size(5.5.dp)
+                        .clip(CircleShape)
+                        .background(if (setupRequiredPending) semantics.warning else palette.inkTertiary)
+                        .border(1.dp, palette.canvas, CircleShape),
+                )
             }
         }
     }

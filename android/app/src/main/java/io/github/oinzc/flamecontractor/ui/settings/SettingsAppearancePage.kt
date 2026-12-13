@@ -18,12 +18,10 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.BrightnessAuto
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.DarkMode
 import androidx.compose.material.icons.outlined.LightMode
-import androidx.compose.material.icons.outlined.NotificationsActive
 import androidx.compose.material.icons.outlined.Widgets
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -112,8 +110,6 @@ internal fun SettingsAppearancePage(
     modifier: Modifier = Modifier,
     embeddedInSplitPane: Boolean = false,
     onOpenWidgets: () -> Unit = {},
-    onReplayIntroCurtain: () -> Unit = {},
-    onPreviewGlassToast: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val haptics = LocalHapticFeedback.current
@@ -584,40 +580,7 @@ internal fun SettingsAppearancePage(
                 }
             }
 
-            // 5. 液态玻璃动效体验（不影响日常冷启动秒开）
-            FlameGroupedSection(title = "液态玻璃体验") {
-                FlameListRow(
-                    title = "体验液态玻璃开场动画",
-                    subtitle = "曜石星尘画布 + 白晶右滑探索 + 炽焰光波扫屏（日常启动仍保持秒开）",
-                    leading = {
-                        FlameRowAvatar(tone = FlameTone.EMBER) {
-                            Icon(
-                                imageVector = Icons.Outlined.AutoAwesome,
-                                contentDescription = null,
-                                modifier = Modifier.size(18.dp),
-                            )
-                        }
-                    },
-                    onClick = onReplayIntroCurtain,
-                )
-                FlameListRow(
-                    title = "预览顶部悬浮玻璃提示",
-                    subtitle = "展示 0dp 零位移悬浮折射胶囊，支持上滑或点击关闭",
-                    leading = {
-                        FlameRowAvatar(tone = FlameTone.HEALTHY) {
-                            Icon(
-                                imageVector = Icons.Outlined.NotificationsActive,
-                                contentDescription = null,
-                                modifier = Modifier.size(18.dp),
-                            )
-                        }
-                    },
-                    showDivider = false,
-                    onClick = onPreviewGlassToast,
-                )
-            }
-
-            // 6. 桌面小组件独立中心快捷入口
+            // 5. 桌面小组件独立中心快捷入口
             FlameGroupedSection(title = "桌面延伸") {
                 FlameListRow(
                     title = "桌面小组件",

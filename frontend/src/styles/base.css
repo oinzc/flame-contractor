@@ -17,7 +17,6 @@ body,
   font-size: 14px;
   line-height: 1.48;
   -webkit-font-smoothing: antialiased;
-  -moz-osx-font-smoothing: grayscale;
   text-rendering: optimizeLegibility;
 }
 
@@ -28,11 +27,6 @@ textarea {
   font-family: inherit;
   font-size: inherit;
   color: inherit;
-}
-
-select option {
-  background-color: var(--select-option-bg);
-  color: var(--select-option-ink);
 }
 
 h1,
@@ -55,31 +49,8 @@ code,
 }
 
 :focus-visible {
-  outline: 2px solid var(--glass-focus-rim-top);
+  outline: 2px solid var(--ink);
   outline-offset: 2px;
-}
-
-/* Subtle glass scrollbars (Chromium / WebKit) */
-::-webkit-scrollbar {
-  width: 8px;
-  height: 8px;
-}
-
-::-webkit-scrollbar-track {
-  background: transparent;
-}
-
-::-webkit-scrollbar-thumb {
-  background: var(--glass-divider-strong);
-  border-radius: 999px;
-  border: 2px solid transparent;
-  background-clip: padding-box;
-}
-
-::-webkit-scrollbar-thumb:hover {
-  background: var(--muted-soft);
-  border: 2px solid transparent;
-  background-clip: padding-box;
 }
 
 .fc-sr-only {

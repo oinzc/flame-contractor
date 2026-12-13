@@ -9,7 +9,6 @@ import {
   type FormEvent,
   type MouseEvent,
 } from 'react'
-import { createPortal } from 'react-dom'
 import { isTauriDesktop, openDesktopExternalUrl } from '../../lib/desktop.ts'
 import {
   FEEDBACK_LIMITS,
@@ -796,33 +795,30 @@ export function FeedbackThreadsPanel({
         </>
       )}
 
-      {lightboxUrl &&
-        typeof document !== 'undefined' &&
-        createPortal(
-          <div
-            className="fc-thread-lightbox"
-            data-feedback-lightbox
-            role="dialog"
-            aria-modal="true"
-            aria-label="图片大图预览"
+      {lightboxUrl && (
+        <div
+          className="fc-thread-lightbox"
+          data-feedback-lightbox
+          role="dialog"
+          aria-modal="true"
+          aria-label="图片大图预览"
+          onClick={() => setLightboxUrl(null)}
+        >
+          <button
+            type="button"
+            className="fc-btn fc-btn-secondary fc-btn-icon fc-thread-lightbox-close"
+            aria-label="关闭大图"
             onClick={() => setLightboxUrl(null)}
           >
-            <button
-              type="button"
-              className="fc-btn fc-btn-secondary fc-btn-icon fc-thread-lightbox-close"
-              aria-label="关闭大图"
-              onClick={() => setLightboxUrl(null)}
-            >
-              <CloseIcon width={16} height={16} />
-            </button>
-            <img
-              src={lightboxUrl}
-              alt="放大预览"
-              onClick={(e) => e.stopPropagation()}
-            />
-          </div>,
-          document.body,
-        )}
+            <CloseIcon width={16} height={16} />
+          </button>
+          <img
+            src={lightboxUrl}
+            alt="放大预览"
+            onClick={(e) => e.stopPropagation()}
+          />
+        </div>
+      )}
     </div>
   )
 }

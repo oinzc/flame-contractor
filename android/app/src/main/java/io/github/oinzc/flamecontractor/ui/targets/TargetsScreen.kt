@@ -70,7 +70,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
-import io.github.oinzc.flamecontractor.ui.theme.liquidglass.LiquidGlassSwitch
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -1468,7 +1468,7 @@ private fun TargetActionDetailContent(
                         "已暂停自动续火，保留历史审计与连签天数"
                     },
                     trailing = {
-                        LiquidGlassSwitch(
+                        Switch(
                             checked = target.enabled,
                             onCheckedChange = onToggleEnabled,
                         )
@@ -1857,7 +1857,7 @@ private fun TargetEditorSheet(
                     title = "启用自动续火",
                     subtitle = "开启后自动参与每日定时与首页续火",
                     trailing = {
-                        LiquidGlassSwitch(
+                        Switch(
                             checked = editor.enabled,
                             enabled = !busy,
                             onCheckedChange = onEnabledChanged,

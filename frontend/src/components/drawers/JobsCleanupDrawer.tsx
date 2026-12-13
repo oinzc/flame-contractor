@@ -14,7 +14,6 @@ import type {
   JobsCleanupInput,
   JobsCleanupResult,
 } from '../../types.ts'
-import { GlassSlideToConfirm } from '../liquid-glass/glass-slide-to-confirm.tsx'
 import { DrawerShell } from '../ui/DrawerShell.tsx'
 import { PillTabs, type PillTabItem } from '../ui/PillTabs.tsx'
 import { TrashIcon } from '../ui/Icons.tsx'
@@ -141,14 +140,9 @@ function JobsCleanupForm({
         parts.push(`释放 ${result.cleanedScreenshots} 张关联诊断截图`)
       }
       await onCleaned(parts.join('，'))
-      if (!signal.aborted) {
-        window.setTimeout(() => {
-          if (!signal.aborted) onClose()
-        }, 420)
-      }
+      if (!signal.aborted) onClose()
     } catch (err) {
       if (!signal.aborted) setError(err instanceof ApiError ? err.message : '批量清理历史记录失败')
-      throw err
     } finally {
       if (!signal.aborted) setExecuting(false)
     }
@@ -160,39 +154,14 @@ function JobsCleanupForm({
       preview.protectedActiveCount
     : 0
 
-  const hasEligibleMatches =
+  const canExecute =
     !loadingPreview &&
+    !executing &&
     !customDateInvalid &&
     selectedStatuses.length > 0 &&
     Boolean(preview && preview.matchedCount > 0)
 
-  const canExecute = hasEligibleMatches && !executing
-
-  const footer = (hasEligibleMatches || executing) && preview ? (
-    <div className="fc-drawer-footer-row" style={{ gap: 10 }}>
-      <button
-        type="button"
-        className="fc-btn fc-btn-secondary"
-        disabled={executing}
-        onClick={onClose}
-      >
-        取消
-      </button>
-      <div style={{ flex: 1, minWidth: 0 }}>
-        <GlassSlideToConfirm
-          size="sm"
-          tone="danger"
-          disabled={!canExecute && !executing}
-          pendingLabel="清理中…"
-          successLabel="已完成清理"
-          errorLabel="清理失败，请重试"
-          onConfirm={handleConfirmCleanup}
-        >
-          {`右滑确认清理 ${preview.matchedCount} 条历史`}
-        </GlassSlideToConfirm>
-      </div>
-    </div>
-  ) : (
+  const footer = (
     <>
       <button
         type="button"
@@ -205,10 +174,15 @@ function JobsCleanupForm({
       <button
         type="button"
         className="fc-btn fc-btn-danger"
-        disabled
+        disabled={!canExecute}
+        onClick={() => void handleConfirmCleanup()}
       >
         <TrashIcon width={14} height={14} />
-        {executing ? '清理中…' : '无可清理记录'}
+        {executing
+          ? '清理中…'
+          : preview && preview.matchedCount > 0
+            ? `确认清理 ${preview.matchedCount} 条历史`
+            : '无可清理记录'}
       </button>
     </>
   )
