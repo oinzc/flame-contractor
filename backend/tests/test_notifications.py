@@ -200,3 +200,19 @@ def test_bark_probe_rejects_false_positive_200_missing_key_and_preserves_query_p
     assert ok_biz is False
     assert "400" in detail_biz
     assert secret not in detail_biz
+
+
+def test_bark_alerts_pause_only_urgent_channels():
+    sent = []
+
+    async def sender(title, body):
+        sent.append(title)
+
+    notifier = BarkNotifier(base_url="https://api.day.app/test-device", sender=sender)
+    notifier.alerts_enabled = False
+    for level in ("critical", "timeSensitive", "passive", "active"):
+        asyncio.run(notifier.send(level, "test", level))
+    assert sent == ["passive", "active"]
+    assert notifier.enabled
+    notifier.alerts_enabled = True
+    assert asyncio.run(notifier.send("urgent", "test", "critical"))

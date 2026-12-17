@@ -956,38 +956,60 @@ def _running_attempt_job_ids(session: Session, account_ids: set[str]) -> set[str
     ).all())
 
 
-def _delete_history_rows(session: Session, jobs: list[SendJob]) -> set[tuple[str, str]]:
-    """先收集截图，再于同一事务删除子表和任务；失败时绝不碰磁盘文件。"""
-    account_by_job = {job.id: job.account_id for job in jobs}
-    refs: set[tuple[str, str]] = set()
-    for ids in batched(account_by_job, SQLITE_ID_BATCH_SIZE):
-        attempts = session.exec(
-            select(SendAttempt.job_id, SendAttempt.artifact_ref).where(
-                SendAttempt.job_id.in_(ids), SendAttempt.artifact_ref.is_not(None)
-            )
+def _releasable_screenshots(
+    session: Session, artifacts_dir: Path, jobs: list[SendJob],
+) -> set[Path]:
+    """预览与执行共用。按实际文件去重，保留未选中任务的全部截图。"""
+    selected = {job.id for job in jobs}
+    matched: set[Path] = set()
+    retained: set[Path] = set()
+    for accounts in batched({job.account_id for job in jobs}, SQLITE_ID_BATCH_SIZE):
+        rows = session.exec(
+            select(SendJob.account_id, SendAttempt.job_id, SendAttempt.artifact_ref)
+            .join(SendJob, SendAttempt.job_id == SendJob.id)
+            .where(SendJob.account_id.in_(accounts), SendAttempt.artifact_ref.is_not(None))
         )
-        refs.update((account_by_job[job_id], ref) for job_id, ref in attempts if ref)
+        for account_id, job_id, ref in rows:
+            state, path = resolve_shot_artifact(artifacts_dir, account_id, ref)
+            if state == "available" and path is not None:
+                (matched if job_id in selected else retained).add(path)
+    return matched - retained
+
+
+def _delete_history_rows(session: Session, jobs: list[SendJob]) -> None:
+    """同一事务删除子表和任务，提交失败时不碰磁盘文件。"""
+    for ids in batched([job.id for job in jobs], SQLITE_ID_BATCH_SIZE):
         session.exec(delete(SendAttempt).where(SendAttempt.job_id.in_(ids)))
         session.exec(delete(SendJob).where(SendJob.id.in_(ids)))
     session.commit()
-    return refs
 
 
 def _cleanup_history_screenshots(
-    session: Session, artifacts_dir: Path, refs: set[tuple[str, str]],
+    session: Session, artifacts_dir: Path, paths: set[Path],
 ) -> int:
-    """仅在提交后回收库中无人引用、位于本账号 shots/*.png 的孤儿截图。"""
+    """提交后再次核对引用及文件位置，文件回收失败不计入已释放数量。"""
+    if not paths:
+        return 0
+    root = artifacts_dir.resolve()
+    for account_id, ref in session.exec(
+        select(SendJob.account_id, SendAttempt.artifact_ref)
+        .join(SendJob, SendAttempt.job_id == SendJob.id)
+        .where(SendJob.account_id.in_({p.parent.parent.name for p in paths}),
+               SendAttempt.artifact_ref.is_not(None))
+    ):
+        _, retained = resolve_shot_artifact(artifacts_dir, account_id, ref)
+        if retained is not None:
+            paths.discard(retained)
     cleaned = 0
-    for account_id, ref in refs:
-        if session.exec(select(SendAttempt.id).where(SendAttempt.artifact_ref == ref)).first():
-            continue
-        state, path = resolve_shot_artifact(artifacts_dir, account_id, ref)
-        if state == "available" and path is not None:
-            try:
-                path.unlink(missing_ok=True)
+    for path in paths:
+        try:
+            rel = path.relative_to(root)
+            _, current = resolve_shot_artifact(artifacts_dir, rel.parts[0], rel.as_posix())
+            if current == path:
+                path.unlink()
                 cleaned += 1
-            except OSError:
-                pass
+        except (OSError, ValueError):
+            pass
     return cleaned
 
 
@@ -1006,8 +1028,9 @@ def delete_history_job(
         )
         if reasons:
             raise DeletionConflict(_HISTORY_PROTECTION_DETAILS[reasons[0]], reasons[0])
-        refs = _delete_history_rows(session, [job])
-    _cleanup_history_screenshots(session, artifacts_dir, refs)
+        paths = _releasable_screenshots(session, artifacts_dir, [job])
+        _delete_history_rows(session, [job])
+        _cleanup_history_screenshots(session, artifacts_dir, paths)
 
 
 def cleanup_history_jobs(
@@ -1019,7 +1042,6 @@ def cleanup_history_jobs(
     互斥优先级：全部 review → 非 review 的非终态/尝试/租约/发送占用 →
     剩余今日或未来终态 → 通过筛选的历史。dry_run 使用相同判定且不写库或磁盘。
     """
-    refs: set[tuple[str, str]] = set()
     with runtime_operation_lock(runtime_state):
         session.expire_all()
         statement = select(Account).where(Account.user_id == user_id)
@@ -1050,11 +1072,12 @@ def cleanup_history_jobs(
             elif job.status in statuses and (payload.before_date is None or job.business_date <= payload.before_date):
                 matched.append(job)
         result.matched_count = len(matched)
+        paths = _releasable_screenshots(session, artifacts_dir, matched) if matched else set()
+        result.estimated_screenshots = len(paths)
         if matched and not payload.dry_run:
-            refs = _delete_history_rows(session, matched)
+            _delete_history_rows(session, matched)
             result.deleted_count = len(matched)
-    if refs:
-        result.cleaned_screenshots = _cleanup_history_screenshots(session, artifacts_dir, refs)
+            result.cleaned_screenshots = _cleanup_history_screenshots(session, artifacts_dir, paths)
     return result
 
 

@@ -12,6 +12,7 @@ import type {
   MessageTemplate,
   SendSchedule,
 } from '../../types.ts'
+import { GlassCounter } from '../liquid-glass/glass-counter.tsx'
 import { AccountHeader } from '../shell/AccountHeader.tsx'
 import { NeedsYouBanner } from '../shell/NeedsYouBanner.tsx'
 import { PlusIcon } from '../ui/Icons.tsx'
@@ -403,7 +404,7 @@ export function TargetsWorkspaceView({
 
                         <td>
                           <span className="fc-mono" style={{ fontWeight: 600 }}>
-                            {target.streakDays} 天
+                            <GlassCounter value={target.streakDays} /> 天
                           </span>
                         </td>
 

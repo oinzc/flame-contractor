@@ -15,6 +15,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -96,6 +98,8 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -141,6 +145,7 @@ import io.github.oinzc.flamecontractor.ui.components.officialSparkKindShortLabel
 import io.github.oinzc.flamecontractor.ui.components.rememberReducedMotion
 import io.github.oinzc.flamecontractor.ui.shell.SettingsSection
 import io.github.oinzc.flamecontractor.ui.theme.FlameThemeTokens
+import io.github.oinzc.flamecontractor.ui.theme.liquidglass.LiquidGlassSwitch
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -685,6 +690,7 @@ fun TargetsScreen(
                                             item = item,
                                             showDivider = item.target.id != uiState.items.lastOrNull()?.target?.id,
                                             selected = isSelected,
+                                            onToggleEnabled = { onToggleEnabled(item.target, it) },
                                             onClick = { paneSelectedTargetId = item.target.id },
                                         )
                                     }
@@ -754,6 +760,7 @@ fun TargetsScreen(
                                 TargetGritListRow(
                                     item = item,
                                     showDivider = !last,
+                                    onToggleEnabled = { onToggleEnabled(item.target, it) },
                                     onClick = { modalDetailTargetId = item.target.id },
                                 )
                             }
@@ -970,9 +977,11 @@ private fun TargetGroupedRowSurface(
     )
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun TargetGritListRow(
     item: TargetItemUi,
+    onToggleEnabled: (Boolean) -> Unit,
     showDivider: Boolean,
     selected: Boolean = false,
     onClick: () -> Unit,
@@ -1015,8 +1024,9 @@ private fun TargetGritListRow(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .padding(end = 70.dp)
                     .clickable(onClick = onClick)
-                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                    .padding(start = 14.dp, end = 6.dp, top = 12.dp, bottom = 12.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
@@ -1032,9 +1042,9 @@ private fun TargetGritListRow(
                     modifier = Modifier.weight(1f),
                     verticalArrangement = Arrangement.spacedBy(3.dp),
                 ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
+                    FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        verticalArrangement = Arrangement.spacedBy(3.dp),
                     ) {
                         Text(
                             text = target.nicknameSnapshot,
@@ -1042,7 +1052,14 @@ private fun TargetGritListRow(
                             color = if (target.enabled) palette.ink else palette.inkSecondary,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                        FlameOfficialSparkBadge(
+                            sparkDays = target.sparkDays,
+                            sparkKind = target.sparkKind,
+                            sparkLabel = target.sparkLabel,
+                            hasOfficialSpark = item.hasOfficialSpark,
+                            litToday = item.officialSparkLitToday,
+                            compact = true,
                         )
                         if (target.conversationType == "group") {
                             FlameMiniTag(text = "群聊", tone = FlameTone.NEUTRAL)
@@ -1071,44 +1088,44 @@ private fun TargetGritListRow(
                         overflow = TextOverflow.Ellipsis,
                     )
 
-                    Text(
-                        text = subtitleLine2,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = palette.inkTertiary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-
-                Column(
-                    horizontalAlignment = Alignment.End,
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    FlameOfficialSparkBadge(
-                        sparkDays = target.sparkDays,
-                        sparkKind = target.sparkKind,
-                        sparkLabel = target.sparkLabel,
-                        hasOfficialSpark = item.hasOfficialSpark,
-                        litToday = item.officialSparkLitToday,
-                        compact = true,
-                    )
-                    item.todayStatusLabel?.let { statusText ->
-                        val statusColor = when {
-                            item.hasBlockingTodayJob -> semantics.danger
-                            item.hasSucceededTodayJob || item.officialSparkLitToday == true -> semantics.healthy
-                            !target.enabled -> palette.inkTertiary
-                            else -> palette.inkSecondary
-                        }
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
                         Text(
-                            text = statusText,
+                            text = subtitleLine2,
+                            modifier = Modifier.weight(1f, fill = false),
                             style = MaterialTheme.typography.labelSmall,
-                            color = statusColor,
+                            color = palette.inkTertiary,
                             maxLines = 1,
-                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
                         )
+                        item.todayStatusLabel?.let { statusText ->
+                            Text(
+                                text = statusText,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = when {
+                                    item.hasBlockingTodayJob -> semantics.danger
+                                    item.hasSucceededTodayJob || item.officialSparkLitToday == true -> semantics.healthy
+                                    !target.enabled -> palette.inkTertiary
+                                    else -> palette.inkSecondary
+                                },
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                     }
                 }
             }
+            LiquidGlassSwitch(
+                checked = target.enabled,
+                onCheckedChange = onToggleEnabled,
+                enabled = !item.savingEnabled,
+                modifier = Modifier
+                    .align(Alignment.CenterEnd)
+                    .padding(end = 14.dp)
+                    .semantics { contentDescription = "${target.nicknameSnapshot}的自动续火" },
+            )
         }
 
         if (showDivider) {
@@ -1468,8 +1485,9 @@ private fun TargetActionDetailContent(
                         "已暂停自动续火，保留历史审计与连签天数"
                     },
                     trailing = {
-                        Switch(
+                        LiquidGlassSwitch(
                             checked = target.enabled,
+                            enabled = !item.savingEnabled,
                             onCheckedChange = onToggleEnabled,
                         )
                     },
@@ -1857,7 +1875,7 @@ private fun TargetEditorSheet(
                     title = "启用自动续火",
                     subtitle = "开启后自动参与每日定时与首页续火",
                     trailing = {
-                        Switch(
+                        io.github.oinzc.flamecontractor.ui.theme.liquidglass.LiquidGlassSwitch(
                             checked = editor.enabled,
                             enabled = !busy,
                             onCheckedChange = onEnabledChanged,

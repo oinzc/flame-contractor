@@ -24,6 +24,7 @@ export function applyResolvedThemeToDocument(resolved: ResolvedTheme): void {
   const root = document.documentElement
   root.dataset.theme = resolved
   root.style.colorScheme = resolved
+  root.classList.toggle('dark', resolved === 'dark')
   const meta = document.querySelector('meta[name="theme-color"]')
   if (meta) {
     meta.setAttribute('content', resolved === 'dark' ? '#0f1012' : '#ffffff')

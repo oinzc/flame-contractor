@@ -665,11 +665,10 @@ private fun AppUpdateSectionCard(
                         color = palette.inkSecondary,
                     )
                 }
-                Switch(
+                io.github.oinzc.flamecontractor.ui.theme.liquidglass.LiquidGlassSwitch(
                     checked = autoCheckEnabled,
                     enabled = canManageUpdates,
                     onCheckedChange = onAutoCheckChanged,
-                    colors = settingsSwitchColors(),
                 )
             }
 
@@ -703,11 +702,10 @@ private fun AppUpdateSectionCard(
                             color = palette.inkSecondary,
                         )
                     }
-                    Switch(
+                    io.github.oinzc.flamecontractor.ui.theme.liquidglass.LiquidGlassSwitch(
                         checked = wifiPreDownloadEnabled,
                         enabled = canManageUpdates,
                         onCheckedChange = onWifiPreDownloadChanged,
-                        colors = settingsSwitchColors(),
                     )
                 }
             }

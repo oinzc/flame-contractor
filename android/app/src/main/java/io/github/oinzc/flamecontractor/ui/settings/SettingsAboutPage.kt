@@ -986,14 +986,13 @@ internal fun SettingsAboutPage(
                                 color = palette.inkSecondary,
                             )
                         }
-                        Switch(
+                        io.github.oinzc.flamecontractor.ui.theme.liquidglass.LiquidGlassSwitch(
                             checked = includeEnv,
                             enabled = !submitting,
                             onCheckedChange = { next ->
                                 includeEnv = next
                                 persistTextDraft(env = next)
                             },
-                            colors = settingsSwitchColors(),
                         )
                     }
 
@@ -1030,14 +1029,13 @@ internal fun SettingsAboutPage(
                                     color = palette.inkSecondary,
                                 )
                             }
-                            Switch(
+                            io.github.oinzc.flamecontractor.ui.theme.liquidglass.LiquidGlassSwitch(
                                 checked = includeDiagnosticLog,
                                 enabled = !submitting,
                                 onCheckedChange = { next ->
                                     includeDiagnosticLog = next
                                     persistTextDraft(diagnosticLog = next)
                                 },
-                                colors = settingsSwitchColors(),
                             )
                         }
 

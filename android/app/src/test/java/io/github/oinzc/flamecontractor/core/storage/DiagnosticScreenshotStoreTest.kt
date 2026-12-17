@@ -22,6 +22,25 @@ class DiagnosticScreenshotStoreTest {
     )
 
     @Test
+    fun cleanupRemovesOnlyPreviewedUnchangedScreenshots() {
+        val root = tempFolder.newFolder("cleanup")
+        val store = DiagnosticScreenshotStore(root)
+        store.writePngBytes("old", "attempt", minimalPngHeader)
+        val other = File(root, "notes.png").apply { writeText("keep") }
+        val before = store.historyFiles()
+        assertEquals(2, before.size)
+        val replaced = store.resolveAttemptFile("attempt")!!
+        replaced.appendBytes(byteArrayOf(1))
+        val outside = tempFolder.newFile("outside.png")
+        val invalid = HistoryScreenshot("../outside.png", outside.length(), outside.lastModified())
+        assertEquals(1, store.deleteHistoryFiles(before + invalid))
+        assertTrue(replaced.isFile)
+        assertTrue(outside.exists())
+        assertTrue(other.exists())
+        assertNull(store.resolveJobLatestFile("old"))
+    }
+
+    @Test
     fun sanitizeIdPreventsTraversalAndEnforcesSafeCharset() {
         assertEquals("attempt-abc_123", DiagnosticScreenshotStore.sanitizeId("attempt-abc_123"))
         assertEquals("etc_passwd", DiagnosticScreenshotStore.sanitizeId("../../etc/passwd"))

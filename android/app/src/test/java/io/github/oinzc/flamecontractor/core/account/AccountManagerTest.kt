@@ -28,6 +28,7 @@ import io.github.oinzc.flamecontractor.data.db.ScanRunDao
 import io.github.oinzc.flamecontractor.data.db.ScanRunEntity
 import io.github.oinzc.flamecontractor.data.db.ScanRunStatus
 import io.github.oinzc.flamecontractor.data.db.SendAttemptEntity
+import io.github.oinzc.flamecontractor.data.db.HistoryCleanupDao
 import io.github.oinzc.flamecontractor.data.db.SendJobDao
 import io.github.oinzc.flamecontractor.data.db.SendJobEntity
 import io.github.oinzc.flamecontractor.data.db.TargetDao
@@ -560,6 +561,7 @@ class AccountManagerTest {
         override fun accountDao(): AccountDao = fakeAccountDao
         override fun targetDao(): TargetDao = fakeTargetDao
         override fun templateDao(): TemplateDao = fakeTemplateDao
+        override fun historyCleanupDao(): HistoryCleanupDao = error("Not needed")
         override fun sendJobDao(): SendJobDao = fakeSendJobDao
         override fun scanRunDao(): ScanRunDao = fakeScanRunDao
 

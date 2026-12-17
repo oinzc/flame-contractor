@@ -250,6 +250,12 @@ function AuthenticatedWorkspace({
   const [snapshot, setSnapshot] = useState(createWorkspaceSnapshot)
   const { accounts, targets, templates, schedulerStatus, refreshRevision } = snapshot
   const [globalError, setGlobalError] = useState<string | null>(null)
+  const [quitBlocked, setQuitBlocked] = useState<string | null>(null)
+  useEffect(() => subscribeDesktopEvents((event) => {
+    if (event.type === 'quit-blocked') {
+      setQuitBlocked(event.payload?.message || '后台还有任务正在处理，应用已保持运行，请稍后再退出。')
+    }
+  }), [])
   const [jobsCleanupNotice, setJobsCleanupNotice] = useState<{ id: number; text: string } | null>(
     null,
   )
@@ -656,7 +662,7 @@ function AuthenticatedWorkspace({
           onCloseMobile={() => setMobileNavOpen(false)}
           onSelectAccount={(id) => {
             changeAccount(id)
-            if (view === 'templates' || view === 'settings') {
+            if (view === 'templates') {
               setView('targets')
             }
           }}
@@ -709,6 +715,12 @@ function AuthenticatedWorkspace({
             </div>
           )}
 
+          {quitBlocked && (
+            <div className="fc-alert is-warn" role="alert" style={{ margin: '12px 24px 0' }}>
+              {quitBlocked}{' '}
+              <button className="fc-btn fc-btn-ghost fc-btn-sm" type="button" onClick={() => setQuitBlocked(null)}>知道了</button>
+            </div>
+          )}
           {globalError && (
             <div className="fc-alert is-error" style={{ margin: '12px 24px 0' }}>
               {globalError}
@@ -732,7 +744,10 @@ function AuthenticatedWorkspace({
                 />
               )}
 
-              {view === 'jobs' && (
+              {view === 'jobs' && !selectedAccount && snapshot.jobsAccountId === null && (
+                <div className="fc-hint" role="status">正在读取账号…</div>
+              )}
+              {view === 'jobs' && (selectedAccount || snapshot.jobsAccountId !== null) && (
                 <JobsStatsView
                   accounts={accounts}
                   selectedAccount={selectedAccount}
@@ -764,6 +779,7 @@ function AuthenticatedWorkspace({
               {view === 'settings' && (
                 <SettingsView
                   user={currentUser}
+                  selectedAccount={selectedAccount}
                   accounts={accounts}
                   schedulerStatus={schedulerStatus}
                   desktopBootstrap={desktopBootstrap}

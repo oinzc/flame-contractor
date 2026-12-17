@@ -350,9 +350,10 @@ internal fun DrawScope.recordLiquidLayer(
     block: DrawScope.() -> Unit,
 ) {
     if (size.width <= 0 || size.height <= 0) return
+    val safeDensity = Density(density.density, density.fontScale)
     layer.record(size) {
         val prevDensity = drawContext.density
-        drawContext.density = density
+        drawContext.density = safeDensity
         try {
             this.block()
         } finally {

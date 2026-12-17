@@ -83,6 +83,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -123,6 +124,8 @@ import io.github.oinzc.flamecontractor.ui.components.FlameCard
 import io.github.oinzc.flamecontractor.ui.components.FlameEmptyStateCard
 import io.github.oinzc.flamecontractor.ui.components.FlameFeedbackTopButton
 import io.github.oinzc.flamecontractor.ui.components.FlameFilterChipItem
+import io.github.oinzc.flamecontractor.app.FlameApplication
+import io.github.oinzc.flamecontractor.domain.HistoryCleanup
 import io.github.oinzc.flamecontractor.ui.components.FlameFilterChipRow
 import io.github.oinzc.flamecontractor.ui.components.FlameFormFactor
 import io.github.oinzc.flamecontractor.ui.components.FlameGroupedSection
@@ -203,6 +206,31 @@ fun HistoryRoute(
     val snackbarHostState = remember { SnackbarHostState() }
     val coroutineScope = rememberCoroutineScope()
     var isExportingCsv by remember { mutableStateOf(false) }
+    var showCleanup by remember(accountId) { mutableStateOf(false) }
+
+    if (showCleanup) {
+        key(accountId) {
+            val cleanup = remember(database, resolvedScreenshotStore) {
+                HistoryCleanup(
+                    database,
+                    resolvedScreenshotStore,
+                    (context.applicationContext as FlameApplication).container.activeAccountStore::currentAccountId,
+                )
+            }
+            HistoryCleanupSheet(
+                accountId = accountId,
+                cleanup = cleanup,
+                snackbarHostState = snackbarHostState,
+                onDismiss = { showCleanup = false },
+                onDone = { message ->
+                    showCleanup = false
+                    viewModel.dismissJobDetail()
+                    viewModel.refresh()
+                    coroutineScope.launch { snackbarHostState.showSnackbar(message) }
+                },
+            )
+        }
+    }
 
     LaunchedEffect(accountId, accountTimezone, expectedBusinessDate) {
         if (!accountTimezone.isNullOrBlank()) {
@@ -286,6 +314,7 @@ fun HistoryRoute(
         snackbarHostState = snackbarHostState,
         isExportingCsv = isExportingCsv,
         onSelectWindowDays = viewModel::setWindowDays,
+        onCleanupClick = { showCleanup = true },
         onExportCsvClick = {
             try {
                 exportCsvLauncher.launch(viewModel.defaultExportFileName())
@@ -333,12 +362,43 @@ fun HistoryRoute(
 }
 
 @Composable
+private fun HistoryRangeControls(
+    chips: List<FlameFilterChipItem>,
+    windowDays: Int,
+    startDate: LocalDate,
+    today: LocalDate,
+    onSelectWindowDays: (Int) -> Unit,
+    onCleanupClick: () -> Unit,
+    exporting: Boolean,
+) {
+    FlameFilterChipRow(
+        items = chips,
+        selectedKey = windowDays.toString(),
+        onSelect = { key -> key.toIntOrNull()?.let(onSelectWindowDays) },
+    )
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(start = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Text(
+            text = "$startDate 至 $today\nCSV 仅导出脱敏字段",
+            style = MaterialTheme.typography.labelSmall,
+            color = FlameThemeTokens.palette.inkTertiary,
+            modifier = Modifier.weight(1f),
+        )
+        FlameTopPillButton(text = "批量清理", onClick = onCleanupClick, enabled = !exporting)
+    }
+}
+
+@Composable
 fun HistoryScreen(
     state: HistoryUiState,
     snackbarHostState: SnackbarHostState,
     isExportingCsv: Boolean,
     onSelectWindowDays: (Int) -> Unit,
     onExportCsvClick: () -> Unit,
+    onCleanupClick: () -> Unit,
     onToggleDate: (LocalDate) -> Unit,
     onClearDateFilter: () -> Unit,
     onClearAllFilters: () -> Unit,
@@ -544,18 +604,9 @@ fun HistoryScreen(
                             verticalArrangement = Arrangement.spacedBy(if (layout.isShortLandscape) 8.dp else 12.dp),
                         ) {
                             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                FlameFilterChipRow(
-                                    items = windowChips,
-                                    selectedKey = state.windowDays.toString(),
-                                    onSelect = { key ->
-                                        key.toIntOrNull()?.let(onSelectWindowDays)
-                                    },
-                                )
-                                Text(
-                                    text = "统计区间：$startDate 至 ${state.today} · CSV 导出仅含脱敏字段",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = palette.inkTertiary,
-                                    modifier = Modifier.padding(horizontal = 4.dp),
+                                HistoryRangeControls(
+                                    windowChips, state.windowDays, startDate, state.today,
+                                    onSelectWindowDays, onCleanupClick, isExportingCsv,
                                 )
                             }
 
@@ -640,18 +691,9 @@ fun HistoryScreen(
                             modifier = Modifier.padding(top = 4.dp),
                             verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
-                            FlameFilterChipRow(
-                                items = windowChips,
-                                selectedKey = state.windowDays.toString(),
-                                onSelect = { key ->
-                                    key.toIntOrNull()?.let(onSelectWindowDays)
-                                },
-                            )
-                            Text(
-                                text = "统计区间：$startDate 至 ${state.today} · CSV 导出仅含脱敏字段",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = palette.inkTertiary,
-                                modifier = Modifier.padding(horizontal = 4.dp),
+                            HistoryRangeControls(
+                                windowChips, state.windowDays, startDate, state.today,
+                                onSelectWindowDays, onCleanupClick, isExportingCsv,
                             )
                         }
 
@@ -736,18 +778,9 @@ fun HistoryScreen(
                         // 时间窗分段器 + 区间说明
                         item(key = "window_chips") {
                             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                FlameFilterChipRow(
-                                    items = windowChips,
-                                    selectedKey = state.windowDays.toString(),
-                                    onSelect = { key ->
-                                        key.toIntOrNull()?.let(onSelectWindowDays)
-                                    },
-                                )
-                                Text(
-                                    text = "统计区间：$startDate 至 ${state.today} · CSV 导出仅含脱敏字段",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = palette.inkTertiary,
-                                    modifier = Modifier.padding(horizontal = 4.dp),
+                                HistoryRangeControls(
+                                    windowChips, state.windowDays, startDate, state.today,
+                                    onSelectWindowDays, onCleanupClick, isExportingCsv,
                                 )
                             }
                         }

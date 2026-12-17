@@ -2,16 +2,12 @@ import { useState } from 'react'
 import {
   describeAccountScheduleEffect,
   describeTargetScheduleEffect,
-  formatClockHhmm,
   normalizeAccountWindowRange,
-  parseClockHhmm,
   type AccountScheduleMode,
 } from '../../lib/workspace.ts'
 import type { Account } from '../../types.ts'
+import { GlassClockReel } from '../liquid-glass/GlassClockReel.tsx'
 import { PillTabs } from './PillTabs.tsx'
-
-const HOURS = Array.from({ length: 24 }, (_, idx) => String(idx).padStart(2, '0'))
-const MINUTES = Array.from({ length: 60 }, (_, idx) => String(idx).padStart(2, '0'))
 
 interface ClockTimeSelectProps {
   id: string
@@ -30,49 +26,16 @@ function ClockTimeSelect({
   maxMinutes = 23 * 60 + 59,
   presets,
 }: ClockTimeSelectProps) {
-  const { hour, minute } = parseClockHhmm(value, '08:30')
-
-  function emit(nextHour: number, nextMinute: number) {
-    const total = Math.max(0, Math.min(maxMinutes, nextHour * 60 + nextMinute))
-    onChange(formatClockHhmm(Math.floor(total / 60), total % 60))
-  }
-
   return (
     <div className="fc-clock-field">
-      <div className="fc-label" id={`${id}-label`}>
-        {label}
-      </div>
-      <div className="fc-time-pair" role="group" aria-labelledby={`${id}-label`}>
-        <select
-          id={`${id}-hour`}
-          className="fc-time-select fc-mono"
-          aria-label={`${label}（小时）`}
-          value={String(hour).padStart(2, '0')}
-          onChange={(e) => emit(Number(e.target.value), minute)}
-        >
-          {HOURS.map((h) => (
-            <option key={h} value={h}>
-              {h} 时
-            </option>
-          ))}
-        </select>
-        <span className="fc-time-colon" aria-hidden="true">
-          :
-        </span>
-        <select
-          id={`${id}-minute`}
-          className="fc-time-select fc-mono"
-          aria-label={`${label}（分钟）`}
-          value={String(minute).padStart(2, '0')}
-          onChange={(e) => emit(hour, Number(e.target.value))}
-        >
-          {MINUTES.map((m) => (
-            <option key={m} value={m}>
-              {m} 分
-            </option>
-          ))}
-        </select>
-      </div>
+      <GlassClockReel
+        id={id}
+        label={label}
+        value={value}
+        minuteStep={1}
+        maxMinutes={maxMinutes}
+        onChange={onChange}
+      />
       {presets && presets.length > 0 && (
         <div className="fc-time-presets">
           {presets.map((preset) => (

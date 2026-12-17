@@ -905,7 +905,7 @@ private fun AccountSheetItemCard(
                     overflow = TextOverflow.Ellipsis,
                 )
             }
-            Switch(
+            io.github.oinzc.flamecontractor.ui.theme.liquidglass.LiquidGlassSwitch(
                 checked = account.enabled,
                 enabled = !busy,
                 onCheckedChange = onToggleEnabled,

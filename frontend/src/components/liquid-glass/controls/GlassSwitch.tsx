@@ -1,0 +1,284 @@
+import { useEffect, useId, useRef, useState, type PointerEvent } from 'react'
+
+import { drawTrack, scaleOptics } from './glass/draw'
+import { PRESS, pressedLens, saturate, sliderOptics, stepSpring, type Spring } from './glass/physics'
+import { useGlassCanvas } from './glass/useGlassCanvas'
+import { type Theme } from './shared'
+
+export type GlassSwitchProps = {
+  checked?: boolean
+  onChange?: (checked: boolean) => void
+  label?: string
+  ariaLabel?: string
+  description?: string
+  theme?: Theme
+  color?: string
+  size?: 'sm' | 'md' | 'lg'
+  disabled?: boolean
+  lensScale?: number
+  refraction?: number
+  knobBounce?: number
+}
+
+const TRACK = { w: 137, h: 60 }
+const KNOB = { w: 81, h: 51 }
+const PAD = (TRACK.h - KNOB.h) / 2
+const MARGIN = { x: 60, top: 50, bottom: 130 }
+const heights = { sm: 22, md: 28, lg: 36 }
+const FLICK = { speed: 0.11, window: 80 }
+
+export function GlassSwitch({
+  checked = false,
+  onChange,
+  label,
+  ariaLabel,
+  description,
+  theme,
+  color,
+  size = 'md',
+  disabled = false,
+  lensScale = 1.55,
+  refraction = 26,
+  knobBounce = 0.3,
+}: GlassSwitchProps) {
+  const id = useId()
+  const isControlled = onChange !== undefined
+  const [uncontrolledOn, setUncontrolledOn] = useState(checked)
+  const [optimisticOn, setOptimisticOn] = useState<boolean | null>(null)
+  const optimisticTimerRef = useRef(0)
+
+  const on = isControlled ? checked : uncontrolledOn
+  const visualOn = isControlled && optimisticOn !== null ? optimisticOn : on
+
+  useEffect(() => {
+    if (optimisticOn !== null && checked === optimisticOn) {
+      window.clearTimeout(optimisticTimerRef.current)
+      setOptimisticOn(null)
+    }
+  }, [checked, optimisticOn])
+
+  useEffect(() => {
+    return () => window.clearTimeout(optimisticTimerRef.current)
+  }, [])
+
+  const requestChange = (next: boolean) => {
+    if (!isControlled) {
+      setUncontrolledOn(next)
+      return
+    }
+    if (next === checked) {
+      window.clearTimeout(optimisticTimerRef.current)
+      setOptimisticOn(null)
+      return
+    }
+    window.clearTimeout(optimisticTimerRef.current)
+    setOptimisticOn(next)
+    optimisticTimerRef.current = window.setTimeout(() => {
+      setOptimisticOn(null)
+    }, 220)
+    onChange(next)
+  }
+
+  const unit = heights[size] / TRACK.h
+  const w = TRACK.w * unit
+  const h = TRACK.h * unit
+  const travel = TRACK.w - KNOB.w - PAD * 2
+
+  const sim = useRef({
+    pos: { x: on ? 1 : 0, v: 0 } as Spring,
+    press: { x: 0, v: 0 } as Spring,
+    pressed: false,
+    dragPos: null as number | null,
+  })
+  const drag = useRef<{
+    id: number
+    startX: number
+    startPos: number
+    moved: boolean
+    trail: { x: number; t: number }[]
+  } | null>(null)
+  const pointerToggled = useRef(false)
+
+  const { canvasRef, ready } = useGlassCanvas({
+    width: (TRACK.w + MARGIN.x * 2) * unit,
+    height: (TRACK.h + MARGIN.top + MARGIN.bottom) * unit,
+    unit,
+    cursorLight: true,
+    step(dt, reduced) {
+      const s = sim.current
+      const target = s.dragPos ?? (visualOn ? 1 : 0)
+      if (reduced) {
+        s.pos = { x: target, v: 0 }
+        s.press = { x: s.pressed ? 1 : 0, v: 0 }
+        return false
+      }
+      const travelling = s.dragPos === null && Math.abs(s.pos.x - target) > 0.08
+      const a =
+        s.dragPos !== null
+          ? stepSpring(s.pos, target, 40, 1, dt)
+          : stepSpring(s.pos, target, 15, 1 - knobBounce, dt)
+      const b = stepSpring(s.press, s.pressed || travelling ? 1 : 0, PRESS.omega, PRESS.zeta, dt)
+      return a || b
+    },
+    draw(bg, _fg, tokens) {
+      const s = sim.current
+      drawTrack(bg, {
+        x: MARGIN.x * unit,
+        y: (MARGIN.top + TRACK.h / 2) * unit,
+        length: w,
+        height: h,
+        fillEnd: (MARGIN.x + TRACK.w) * unit,
+        track: tokens.track,
+        accent: color ?? tokens.accent,
+        fillOpacity: saturate(s.pos.x),
+      })
+      const k = (KNOB.h * lensScale) / 120
+      const o = { ...scaleOptics(sliderOptics, k), refraction, cornerRadius: 999 }
+      const lens = pressedLens(
+        s.press.x,
+        KNOB,
+        { w: KNOB.w * lensScale, h: KNOB.h * lensScale },
+        1,
+        o,
+      )
+      return {
+        ...lens,
+        x: MARGIN.x + PAD + KNOB.w / 2 + s.pos.x * travel,
+        y: MARGIN.top + TRACK.h / 2,
+        stretchX: 1,
+        stretchY: 1,
+        shiftX: 0,
+        frostCenter: '#ffffff',
+        frostEdge: '#e9ebef',
+      }
+    },
+  })
+
+  const localX = (e: PointerEvent<HTMLButtonElement>) =>
+    e.clientX - e.currentTarget.getBoundingClientRect().left
+
+  const onPointerDown = (e: PointerEvent<HTMLButtonElement>) => {
+    if (disabled || e.button !== 0 || drag.current) return
+    e.currentTarget.setPointerCapture(e.pointerId)
+    sim.current.pressed = true
+    drag.current = {
+      id: e.pointerId,
+      startX: localX(e),
+      startPos: on ? 1 : 0,
+      moved: false,
+      trail: [{ x: localX(e), t: e.timeStamp }],
+    }
+  }
+
+  const onPointerMove = (e: PointerEvent<HTMLButtonElement>) => {
+    const d = drag.current
+    if (!d || e.pointerId !== d.id) return
+    d.trail.push({ x: localX(e), t: e.timeStamp })
+    while (d.trail.length > 2 && e.timeStamp - d.trail[0].t > FLICK.window) d.trail.shift()
+    const dx = localX(e) - d.startX
+    if (!d.moved && Math.abs(dx) < 3) return
+    d.moved = true
+    sim.current.dragPos = saturate(d.startPos + dx / (travel * unit))
+  }
+
+  const onPointerUp = (e: PointerEvent<HTMLButtonElement>) => {
+    const d = drag.current
+    if (d && e.pointerId !== d.id) return
+    drag.current = null
+    const s = sim.current
+    s.pressed = false
+    if (!d) return
+    if (e.type === 'pointercancel') {
+      s.dragPos = null
+      return
+    }
+    const first = d.trail[0]
+    const span = e.timeStamp - first.t
+    const speed = span > 0 && span <= FLICK.window * 2 ? (localX(e) - first.x) / span : 0
+    const next = !d.moved
+      ? !on
+      : Math.abs(speed) >= FLICK.speed
+        ? speed > 0
+        : (s.dragPos ?? 0) > 0.5
+    s.dragPos = null
+    pointerToggled.current = true
+    requestChange(next)
+  }
+
+  const knobW = KNOB.w * unit
+  const knobH = KNOB.h * unit
+  const padPx = PAD * unit
+  const fallbackTravelPx = Math.max(0, w - knobW - padPx * 2)
+
+  const control = (
+    <button
+      id={id}
+      type="button"
+      role="switch"
+      aria-checked={on}
+      aria-label={ariaLabel ?? label}
+      disabled={disabled}
+      data-webgl-ready={ready ? 'true' : 'false'}
+      onClick={() => {
+        if (disabled) return
+        if (!pointerToggled.current) requestChange(!on)
+        pointerToggled.current = false
+      }}
+      onPointerDown={onPointerDown}
+      onPointerMove={onPointerMove}
+      onPointerUp={onPointerUp}
+      onPointerCancel={onPointerUp}
+      className="lg-switch-btn relative shrink-0 cursor-pointer touch-none rounded-full"
+      style={{ width: w, height: h }}
+    >
+      {!ready && (
+        <span
+          aria-hidden="true"
+          className={`lg-switch-fallback${on ? ' is-on' : ''}`}
+          style={on && color ? { backgroundColor: color } : undefined}
+        >
+          <span
+            className="lg-switch-fallback-knob"
+            style={{
+              width: knobW,
+              height: knobH,
+              left: padPx,
+              top: padPx,
+              transform: `translate3d(${on ? fallbackTravelPx : 0}px, 0, 0)`,
+            }}
+          />
+        </span>
+      )}
+      <canvas
+        ref={canvasRef}
+        aria-hidden="true"
+        className="pointer-events-none absolute"
+        style={{
+          left: -MARGIN.x * unit,
+          top: -MARGIN.top * unit,
+          width: (TRACK.w + MARGIN.x * 2) * unit,
+          height: (TRACK.h + MARGIN.top + MARGIN.bottom) * unit,
+          visibility: ready ? 'visible' : 'hidden',
+        }}
+      />
+    </button>
+  )
+
+  if (!label) {
+    return (
+      <span data-theme={theme} className="inline-flex">
+        {control}
+      </span>
+    )
+  }
+
+  return (
+    <div data-theme={theme} className="inline-flex items-center gap-2.5">
+      {control}
+      <label htmlFor={id} className="lg-switch-label cursor-pointer select-none">
+        <span className="lg-switch-title">{label}</span>
+        {description && <span className="lg-switch-desc">{description}</span>}
+      </label>
+    </div>
+  )
+}

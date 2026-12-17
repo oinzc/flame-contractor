@@ -577,7 +577,12 @@ fun SettingsRoute(
                 onLaunchBackupImport = launchBackupImport,
                 onSelectBackupAccount = viewModel::onSelectBackupAccount,
                 onIncludeBackupHistoryChanged = viewModel::onIncludeBackupHistoryChanged,
-                onConfirmImportBackup = viewModel::confirmImportBackup,
+                onConfirmImportBackup = { accountId, includeHistory ->
+                    viewModel.confirmImportBackup(
+                        expectedAccountId = accountId,
+                        expectedIncludeHistory = includeHistory,
+                    )
+                },
                 onDismissBackupPreview = viewModel::dismissBackupPreviewDialog,
                 onBack = onBack,
                 embeddedInSplitPane = embeddedInSplitPane,

@@ -39,11 +39,21 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.ClipOp
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -51,6 +61,10 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.oinzc.flamecontractor.ui.theme.FlameThemeTokens
+import io.github.oinzc.flamecontractor.ui.theme.liquidglass.LiquidControlLensSpec
+import io.github.oinzc.flamecontractor.ui.theme.liquidglass.LiquidGlassRollingCounter
+import io.github.oinzc.flamecontractor.ui.theme.liquidglass.WheelDrum3DMath
+import io.github.oinzc.flamecontractor.ui.theme.liquidglass.drawUnclippedControlLens
 import java.util.Locale
 import kotlin.math.abs
 import kotlinx.coroutines.Job
@@ -349,7 +363,7 @@ fun FlameTimeWheelPickerSheet(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    Text(
+                    LiquidGlassRollingCounter(
                         text = clampedTime.toHhmm(),
                         style = MaterialTheme.typography.displaySmall.copy(
                             fontSize = 38.sp,
@@ -403,23 +417,69 @@ fun FlameTimeWheelPickerSheet(
                 }
             }
 
-            // 闹钟双滚轮主区
+            // 闹钟双滚轮主区（3D 圆柱投影滚筒 + 中央 AGSL ControlLens 凸起放大折射视窗）
+            val isDark = FlameThemeTokens.isDark
+            val accentCol = FlameThemeTokens.heatmapColors.accent
+            val frostCenterCol = if (isDark) Color(0xFF232832) else Color(0xFFFFFFFF)
+            val frostEdgeCol = if (isDark) Color(0xFF1C2029) else Color(0xFFF1F4F9)
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(WHEEL_ROW_HEIGHT * 5),
+                    .height(WHEEL_ROW_HEIGHT * 5)
+                    .drawUnclippedControlLens(
+                        overflowDp = 14.dp,
+                        captureContentAsScene = true,
+                        spec = {
+                            val hx = (size.width * 0.5f - 2.dp.toPx()).coerceAtLeast(8f)
+                            val hy = (WHEEL_ROW_HEIGHT.toPx() * 0.52f).coerceAtLeast(8f)
+                            val rad = 14.dp.toPx().coerceAtMost(hy)
+                            LiquidControlLensSpec(
+                                center = Offset(size.width * 0.5f, size.height * 0.5f),
+                                halfSize = Size(hx, hy),
+                                cornerRadiusPx = rad,
+                                bevelPx = minOf(hy * 0.92f, 18.dp.toPx()),
+                                refractPx = 9.5.dp.toPx(),
+                                magnify = 0.12f,
+                                dispersion = 0.34f,
+                                blurCenterPx = 0f,
+                                blurEdgePx = 1.1f,
+                                surfaceColor = palette.surface,
+                                frostCenterColor = frostCenterCol,
+                                frostEdgeColor = frostEdgeCol,
+                                frost = if (isDark) 0.12f else 0.08f,
+                                topReflection = 0.22f,
+                                innerShading = 0.08f,
+                                rimIntensity = if (isDark) 0.68f else 0.52f,
+                                causticStrength = 0.09f,
+                                shadowSoftnessPx = 12.dp.toPx(),
+                                shadowOffsetYPx = 5.dp.toPx(),
+                                shadowOpacity = if (isDark) 0.24f else 0.10f,
+                            )
+                        },
+                        onDrawFallbackLens = { lensSpec ->
+                            val topLeft = Offset(
+                                lensSpec.center.x - lensSpec.halfSize.width,
+                                lensSpec.center.y - lensSpec.halfSize.height,
+                            )
+                            val rectSize = Size(lensSpec.halfSize.width * 2f, lensSpec.halfSize.height * 2f)
+                            val cr = CornerRadius(lensSpec.cornerRadiusPx, lensSpec.cornerRadiusPx)
+                            drawRoundRect(
+                                color = accentCol.copy(alpha = if (isDark) 0.14f else 0.08f),
+                                topLeft = topLeft,
+                                size = rectSize,
+                                cornerRadius = cr,
+                            )
+                            drawRoundRect(
+                                color = accentCol.copy(alpha = if (isDark) 0.36f else 0.26f),
+                                topLeft = topLeft,
+                                size = rectSize,
+                                cornerRadius = cr,
+                                style = Stroke(width = 1.dp.toPx()),
+                            )
+                        },
+                    ),
                 contentAlignment = Alignment.Center,
             ) {
-                // 中央选中指示带
-                Surface(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(WHEEL_ROW_HEIGHT),
-                    shape = RoundedCornerShape(14.dp),
-                    color = palette.surfaceSubtle,
-                    border = BorderStroke(1.dp, palette.hairlineStrong),
-                ) {}
-
                 Row(
                     modifier = Modifier
                         .fillMaxSize()
@@ -441,7 +501,7 @@ fun FlameTimeWheelPickerSheet(
 
                     Text(
                         text = ":",
-                        style = MaterialTheme.typography.headlineMedium.copy(
+                        style = MaterialTheme.typography.headlineSmall.copy(
                             fontWeight = FontWeight.Bold,
                             fontFeatureSettings = "tnum",
                         ),
@@ -494,11 +554,12 @@ private fun ClockWheelColumn(
     onCenterValueChanged: (Int) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val palette = FlameThemeTokens.palette
     val haptics = LocalHapticFeedback.current
+    val reducedMotion = rememberReducedMotion()
     val coroutineScope = rememberCoroutineScope()
     val density = LocalDensity.current
     val rowHeightPx = with(density) { WHEEL_ROW_HEIGHT.toPx() }
+    val drumRadiusPx = rowHeightPx * 2.45f
     val totalCount = unitCount * WHEEL_CYCLES
     val snapFling = rememberSnapFlingBehavior(lazyListState = listState)
 
@@ -522,74 +583,127 @@ private fun ClockWheelColumn(
             }
     }
 
-    LazyColumn(
-        state = listState,
-        flingBehavior = snapFling,
-        modifier = modifier
-            .height(WHEEL_ROW_HEIGHT * 5)
-            .semantics {
-                contentDescription = "${unitLabel}滚轮选择器"
-            },
-        horizontalAlignment = Alignment.CenterHorizontally,
-    ) {
-        items(count = totalCount, key = { it }) { index ->
-            val value = index % unitCount
-            val dist = abs(index - centerItemIndex)
-            val isCenter = dist == 0
-            val itemAlpha = when (dist) {
-                0 -> 1f
-                1 -> 0.52f
-                else -> 0.24f
-            }
-            val interaction = remember { MutableInteractionSource() }
-
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(WHEEL_ROW_HEIGHT)
-                    .clip(RoundedCornerShape(10.dp))
-                    .clickable(
-                        interactionSource = interaction,
-                        indication = null,
-                        role = Role.Button,
-                        onClick = {
-                            if (!isCenter) {
-                                haptics.performFlameLightTick()
-                                coroutineScope.launch {
-                                    listState.animateScrollToItem((index - 2).coerceAtLeast(0))
-                                }
-                            }
-                        },
-                    )
-                    .alpha(itemAlpha),
-                contentAlignment = Alignment.Center,
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(3.dp),
-                ) {
-                    Text(
-                        text = String.format(Locale.US, "%02d", value),
-                        style = (if (isCenter) {
-                            MaterialTheme.typography.headlineSmall
-                        } else {
-                            MaterialTheme.typography.titleMedium
-                        }).copy(
-                            fontWeight = if (isCenter) FontWeight.Bold else FontWeight.Medium,
-                            fontFeatureSettings = "tnum",
-                        ),
-                        color = if (isCenter) palette.ink else palette.inkSecondary,
-                    )
-                    if (isCenter) {
-                        Text(
-                            text = unitLabel,
-                            style = MaterialTheme.typography.labelMedium,
-                            color = palette.inkTertiary,
-                        )
+    Box(modifier = modifier.height(WHEEL_ROW_HEIGHT * 5), contentAlignment = Alignment.Center) {
+        LazyColumn(
+            state = listState,
+            flingBehavior = snapFling,
+            modifier = Modifier
+                .fillMaxSize()
+                .drawWithContent {
+                    // Only the high-contrast copy is drawn beneath the magnifying strip.
+                    val band = WHEEL_ROW_HEIGHT.toPx() * 0.52f
+                    clipRect(top = center.y - band, bottom = center.y + band, clipOp = ClipOp.Difference) {
+                        this@drawWithContent.drawContent()
                     }
+                }
+                .semantics {
+                    contentDescription = "${unitLabel}滚轮选择器"
+                },
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            items(count = totalCount, key = { it }) { index ->
+                val value = index % unitCount
+                val dist = abs(index - centerItemIndex)
+                val isCenter = dist == 0
+                val interaction = remember { MutableInteractionSource() }
+
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(WHEEL_ROW_HEIGHT)
+                        .graphicsLayer {
+                            val layoutInfo = listState.layoutInfo
+                            val itemInfo = layoutInfo.visibleItemsInfo.firstOrNull { it.index == index }
+                            val viewportCenterPx = (layoutInfo.viewportStartOffset + layoutInfo.viewportEndOffset) * 0.5f
+                            val offsetFromCenterPx = if (itemInfo != null) {
+                                (itemInfo.offset + itemInfo.size * 0.5f) - viewportCenterPx
+                            } else {
+                                (index - centerItemIndex) * rowHeightPx
+                            }
+                            val t = WheelDrum3DMath.computeTransform(
+                                offsetFromCenterPx = offsetFromCenterPx,
+                                drumRadiusPx = drumRadiusPx,
+                                reducedMotion = reducedMotion,
+                                rowHeightPx = rowHeightPx,
+                            )
+                            translationY = t.translationYDeltaPx
+                            rotationX = t.rotationXDeg
+                            scaleX = t.scale
+                            scaleY = t.scaleY
+                            alpha = t.alpha
+                            cameraDistance = 14f * density.density
+                        }
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable(
+                            interactionSource = interaction,
+                            indication = null,
+                            role = Role.Button,
+                            onClick = {
+                                if (!isCenter) {
+                                    haptics.performFlameLightTick()
+                                    coroutineScope.launch {
+                                        listState.animateScrollToItem((index - 2).coerceAtLeast(0))
+                                    }
+                                }
+                            },
+                        ),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    WheelDigits(value, unitLabel, emphasized = false)
                 }
             }
         }
+
+        // Follow the same list's pixel offset. No second list, gestures, or accessibility targets.
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(WHEEL_ROW_HEIGHT * 1.04f)
+                .clipToBounds()
+                .clearAndSetSemantics { },
+            contentAlignment = Alignment.Center,
+        ) {
+            for (index in (centerItemIndex - 1)..(centerItemIndex + 1)) {
+                if (index !in 0 until totalCount) continue
+                Box(
+                    modifier = Modifier.graphicsLayer {
+                        val info = listState.layoutInfo
+                        val item = info.visibleItemsInfo.firstOrNull { it.index == index }
+                        alpha = if (item == null) 0f else 1f
+                        translationY = if (item == null) 0f else {
+                            item.offset + item.size * 0.5f - (info.viewportStartOffset + info.viewportEndOffset) * 0.5f
+                        }
+                    },
+                ) {
+                    WheelDigits(index % unitCount, unitLabel, emphasized = true)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun WheelDigits(value: Int, unitLabel: String, emphasized: Boolean) {
+    val palette = FlameThemeTokens.palette
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Text(
+            text = String.format(Locale.US, "%02d", value),
+            style = MaterialTheme.typography.titleLarge.copy(
+                fontSize = 21.sp,
+                fontWeight = if (emphasized) FontWeight.Bold else FontWeight.Medium,
+                fontFeatureSettings = "tnum",
+            ),
+            color = if (emphasized) palette.ink else palette.inkSecondary,
+        )
+        Text(
+            text = unitLabel,
+            style = MaterialTheme.typography.labelMedium,
+            fontWeight = if (emphasized) FontWeight.SemiBold else FontWeight.Normal,
+            color = if (emphasized) palette.inkSecondary else palette.inkTertiary.copy(alpha = 0.65f),
+        )
     }
 }
 

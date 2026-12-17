@@ -650,12 +650,23 @@
 /* Stats Strip & Settings Cards */
 .fc-stats-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: 10px;
   flex-shrink: 0;
 }
 
+@media (max-width: 1120px) {
+  .fc-stats-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .fc-stats-grid .fc-stat-card:last-child { grid-column: 1 / -1; }
+}
+
+@media (max-width: 760px) {
+  .fc-stats-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
 .fc-stat-card {
+  min-width: 0;
+  overflow-wrap: anywhere;
   border: 1px solid var(--hairline);
   border-radius: var(--radius-lg);
   padding: 10px 14px;
@@ -708,6 +719,12 @@
   gap: 14px;
   align-items: start;
 }
+
+.fc-account-schedule h2 { font-size: 15.5px; font-weight: 600; }
+.fc-account-schedule .fc-settings-row > div { min-width: 0; overflow-wrap: anywhere; }
+.fc-account-schedule fieldset { border: 0; padding: 0; margin: 0; min-width: 0; }
+.fc-account-schedule-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.fc-account-schedule-actions .fc-hint { margin-right: auto; }
 
 .fc-settings-col {
   display: flex;

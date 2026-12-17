@@ -456,6 +456,7 @@ class FlameDatabaseMigrationTest {
         override fun accountDao(): AccountDao = accountDaoImpl
         override fun targetDao(): TargetDao = targetDaoImpl
         override fun templateDao(): TemplateDao = templateDaoImpl
+        override fun historyCleanupDao(): HistoryCleanupDao = error("Not needed")
         override fun sendJobDao(): SendJobDao = emptySendJobDao
         override fun scanRunDao(): ScanRunDao = emptyScanRunDao
         override fun createInvalidationTracker(): InvalidationTracker = InvalidationTracker(this, emptyMap(), emptyMap(), "accounts")

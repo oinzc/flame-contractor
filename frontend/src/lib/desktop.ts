@@ -73,6 +73,7 @@ export interface DesktopSafeQuitResult {
 
 export type DesktopHostEvent =
   | { type: 'update-state'; payload: DesktopUpdateState }
+  | { type: 'quit-blocked'; payload: DesktopSafeQuitResult }
   | { type: 'open-update-drawer'; payload?: Record<string, unknown> }
   | { type: 'backend-reconnected'; payload: { apiBaseUrl: string; desktopToken: string } }
 
@@ -107,6 +108,18 @@ export async function setDesktopAutostart(enabled: boolean): Promise<boolean> {
   const invoke = getTauriInvoke()
   if (!invoke) return false
   return Boolean(await invoke<boolean>('set_autostart', { enabled }))
+}
+
+export async function getCloseToTray(): Promise<boolean> {
+  const invoke = getTauriInvoke()
+  if (!invoke) throw new Error('当前环境不支持托盘设置')
+  return invoke<boolean>('get_close_to_tray')
+}
+
+export async function setCloseToTray(enabled: boolean): Promise<boolean> {
+  const invoke = getTauriInvoke()
+  if (!invoke) throw new Error('当前环境不支持托盘设置')
+  return invoke<boolean>('set_close_to_tray', { enabled })
 }
 
 export async function openDesktopDataDir(): Promise<void> {

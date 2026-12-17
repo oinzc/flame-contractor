@@ -4,6 +4,7 @@ import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -12,6 +13,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -36,9 +38,11 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.GenericShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.ArrowForward
 import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
 import androidx.compose.material.icons.filled.LocalFireDepartment
 import androidx.compose.material.icons.outlined.Build
@@ -67,10 +71,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Matrix
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
@@ -81,6 +89,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.oinzc.flamecontractor.core.theme.HomeHeatmapStyle
@@ -1734,7 +1743,7 @@ private fun SimpleHeroEditorialSection(
                         verticalAlignment = Alignment.Bottom,
                         horizontalArrangement = if (leftAligned) Arrangement.Start else Arrangement.Center,
                     ) {
-                        Text(
+                        io.github.oinzc.flamecontractor.ui.theme.liquidglass.LiquidGlassRollingCounter(
                             text = numerator.toString(),
                             style = MaterialTheme.typography.displaySmall.copy(
                                 fontSize = heroNumberSize,
@@ -2286,6 +2295,42 @@ private fun SimpleForceResendGlassPill(
     }
 }
 
+// One outline and one click target. Only the neck between the two end caps
+// changes during the press, so the label and the surrounding layout stay put.
+private fun actionDropShape(apart: Float) = GenericShape { size, direction ->
+    val w = size.width
+    val h = size.height
+    val r = h / 2f
+    val dropX = w - r
+    val distance = (1.16f * h * apart).coerceAtMost((w - h).coerceAtLeast(0f))
+    val bodyX = dropX - distance
+    if (distance > h) {
+        addRoundRect(androidx.compose.ui.geometry.RoundRect(Rect(0f, 0f, bodyX + r, h), androidx.compose.ui.geometry.CornerRadius(r)))
+        addOval(Rect(w - h, 0f, w, h))
+    } else {
+        val middle = (bodyX + dropX) / 2f
+        val t = distance / h.coerceAtLeast(1f)
+        val notch = r * t * t * t
+        val handle = distance * 0.29f
+        moveTo(r, 0f)
+        lineTo(bodyX, 0f)
+        cubicTo(bodyX + handle, 0f, middle, notch, middle, notch)
+        cubicTo(middle, notch, dropX - handle, 0f, dropX, 0f)
+        arcTo(Rect(w - h, 0f, w, h), -90f, 180f, false)
+        cubicTo(dropX - handle, h, middle, h - notch, middle, h - notch)
+        cubicTo(middle, h - notch, bodyX + handle, h, bodyX, h)
+        lineTo(r, h)
+        arcTo(Rect(0f, 0f, h, h), 90f, 180f, false)
+        close()
+    }
+    if (direction == LayoutDirection.Rtl) {
+        transform(Matrix().apply {
+            translate(w, 0f)
+            scale(-1f, 1f)
+        })
+    }
+}
+
 @Composable
 private fun SimpleBottomPrimaryButton(
     actionState: SimpleActionState,
@@ -2304,7 +2349,6 @@ private fun SimpleBottomPrimaryButton(
     val interaction = remember { MutableInteractionSource() }
     val enabled = actionState !is SimpleActionState.Executing && actionState !is SimpleActionState.Submitting
     val animDuration = if (reducedMotion) 0 else 180
-    val capsuleShape = RoundedCornerShape(999.dp)
 
     val backdrop = LocalLiquidGlassBackdrop.current ?: rememberAmbientFlameBackdrop(
         isDark = isDark,
@@ -2377,7 +2421,18 @@ private fun SimpleBottomPrimaryButton(
         resolveSimplePrimaryCtaLabel(actionState = actionState, state = state)
     }
 
-    Row(
+    val pressed by interaction.collectIsPressedAsState()
+    val layoutDirection = LocalLayoutDirection.current
+    val withDrop = isSolidPrimary || actionState is SimpleActionState.AllCompletedToday
+    val apart by animateFloatAsState(
+        targetValue = if (withDrop && !pressed) 1f else 0f,
+        animationSpec = tween(if (reducedMotion) 0 else if (pressed) 115 else 240, easing = FlameMotionSpec.easeOut),
+        label = "simple_cta_drop",
+    )
+    val capsuleShape = remember(apart) {
+        if (apart == 0f) RoundedCornerShape(999.dp) else actionDropShape(apart)
+    }
+    Box(
         modifier = modifier
             .then(if (fillWidth) Modifier.fillMaxWidth() else Modifier)
             .heightIn(min = minHeightDp.dp)
@@ -2451,11 +2506,32 @@ private fun SimpleBottomPrimaryButton(
                     haptics.performFlameLightTick()
                     onClick()
                 },
-            )
-            .padding(horizontal = if (fillWidth) 20.dp else 22.dp, vertical = if (minHeightDp <= 46) 9.dp else 13.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.Center,
+            ),
+        contentAlignment = Alignment.Center,
     ) {
+        if (withDrop) {
+            Icon(
+                imageVector = Icons.AutoMirrored.Outlined.ArrowForward,
+                contentDescription = null,
+                tint = contentColor,
+                modifier = Modifier
+                    .align(Alignment.CenterEnd)
+                    .size(minHeightDp.dp)
+                    .padding((minHeightDp * 0.29f).dp)
+                    .graphicsLayer {
+                        alpha = apart
+                        translationX = (if (layoutDirection == LayoutDirection.Ltr) -1 else 1) *
+                            (1f - apart) * 12.dp.toPx()
+                    },
+            )
+        }
+        Row(
+            modifier = Modifier
+                .padding(end = if (withDrop) (minHeightDp * 1.16f).dp else 0.dp)
+                .padding(horizontal = if (fillWidth) 14.dp else 9.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center,
+        ) {
             when (actionState) {
                 is SimpleActionState.Submitting -> {
                     CircularProgressIndicator(
@@ -2546,6 +2622,7 @@ private fun SimpleBottomPrimaryButton(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
+        }
     }
 }
 

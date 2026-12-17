@@ -5,7 +5,7 @@ import io
 from collections.abc import Iterator
 from datetime import date, timedelta
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 from sqlalchemy import tuple_
 from sqlalchemy.engine import Engine
@@ -25,8 +25,15 @@ _DEFAULT_WINDOW_DAYS = 30
 _CSV_BATCH_SIZE = 500
 
 
-def _user_account_ids(user_id: str) -> SelectOfScalar[str]:
-    return select(Account.id).where(Account.user_id == user_id)
+def _user_account_ids(
+    session: Session, user_id: str, account_id: str | None
+) -> SelectOfScalar[str]:
+    ids = select(Account.id).where(Account.user_id == user_id)
+    if account_id is not None:
+        ids = ids.where(Account.id == account_id)
+        if session.exec(ids).first() is None:
+            raise HTTPException(status_code=404, detail="账号不存在")
+    return ids
 
 
 def _daily_rows(
@@ -34,7 +41,7 @@ def _daily_rows(
 ) -> list[dict]:
     rows = session.exec(
         select(SendJob.business_date, SendJob.status, func.count())
-        .where(SendJob.business_date >= since, SendJob.account_id.in_(account_ids))
+        .where(SendJob.business_date.between(since, date.today()), SendJob.account_id.in_(account_ids))
         .group_by(SendJob.business_date, SendJob.status)
         .order_by(SendJob.business_date)
     ).all()
@@ -75,14 +82,27 @@ def _success_streaks(daily: list[dict]) -> tuple[int, int]:
 
 
 @router.get("/summary")
-def stats_summary(session: SessionDep, user: CurrentUser, days: int = _DEFAULT_WINDOW_DAYS) -> dict:
-    since = date.today() - timedelta(days=max(1, min(days, 365)))
-    daily = _daily_rows(session, since, _user_account_ids(user.id))
+def stats_summary(
+    session: SessionDep,
+    user: CurrentUser,
+    days: int = _DEFAULT_WINDOW_DAYS,
+    account_id: str | None = Query(None, alias="accountId"),
+) -> dict:
+    account_ids = _user_account_ids(session, user.id, account_id)
+    window_days = max(1, min(days, 365))
+    since = date.today() - timedelta(days=window_days - 1)
+    daily = _daily_rows(session, since, account_ids)
+    cumulative = session.exec(
+        select(func.count(SendJob.id)).where(
+            SendJob.account_id.in_(account_ids), SendJob.status == JobStatus.SUCCEEDED
+        )
+    ).one()
     current_streak, best_streak = _success_streaks(daily)
     total = sum(row["total"] for row in daily)
     succeeded = sum(row["succeeded"] for row in daily)
     return {
-        "window_days": max(1, min(days, 365)),
+        "window_days": window_days,
+        "cumulativeSuccesses": cumulative,
         "daily": daily,
         "currentSuccessStreak": current_streak,
         "bestSuccessStreak": best_streak,
@@ -92,7 +112,7 @@ def stats_summary(session: SessionDep, user: CurrentUser, days: int = _DEFAULT_W
     }
 
 
-def _csv_chunks(engine: Engine, user_id: str) -> Iterator[str]:
+def _csv_chunks(engine: Engine, account_ids: SelectOfScalar[str]) -> Iterator[str]:
     buffer = io.StringIO()
     writer = csv.writer(buffer)
     writer.writerow(
@@ -104,7 +124,7 @@ def _csv_chunks(engine: Engine, user_id: str) -> Iterator[str]:
     order_columns = (SendJob.business_date, SendJob.created_at, SendJob.id)
     statement = (
         select(SendJob)
-        .where(SendJob.account_id.in_(_user_account_ids(user_id)))
+        .where(SendJob.account_id.in_(account_ids))
         .order_by(*order_columns)
         .limit(_CSV_BATCH_SIZE)
     )
@@ -140,11 +160,16 @@ def _csv_chunks(engine: Engine, user_id: str) -> Iterator[str]:
 
 
 @router.get("/export.csv")
-def export_jobs_csv(request: Request, user: CurrentUser) -> StreamingResponse:
+def export_jobs_csv(
+    request: Request,
+    session: SessionDep,
+    user: CurrentUser,
+    account_id: str | None = Query(None, alias="accountId"),
+) -> StreamingResponse:
     """任务记录 CSV 导出（按业务日期排序，含失败分类与确认时间）。"""
     today = date.today().isoformat()
     return StreamingResponse(
-        _csv_chunks(request.app.state.engine, user.id),
+        _csv_chunks(request.app.state.engine, _user_account_ids(session, user.id, account_id)),
         media_type="text/csv; charset=utf-8",
         headers={"Content-Disposition": f'attachment; filename="flame-jobs-{today}.csv"'},
     )

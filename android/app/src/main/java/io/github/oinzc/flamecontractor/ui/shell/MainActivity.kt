@@ -69,6 +69,7 @@ import io.github.oinzc.flamecontractor.ui.components.LocalFlameWindowLayout
 import io.github.oinzc.flamecontractor.ui.components.ProvideFlameWindowLayout
 import io.github.oinzc.flamecontractor.ui.components.rememberFlameToastHostState
 import io.github.oinzc.flamecontractor.ui.components.rememberReducedMotion
+import io.github.oinzc.flamecontractor.ui.theme.liquidglass.LiquidGlassThemeWaveHost
 import io.github.oinzc.flamecontractor.ui.theme.liquidglass.liquidBackdropSource
 import io.github.oinzc.flamecontractor.ui.theme.liquidglass.rememberLayerLiquidBackdrop
 import io.github.oinzc.flamecontractor.ui.history.HistoryRoute
@@ -628,6 +629,7 @@ class MainActivity : AppCompatActivity(), ApkInstallLauncherHost {
                     }
 
                     val rootToastBackdrop = rememberLayerLiquidBackdrop()
+                    LiquidGlassThemeWaveHost(modifier = Modifier.fillMaxSize()) {
                     Box(modifier = Modifier.fillMaxSize()) {
                         Box(
                             modifier = Modifier
@@ -913,6 +915,7 @@ class MainActivity : AppCompatActivity(), ApkInstallLauncherHost {
                                 .align(Alignment.TopCenter)
                                 .zIndex(60f),
                         )
+                    }
                     }
 
                     if (showAccountManagerSheet) {

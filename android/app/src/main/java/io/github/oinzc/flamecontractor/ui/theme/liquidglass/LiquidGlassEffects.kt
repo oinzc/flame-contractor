@@ -56,6 +56,7 @@ import androidx.compose.ui.graphics.layer.drawLayer
 import androidx.compose.ui.node.DrawModifierNode
 import androidx.compose.ui.node.ModifierNodeElement
 import androidx.compose.ui.node.invalidateDraw
+import androidx.compose.ui.node.requireDensity
 import androidx.compose.ui.node.requireGraphicsContext
 import androidx.compose.ui.platform.InspectorInfo
 import androidx.compose.ui.unit.Density
@@ -699,4 +700,276 @@ internal class LiquidShadowNode(
 
 private val ClearMaskPaint = Paint().apply {
     blendMode = BlendMode.Clear
+}
+
+/**
+ * 动态交互液态玻璃透镜光学参数（在绘制阶段实时读取弹簧状态，避免重组开销）：
+ * 对应 `CONTROL_LENS_SHADER_AGSL` 的全部物理量。
+ */
+@Immutable
+data class LiquidControlLensSpec(
+    val center: Offset,
+    val halfSize: Size,
+    val cornerRadiusPx: Float,
+    val stretchX: Float = 1f,
+    val stretchY: Float = 1f,
+    val shift: Offset = Offset.Zero,
+    val bevelPx: Float,
+    val refractPx: Float,
+    val magnify: Float = 0f,
+    val dispersion: Float = 0.28f,
+    val blurCenterPx: Float = 0f,
+    val blurEdgePx: Float = 1.6f,
+    val surfaceColor: Color,
+    val frostCenterColor: Color = Color.White,
+    val frostEdgeColor: Color = Color(0xFFE8ECF2),
+    val frost: Float = 0f,
+    val topReflection: Float = 0.24f,
+    val innerShading: Float = 0.11f,
+    val rimIntensity: Float = 0.56f,
+    val causticStrength: Float = 0.09f,
+    val lightDir: Offset = Offset(0.72f, -0.69f),
+    val lightMix: Float = 0.25f,
+    val touchLightOffset: Offset = Offset.Zero,
+    val touchLightRadiusPx: Float = 80f,
+    val touchLightIntensity: Float = 0f,
+    val shadowSoftnessPx: Float = 18f,
+    val shadowOffsetYPx: Float = 7f,
+    val shadowOpacity: Float = 0.16f,
+)
+
+/**
+ * 零布局偏移、零边缘裁切的双层交互透镜绘制修饰符：
+ * - 外层保持控件原有测量宽高，内部自动向四周扩展 [overflowDp] 离屏采样空间，使 1.55x 膨胀透镜与双层阴影完整溢出而不被裁切；
+ * - API 33+ 运行完整 `CONTROL_LENS_SHADER_AGSL`（曲面法线折射 + RGB 色散 + 放大 + 动态退霜 + 冷暖 Fresnel 边光）；
+ * - API 26–32 自动优雅回退至 [onDrawFallbackLens] 矢量胶囊与阴影。
+ */
+fun Modifier.drawUnclippedControlLens(
+    overflowDp: Dp = 20.dp,
+    captureContentAsScene: Boolean = false,
+    spec: DrawScope.() -> LiquidControlLensSpec,
+    onDrawScene: (DrawScope.() -> Unit)? = null,
+    onDrawAfterLens: (ContentDrawScope.(LiquidControlLensSpec) -> Unit)? = null,
+    onDrawFallbackLens: (DrawScope.(LiquidControlLensSpec) -> Unit)? = null,
+): Modifier = this then UnclippedControlLensElement(
+    overflowDp = overflowDp,
+    captureContentAsScene = captureContentAsScene,
+    spec = spec,
+    onDrawScene = onDrawScene,
+    onDrawAfterLens = onDrawAfterLens,
+    onDrawFallbackLens = onDrawFallbackLens,
+)
+
+private class UnclippedControlLensElement(
+    val overflowDp: Dp,
+    val captureContentAsScene: Boolean,
+    val spec: DrawScope.() -> LiquidControlLensSpec,
+    val onDrawScene: (DrawScope.() -> Unit)?,
+    val onDrawAfterLens: (ContentDrawScope.(LiquidControlLensSpec) -> Unit)?,
+    val onDrawFallbackLens: (DrawScope.(LiquidControlLensSpec) -> Unit)?,
+) : ModifierNodeElement<UnclippedControlLensNode>() {
+
+    override fun create(): UnclippedControlLensNode = UnclippedControlLensNode(
+        overflowDp = overflowDp,
+        captureContentAsScene = captureContentAsScene,
+        spec = spec,
+        onDrawScene = onDrawScene,
+        onDrawAfterLens = onDrawAfterLens,
+        onDrawFallbackLens = onDrawFallbackLens,
+    )
+
+    override fun update(node: UnclippedControlLensNode) {
+        node.overflowDp = overflowDp
+        node.captureContentAsScene = captureContentAsScene
+        node.spec = spec
+        node.onDrawScene = onDrawScene
+        node.onDrawAfterLens = onDrawAfterLens
+        node.onDrawFallbackLens = onDrawFallbackLens
+        node.invalidateDraw()
+    }
+
+    override fun InspectorInfo.inspectableProperties() {
+        name = "drawUnclippedControlLens"
+    }
+
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is UnclippedControlLensElement) return false
+        return overflowDp == other.overflowDp &&
+            captureContentAsScene == other.captureContentAsScene &&
+            spec == other.spec &&
+            onDrawScene == other.onDrawScene &&
+            onDrawAfterLens == other.onDrawAfterLens &&
+            onDrawFallbackLens == other.onDrawFallbackLens
+    }
+
+    override fun hashCode(): Int {
+        var result = overflowDp.hashCode()
+        result = 31 * result + captureContentAsScene.hashCode()
+        result = 31 * result + spec.hashCode()
+        result = 31 * result + (onDrawScene?.hashCode() ?: 0)
+        result = 31 * result + (onDrawAfterLens?.hashCode() ?: 0)
+        result = 31 * result + (onDrawFallbackLens?.hashCode() ?: 0)
+        return result
+    }
+}
+
+private class UnclippedControlLensNode(
+    var overflowDp: Dp,
+    var captureContentAsScene: Boolean,
+    var spec: DrawScope.() -> LiquidControlLensSpec,
+    var onDrawScene: (DrawScope.() -> Unit)?,
+    var onDrawAfterLens: (ContentDrawScope.(LiquidControlLensSpec) -> Unit)?,
+    var onDrawFallbackLens: (DrawScope.(LiquidControlLensSpec) -> Unit)?,
+) : DrawModifierNode, Modifier.Node() {
+
+    private var sceneLayer: GraphicsLayer? = null
+    private var lensLayer: GraphicsLayer? = null
+    private var runtimeShader: Any? = null
+
+    override fun ContentDrawScope.draw() {
+        if (size.width < 2f || size.height < 2f) {
+            drawContent()
+            return
+        }
+        val currentSpec = spec()
+        val sLayer = sceneLayer
+        val lLayer = lensLayer
+        val shaderObj = runtimeShader
+
+        if (
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            sLayer != null &&
+            lLayer != null &&
+            shaderObj is RuntimeShader
+        ) {
+            val outerContentSize = this.size
+            val nodeDensity = requireDensity()
+            val padInt = ceil(overflowDp.toPx()).toInt().coerceAtLeast(0)
+            val padF = padInt.toFloat()
+            val paddedW = ceil(outerContentSize.width).toInt() + padInt * 2
+            val paddedH = ceil(outerContentSize.height).toInt() + padInt * 2
+
+            recordLiquidLayer(
+                layer = sLayer,
+                density = nodeDensity,
+                size = IntSize(paddedW, paddedH),
+            ) {
+                translate(padF, padF) {
+                    val prevLayerSize = drawContext.size
+                    drawContext.size = outerContentSize
+                    try {
+                        onDrawScene?.invoke(this)
+                        if (captureContentAsScene) {
+                            this@draw.drawContent()
+                        }
+                    } finally {
+                        drawContext.size = prevLayerSize
+                    }
+                }
+            }
+
+            val surf = currentSpec.surfaceColor
+            val fc = currentSpec.frostCenterColor
+            val fe = currentSpec.frostEdgeColor
+            shaderObj.apply {
+                setFloatUniform("uSize", paddedW.toFloat(), paddedH.toFloat())
+                setFloatUniform("uCenter", padF + currentSpec.center.x, padF + currentSpec.center.y)
+                setFloatUniform(
+                    "uHalf",
+                    currentSpec.halfSize.width.coerceAtLeast(2f),
+                    currentSpec.halfSize.height.coerceAtLeast(2f),
+                )
+                setFloatUniform(
+                    "uStretch",
+                    currentSpec.stretchX.coerceIn(0.4f, 2.2f),
+                    currentSpec.stretchY.coerceIn(0.4f, 2.2f),
+                )
+                setFloatUniform("uShift", currentSpec.shift.x, currentSpec.shift.y)
+                setFloatUniform("uRadius", currentSpec.cornerRadiusPx.coerceAtLeast(0f))
+                setFloatUniform("uBevel", currentSpec.bevelPx.coerceAtLeast(1f))
+                setFloatUniform("uRefract", currentSpec.refractPx.coerceAtLeast(0f))
+                setFloatUniform("uMag", currentSpec.magnify.coerceIn(-0.4f, 0.8f))
+                setFloatUniform("uDisp", currentSpec.dispersion.coerceIn(0f, 2f))
+                setFloatUniform("uBlurC", currentSpec.blurCenterPx.coerceAtLeast(0f))
+                setFloatUniform("uBlurE", currentSpec.blurEdgePx.coerceAtLeast(0f))
+                setFloatUniform("uSurface", surf.red, surf.green, surf.blue)
+                setFloatUniform("uFrostCenter", fc.red, fc.green, fc.blue)
+                setFloatUniform("uFrostEdge", fe.red, fe.green, fe.blue)
+                setFloatUniform("uFrost", currentSpec.frost.coerceIn(0f, 1f))
+                setFloatUniform("uTopRefl", currentSpec.topReflection.coerceIn(0f, 1.5f))
+                setFloatUniform("uInner", currentSpec.innerShading.coerceIn(0f, 1f))
+                setFloatUniform("uRim", currentSpec.rimIntensity.coerceIn(0f, 2f))
+                setFloatUniform("uCaustic", currentSpec.causticStrength.coerceIn(0f, 1f))
+                setFloatUniform("uLightDir", currentSpec.lightDir.x, currentSpec.lightDir.y)
+                setFloatUniform("uLightMix", currentSpec.lightMix.coerceIn(0f, 1f))
+                setFloatUniform(
+                    "uTouchLight",
+                    currentSpec.touchLightOffset.x,
+                    currentSpec.touchLightOffset.y,
+                    currentSpec.touchLightRadiusPx.coerceAtLeast(1f),
+                    currentSpec.touchLightIntensity.coerceIn(0f, 1f),
+                )
+                setFloatUniform("uDevicePx", density.coerceAtLeast(1f))
+                setFloatUniform(
+                    "uShadowParams",
+                    currentSpec.shadowSoftnessPx.coerceAtLeast(1f),
+                    currentSpec.shadowOffsetYPx,
+                    currentSpec.shadowOpacity.coerceIn(0f, 0.75f),
+                )
+            }
+
+            lLayer.renderEffect = android.graphics.RenderEffect
+                .createRuntimeShaderEffect(shaderObj, "content")
+                .asComposeRenderEffect()
+            recordLiquidLayer(
+                layer = lLayer,
+                density = nodeDensity,
+                size = IntSize(paddedW, paddedH),
+            ) {
+                drawLayer(sLayer)
+            }
+
+            translate(-padF, -padF) {
+                drawLayer(lLayer)
+            }
+
+            if (!captureContentAsScene) {
+                drawContent()
+            }
+            onDrawAfterLens?.invoke(this, currentSpec)
+        } else {
+            onDrawScene?.invoke(this)
+            if (captureContentAsScene) {
+                drawContent()
+            }
+            onDrawFallbackLens?.invoke(this, currentSpec)
+            if (!captureContentAsScene) {
+                drawContent()
+            }
+            onDrawAfterLens?.invoke(this, currentSpec)
+        }
+    }
+
+    override fun onAttach() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val ctx = requireGraphicsContext()
+            sceneLayer = ctx.createGraphicsLayer()
+            lensLayer = ctx.createGraphicsLayer()
+            runtimeShader = runCatching { RuntimeShader(CONTROL_LENS_SHADER_AGSL) }.getOrNull()
+        }
+    }
+
+    override fun onDetach() {
+        val ctx = requireGraphicsContext()
+        sceneLayer?.let {
+            ctx.releaseGraphicsLayer(it)
+            sceneLayer = null
+        }
+        lensLayer?.let {
+            ctx.releaseGraphicsLayer(it)
+            lensLayer = null
+        }
+        runtimeShader = null
+    }
 }

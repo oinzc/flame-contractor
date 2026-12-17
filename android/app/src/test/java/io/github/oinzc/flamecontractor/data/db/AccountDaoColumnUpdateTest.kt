@@ -96,6 +96,7 @@ class AccountDaoColumnUpdateTest {
         override fun accountDao(): AccountDao = error("Not needed")
         override fun targetDao(): TargetDao = error("Not needed")
         override fun templateDao(): TemplateDao = error("Not needed")
+        override fun historyCleanupDao(): HistoryCleanupDao = error("Not needed")
         override fun sendJobDao(): SendJobDao = error("Not needed")
         override fun scanRunDao(): ScanRunDao = error("Not needed")
         override fun createInvalidationTracker() = InvalidationTracker(this, emptyMap(), emptyMap(), "accounts")

@@ -32,6 +32,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.IntrinsicSize
@@ -133,7 +134,12 @@ import io.github.oinzc.flamecontractor.ui.settings.RomSurvivalChecker
 import io.github.oinzc.flamecontractor.ui.theme.FlameThemeTokens
 import io.github.oinzc.flamecontractor.ui.theme.liquidglass.LiquidGlassSlideToConfirm
 import io.github.oinzc.flamecontractor.ui.theme.liquidglass.LocalLiquidGlassBackdrop
-import io.github.oinzc.flamecontractor.ui.theme.liquidglass.rememberAmbientFlameBackdrop
+import io.github.oinzc.flamecontractor.ui.theme.liquidglass.OnboardingFluidFlameBackdrop
+import io.github.oinzc.flamecontractor.ui.theme.liquidglass.LiquidGlassDefaults
+import io.github.oinzc.flamecontractor.ui.theme.liquidglass.blur
+import io.github.oinzc.flamecontractor.ui.theme.liquidglass.drawLiquidBackdrop
+import io.github.oinzc.flamecontractor.ui.theme.liquidglass.lens
+import io.github.oinzc.flamecontractor.ui.theme.liquidglass.liquidGlassRimOverlay
 
 enum class OnboardingEntryMode {
     FIRST_RUN,
@@ -622,15 +628,14 @@ fun OnboardingWizardScreen(
 
     val layout = LocalFlameWindowLayout.current
     val isDark = FlameThemeTokens.isDark
-    val wizardBackdrop = rememberAmbientFlameBackdrop(
+    OnboardingFluidFlameBackdrop(
         isDark = isDark,
-        baseColor = palette.surface,
-        accentColor = FlameThemeTokens.heatmapColors.accent,
-    )
-    CompositionLocalProvider(LocalLiquidGlassBackdrop provides wizardBackdrop) {
-    Surface(
+        baseColor = palette.canvas,
         modifier = modifier.fillMaxSize(),
-        color = palette.canvas,
+    ) {
+    Surface(
+        modifier = Modifier.fillMaxSize(),
+        color = Color.Transparent,
         contentColor = palette.ink,
     ) {
         Column(modifier = Modifier.fillMaxSize()) {
@@ -638,7 +643,7 @@ fun OnboardingWizardScreen(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(palette.surface),
+                    .background(palette.surface.copy(alpha = 0.86f)),
                 contentAlignment = Alignment.Center,
             ) {
                 Column(
@@ -955,7 +960,7 @@ fun OnboardingWizardScreen(
                             OnboardingStep.SELECT_TARGETS -> {
                                 val item = readiness.itemById(SetupItemId.SELECT_TARGETS)
                                 OnboardingWhyBox(whyText = item.whyNeeded)
-                                FlameCard(contentPadding = PaddingValues(15.dp)) {
+                                OnboardingGlassCard(contentPadding = PaddingValues(15.dp)) {
                                     Text(
                                         text = "当前整体就绪度：${readiness.completedCount} / ${readiness.totalCount} 项",
                                         style = MaterialTheme.typography.titleSmall,
@@ -1062,7 +1067,7 @@ fun OnboardingWizardScreen(
             HorizontalDivider(thickness = 1.dp, color = palette.hairline)
             Surface(
                 modifier = Modifier.fillMaxWidth(),
-                color = palette.surface,
+                color = palette.surface.copy(alpha = if (isDark) 0.88f else 0.90f),
                 contentColor = palette.ink,
             ) {
                 Box(
@@ -1612,11 +1617,47 @@ private fun OnboardingStepHeroHeader(
 }
 
 @Composable
+private fun OnboardingGlassCard(
+    contentPadding: PaddingValues,
+    modifier: Modifier = Modifier,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    val backdrop = LocalLiquidGlassBackdrop.current
+    if (backdrop == null) {
+        FlameCard(modifier = modifier, contentPadding = contentPadding, content = content)
+        return
+    }
+    val dark = FlameThemeTokens.isDark
+    val surface = FlameThemeTokens.palette.surface
+    val shape = RoundedCornerShape(20.dp)
+    FlameCard(
+        modifier = modifier.drawLiquidBackdrop(
+            backdrop = backdrop,
+            shape = { shape },
+            effects = {
+                blur(7.dp.toPx())
+                lens(
+                    refractionHeight = 18.dp.toPx(),
+                    refractionAmount = 24.dp.toPx(),
+                    chromaticAberration = true,
+                    chromaticStrength = 0.5f,
+                )
+            },
+            highlight = { LiquidGlassDefaults.highlight(dark, intensity = 0.7f) },
+            onDrawSurface = { drawRect(surface.copy(alpha = if (dark) 0.49f else 0.56f)) },
+            onDrawFallbackSurface = { drawRect(LiquidGlassDefaults.fallbackSurfaceTint(dark)) },
+        ).liquidGlassRimOverlay(shape, dark),
+        containerColor = Color.Transparent,
+        borderColor = Color.Transparent,
+        contentPadding = contentPadding,
+        content = content,
+    )
+}
+
+@Composable
 private fun OnboardingWhyBox(whyText: String) {
     val palette = FlameThemeTokens.palette
-    FlameCard(
-        containerColor = palette.surfaceSubtle,
-        borderColor = palette.hairline,
+    OnboardingGlassCard(
         contentPadding = PaddingValues(14.dp),
     ) {
         Row(
@@ -1662,7 +1703,7 @@ private fun SingleItemStepBody(
 
     OnboardingWhyBox(whyText = item.whyNeeded)
 
-    FlameCard(contentPadding = PaddingValues(15.dp)) {
+    OnboardingGlassCard(contentPadding = PaddingValues(15.dp)) {
         Text(
             text = "怎么操作",
             style = MaterialTheme.typography.labelLarge,
@@ -1820,7 +1861,7 @@ private fun CompactSetupActionCard(
     val tone = if (item.completed) FlameTone.HEALTHY else FlameTone.WARNING
     val toneColors = resolveFlameToneColors(tone)
 
-    FlameCard(contentPadding = PaddingValues(14.dp)) {
+    OnboardingGlassCard(contentPadding = PaddingValues(14.dp)) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
@@ -1909,11 +1950,9 @@ private fun OnboardingChooseModeStepBody(
         whyText = "应用已统一为轻量清晰的极简首页：默认展示当前账号近 12 周 Git 风格活跃热力图、今日进度圆点与一键续火按钮；底部可直达好友、模板与完整续火记录。",
     )
 
-    FlameCard(
+    OnboardingGlassCard(
         modifier = Modifier.fillMaxWidth(),
         contentPadding = PaddingValues(16.dp),
-        containerColor = palette.surface,
-        borderColor = palette.hairline,
     ) {
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(

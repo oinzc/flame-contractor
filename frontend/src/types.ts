@@ -89,6 +89,7 @@ export interface SchedulerStatus {
   fixedTimeGraceMinutes: number
   /** 是否已配置 Bark 推送（页面配置或环境变量，绝不暴露完整 device_key） */
   barkConfigured?: boolean
+  barkAlertsEnabled?: boolean
   /** 脱敏后的 Bark 推送地址预览，如 https://api.day.app/****9876 */
   barkMaskedUrl?: string | null
   /** 当前生效配置来源 */
@@ -110,6 +111,7 @@ export interface SchedulerSettingsPatch {
   scheduledSkipOfficialLitToday?: boolean
   fixedTimeGraceMinutes?: number
   barkUrl?: string
+  barkAlertsEnabled?: boolean
 }
 
 export interface Account {
@@ -347,6 +349,7 @@ export interface StatsSummary {
   bestSuccessStreak: number
   totalJobs: number
   succeededJobs: number
+  cumulativeSuccesses: number | null
   successRate: number | null
 }
 
@@ -417,6 +420,7 @@ export interface JobsCleanupResult {
   protectedReviewCount: number
   protectedActiveCount: number
   cleanedScreenshots: number
+  estimatedScreenshots: number
 }
 
 export interface DashboardSummary {

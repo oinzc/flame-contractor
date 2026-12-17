@@ -142,7 +142,8 @@ sequenceDiagram
 | 名称 | 字段属性 | 类型 | 含义 |
 |---|---|---|---|
 | 自动同步间隔 | autoScanIntervalHours | integer | 自动会话扫描周期，单位小时，默认 24 |
-| Bark 配置状态 | barkConfigured | boolean | `.env` 是否已配置 `FLAME_BARK_URL`（不回显地址或 key） |
+| Bark 配置状态 | barkConfigured | boolean | 是否已从页面或环境变量配置推送地址，完整地址和密钥不回显 |
+| 异常与待复核提醒 | barkAlertsEnabled | boolean | 默认开启。关闭时不发送紧急和时效性提醒，测试推送与其他普通通知仍按原设置执行 |
 | 账号自动同步状态 | autoScans | AutoScanStatus[] | 每个账号的最近一次与下一次同步状态 |
 | 当前自动任务 | autoScans[].taskId | string/null | `running` 时对应的扫描任务 ID；其他状态通常为 `null` |
 
@@ -168,6 +169,8 @@ sequenceDiagram
 - **请求体**：`{"autoScanIntervalHours": 1}`
 - **有效范围**：`1–168` 小时（含边界）；控制台提供常用周期选项，允许每小时一次但不建议作为默认值。
 - **持久化**：写入已有 `AppSetting` 键 `scheduler.auto_scan_interval_hours`，重启后恢复；更新成功后从下一次调度判断开始按新间隔计算。
+
+管理员还可单独提交 `{"barkAlertsEnabled": false}`。此项全局生效并持久化到 `notifications.bark_alerts_enabled`，不改变推送地址、执行策略或待复核记录。普通用户修改返回 403。
 
 ### 3.5 发送 Bark 连通性测试通知
 
@@ -238,7 +241,7 @@ password, cookie, token, storageState, profilePath
 
 ### 4.3 更新账号状态
 
-- **接口说明**：骨架阶段允许启停与暂停，不允许伪造 `healthy/running`。
+更新当前用户所拥有账号的开关、显示名称、发送时间或允许修改的状态。没有提交的字段保持原值。
 - **请求 URL**：`/accounts/{accountId}`
 - **请求方式**：PATCH
 
@@ -249,7 +252,8 @@ password, cookie, token, storageState, profilePath
 | 是否启用 | enabled | boolean | 否 | false 时账号不参与任务 |
 | 状态 | status | enum | 否 | 当前仅允许 `pending_login` 或 `paused` |
 | 发送窗口起点 | sendWindowStart | `HH:mm` | 否 | 本地时间 |
-| 发送窗口终点 | sendWindowEnd | `HH:mm` | 否 | 本地时间 |
+| 发送窗口终点 | sendWindowEnd | `HH:mm` | 否 | 账号本地时间，不能与起点相同 |
+| 每天固定时刻 | sendTimeHhmm | string/null | 否 | 传 `HH:mm` 启用固定时刻，传 `null` 切回时间段 |
 
 ## 5. 契约对象接口
 
@@ -507,9 +511,16 @@ password, cookie, token, storageState, profilePath
 ## M6–M8 新增端点（2026-08-30）
 
 ### 统计（/api/stats）
-- `GET /api/stats/summary?days=30`：按日聚合（total/succeeded/failed/unknown）、
-  当前与最长连续成功天数、总成功率；`days` 上限 365。
-- `GET /api/stats/export.csv`：任务记录 CSV 附件（Content-Disposition attachment）。
+
+- `GET /api/stats/summary?days=30` 返回每日汇总、当前和最长连续成功天数、成功率及累计成功次数。窗口包含今天，`days` 限制在 1 至 365 天。`cumulativeSuccesses` 单独统计保留的全部成功记录，不受窗口限制。
+- `GET /api/stats/export.csv` 按业务日期导出历史明细，不受页面状态筛选和统计窗口限制。
+- 两个接口均支持可选查询参数 `accountId`。省略时汇总当前用户的所有账号，指定无权访问或不存在的账号时返回 404。
+
+### 历史清理（/api/jobs/cleanup）
+
+`POST /api/jobs/cleanup` 传 `{"dryRun": true}` 只预览。可选 `accountId`、`beforeDate`（含当天）及 `statuses`。仅允许清理早于账号当地今天的成功、终态失败及已取消任务。待核对、执行中、可重试和忙碌账号的记录受保护。
+
+预览结果包含 `matchedCount` 和 `estimatedScreenshots`。截图按现有文件去重，不计算缺失文件或保留记录仍在引用的文件。确认后提交同样的筛选条件并设置 `dryRun` 为 `false`，服务端重新检查保护规则，返回 `deletedCount` 和 `cleanedScreenshots`。清理不会改写好友的本地累计天数。
 
 ### 备份（/api/backup）
 - `GET /api/backup`：全量导出 JSON（`schema_version=1`；accounts/templates(+pool_items)/

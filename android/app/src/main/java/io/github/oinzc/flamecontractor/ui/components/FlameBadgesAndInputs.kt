@@ -9,6 +9,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -51,6 +52,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -69,6 +71,8 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import io.github.oinzc.flamecontractor.ui.theme.FlameThemeTokens
 import io.github.oinzc.flamecontractor.ui.theme.liquidglass.LiquidGlassDefaults
+import io.github.oinzc.flamecontractor.ui.theme.liquidglass.LiquidGlassRollingCounter
+import io.github.oinzc.flamecontractor.ui.theme.liquidglass.LiquidGlassScrollableFilterRow
 import io.github.oinzc.flamecontractor.ui.theme.liquidglass.LocalLiquidGlassBackdrop
 import io.github.oinzc.flamecontractor.ui.theme.liquidglass.blur
 import io.github.oinzc.flamecontractor.ui.theme.liquidglass.drawLiquidBackdrop
@@ -182,12 +186,13 @@ fun FlameStreakBadge(
                 tint = semantics.sparkGold,
                 modifier = Modifier.size(13.dp),
             )
-            Text(
+            LiquidGlassRollingCounter(
                 text = labelText,
-                style = MaterialTheme.typography.labelMedium,
-                fontWeight = FontWeight.Bold,
-                maxLines = 1,
-                softWrap = false,
+                style = MaterialTheme.typography.labelMedium.copy(
+                    fontWeight = FontWeight.Bold,
+                    fontFeatureSettings = "tnum",
+                ),
+                color = semantics.sparkGold,
             )
         }
     }
@@ -262,13 +267,10 @@ fun FlameOfficialSparkBadge(
                             tint = palette.inkTertiary,
                             modifier = Modifier.size(13.dp),
                         )
-                        Text(
+                        LiquidGlassRollingCounter(
                             text = "${sparkDays}天",
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.SemiBold,
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
                             color = palette.inkSecondary,
-                            maxLines = 1,
-                            softWrap = false,
                         )
                         Text(
                             text = "·",
@@ -306,12 +308,10 @@ fun FlameOfficialSparkBadge(
                             tint = semantics.sparkGold,
                             modifier = Modifier.size(13.dp),
                         )
-                        Text(
+                        LiquidGlassRollingCounter(
                             text = "${sparkDays}天",
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.Bold,
-                            maxLines = 1,
-                            softWrap = false,
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                            color = semantics.sparkGold,
                         )
                         if (litToday == true) {
                             Text(
@@ -553,49 +553,19 @@ fun FlameFilterChipRow(
     onSelect: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val palette = FlameThemeTokens.palette
-    LazyRow(
-        modifier = modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-        contentPadding = PaddingValues(horizontal = 0.dp),
-    ) {
-        items(items = items, key = { it.key }) { item ->
-            val selected = item.key == selectedKey
-            val containerColor by animateColorAsState(
-                targetValue = if (selected) palette.monoCtaContainer else palette.surface,
-                animationSpec = tween(durationMillis = 160, easing = FastOutSlowInEasing),
-                label = "filter_chip_bg",
-            )
-            val contentColor by animateColorAsState(
-                targetValue = if (selected) palette.monoCtaContent else palette.inkSecondary,
-                animationSpec = tween(durationMillis = 160, easing = FastOutSlowInEasing),
-                label = "filter_chip_fg",
-            )
-            val borderColor by animateColorAsState(
-                targetValue = if (selected) palette.monoCtaContainer else palette.hairline,
-                animationSpec = tween(durationMillis = 160, easing = FastOutSlowInEasing),
-                label = "filter_chip_border",
-            )
+    if (items.isEmpty()) return
+    val options = remember(items) {
+        items.map { item ->
             val text = if (item.count != null) "${item.label} ${item.count}" else item.label
-
-            Surface(
-                onClick = { onSelect(item.key) },
-                shape = RoundedCornerShape(999.dp),
-                color = containerColor,
-                contentColor = contentColor,
-                border = BorderStroke(1.dp, borderColor),
-            ) {
-                Text(
-                    text = text,
-                    style = MaterialTheme.typography.labelMedium,
-                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                    maxLines = 1,
-                    softWrap = false,
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
-                )
-            }
+            item.key to text
         }
     }
+    LiquidGlassScrollableFilterRow(
+        options = options,
+        selected = selectedKey,
+        onSelect = onSelect,
+        modifier = modifier,
+    )
 }
 
 @OptIn(ExperimentalMaterial3Api::class)

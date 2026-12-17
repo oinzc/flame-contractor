@@ -1124,10 +1124,19 @@ class SettingsViewModel(
         }
     }
 
-    fun confirmImportBackup() {
+    fun confirmImportBackup(
+        expectedAccountId: String? = null,
+        expectedIncludeHistory: Boolean? = null,
+    ) {
         val payload = pendingBackupPayload
         val stateSnapshot = _uiState.value
         val selectedAccountId = stateSnapshot.selectedBackupAccountId
+        if (
+            (expectedAccountId != null && selectedAccountId != expectedAccountId) ||
+            (expectedIncludeHistory != null && stateSnapshot.includeBackupHistory != expectedIncludeHistory)
+        ) {
+            return
+        }
         if (payload == null || payload.rawJson.isEmpty() || selectedAccountId.isNullOrBlank()) {
             _uiState.update {
                 it.copy(

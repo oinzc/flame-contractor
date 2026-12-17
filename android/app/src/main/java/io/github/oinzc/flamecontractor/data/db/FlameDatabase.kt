@@ -74,6 +74,8 @@ abstract class FlameDatabase : RoomDatabase() {
 
     abstract fun sendJobDao(): SendJobDao
 
+    abstract fun historyCleanupDao(): HistoryCleanupDao
+
     abstract fun scanRunDao(): ScanRunDao
 
     companion object {

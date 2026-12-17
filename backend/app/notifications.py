@@ -183,6 +183,7 @@ class BarkNotifier:
     sender: Sender | None = None
     timeout: float = DEFAULT_TIMEOUT
     level: str = DEFAULT_LEVEL
+    alerts_enabled: bool = True
 
     # 供测试/调用方观察最近一次通知内容
     last_sent: dict | None = field(default=None, init=False)
@@ -248,6 +249,10 @@ class BarkNotifier:
         if not url:
             return False
         effective_level = (level or self.level) if (level or self.level) in VALID_LEVELS else self.level
+        # The scheduler and login flow share this sender. Keep normal receipts,
+        # connection tests and passive update notices independent of urgent alerts.
+        if not self.alerts_enabled and effective_level in {"timeSensitive", "critical"}:
+            return False
         self.last_sent = {"title": title, "content": content, "level": effective_level}
 
         if self.sender is not None:

@@ -405,6 +405,25 @@ pre {
   min-width: 0;
 }
 
+/* Keep smaller type readable when a bright plume crosses the copy. */
+:root[data-theme='dark'] .hero-copy {
+  --muted: #b3bbc7;
+}
+
+:root[data-theme='dark'] .hero-ambient::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  background: linear-gradient(90deg, rgb(15 16 18 / 48%) 0 32%, transparent 65%);
+}
+
+@media (max-width: 1080px) {
+  :root[data-theme='dark'] .hero-ambient::after {
+    background: linear-gradient(rgb(15 16 18 / 48%) 0 55%, transparent 85%);
+  }
+}
+
 .hero-eyebrow {
   display: inline-flex;
   align-items: center;
@@ -449,7 +468,7 @@ pre {
 
 .hero-cta-row {
   display: flex;
-  flex-wrap: nowrap;
+  flex-wrap: wrap;
   align-items: center;
   gap: 10px;
   margin-bottom: 14px;
@@ -487,22 +506,8 @@ pre {
 
 .download-split-main {
   display: inline-flex;
-  align-items: stretch;
-  border-radius: 10px;
-}
-
-.download-primary-btn {
-  border-top-right-radius: 0;
-  border-bottom-right-radius: 0;
-  padding: 0 13px 0 15px;
-}
-
-.download-caret-btn {
-  width: 38px;
-  padding: 0;
-  border-top-left-radius: 0;
-  border-bottom-left-radius: 0;
-  border-left: 1px solid rgba(127, 127, 127, 0.28);
+  align-items: center;
+  gap: 6px;
 }
 
 .download-caret-btn svg {
@@ -2732,6 +2737,268 @@ pre {
     flex-direction: column;
     align-items: flex-start;
   }
+}
+
+/* ---------- Liquid Glass Sliding Lens & Specular Tactile Surfaces ---------- */
+.lg-pill-host {
+  position: relative;
+  isolation: isolate;
+}
+
+.lg-pill-host > :not(.lg-pill-lens, .lg-optics) {
+  position: relative;
+  z-index: 1;
+}
+
+.lg-pill-lens {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 0;
+  pointer-events: none;
+  opacity: 0;
+  transform-origin: center center;
+  will-change: transform;
+  transition: opacity var(--dur-fast) var(--ease-out);
+  --lg-mx: 50%;
+  --lg-my: 20%;
+}
+
+.lg-pill-lens--neutral {
+  background:
+    radial-gradient(120% 140% at var(--lg-mx) var(--lg-my), rgba(255, 255, 255, 0.16), transparent 62%),
+    linear-gradient(180deg, rgba(255, 255, 255, 0.10) 0%, rgba(255, 255, 255, 0.03) 100%),
+    var(--surface-card);
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  box-shadow:
+    inset 0 1px 0.5px rgba(255, 255, 255, 0.28),
+    inset 0 -1px 1px rgba(251, 146, 60, 0.14),
+    0 4px 14px rgba(0, 0, 0, 0.28);
+  backdrop-filter: blur(12px) saturate(140%);
+  -webkit-backdrop-filter: blur(12px) saturate(140%);
+}
+
+:root[data-theme='light'] .fb-tabs .lg-pill-lens--neutral {
+  background:
+    radial-gradient(120% 140% at var(--lg-mx) var(--lg-my), rgba(255, 255, 255, 0.92), rgba(255, 255, 255, 0.72) 68%),
+    #ffffff;
+  border-color: rgba(17, 24, 39, 0.14);
+  box-shadow:
+    inset 0 1px 0.5px rgba(255, 255, 255, 0.96),
+    inset 0 -1px 1px rgba(234, 88, 12, 0.10),
+    0 3px 10px rgba(15, 23, 42, 0.08);
+}
+
+:root[data-theme='light'] .stage-bar .lg-pill-lens--neutral {
+  background:
+    radial-gradient(120% 140% at var(--lg-mx) var(--lg-my), rgba(255, 255, 255, 0.22), transparent 60%),
+    linear-gradient(180deg, #1d2027 0%, #111215 100%);
+  border-color: rgba(17, 18, 21, 0.92);
+  box-shadow:
+    inset 0 1px 0.5px rgba(255, 255, 255, 0.34),
+    inset 0 -1px 1px rgba(251, 146, 60, 0.24),
+    0 4px 12px rgba(15, 23, 42, 0.18);
+}
+
+.lg-pill-lens--cta {
+  background:
+    radial-gradient(120% 140% at var(--lg-mx) var(--lg-my), rgba(251, 146, 60, 0.24), transparent 64%),
+    var(--cta-bg);
+  border: 1px solid var(--cta-bg);
+  box-shadow:
+    inset 0 1px 0.5px rgba(255, 255, 255, 0.42),
+    0 3px 10px rgba(0, 0, 0, 0.20);
+}
+
+.lg-pill-lens--ember-card {
+  background:
+    radial-gradient(110% 130% at var(--lg-mx) var(--lg-my), rgba(251, 146, 60, 0.22), transparent 66%),
+    var(--ember-soft);
+  border: 1px solid var(--ember-border);
+  box-shadow:
+    inset 0 1px 0.5px rgba(255, 255, 255, 0.24),
+    inset 0 -1px 1px rgba(234, 88, 12, 0.16),
+    0 8px 22px rgba(234, 88, 12, 0.10);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+}
+
+:root[data-theme='light'] .lg-pill-lens--ember-card {
+  background:
+    radial-gradient(110% 130% at var(--lg-mx) var(--lg-my), rgba(251, 146, 60, 0.18), transparent 66%),
+    linear-gradient(135deg, rgba(255, 246, 236, 0.94) 0%, rgba(255, 251, 245, 0.96) 100%);
+  box-shadow:
+    inset 0 1px 0.5px rgba(255, 255, 255, 0.95),
+    0 8px 22px rgba(234, 88, 12, 0.08);
+}
+
+.stage-bar.lg-pill-host .stage-tab.is-active,
+:root[data-theme='light'] .stage-bar.lg-pill-host .stage-tab.is-active,
+.fb-tabs.lg-pill-host .fb-tab.is-active,
+.kind-row.lg-pill-host .kind-pill.is-active,
+.surface-switcher.lg-pill-host .surface-btn.is-active,
+:root[data-theme='light'] .surface-switcher.lg-pill-host .surface-btn.is-active {
+  background: transparent;
+  border-color: transparent;
+}
+
+.lg-specular-surface {
+  position: relative;
+  --lg-sx: 50%;
+  --lg-sy: 0%;
+}
+
+.android-dl-primary.lg-specular-surface {
+  box-shadow:
+    inset 0 1px 0.5px rgba(255, 255, 255, 0.44),
+    inset 0 -1px 1px rgba(234, 88, 12, 0.22),
+    0 10px 26px rgba(0, 0, 0, 0.24);
+}
+
+:root[data-theme='light'] .android-dl-primary.lg-specular-surface {
+  box-shadow:
+    inset 0 1px 0.5px rgba(255, 255, 255, 0.28),
+    inset 0 -1px 1px rgba(251, 146, 60, 0.28),
+    0 10px 24px rgba(15, 23, 42, 0.16);
+}
+
+.hero-eyebrow.lg-specular-surface {
+  backdrop-filter: blur(12px) saturate(135%);
+  -webkit-backdrop-filter: blur(12px) saturate(135%);
+  box-shadow: inset 0 1px 0.5px rgba(255, 255, 255, 0.18);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .android-dl-primary.lg-specular-surface:hover {
+    box-shadow:
+      inset 0 1px 0.5px rgba(255, 255, 255, 0.58),
+      inset 0 -1px 1.5px rgba(251, 146, 60, 0.36),
+      0 12px 30px rgba(234, 88, 12, 0.18);
+  }
+}
+
+/* A single native button owns the download. The separate caret still opens the platform menu. */
+.download-primary-btn {
+  position: relative;
+  isolation: isolate;
+  border: 0;
+  border-radius: 999px;
+  padding: 0 65px 0 14px;
+  font-size: 14px;
+}
+.download-primary-btn.btn-primary,
+.download-primary-btn.btn-primary:hover {
+  background: transparent;
+}
+.download-drop {
+  position: absolute;
+  right: 0;
+  top: 0;
+  width: 44px;
+  height: 44px;
+  display: grid;
+  place-items: center;
+  border-radius: inherit;
+  pointer-events: none;
+  transition: transform 180ms var(--ease-out);
+}
+.download-primary-btn:active .download-drop { transform: translateX(-3px); }
+.download-primary-btn:not(.lg-drawn)::before,
+.download-primary-btn:not(.lg-drawn) .download-drop {
+  background: var(--cta-bg);
+  box-shadow: inset 0 1px 1px rgb(255 255 255 / 22%);
+}
+.download-primary-btn:not(.lg-drawn)::before {
+  content: "";
+  position: absolute;
+  inset: 0 51px 0 0;
+  border-radius: inherit;
+  z-index: -1;
+}
+.download-caret-btn {
+  flex: 0 0 36px;
+  padding: 0;
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  color: var(--ink);
+  background: var(--surface-soft);
+  border: 1px solid var(--hairline-strong);
+}
+@media (hover: hover) and (pointer: fine) {
+  .download-split-main .download-caret-btn:hover { background: var(--surface-hover); }
+}
+.hero-cta-row .hero-version-card,
+:root[data-theme='light'] .hero-cta-row .hero-version-card {
+  position: relative;
+  border-radius: 14px;
+  background: color-mix(in srgb, var(--surface-card) 26%, transparent);
+  border: 1px solid color-mix(in srgb, var(--ink) 18%, transparent);
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 22%), 0 5px 14px rgb(12 15 22 / 8%);
+  backdrop-filter: blur(2px) saturate(1.22);
+  -webkit-backdrop-filter: blur(2px) saturate(1.22);
+}
+.hero-version-card .meta-chip {
+  background: var(--ember-soft);
+  color: var(--ember);
+  border-color: var(--ember-border);
+}
+/* The live star count must not push the version link onto its own row. */
+@media (min-width: 581px) {
+  .hero-cta-row .hero-version-card {
+    display: inline-grid;
+    grid-template-rows: auto auto;
+    align-content: center;
+    justify-items: start;
+    gap: 0 6px;
+    padding: 0 10px;
+    font-size: 13px;
+    line-height: 1.35;
+  }
+  .hero-version-card > svg,
+  .hero-version-card #hero-stars {
+    grid-row: 1 / 3;
+  }
+  .hero-version-card #hero-stars {
+    grid-column: 3;
+    padding-inline: 5px;
+    font-size: 11px;
+  }
+  .hero-version-card #hero-version-tag {
+    grid-column: 2;
+    padding: 0;
+    font-size: 11px;
+    border: 0;
+    background: transparent;
+    color: var(--muted);
+  }
+}
+@media (max-width: 580px) {
+  .hero-cta-row .hero-version-card { gap: 6px; padding-inline: 8px; }
+}
+@media (max-width: 370px) {
+  .download-primary-btn { font-size: 13px; padding-left: 10px; padding-right: 57px; }
+  .hero-version-card .meta-chip { font-size: 11px; padding-inline: 5px; }
+}
+
+.lg-optics,
+.lg-pill-host > .lg-optics {
+  position: absolute;
+  width: 0;
+  height: 0;
+  max-width: none;
+  pointer-events: none;
+}
+.lg-pill-host.lg-drawn .lg-pill-lens { visibility: hidden; }
+.lg-pill-host > .lg-optics[hidden] { display: none; }
+.stage-bar.lg-pill-host,
+.surface-switcher.lg-pill-host {
+  touch-action: pan-y;
+  overflow: clip;
+  overflow-clip-margin: 14px;
+}
+@media (prefers-reduced-motion: reduce) {
+  .download-primary-btn:active .download-drop { transform: none; }
 }
 
 /* ---------- Reduced Motion ---------- */

@@ -132,10 +132,12 @@
                     type="button"
                     data-platform="android"
                   >
-                    <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                      <path d="M10 3v9.5M6.2 9.2 10 13l3.8-3.8M3.5 15.8h13" />
-                    </svg>
                     <span id="hero-download-label">下载 Android 独立版 APK</span>
+                    <span class="download-drop" aria-hidden="true">
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M4 12h15m-7-7 7 7-7 7" />
+                      </svg>
+                    </span>
                   </button>
                   <button
                     class="btn btn-primary download-caret-btn"
@@ -198,7 +200,7 @@
               </div>
 
               <a
-                class="btn btn-ghost"
+                class="btn btn-ghost hero-version-card"
                 href="https://github.com/oinzc/flame-contractor"
                 target="_blank"
                 rel="noopener noreferrer"
@@ -567,7 +569,7 @@
             <div class="pipeline-guard">
               <span class="guard-pill">安全兜底 · UNKNOWN_REQUIRES_REVIEW</span>
               <p>
-                若遇到网络超时或无法确认消息是否发出，系统自动停发、留存脱敏现场截图并通过本机通知 / Bark 推送提醒——<strong>人工终裁前绝不自动重发</strong>。
+                无法确认消息是否发出时，系统会保留待核对记录，并按你的设置通过本机通知或 Bark 提醒。<strong>人工确认前绝不自动重发</strong>。
               </p>
             </div>
           </div>
@@ -718,7 +720,7 @@
 
               <ol class="dl-steps">
                 <li>标准版免管理员权限双击安装，内置 Ed25519 公钥支持后续版本验签原地升级；便携版解压即用，删目录即卸载；</li>
-                <li>扫码支持两步自动接管短信验证码，关闭窗口缩入系统托盘保活与新版提醒，支持开机自启与 Bark 低打扰发版推送；</li>
+                <li>扫码登录后，默认关闭窗口会缩入系统托盘，后台继续续火。支持开机自启和 Bark 新版提醒。</li>
                 <li>数据默认留在同目录 <code>data/</code> 下，覆盖升级不丢配置，支持模板安全强删、历史记录批量预览清理与「我的反馈」双向对话。</li>
               </ol>
             </article>
@@ -778,6 +780,23 @@ docker compose up -d</code></pre>
                 <p>
                   不会。焰之契约者没有任何业务云端服务器或云账号系统：所有好友名单、发送记录、WebView / 浏览器登录态与 7 天现场截图都保存在你的手机、电脑或个人容器卷中，全部源码在 GitHub 公开可审计。
                 </p>
+              </div>
+            </details>
+
+            <details class="faq-item">
+              <summary>新版预览 · 怎样暂停好友续火、调整排程或关闭提醒？</summary>
+              <div class="faq-body">
+                <p>Android 在好友列表右侧就能暂停或恢复单个好友的自动续火，点名字可以打开详情。</p>
+                <p>先选账号，打开「系统与调度」。Windows 选择「调度与桌面设置」，Web 选择「调度与外观」。在「账号自动续火」选择时间段或每天固定时刻，滚动选时后点「保存账号排程」。管理员可在同页单独关闭 Bark 异常与待复核提醒。</p>
+                <p>Windows 还可以在「桌面应用与运行环境」选择关窗后留在托盘或安全退出。完全退出后，这台电脑将停止自动续火。</p>
+              </div>
+            </details>
+
+            <details class="faq-item">
+              <summary>新版预览 · 清理记录会影响好友的连续天数吗？</summary>
+              <div class="faq-body">
+                <p>不会。Android 在「续火记录 → 批量清理」查看当前账号 30 天前已结束的记录。Windows 和 Web 在「记录与统计 → 清理历史记录」选择范围。先看记录和截图数量，再右滑确认。清理无法撤销，今天和待核对的记录会保留。</p>
+                <p>Windows 和 Web 可以切换本号或全部账号查看成功率、连续成功天数和趋势。累计成功次数按保留的历史记录计算，清理后可能减少，好友的本机累计天数不变。</p>
               </div>
             </details>
 
