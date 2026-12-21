@@ -53,7 +53,7 @@
             <strong>焰之契约者</strong>
             <span class="brand-sub">Flame Contractor</span>
           </span>
-          <span class="version-pill" id="nav-version">v0.12.1</span>
+          <span class="version-pill" id="nav-version">v0.12.2</span>
         </a>
 
         <nav class="nav-links" aria-label="主导航">
@@ -211,7 +211,7 @@
                   />
                 </svg>
                 <span>查看 GitHub</span>
-                <span class="meta-chip" id="hero-version-tag">v0.12.1</span>
+                <span class="meta-chip" id="hero-version-tag">v0.12.2</span>
                 <span class="meta-chip" id="hero-stars" hidden></span>
               </a>
             </div>
@@ -605,7 +605,7 @@
             <div class="section-eyebrow">下载与获取</div>
             <h2>立即安装 焰之契约者</h2>
             <p class="section-desc">
-              始终指向最新发布版本（当前 <code id="dl-version-text">v0.12.1</code>），支持国内直连流式下载，所有安装包均附带官方 SHA-256 校验清单。
+              始终指向最新发布版本（当前 <code id="dl-version-text">v0.12.2</code>），支持国内直连流式下载，所有安装包均附带官方 SHA-256 校验清单。
             </p>
           </div>
 
@@ -624,7 +624,7 @@
               </div>
 
               <div class="dl-file-row">
-                <p class="dl-file" data-asset-name="android">FlameContractor-0.12.1-android-universal-release.apk</p>
+                <p class="dl-file" data-asset-name="android">FlameContractor-0.12.2-android-universal-release.apk</p>
                 <span class="meta-size" data-asset-size="android" hidden></span>
               </div>
 
@@ -633,7 +633,7 @@
                   <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                     <path d="M10 3v9.5M6.2 9.2 10 13l3.8-3.8M3.5 15.8h13" />
                   </svg>
-                  <span id="dl-android-btn-label">国内直连下载 APK（v0.12.1）</span>
+                  <span id="dl-android-btn-label">国内直连下载 APK（v0.12.2）</span>
                 </button>
                 <a
                   class="btn btn-secondary"
@@ -681,9 +681,9 @@
                 </div>
                 <p class="dl-arch">Windows 10 / 11 x64 · 免 Docker，自动复用本机 Edge / Chrome</p>
                 <p class="dl-file">
-                  <span data-asset-name="windows">Flame.Contractor_0.12.1_x64-setup.exe</span>
+                  <span data-asset-name="windows">Flame.Contractor_0.12.2_x64-setup.exe</span>
                   <span class="meta-size" data-asset-size="windows" hidden></span><br />
-                  <span data-asset-name="windows-portable">FlameContractor-0.12.1-windows-x64-portable.zip</span>
+                  <span data-asset-name="windows-portable">FlameContractor-0.12.2-windows-x64-portable.zip</span>
                   <span class="meta-size" data-asset-size="windows-portable" hidden></span>
                 </p>
               </div>
@@ -810,11 +810,28 @@ docker compose up -d</code></pre>
             </details>
 
             <details class="faq-item">
+              <summary>安卓提示聊天页还没加载好，或者找不到好友，怎么办？</summary>
+              <div class="faq-body">
+                <p>聊天页加载慢时，应用会在 10 分钟后自动检查，首页能看到下次检查时间。恢复后只处理当天还在发送时间内的任务。若抖音要求登录或验证，请先按提示完成。</p>
+                <p>好友改了备注或群聊改名后，应用会尝试用新名字查找。遇到重名时，请先在抖音给好友设一个容易区分的备注，再回到应用重新扫描。</p>
+                <p>如果旧版已提示页面结构异常，更新后请打开「设置 → 网页诊断与定位器维护 → 运行网页结构体检」。</p>
+              </div>
+            </details>
+
+            <details class="faq-item">
               <summary>网络卡顿或页面抖动时，会不会给好友连续乱发好几条消息？</summary>
               <div class="faq-body">
                 <p>
-                  不会。同一天同一好友按账号自然日最多执行一次成功发送；若发送后因网络超时无法确认新气泡出现，任务会立即转入「待人工复核（<code>UNKNOWN_REQUIRES_REVIEW</code>）」并保存现场截图，在你手动终裁前全路径硬禁止自动重发。
+                  如果已经点了发送，但网页卡住了，应用会把这条消息标为「待复核」，不会自动重发。请先打开抖音，看看当天的聊天记录，再回到应用首页按提示确认结果。
                 </p>
+              </div>
+            </details>
+
+            <details class="faq-item">
+              <summary>安卓手机或平板点「立即安装」没反应，怎么更新？</summary>
+              <div class="faq-body">
+                <p>请用手机或平板的浏览器<a href="/download/android">下载最新版安卓安装包</a>，下载完成后点开文件，选择「更新」或「安装」。<strong>直接覆盖安装，别先卸载或清除数据。</strong></p>
+                <p>部分设备会中断旧版应用发起的安装。新版已调整安装方式，以后可以在「设置 → 应用版本与更新」里检查更新。</p>
               </div>
             </details>
 
