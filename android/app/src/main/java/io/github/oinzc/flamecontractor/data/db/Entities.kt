@@ -57,6 +57,11 @@ data class AccountEntity(
     val autoScanIntervalHours: Int = 24,
     @ColumnInfo(name = "last_auto_scan_attempt_at")
     val lastAutoScanAttemptAt: Long? = null,
+    // 页面没准备好不代表登录已过期，复查时间也不能因编辑设置而推迟。
+    @ColumnInfo(name = "page_load_failures", defaultValue = "0")
+    val pageLoadFailures: Int = 0,
+    @ColumnInfo(name = "page_recheck_at")
+    val pageRecheckAt: Long? = null,
 )
 
 @Entity(

@@ -56,6 +56,7 @@ android {
         applicationId = "io.github.oinzc.flamecontractor"
         minSdk = 26
         targetSdk = 35
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         versionCode = requestedVersionCode
         versionName = requestedVersionName
         buildConfigField("String", "FEEDBACK_ENDPOINT", "\"$escapedFeedbackEndpoint\"")
@@ -178,6 +179,8 @@ dependencies {
     implementation(libs.kotlinx.coroutines.android)
 
     testImplementation(libs.junit)
+    androidTestImplementation(libs.androidx.test.runner)
+    androidTestImplementation(libs.junit)
     testImplementation(libs.kotlinx.coroutines.test)
     testImplementation(libs.okhttp.mockwebserver)
     testImplementation(libs.androidx.room.testing)

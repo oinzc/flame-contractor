@@ -136,13 +136,15 @@ interface AccountDao {
         updatedAt: Long,
     ): Int
 
-    @Query("UPDATE accounts SET status = :status, auth_fail_count = :authFailCount, last_verified_at = :lastVerifiedAt, updated_at = :updatedAt WHERE id = :accountId")
+    @Query("UPDATE accounts SET status = :status, auth_fail_count = :authFailCount, page_load_failures = :pageLoadFailures, page_recheck_at = :pageRecheckAt, last_verified_at = :lastVerifiedAt, updated_at = :updatedAt WHERE id = :accountId")
     suspend fun updateAuthProbeTransition(
         accountId: String,
         status: AccountStatus,
         authFailCount: Int,
         lastVerifiedAt: Long?,
         updatedAt: Long,
+        pageLoadFailures: Int = 0,
+        pageRecheckAt: Long? = null,
     )
 
     @Query("UPDATE accounts SET status = :status, failure_streak = :failureStreak, last_success_at = :lastSuccessAt, updated_at = :updatedAt WHERE id = :accountId")
@@ -164,7 +166,7 @@ interface AccountDao {
         updatedAt: Long,
     )
 
-    @Query("UPDATE accounts SET display_name = :displayName, status = :status, auth_fail_count = :authFailCount, self_uid = :selfUid, douyin_nickname = :douyinNickname, last_verified_at = :lastVerifiedAt, updated_at = :updatedAt WHERE id = :accountId")
+    @Query("UPDATE accounts SET display_name = :displayName, status = :status, auth_fail_count = :authFailCount, page_load_failures = 0, page_recheck_at = NULL, self_uid = :selfUid, douyin_nickname = :douyinNickname, last_verified_at = :lastVerifiedAt, updated_at = :updatedAt WHERE id = :accountId")
     suspend fun updateLoginAuthenticatedSync(
         accountId: String,
         displayName: String,
@@ -176,7 +178,7 @@ interface AccountDao {
         updatedAt: Long,
     )
 
-    @Query("UPDATE accounts SET display_name = :displayName, status = :status, auth_fail_count = :authFailCount, failure_streak = :failureStreak, self_uid = :selfUid, douyin_nickname = :douyinNickname, last_verified_at = :lastVerifiedAt, updated_at = :updatedAt WHERE id = :accountId")
+    @Query("UPDATE accounts SET display_name = :displayName, status = :status, auth_fail_count = :authFailCount, page_load_failures = 0, page_recheck_at = NULL, failure_streak = :failureStreak, self_uid = :selfUid, douyin_nickname = :douyinNickname, last_verified_at = :lastVerifiedAt, updated_at = :updatedAt WHERE id = :accountId")
     suspend fun updateAccountSwitchReset(
         accountId: String,
         displayName: String,

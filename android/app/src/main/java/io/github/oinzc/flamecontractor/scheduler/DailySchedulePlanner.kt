@@ -6,6 +6,7 @@ import io.github.oinzc.flamecontractor.data.db.ContractTargetEntity
 import io.github.oinzc.flamecontractor.data.db.FailureClass
 import io.github.oinzc.flamecontractor.data.db.JobStatus
 import io.github.oinzc.flamecontractor.data.db.SendJobEntity
+import io.github.oinzc.flamecontractor.domain.AccountHealthReducer
 import io.github.oinzc.flamecontractor.domain.SendGuard
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
@@ -76,7 +77,7 @@ data class ScheduleEvaluation(
  * 3. 固定时刻享有 60 分钟宽限窗；仅有当日纯断网证据的目标可补发至次日零点前；
  * 4. 仅处理当日 businessDate，跨午夜昨日遗留单据直接失效；
  * 5. FAILED_RETRYABLE 退避 5m / 15m 且严格受 RETRY_MAX_COUNT = 2 与 cutoffAt 限制；
- *    旧单据 NETWORK 顺延 10m 最多 5 次；账号断网批次独立退避；authFailCount == 1 暂停派发并预约复判。
+ *    旧单据 NETWORK 顺延 10m 最多 5 次；断网、登录失败和聊天页加载超时分开处理。
  */
 object DailySchedulePlanner {
 
@@ -88,7 +89,7 @@ object DailySchedulePlanner {
     val RETRY_BACKOFF_MINUTES: List<Long> = listOf(5L, 15L)
     const val NETWORK_DEFER_INTERVAL_MINUTES = 10L
     const val NETWORK_DEFER_MAX_COUNT = 5
-    const val AUTH_RECHECK_DELAY_MINUTES = 10L
+    const val AUTH_RECHECK_DELAY_MINUTES = AccountHealthReducer.AUTH_RECHECK_DELAY_MINUTES
     const val BATCH_COALESCE_WINDOW_MINUTES = 5L
 
     private const val MAX_JITTER_MINUTES = 15
@@ -278,6 +279,12 @@ object DailySchedulePlanner {
         )
     }
 
+    internal fun authRecheckAt(account: AccountEntity): Instant? =
+        account.pageRecheckAt?.let(Instant::ofEpochMilli)
+            ?: if (account.authFailCount == 1) {
+                Instant.ofEpochMilli(account.updatedAt).plus(Duration.ofMinutes(AUTH_RECHECK_DELAY_MINUTES))
+            } else null
+
     fun evaluateNow(
         now: Instant,
         account: AccountEntity,
@@ -300,9 +307,8 @@ object DailySchedulePlanner {
             )
         }
 
-        if (account.authFailCount == 1) {
-            val authRecheckAt = Instant.ofEpochMilli(account.updatedAt)
-                .plus(Duration.ofMinutes(AUTH_RECHECK_DELAY_MINUTES))
+        val authRecheckAt = authRecheckAt(account)
+        if (authRecheckAt != null) {
             return if (now.isBefore(authRecheckAt)) {
                 ScheduleEvaluation(
                     businessDate = today,

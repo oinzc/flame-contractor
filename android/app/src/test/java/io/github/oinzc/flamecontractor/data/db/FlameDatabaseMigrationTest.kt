@@ -66,6 +66,24 @@ class FlameDatabaseMigrationTest {
     }
 
     @Test
+    fun upgradeFrom5RetainsAccountsAndStartsWithoutAPendingPageCheck() {
+        val recorder = RecordingSqliteDb()
+        val migration = FlameDatabase.MIGRATION_5_6
+        assertEquals(5, migration.startVersion)
+        assertEquals(6, migration.endVersion)
+        migration.migrate(recorder.db)
+        assertEquals(
+            listOf(
+                "ALTER TABLE accounts ADD COLUMN page_load_failures INTEGER NOT NULL DEFAULT 0",
+                "ALTER TABLE accounts ADD COLUMN page_recheck_at INTEGER",
+            ),
+            recorder.calls.map { it.sql },
+        )
+        assertEquals(0, AccountEntity().pageLoadFailures)
+        assertNull(AccountEntity().pageRecheckAt)
+    }
+
+    @Test
     fun seedInitialDataBindsAll22AccountColumns() {
         val recorder = RecordingSqliteDb()
         val fixedNow = 1_700_000_000_000L

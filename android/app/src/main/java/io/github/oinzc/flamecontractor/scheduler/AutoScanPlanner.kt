@@ -53,7 +53,7 @@ object AutoScanPlanner {
         if (!account.enabled ||
             !account.autoScanEnabled ||
             account.status != AccountStatus.HEALTHY ||
-            account.authFailCount != 0 ||
+            account.authFailCount != 0 || account.pageRecheckAt != null ||
             activeEnabledTargets.isEmpty()
         ) {
             return AutoScanEvaluation(

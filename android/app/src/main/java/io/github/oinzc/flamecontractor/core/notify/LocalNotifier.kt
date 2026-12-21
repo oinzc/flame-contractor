@@ -24,6 +24,7 @@ enum class UrgentCategory {
     COOLDOWN,
     UNKNOWN_REQUIRES_REVIEW,
     SPARK_DETERIORATING,
+    CHAT_NOT_READY,
 }
 
 class LocalNotifier(context: Context) {
@@ -473,6 +474,7 @@ class LocalNotifier(context: Context) {
             UrgentCategory.COOLDOWN -> 4
             UrgentCategory.UNKNOWN_REQUIRES_REVIEW -> 5
             UrgentCategory.SPARK_DETERIORATING -> 6
+            UrgentCategory.CHAT_NOT_READY -> 7
         }
 
         private fun accountBucketBase(normalizedAccountId: String): Int {

@@ -334,6 +334,7 @@ class AutoScanPlannerTest {
             account(status = AccountStatus.AUTH_EXPIRED) to listOf(target()),
             account(status = AccountStatus.PAUSED) to listOf(target()),
             account(authFailCount = 1) to listOf(target()),
+            account().copy(pageRecheckAt = now.plusSeconds(60).toEpochMilli()) to listOf(target()),
             account() to emptyList(),
             account() to listOf(target(enabled = false)),
             account() to listOf(target(enabled = true, deletedAt = 1_000L)),

@@ -8,6 +8,32 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class DouyinAuthNetworkRetryTest {
+    private val readyChat = mapOf(
+        "loggedIn" to true, "isDouyinHost" to true, "isChatRoute" to true, "conversationCount" to 1,
+    )
+
+    @Test fun aVisibleListCannotOverrideMissingRouteOrAnActiveChallenge() {
+        fun decision(probe: Map<String, Any?>, requireRows: Boolean = true) =
+            DouyinWebExecutor.evaluateAuthPollDecision(
+                probe, null, true, 5_000L, 2, 0, requireConversations = requireRows,
+            )
+        val wait = DouyinWebExecutor.AuthPollDecision.CONTINUE
+        val ready = DouyinWebExecutor.AuthPollDecision.AUTHENTICATED
+        assertEquals(ready, decision(readyChat))
+        assertEquals(wait, decision(mapOf("loggedIn" to true)))
+        assertEquals(wait, decision(readyChat + ("isChatRoute" to false)))
+        assertEquals(wait, decision(readyChat + ("isDouyinHost" to false)))
+        assertEquals(wait, decision(readyChat + ("loginOverlay" to true)))
+        assertEquals(wait, decision(readyChat + ("conversationCount" to 0)))
+        assertEquals(ready, decision(readyChat + ("conversationCount" to 0), requireRows = false))
+        for (signal in listOf("dom_captcha", "iframe_verify")) {
+            assertEquals(
+                DouyinWebExecutor.AuthPollDecision.VERIFICATION_REQUIRED,
+                decision(readyChat + ("verificationSignal" to signal)),
+            )
+        }
+    }
+
     @Test fun givesReloadTimeToReplaceStaleErrorDocument() {
         val staleError = mapOf("isErrorPage" to true)
         fun decision(elapsed: Long, mainError: Pair<Int, String>? = null) =
@@ -29,7 +55,7 @@ class DouyinAuthNetworkRetryTest {
                 poll = { timeout, _ ->
                     deadlines += timeout
                     val decision = DouyinWebExecutor.evaluateAuthPollDecision(
-                        probe = if (error) mapOf("isErrorPage" to errorPage) else mapOf("loggedIn" to true),
+                        probe = if (error) mapOf("isErrorPage" to errorPage) else readyChat,
                         mainErr = if (error && !errorPage) -2 to "host lookup" else null,
                         pageFinished = true,
                         elapsedMs = 0L,

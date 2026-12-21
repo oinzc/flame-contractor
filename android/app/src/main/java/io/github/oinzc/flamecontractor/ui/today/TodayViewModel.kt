@@ -580,6 +580,7 @@ class TodayViewModel(
                         }
                     }
 
+                    UrgentCategory.CHAT_NOT_READY,
                     UrgentCategory.SPARK_DETERIORATING -> {
                         controlFlow.update { it.copy(pendingUrgentCategory = null) }
                     }

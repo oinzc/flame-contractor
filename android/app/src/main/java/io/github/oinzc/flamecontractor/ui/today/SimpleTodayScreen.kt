@@ -481,9 +481,10 @@ internal fun formatSimpleScheduleLine(
     if (!account.enabled || account.status == AccountStatus.PAUSED) {
         return "自动续火已暂停 · 点此开启"
     }
-    if (state.authRecheckAtEpochMs != null && account.authFailCount == 1) {
+    if (state.authRecheckAtEpochMs != null) {
         val recheckTime = formatSimpleWakeTime(state.authRecheckAtEpochMs, account.timezone, now)
-        return "登录态待复检 · 预计 ${recheckTime}复检"
+        val reason = if (account.pageRecheckAt != null) "聊天页还没加载好" else "登录态待复检"
+        return "$reason · 预计 ${recheckTime}复检"
     }
     return when (account.status) {
         AccountStatus.PENDING_LOGIN,
@@ -1889,7 +1890,6 @@ private fun SimpleMergedStatusLine(
     val interaction = remember { MutableInteractionSource() }
 
     val authRecheckAt = state.authRecheckAtEpochMs
-        ?.takeIf { state.account?.authFailCount == 1 }
     val isSpinner = actionState is SimpleActionState.Executing || actionState is SimpleActionState.Submitting
     val isHollow = actionState is SimpleActionState.Queued
     val interactive = !isSpinner
@@ -1935,7 +1935,7 @@ private fun SimpleMergedStatusLine(
 
         authRecheckAt != null && state.account != null -> {
             val recheck = formatSimpleWakeTime(authRecheckAt, state.account.timezone, Instant.now()).trim()
-            "登录态待复检 · 预计 $recheck"
+            if (state.account.pageRecheckAt != null) "聊天页还没加载好 · $recheck 再查" else "登录态待复检 · 预计 $recheck"
         }
 
         actionState is SimpleActionState.AllCompletedToday -> buildString {

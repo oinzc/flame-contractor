@@ -112,7 +112,7 @@ internal object MultiAccountSchedulePlanner {
     ): Boolean {
         val claimed = autoScanClaimMutex.withLock {
             val account = accountDao.getAccount(plan.snapshot.accountId) ?: return@withLock false
-            if (!account.enabled || !account.autoScanEnabled || account.status != AccountStatus.HEALTHY || account.authFailCount != 0) return@withLock false
+            if (!account.enabled || !account.autoScanEnabled || account.status != AccountStatus.HEALTHY || account.authFailCount != 0 || account.pageRecheckAt != null) return@withLock false
             val last = account.lastAutoScanAttemptAt
             if (last != null && now.toEpochMilli() - last < AutoScanPlanner.AUTO_SCAN_COOLDOWN_MINUTES * 60_000L) return@withLock false
             // Complete the durable claim before any cancellable dispatch, denial or exception.

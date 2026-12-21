@@ -38,7 +38,7 @@ class AccountHealthReducerTest {
         assertEquals(AccountStatus.HEALTHY, authResult.account.status)
         assertEquals(1, authResult.account.authFailCount)
         assertEquals(2, authResult.account.failureStreak)
-        assertFalse(authResult.scheduleRecheckIn10Min)
+        assertEquals(null, authResult.recheckDelayMinutes)
         assertFalse(authResult.shouldNotifyUrgent)
 
         val afterNetworkBatch = AccountHealthReducer.onBatchFinished(
@@ -67,7 +67,7 @@ class AccountHealthReducerTest {
         )
         assertEquals(AccountStatus.HEALTHY, firstFail.account.status)
         assertEquals(1, firstFail.account.authFailCount)
-        assertTrue(firstFail.scheduleRecheckIn10Min)
+        assertEquals(10L, firstFail.recheckDelayMinutes)
         assertFalse(firstFail.shouldNotifyUrgent)
 
         // 若期间探测通过，则清零计数
@@ -88,7 +88,7 @@ class AccountHealthReducerTest {
         )
         assertEquals(AccountStatus.AUTH_EXPIRED, secondFail.account.status)
         assertEquals(2, secondFail.account.authFailCount)
-        assertFalse(secondFail.scheduleRecheckIn10Min)
+        assertEquals(null, secondFail.recheckDelayMinutes)
         assertTrue(secondFail.shouldNotifyUrgent)
 
         // 重新扫码成功后清零 authFailCount 并恢复 HEALTHY
@@ -102,60 +102,45 @@ class AccountHealthReducerTest {
     }
 
     @Test
-    fun requiresTwoConsecutiveSkeletonMissingFailuresForDomBroken() {
-        val initial = account(status = AccountStatus.HEALTHY, authFailCount = 0)
+    fun slowChatDoesNotExpireLoginOrPermanentlyStopScheduling() {
+        val initial = account(status = AccountStatus.HEALTHY)
+        var current = initial
+        for ((index, minutes) in listOf(10L, 20L, 30L, 60L, 180L, 180L).withIndex()) {
+            val now = current.pageRecheckAt ?: 2_000L
+            val miss = AccountHealthReducer.onAuthProbeResult(
+                current, AuthProbeOutcome.UNAUTHENTICATED, now, skeletonMissingDespiteSession = true,
+            )
+            current = miss.account
+            assertEquals(AccountStatus.HEALTHY, current.status)
+            assertEquals(0, current.authFailCount)
+            assertEquals(now + minutes * 60_000, current.pageRecheckAt)
+            assertEquals(index == 2, miss.shouldNotifyUrgent)
+            assertEquals(minutes, miss.recheckDelayMinutes)
+            val network = AccountHealthReducer.onAuthProbeResult(current, AuthProbeOutcome.NETWORK_ERROR)
+            assertEquals(current, network.account)
+        }
 
-        // 第 1 次已留会话信息但未渲染骨架（常见于息屏唤醒或 SPA 加载慢）：不立刻锁死 DOM_BROKEN，预约 10 分钟复判
-        val firstMiss = AccountHealthReducer.onAuthProbeResult(
-            account = initial,
-            outcome = AuthProbeOutcome.UNAUTHENTICATED,
-            nowEpochMs = 2_000L,
-            skeletonMissingDespiteSession = true,
-        )
-        assertEquals(AccountStatus.HEALTHY, firstMiss.account.status)
-        assertEquals(1, firstMiss.account.authFailCount)
-        assertTrue(firstMiss.scheduleRecheckIn10Min)
-        assertFalse(firstMiss.shouldNotifyUrgent)
-        assertFalse(firstMiss.triggeredDomBroken)
-
-        // 10 分钟后复判通过：清零计数并保持 HEALTHY
-        val recovered = AccountHealthReducer.onAuthProbeResult(
-            account = firstMiss.account,
-            outcome = AuthProbeOutcome.AUTHENTICATED,
-            nowEpochMs = 602_000L,
-        )
+        val recovered = AccountHealthReducer.onAuthProbeResult(current, AuthProbeOutcome.AUTHENTICATED)
         assertEquals(AccountStatus.HEALTHY, recovered.account.status)
-        assertEquals(0, recovered.account.authFailCount)
-        assertFalse(recovered.triggeredDomBroken)
+        assertEquals(0, recovered.account.pageLoadFailures)
+        assertEquals(null, recovered.account.pageRecheckAt)
+        val login = AccountHealthReducer.onAuthProbeResult(current, AuthProbeOutcome.UNAUTHENTICATED)
+        assertEquals(1, login.account.authFailCount)
+        assertEquals(null, login.account.pageRecheckAt)
+        assertEquals(AccountStatus.HEALTHY, login.account.status)
+        val expired = AccountHealthReducer.onAuthProbeResult(login.account, AuthProbeOutcome.UNAUTHENTICATED)
+        assertEquals(AccountStatus.AUTH_EXPIRED, expired.account.status)
 
-        // 连续第 2 次仍未渲染骨架：正式锁定 DOM_BROKEN 并清零 authFailCount（避免手动体检恢复后残留计数卡死调度）
-        val secondMiss = AccountHealthReducer.onAuthProbeResult(
-            account = firstMiss.account,
-            outcome = AuthProbeOutcome.UNAUTHENTICATED,
-            nowEpochMs = 602_000L,
-            skeletonMissingDespiteSession = true,
-        )
-        assertEquals(AccountStatus.DOM_BROKEN, secondMiss.account.status)
-        assertEquals(0, secondMiss.account.authFailCount)
-        assertFalse(secondMiss.scheduleRecheckIn10Min)
-        assertTrue(secondMiss.shouldNotifyUrgent)
-        assertTrue(secondMiss.triggeredDomBroken)
-
-        val manuallyRecovered = AccountHealthReducer.recoverFromDomBroken(secondMiss.account, nowEpochMs = 700_000L)
-        assertEquals(AccountStatus.HEALTHY, manuallyRecovered.status)
-        assertEquals(0, manuallyRecovered.authFailCount)
-
-        // 第 1 次骨架超时、第 2 次复判明确出现未登录（非骨架缺失）：按 AUTH_EXPIRED 处理
-        val secondRegularUnauth = AccountHealthReducer.onAuthProbeResult(
-            account = firstMiss.account,
-            outcome = AuthProbeOutcome.UNAUTHENTICATED,
-            nowEpochMs = 602_000L,
-            skeletonMissingDespiteSession = false,
-        )
-        assertEquals(AccountStatus.AUTH_EXPIRED, secondRegularUnauth.account.status)
-        assertEquals(2, secondRegularUnauth.account.authFailCount)
-        assertTrue(secondRegularUnauth.shouldNotifyUrgent)
-        assertFalse(secondRegularUnauth.triggeredDomBroken)
+        val verify = AccountHealthReducer.onAuthProbeResult(current, AuthProbeOutcome.VERIFICATION_REQUIRED)
+        assertEquals(AccountStatus.VERIFICATION_REQUIRED, verify.account.status)
+        assertEquals(null, verify.account.pageRecheckAt)
+        for (status in listOf(AccountStatus.PAUSED, AccountStatus.DOM_BROKEN, AccountStatus.COOLDOWN)) {
+            val blocked = AccountHealthReducer.onAuthProbeResult(
+                initial.copy(status = status), AuthProbeOutcome.UNAUTHENTICATED, skeletonMissingDespiteSession = true,
+            )
+            assertEquals(status, blocked.account.status)
+            assertEquals(null, blocked.recheckDelayMinutes)
+        }
     }
 
     @Test
@@ -168,7 +153,7 @@ class AccountHealthReducerTest {
             nowEpochMs = 2_000L,
         )
         assertEquals(AccountStatus.VERIFICATION_REQUIRED, verifyResult.account.status)
-        assertFalse(verifyResult.scheduleRecheckIn10Min)
+        assertEquals(null, verifyResult.recheckDelayMinutes)
         assertTrue(verifyResult.shouldNotifyUrgent)
 
         // 完成风控验证后自动恢复 HEALTHY 并清零 authFailCount
@@ -312,7 +297,7 @@ class AccountHealthReducerTest {
         )
         assertEquals(AccountStatus.HEALTHY, runningFirstFail.account.status)
         assertEquals(1, runningFirstFail.account.authFailCount)
-        assertTrue(runningFirstFail.scheduleRecheckIn10Min)
+        assertEquals(10L, runningFirstFail.recheckDelayMinutes)
 
         // 显式恢复函数不得误解锁其他异常态
         val authExpired = account(status = AccountStatus.AUTH_EXPIRED, authFailCount = 2, failureStreak = 2)

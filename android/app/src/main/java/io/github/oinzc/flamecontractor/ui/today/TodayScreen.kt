@@ -4214,8 +4214,9 @@ private fun formatScheduleSummary(state: TodayUiState): String {
     if (!account.enabled || account.status == AccountStatus.PAUSED) {
         return "每日自动定时已暂停（可在设置页开启）"
     }
-    if (state.authRecheckAtEpochMs != null && account.authFailCount == 1) {
-        return "登录态待复判 · 预计 ${formatWakeTime(state.authRecheckAtEpochMs, account.timezone)} 复检"
+    if (state.authRecheckAtEpochMs != null) {
+        val reason = if (account.pageRecheckAt != null) "聊天页还没加载好" else "登录状态待确认"
+        return "$reason · 预计 ${formatWakeTime(state.authRecheckAtEpochMs, account.timezone)} 复检"
     }
     if (account.status != AccountStatus.HEALTHY) {
         return "自动调度已暂挂（当前：${accountStatusLabel(account.status)}）"
