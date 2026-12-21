@@ -8,6 +8,7 @@ import java.net.Proxy
 import java.nio.file.Files
 import java.security.MessageDigest
 import java.util.Locale
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -21,6 +22,8 @@ import kotlinx.coroutines.withTimeout
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.QueueDispatcher
+import okhttp3.mockwebserver.RecordedRequest
 import okio.Buffer
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
@@ -767,6 +770,39 @@ class AppUpdateManagerTest {
         assertFalse(File(old.apkFilePath).exists())
     }
 
+    private suspend fun checkDuringDownload(
+        manager: AppUpdateManager,
+        apk: ByteArray,
+        latest: String,
+    ): AppUpdateCheckResult {
+        val apkRequested = CountDownLatch(1)
+        val allowApkResponse = CountDownLatch(1)
+        server.dispatcher = object : QueueDispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val response = super.dispatch(request)
+                if (request.path?.endsWith(".apk") == true) {
+                    // 先取走 APK 响应，让并发的清单请求能继续，再等检查结束才返回 APK。
+                    apkRequested.countDown()
+                    check(allowApkResponse.await(10, TimeUnit.SECONDS)) { "等待更新检查结束超时" }
+                }
+                return response
+            }
+        }
+        server.enqueue(MockResponse().setBody(manifestJson(fileSize = apk.size.toLong(), sha256 = sha256Hex(apk))))
+        server.enqueue(MockResponse().setBody(Buffer().write(apk)))
+        server.enqueue(MockResponse().setBody(latest))
+        manager.checkForUpdates(AppUpdateTrigger.MANUAL)
+        manager.startDownload()
+        try {
+            assertTrue("未收到 APK 下载请求", apkRequested.await(5, TimeUnit.SECONDS))
+            val result = manager.checkForUpdates(AppUpdateTrigger.MANUAL)
+            assertTrue(manager.state.value.status is AppUpdateStatus.Downloading)
+            return result
+        } finally {
+            allowApkResponse.countDown()
+        }
+    }
+
     @Test
     fun `rollback or a changed hash invalidates an apk verified after the check`() = runBlocking {
         val rollback = manifestJson(versionName = "0.6.0", versionCode = 3)
@@ -774,15 +810,7 @@ class AppUpdateManagerTest {
         for (latest in listOf(rollback, changedHash)) {
             val apk = "verified apk".toByteArray()
             val manager = createManager()
-            server.enqueue(MockResponse().setBody(manifestJson(fileSize = apk.size.toLong(), sha256 = sha256Hex(apk))))
-            server.enqueue(MockResponse().setBody(Buffer().write(apk)).setBodyDelay(800, TimeUnit.MILLISECONDS))
-            server.enqueue(MockResponse().setBody(latest))
-            manager.checkForUpdates(AppUpdateTrigger.MANUAL)
-            server.takeRequest()
-            manager.startDownload()
-            assertNotNull(server.takeRequest(5, TimeUnit.SECONDS))
-            val result = manager.checkForUpdates(AppUpdateTrigger.MANUAL)
-            assertTrue(manager.state.value.status is AppUpdateStatus.Downloading)
+            val result = checkDuringDownload(manager, apk, latest)
             val finished = withTimeout(5_000) {
                 manager.state.first { it.status !is AppUpdateStatus.Downloading && it.status !is AppUpdateStatus.Verifying }
             }
@@ -794,7 +822,6 @@ class AppUpdateManagerTest {
                 assertTrue(finished.status is AppUpdateStatus.UpdateAvailable)
             }
             assertTrue(File(tempCacheDir, AppUpdateManager.APK_UPDATES_DIR_NAME).listFiles().orEmpty().isEmpty())
-            server.takeRequest()
         }
     }
 
@@ -803,14 +830,7 @@ class AppUpdateManagerTest {
         val apk = "verified apk".toByteArray()
         val sha = sha256Hex(apk)
         val manager = createManager()
-        server.enqueue(MockResponse().setBody(manifestJson(sha256 = sha, fileSize = apk.size.toLong())))
-        server.enqueue(MockResponse().setBody(Buffer().write(apk)).setBodyDelay(800, TimeUnit.MILLISECONDS))
-        server.enqueue(MockResponse().setBody(manifestJson(sha256 = sha, minVersionCode = 600)))
-        manager.checkForUpdates(AppUpdateTrigger.MANUAL)
-        server.takeRequest()
-        manager.startDownload()
-        assertNotNull(server.takeRequest(5, TimeUnit.SECONDS))
-        manager.checkForUpdates(AppUpdateTrigger.MANUAL)
+        checkDuringDownload(manager, apk, manifestJson(sha256 = sha, minVersionCode = 600))
         val ready = withTimeout(5_000) { manager.state.first { it.status is AppUpdateStatus.ReadyToInstall } }.status
             as AppUpdateStatus.ReadyToInstall
         assertEquals(600L, ready.release.minVersionCode)
