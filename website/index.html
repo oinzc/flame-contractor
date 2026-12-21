@@ -53,7 +53,7 @@
             <strong>焰之契约者</strong>
             <span class="brand-sub">Flame Contractor</span>
           </span>
-          <span class="version-pill" id="nav-version">v0.12.0</span>
+          <span class="version-pill" id="nav-version">v0.12.1</span>
         </a>
 
         <nav class="nav-links" aria-label="主导航">
@@ -211,7 +211,7 @@
                   />
                 </svg>
                 <span>查看 GitHub</span>
-                <span class="meta-chip" id="hero-version-tag">v0.12.0</span>
+                <span class="meta-chip" id="hero-version-tag">v0.12.1</span>
                 <span class="meta-chip" id="hero-stars" hidden></span>
               </a>
             </div>
@@ -605,7 +605,7 @@
             <div class="section-eyebrow">下载与获取</div>
             <h2>立即安装 焰之契约者</h2>
             <p class="section-desc">
-              始终指向最新发布版本（当前 <code id="dl-version-text">v0.12.0</code>），支持国内直连流式下载，所有安装包均附带官方 SHA-256 校验清单。
+              始终指向最新发布版本（当前 <code id="dl-version-text">v0.12.1</code>），支持国内直连流式下载，所有安装包均附带官方 SHA-256 校验清单。
             </p>
           </div>
 
@@ -624,7 +624,7 @@
               </div>
 
               <div class="dl-file-row">
-                <p class="dl-file" data-asset-name="android">FlameContractor-0.12.0-android-universal-release.apk</p>
+                <p class="dl-file" data-asset-name="android">FlameContractor-0.12.1-android-universal-release.apk</p>
                 <span class="meta-size" data-asset-size="android" hidden></span>
               </div>
 
@@ -633,7 +633,7 @@
                   <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                     <path d="M10 3v9.5M6.2 9.2 10 13l3.8-3.8M3.5 15.8h13" />
                   </svg>
-                  <span id="dl-android-btn-label">国内直连下载 APK（v0.12.0）</span>
+                  <span id="dl-android-btn-label">国内直连下载 APK（v0.12.1）</span>
                 </button>
                 <a
                   class="btn btn-secondary"
@@ -681,9 +681,9 @@
                 </div>
                 <p class="dl-arch">Windows 10 / 11 x64 · 免 Docker，自动复用本机 Edge / Chrome</p>
                 <p class="dl-file">
-                  <span data-asset-name="windows">Flame.Contractor_0.12.0_x64-setup.exe</span>
+                  <span data-asset-name="windows">Flame.Contractor_0.12.1_x64-setup.exe</span>
                   <span class="meta-size" data-asset-size="windows" hidden></span><br />
-                  <span data-asset-name="windows-portable">FlameContractor-0.12.0-windows-x64-portable.zip</span>
+                  <span data-asset-name="windows-portable">FlameContractor-0.12.1-windows-x64-portable.zip</span>
                   <span class="meta-size" data-asset-size="windows-portable" hidden></span>
                 </p>
               </div>
@@ -719,9 +719,9 @@
               </div>
 
               <ol class="dl-steps">
-                <li>标准版免管理员权限双击安装，内置 Ed25519 公钥支持后续版本验签原地升级；便携版解压即用，删目录即卸载；</li>
+                <li>旧版启动后或下载更新时闪退？请直接在这里下载新版。安装版选原目录安装，无需先卸载。便携版请先保留旧目录里的 <code>data</code> 文件夹。</li>
                 <li>扫码登录后，默认关闭窗口会缩入系统托盘，后台继续续火。支持开机自启和 Bark 新版提醒。</li>
-                <li>数据默认留在同目录 <code>data/</code> 下，覆盖升级不丢配置，支持模板安全强删、历史记录批量预览清理与「我的反馈」双向对话。</li>
+                <li>数据默认保存在程序旁的 <code>data</code> 文件夹。应用内更新会在安装前校验文件和数字签名。</li>
               </ol>
             </article>
 
@@ -815,6 +815,15 @@ docker compose up -d</code></pre>
                 <p>
                   不会。同一天同一好友按账号自然日最多执行一次成功发送；若发送后因网络超时无法确认新气泡出现，任务会立即转入「待人工复核（<code>UNKNOWN_REQUIRES_REVIEW</code>）」并保存现场截图，在你手动终裁前全路径硬禁止自动重发。
                 </p>
+              </div>
+            </details>
+
+            <details class="faq-item">
+              <summary>Windows 启动几秒就闪退，或一点下载更新就退出，怎么升级？</summary>
+              <div class="faq-body">
+                <p>部分旧版在读取更新信息或下载安装包时会意外退出。新版已修复。请直接到<a href="#download-windows">本页的 Windows 下载区</a>下载新版。如果程序还在托盘运行，先右键图标选择「彻底退出」。</p>
+                <p><strong>安装版</strong>请点「下载安装版」，运行安装程序，选原来的安装目录，无需先卸载。</p>
+                <p><strong>便携版</strong>请点「下载绿色便携版」，解压到新目录。把旧目录里的 <code>data</code> 文件夹完整复制到新版程序旁再启动。确认账号和记录都在后再处理旧目录。</p>
               </div>
             </details>
 

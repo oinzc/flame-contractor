@@ -171,6 +171,8 @@ cd android
 
 ### 2. Windows 桌面端（免 Docker，安装/便携双版本）
 
+> **旧版启动几秒就退出，或下载更新时闪退？** v0.12.1 已修复。请从[官网 Windows 下载区](https://flame.20190415.cloud/#download-windows)直接下载新版。如果旧版仍在托盘，右键图标选择「彻底退出」。安装版选原目录安装，无需先卸载。便携版解压到新目录，把原来的 `data` 文件夹完整复制到新版程序旁再启动。确认账号和记录都在后再处理旧目录。
+
 1. 在 [GitHub Releases](https://github.com/oinzc/flame-contractor/releases/latest) 按需选择：
    - **标准安装版**（`Flame.Contractor_*_x64-setup.exe`）：免管理员权限双击即装；
    - **绿色便携版**（`FlameContractor-*-windows-x64-portable.zip`）：解压到任意可写目录后双击 `Flame Contractor.exe` 即用，删目录即卸载。

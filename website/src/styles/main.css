@@ -78,6 +78,7 @@
 }
 
 :root {
+  --header-height: 64px;
   --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
   --dur-fast: 150ms;
   --dur-base: 210ms;
@@ -161,7 +162,7 @@ pre {
   left: 0;
   right: 0;
   z-index: 40;
-  height: 64px;
+  height: var(--header-height);
   background: var(--header-bg);
   backdrop-filter: blur(14px);
   -webkit-backdrop-filter: blur(14px);
@@ -1287,6 +1288,7 @@ pre {
 }
 
 .companion-col {
+  scroll-margin-top: var(--header-height);
   min-width: 0;
   padding: 28px 32px 28px 0;
   display: flex;
@@ -1468,6 +1470,17 @@ pre {
 
 .faq-body strong {
   color: var(--ink);
+}
+
+.faq-body p + p {
+  margin-top: 8px;
+}
+
+.faq-body a {
+  color: var(--ink);
+  text-decoration: underline;
+  text-decoration-color: var(--ember);
+  text-underline-offset: 3px;
 }
 
 .faq-feedback-btn {
