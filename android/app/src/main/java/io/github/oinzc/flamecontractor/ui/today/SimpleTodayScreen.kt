@@ -2332,7 +2332,7 @@ private fun actionDropShape(apart: Float) = GenericShape { size, direction ->
 }
 
 @Composable
-private fun SimpleBottomPrimaryButton(
+internal fun SimpleBottomPrimaryButton(
     actionState: SimpleActionState,
     state: TodayUiState,
     minHeightDp: Int = 50,
@@ -2429,8 +2429,11 @@ private fun SimpleBottomPrimaryButton(
         animationSpec = tween(if (reducedMotion) 0 else if (pressed) 115 else 240, easing = FlameMotionSpec.easeOut),
         label = "simple_cta_drop",
     )
-    val capsuleShape = remember(apart) {
-        if (apart == 0f) RoundedCornerShape(999.dp) else actionDropShape(apart)
+    // 箭头和占位移除时，标签会立即居中，裁剪轮廓也必须在同一帧合拢。
+    val capsuleShape = if (withDrop && apart > 0f) {
+        remember(apart) { actionDropShape(apart) }
+    } else {
+        CircleShape
     }
     Box(
         modifier = modifier

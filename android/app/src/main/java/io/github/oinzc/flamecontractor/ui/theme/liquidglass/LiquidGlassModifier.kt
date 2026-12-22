@@ -57,19 +57,14 @@ import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.layout.LayoutCoordinates
-import androidx.compose.ui.layout.Measurable
-import androidx.compose.ui.layout.MeasureResult
-import androidx.compose.ui.layout.MeasureScope
 import androidx.compose.ui.node.DrawModifierNode
 import androidx.compose.ui.node.GlobalPositionAwareModifierNode
-import androidx.compose.ui.node.LayoutModifierNode
 import androidx.compose.ui.node.ModifierNodeElement
 import androidx.compose.ui.node.ObserverModifierNode
 import androidx.compose.ui.node.observeReads
 import androidx.compose.ui.node.requireDensity
 import androidx.compose.ui.node.requireGraphicsContext
 import androidx.compose.ui.platform.InspectorInfo
-import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
@@ -128,6 +123,12 @@ fun Modifier.drawLiquidBackdrop(
                 Modifier
             },
         )
+        // 由 Compose 在轮廓变化时更新裁剪层，即使控件的尺寸和位置都没变。
+        .graphicsLayer {
+            clip = true
+            this.shape = shapeProvider.shape
+            compositingStrategy = CompositingStrategy.Offscreen
+        }
         .then(
             DrawLiquidBackdropElement(
                 backdrop = backdrop,
@@ -222,7 +223,7 @@ private class DrawLiquidBackdropNode(
     var onDrawSurface: (DrawScope.() -> Unit)?,
     var onDrawFallbackSurface: (DrawScope.() -> Unit)?,
     var onDrawFront: (DrawScope.() -> Unit)?,
-) : LayoutModifierNode, DrawModifierNode, GlobalPositionAwareModifierNode, ObserverModifierNode, Modifier.Node() {
+) : DrawModifierNode, GlobalPositionAwareModifierNode, ObserverModifierNode, Modifier.Node() {
 
     private val effectScope = object : LiquidBackdropEffectScopeImpl() {
         override val shape: Shape get() = shapeProvider.shape
@@ -230,24 +231,8 @@ private class DrawLiquidBackdropNode(
 
     private var graphicsLayer: GraphicsLayer? = null
 
-    private val clipLayerBlock: GraphicsLayerScope.() -> Unit = {
-        clip = true
-        shape = shapeProvider.shape
-        compositingStrategy = CompositingStrategy.Offscreen
-    }
-
     private var layoutCoordinates: LayoutCoordinates? by mutableStateOf(null, neverEqualPolicy())
     private var padding by mutableFloatStateOf(0f)
-
-    override fun MeasureScope.measure(
-        measurable: Measurable,
-        constraints: Constraints,
-    ): MeasureResult {
-        val placeable = measurable.measure(constraints)
-        return layout(placeable.width, placeable.height) {
-            placeable.placeWithLayer(IntOffset.Zero, layerBlock = clipLayerBlock)
-        }
-    }
 
     override fun ContentDrawScope.draw() {
         if (effectScope.update(this)) {
