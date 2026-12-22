@@ -17,6 +17,9 @@ frontend/dist/
 .env
 .env.*
 !.env.example
+.wrangler/
+docs/feedback-relay/.dev.vars*
+docs/feedback-relay/*.pem
 data/
 artifacts/
 *.db

@@ -4,11 +4,14 @@
  * 作用：接收来自 Android App / Web / Windows 桌面端的应用内反馈 POST 请求，
  *       完成校验、限流、图片魔数验证与托管、以及敏感词兜底脱敏后，
  *       自动在目标 GitHub 仓库创建带标签与截图外链的 Issue。
- *       国内用户无需魔法、无需登录 GitHub 即可直接反馈；GitHub Token 仅保存在中转端 Secret 中。
+ *       国内用户无需登录 GitHub 即可直接反馈，客户端不持有任何 GitHub 凭证。
  *
  * 环境变量（Secrets / Vars / Bindings）：
- * - GITHUB_TOKEN (Secret，必填)：Fine-Grained PAT，仅需授予目标仓库 `Issues: Read and write` 权限
- * - THREAD_TOKEN_SECRET (Secret，可选)：用于签发/校验匿名工单 `threadToken` 的 HMAC 密钥；未配置时自动从 GITHUB_TOKEN 派生
+ * - GITHUB_APP_CLIENT_ID / GITHUB_APP_INSTALLATION_ID：反馈专用 GitHub App 的客户端 ID 和安装 ID
+ * - GITHUB_APP_PRIVATE_KEY (Secret)：该 App 的 PKCS#8 PEM 私钥，仅用于换取当前仓库的短期安装令牌
+ * - THREAD_TOKEN_SECRET (Secret，App 模式必填)：独立签发/校验匿名工单 threadToken
+ * - LEGACY_THREAD_TOKEN_SEED (Secret，仅迁移时)：旧令牌派生的签名只用于验证历史凭证
+ * - GITHUB_TOKEN (Secret，兼容旧部署)：仅未配置 App 的旧部署使用个人令牌访问 GitHub
  * - GITHUB_REPO  (Var，可选)：默认 `oinzc/flame-contractor`
  * - PUBLIC_BASE_URL (Var，可选)：图片公网访问基准 URL，默认使用当前请求的 `url.origin`
  * - RATE_LIMIT_MAX (Var，可选)：单 IP 时间窗内最大新建反馈次数，默认 `5`
@@ -62,6 +65,8 @@ const memoryBuckets = new Map()
 const syncSummaryCache = new Map()
 const textEncoder = new TextEncoder()
 let threadSigningKey = null
+let legacyThreadKey = null
+let installationToken = null
 
 const KIND_META = {
   bug: { prefix: '[Bug] ', label: 'bug', display: 'Bug 反馈' },
@@ -482,13 +487,15 @@ function base64UrlToBytes(raw) {
   }
 }
 
-function resolveThreadHmacKey(env) {
-  const explicit = typeof env?.THREAD_TOKEN_SECRET === 'string' ? env.THREAD_TOKEN_SECRET.trim() : ''
+function resolveThreadHmacKey(env, legacy = false) {
+  const explicit = !legacy && env?.THREAD_TOKEN_SECRET?.trim()
   const derived = !explicit
-  const secret = explicit || (typeof env?.GITHUB_TOKEN === 'string' ? env.GITHUB_TOKEN.trim() : '')
+  const seed = legacy ? env?.LEGACY_THREAD_TOKEN_SEED : env?.GITHUB_TOKEN
+  const secret = explicit || seed?.trim()
   if (!secret) return null
-  if (threadSigningKey?.secret === secret && threadSigningKey.derived === derived) {
-    return threadSigningKey.promise
+  const cached = legacy ? legacyThreadKey : threadSigningKey
+  if (cached?.secret === secret && cached.derived === derived) {
+    return cached.promise
   }
 
   const entry = { secret, derived, promise: null }
@@ -496,12 +503,15 @@ function resolveThreadHmacKey(env) {
     const material = derived
       ? await crypto.subtle.digest('SHA-256', textEncoder.encode(`${secret}:flame-feedback-thread-token-v1`))
       : textEncoder.encode(secret)
-    return crypto.subtle.importKey('raw', material, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'])
+    const usages = legacy ? ['verify'] : ['sign', 'verify']
+    return crypto.subtle.importKey('raw', material, { name: 'HMAC', hash: 'SHA-256' }, false, usages)
   })().catch((error) => {
     if (threadSigningKey === entry) threadSigningKey = null
+    if (legacyThreadKey === entry) legacyThreadKey = null
     throw error
   })
-  threadSigningKey = entry
+  if (legacy) legacyThreadKey = entry
+  else threadSigningKey = entry
   return entry.promise
 }
 
@@ -525,15 +535,10 @@ export async function verifyThreadToken(issueNumber, token, env) {
   const hmacKey = await resolveThreadHmacKey(env)
   if (!hmacKey) return false
   const repo = ((env && env.GITHUB_REPO) || DEFAULT_REPO).trim()
-  const payload = `${repo}#${parsedNumber}`
-  const expectedBuf = await crypto.subtle.sign('HMAC', hmacKey, textEncoder.encode(payload))
-  const expectedBytes = new Uint8Array(expectedBuf)
-  if (expectedBytes.length !== actualBytes.length) return false
-  let diff = 0
-  for (let i = 0; i < expectedBytes.length; i += 1) {
-    diff |= expectedBytes[i] ^ actualBytes[i]
-  }
-  return diff === 0
+  const payload = textEncoder.encode(`${repo}#${parsedNumber}`)
+  if (await crypto.subtle.verify('HMAC', hmacKey, actualBytes, payload)) return true
+  const legacyKey = await resolveThreadHmacKey(env, true)
+  return legacyKey ? crypto.subtle.verify('HMAC', legacyKey, actualBytes, payload) : false
 }
 
 function extractMarkdownImages(rawText) {
@@ -747,17 +752,92 @@ function githubHeaders(token, hasJsonBody = false) {
   return headers
 }
 
-function githubReadHeaders(token, etag) {
-  const headers = githubHeaders(token)
+function usesGitHubApp(env) {
+  return env?.GITHUB_APP_CLIENT_ID != null || env?.GITHUB_APP_INSTALLATION_ID != null ||
+    env?.GITHUB_APP_PRIVATE_KEY != null || env?.LEGACY_THREAD_TOKEN_SEED != null
+}
+
+function githubConfigured(env) {
+  if (!usesGitHubApp(env)) return Boolean(env?.GITHUB_TOKEN?.trim())
+  return Boolean(
+    env.GITHUB_APP_CLIENT_ID?.trim() &&
+    /^[1-9]\d*$/.test(env.GITHUB_APP_INSTALLATION_ID) &&
+    env.GITHUB_APP_PRIVATE_KEY?.trim().startsWith('-----BEGIN PRIVATE KEY-----') &&
+    env.THREAD_TOKEN_SECRET?.trim(),
+  )
+}
+
+async function signAppJwt(clientId, privateKey) {
+  const pem = /^-----BEGIN PRIVATE KEY-----\s+([\s\S]+?)\s+-----END PRIVATE KEY-----$/.exec(privateKey.trim())
+  if (!pem) throw new Error('Expected a PKCS#8 private key')
+  const bytes = Uint8Array.from(atob(pem[1].replace(/\s/g, '')), (c) => c.charCodeAt(0))
+  const key = await crypto.subtle.importKey(
+    'pkcs8', bytes, { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' }, false, ['sign'],
+  )
+  const now = Math.floor(Date.now() / 1000)
+  const encode = (value) => bytesToBase64Url(textEncoder.encode(JSON.stringify(value)))
+  const header = encode({ alg: 'RS256', typ: 'JWT' })
+  const payload = encode({ iat: now - 60, exp: now + 480, iss: clientId })
+  const input = `${header}.${payload}`
+  const signature = await crypto.subtle.sign('RSASSA-PKCS1-v1_5', key, textEncoder.encode(input))
+  return `${input}.${bytesToBase64Url(new Uint8Array(signature))}`
+}
+
+// Never fall back to a personal identity when an installation is misconfigured or unavailable.
+async function getGitHubToken(env, repo) {
+  if (!usesGitHubApp(env)) return env.GITHUB_TOKEN.trim()
+  const clientId = env.GITHUB_APP_CLIENT_ID.trim()
+  const installationId = env.GITHUB_APP_INSTALLATION_ID
+  const privateKey = env.GITHUB_APP_PRIVATE_KEY
+  const cached = installationToken
+  if (cached && cached.repo === repo && cached.clientId === clientId &&
+    cached.installationId === installationId && cached.privateKey === privateKey &&
+    cached.expiresAt > Date.now() + 60_000) return cached.token
+
+  try {
+    const jwt = await signAppJwt(clientId, privateKey)
+    const response = await fetch(`https://api.github.com/app/installations/${installationId}/access_tokens`, {
+      method: 'POST',
+      headers: githubHeaders(jwt, true),
+      body: JSON.stringify({ repositories: [repo.split('/')[1]], permissions: { issues: 'write' } }),
+      redirect: 'manual',
+      signal: AbortSignal.timeout(5000),
+    })
+    if (!response.ok) return null
+    const result = await response.json()
+    const token = result.token
+    const expiresAt = Date.parse(result.expires_at)
+    if (typeof token !== 'string' || !token.trim() || !(expiresAt > Date.now() + 60_000)) return null
+    // Only cache the completed result, never share an in-flight Worker fetch between requests.
+    installationToken = { repo, clientId, installationId, privateKey, token, expiresAt }
+    return token
+  } catch {
+    return null
+  }
+}
+
+function githubUnavailable() {
+  return jsonResponse({ ok: false, error: '反馈服务暂时不可用，请稍后再试' }, 503)
+}
+
+async function githubRequest(url, token, { body, etag } = {}) {
+  const headers = githubHeaders(token, body !== undefined)
   if (etag) headers['If-None-Match'] = etag
-  return headers
+  const response = await fetch(url, {
+    method: body === undefined ? 'GET' : 'POST',
+    headers,
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(8000),
+    redirect: 'manual',
+  })
+  // Refresh on the next request. Never replay a write after an ambiguous outcome.
+  if (response.status === 401 && installationToken?.token === token) installationToken = null
+  return response
 }
 
 async function fetchIssueAndComments(repo, issueNumber, token, includeComments = true, cached = null) {
-  const issueResp = await fetch(`https://api.github.com/repos/${repo}/issues/${issueNumber}`, {
-    method: 'GET',
-    headers: githubReadHeaders(token, cached?.issueEtag),
-    signal: AbortSignal.timeout(8000),
+  const issueResp = await githubRequest(`https://api.github.com/repos/${repo}/issues/${issueNumber}`, token, {
+    etag: cached?.issueEtag,
   })
   if (issueResp.status === 404 || issueResp.status === 410) {
     return { notFound: true }
@@ -774,13 +854,9 @@ async function fetchIssueAndComments(repo, issueNumber, token, includeComments =
   if (!includeComments || issue.comments === 0) {
     return { issue, issueEtag, comments: [] }
   }
-  const commentsResp = await fetch(
+  const commentsResp = await githubRequest(
     `https://api.github.com/repos/${repo}/issues/${issueNumber}/comments?per_page=100`,
-    {
-      method: 'GET',
-      headers: githubReadHeaders(token, cached?.commentsEtag),
-      signal: AbortSignal.timeout(8000),
-    },
+    token, { etag: cached?.commentsEtag },
   )
   if (commentsResp.status === 304 && cached?.commentsEtag) {
     return { issue, issueEtag, commentsEtag: commentsResp.headers.get('ETag') || cached.commentsEtag,
@@ -909,6 +985,8 @@ export function resetRelayCachesForTest() {
   memoryBuckets.clear()
   syncSummaryCache.clear()
   threadSigningKey = null
+  legacyThreadKey = null
+  installationToken = null
 }
 
 async function readRateLimitedJsonBody(request, env, prefix, max, rateError) {
@@ -1048,9 +1126,7 @@ export function buildIssuePayload(input, imageUrls = []) {
 }
 
 async function handleGetThreadDetail(issueNumber, request, url, env) {
-  if (!env || !env.GITHUB_TOKEN) {
-    return jsonResponse({ ok: false, error: '反馈中转服务尚未配置 GITHUB_TOKEN' }, 503)
-  }
+  if (!githubConfigured(env)) return githubUnavailable()
 
   const headerToken = (request.headers.get('X-Feedback-Token') || '').trim()
   const queryToken = (url.searchParams.get('token') || '').trim()
@@ -1074,9 +1150,11 @@ async function handleGetThreadDetail(issueNumber, request, url, env) {
   }
 
   const repo = (env.GITHUB_REPO || DEFAULT_REPO).trim()
+  const githubToken = await getGitHubToken(env, repo)
+  if (!githubToken) return githubUnavailable()
   let fetched
   try {
-    fetched = await fetchIssueAndComments(repo, issueNumber, env.GITHUB_TOKEN, true)
+    fetched = await fetchIssueAndComments(repo, issueNumber, githubToken, true)
   } catch {
     return jsonResponse({ ok: false, error: '读取反馈失败（上游网络异常），请稍后重试' }, 502)
   }
@@ -1121,9 +1199,7 @@ function isUpstreamTimeoutError(err) {
 }
 
 async function handlePostThreadComment(issueNumber, request, url, env) {
-  if (!env || !env.GITHUB_TOKEN) {
-    return jsonResponse({ ok: false, error: '反馈中转服务尚未配置 GITHUB_TOKEN' }, 503)
-  }
+  if (!githubConfigured(env)) return githubUnavailable()
 
   const token = (request.headers.get('X-Feedback-Token') || '').trim()
   if (!token) {
@@ -1163,9 +1239,11 @@ async function handlePostThreadComment(issueNumber, request, url, env) {
   }
 
   const repo = (env.GITHUB_REPO || DEFAULT_REPO).trim()
+  const githubToken = await getGitHubToken(env, repo)
+  if (!githubToken) return githubUnavailable()
   let issueCheck
   try {
-    issueCheck = await fetchIssueAndComments(repo, issueNumber, env.GITHUB_TOKEN, false)
+    issueCheck = await fetchIssueAndComments(repo, issueNumber, githubToken, false)
   } catch {
     return jsonResponse({ ok: false, error: '发送回复失败（上游网络异常），请稍后重试' }, 502)
   }
@@ -1196,11 +1274,8 @@ async function handlePostThreadComment(issueNumber, request, url, env) {
 
   let ghResp
   try {
-    ghResp = await fetch(`https://api.github.com/repos/${repo}/issues/${issueNumber}/comments`, {
-      method: 'POST',
-      headers: githubHeaders(env.GITHUB_TOKEN, true),
-      body: JSON.stringify({ body: commentMarkdown }),
-      signal: AbortSignal.timeout(8000),
+    ghResp = await githubRequest(`https://api.github.com/repos/${repo}/issues/${issueNumber}/comments`, githubToken, {
+      body: { body: commentMarkdown },
     })
   } catch (err) {
     if (isUpstreamTimeoutError(err)) {
@@ -1247,9 +1322,7 @@ async function handlePostThreadComment(issueNumber, request, url, env) {
 }
 
 async function handleSyncThreads(request, url, env) {
-  if (!env || !env.GITHUB_TOKEN) {
-    return jsonResponse({ ok: false, error: '反馈中转服务尚未配置 GITHUB_TOKEN' }, 503)
-  }
+  if (!githubConfigured(env)) return githubUnavailable()
 
   const syncMax = parsePositiveInt(env.SYNC_RATE_LIMIT_MAX, 30)
   const parsedJson = await readRateLimitedJsonBody(request, env, 'rl_sync', syncMax, '同步过于频繁，请稍后再试')
@@ -1281,11 +1354,14 @@ async function handleSyncThreads(request, url, env) {
     validItems.push(num)
   }
 
+  if (!validItems.length) return jsonResponse({ ok: true, items: [] })
+  const githubToken = await getGitHubToken(env, repo)
+  if (!githubToken) return githubUnavailable()
   const results = new Array(validItems.length)
   let nextIndex = 0
-  // Cache API and fetch share the free Worker's 50-subrequest budget. Reserve two
-  // GitHub calls per item, plus two KV calls, and allow one edge read/write pair per slot.
-  let edgeSlots = globalThis.caches?.default ? 24 - validItems.length : 0
+  // 50 subrequests: up to two KV operations, one App token exchange and two reads per issue.
+  const edgePairs = usesGitHubApp(env) ? 23 : 24
+  let edgeSlots = globalThis.caches?.default ? edgePairs - validItems.length : 0
   const runners = Array.from({ length: Math.min(SYNC_CONCURRENCY, validItems.length) }, async () => {
     while (nextIndex < validItems.length) {
       const index = nextIndex++
@@ -1300,7 +1376,7 @@ async function handleSyncThreads(request, url, env) {
       const edgeKey = edgeSlots > 0 ? getEdgeSyncKey(url.origin, repo, issueNumber) : null
       if (edgeKey) edgeSlots -= 1
       const staleEntry = age <= SYNC_ETAG_TTL_SEC * 1000 ? cached : null
-      results[index] = await resolveSyncSummary(repo, issueNumber, env.GITHUB_TOKEN, cacheKey, staleEntry, edgeKey)
+      results[index] = await resolveSyncSummary(repo, issueNumber, githubToken, cacheKey, staleEntry, edgeKey)
     }
   })
   await Promise.all(runners)
@@ -1373,7 +1449,7 @@ async function routeRequest(request, env, ctx) {
       return jsonResponse({
         ok: true,
         service: 'flame-contractor-feedback-relay',
-        configured: Boolean(env && env.GITHUB_TOKEN),
+        configured: githubConfigured(env),
         imageUploadSupported: Boolean(env && (env.FEEDBACK_IMAGES_R2 || env.FEEDBACK_IMAGES_KV)),
         imageStorage: env && env.FEEDBACK_IMAGES_R2 ? 'r2' : env && env.FEEDBACK_IMAGES_KV ? 'kv' : 'none',
         diagnosticLogSupported: true,
@@ -1414,9 +1490,7 @@ async function routeRequest(request, env, ctx) {
       return jsonResponse({ ok: false, error: '接口路径不存在' }, 404)
     }
 
-    if (!env || !env.GITHUB_TOKEN) {
-      return jsonResponse({ ok: false, error: '反馈中转服务尚未配置 GITHUB_TOKEN' }, 503)
-    }
+    if (!githubConfigured(env)) return githubUnavailable()
 
     const parsedJson = await readRateLimitedJsonBody(request, env, 'rl', null, '提交过于频繁，请稍后再试')
     if (parsedJson.errorResponse) return parsedJson.errorResponse
@@ -1452,6 +1526,9 @@ async function routeRequest(request, env, ctx) {
       return jsonResponse({ ok: false, error: IMAGE_STORAGE_UNAVAILABLE_ERROR }, 503)
     }
 
+    const repo = (env.GITHUB_REPO || DEFAULT_REPO).trim()
+    const githubToken = await getGitHubToken(env, repo)
+    if (!githubToken) return githubUnavailable()
     const uploadedImages = await uploadImages(parsedImages, storage, env)
     if (!uploadedImages) {
       return jsonResponse({ ok: false, error: '图片上传失败，请稍后重试' }, 502)
@@ -1462,17 +1539,11 @@ async function routeRequest(request, env, ctx) {
     const publicBaseUrl = (configuredPublicBase || url.origin).replace(/\/+$/, '')
     const imageUrls = uploadedImages.map((item) => `${publicBaseUrl}/v1/images/${item.filename}`)
 
-    const repo = (env.GITHUB_REPO || DEFAULT_REPO).trim()
     const issuePayload = buildIssuePayload(body, imageUrls)
 
     let ghResp
     try {
-      ghResp = await fetch(`https://api.github.com/repos/${repo}/issues`, {
-        method: 'POST',
-        headers: githubHeaders(env.GITHUB_TOKEN, true),
-        body: JSON.stringify(issuePayload),
-        signal: AbortSignal.timeout(8000),
-      })
+      ghResp = await githubRequest(`https://api.github.com/repos/${repo}/issues`, githubToken, { body: issuePayload })
     } catch (err) {
       if (isUpstreamTimeoutError(err)) {
         return jsonResponse(

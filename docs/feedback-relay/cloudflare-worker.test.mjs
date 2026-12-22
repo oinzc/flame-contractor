@@ -1,5 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { generateKeyPairSync, verify } from 'node:crypto'
 import worker, {
   buildIssuePayload,
   createThreadToken,
@@ -1227,6 +1228,167 @@ test('threadToken 签发与恒定时间验签支持独立秘钥与派生密钥',
   assert.equal(await verifyThreadToken(30, tokExplicit, envExplicit), true)
   assert.equal(await verifyThreadToken(0, tokExplicit, envExplicit), false)
   assert.equal(await createThreadToken(-1, envExplicit), null)
+})
+
+const appKeys = generateKeyPairSync('rsa', { modulusLength: 2048 })
+const appEnv = {
+  GITHUB_APP_CLIENT_ID: 'Iv1.mock-client',
+  GITHUB_APP_INSTALLATION_ID: '12345',
+  GITHUB_APP_PRIVATE_KEY: appKeys.privateKey.export({ type: 'pkcs8', format: 'pem' }),
+  THREAD_TOKEN_SECRET: 'test-independent-thread-secret',
+}
+const appTokenUrl = 'https://api.github.com/app/installations/12345/access_tokens'
+const threadUrl = 'https://feedback.example.com/v1/feedback'
+
+function mockInstallationToken(token) {
+  return Response.json({ token, expires_at: new Date(Date.now() + 3600_000).toISOString() }, { status: 201 })
+}
+
+test('GitHub App 用短期安装令牌创建反馈、读取详情和追评，兼容原来按个人令牌签发的凭证', async () => {
+  resetRelayCachesForTest()
+  const oldEnv = { GITHUB_TOKEN: 'old-personal-token' }
+  const env = { ...appEnv, LEGACY_THREAD_TOKEN_SEED: oldEnv.GITHUB_TOKEN }
+  const oldToken = await createThreadToken(42, oldEnv)
+  const calls = []
+  const issue = { number: 42, state: 'open', locked: false, labels: ['in-app-feedback'], comments: 0 }
+  await withMockFetch(async (url, init) => {
+    calls.push({ url, ...init })
+    if (url === appTokenUrl) return mockInstallationToken('app-token')
+    if (url.endsWith('/issues')) return Response.json({ number: 58 }, { status: 201 })
+    if (url.endsWith('/issues/42/comments')) {
+      return Response.json({ id: 91, user: { login: 'feedback[bot]' }, ...JSON.parse(init.body) }, { status: 201 })
+    }
+    return Response.json(issue)
+  }, async () => {
+    const health = await (await worker.fetch(new Request('https://feedback.example.com/health'), env)).json()
+    assert.equal(health.configured, true)
+    assert.equal(calls.length, 0)
+    const create = await worker.fetch(makeFeedbackRequest({ content: '这是机器人署名的新反馈' }), env)
+    assert.equal(create.status, 201)
+    const created = await create.json()
+    assert.equal(created.threadToken, await createThreadToken(58, { THREAD_TOKEN_SECRET: env.THREAD_TOKEN_SECRET }))
+    assert.notEqual(created.threadToken, await createThreadToken(58, oldEnv))
+    assert.equal(await verifyThreadToken(42, oldToken, appEnv), false)
+    assert.equal(await verifyThreadToken(43, oldToken, env), false)
+    assert.equal(await verifyThreadToken(42, oldToken, { ...env, GITHUB_REPO: 'other/repo' }), false)
+    const headers = { 'X-Feedback-Token': oldToken }
+    const detail = await worker.fetch(new Request(`${threadUrl}/42`, { headers }), env)
+    assert.equal((await detail.json()).issue.canReply, true)
+    const reply = makeFeedbackRequest({ content: '旧反馈补充说明' }, { url: `${threadUrl}/42/comments` })
+    reply.headers.set('X-Feedback-Token', oldToken)
+    const response = await worker.fetch(reply, env)
+    assert.equal(response.status, 201)
+    assert.equal((await response.json()).comment.authorRole, 'user')
+  })
+  const [exchange, ...requests] = calls
+  assert.equal(exchange.url, appTokenUrl)
+  assert.equal(exchange.method, 'POST')
+  assert.deepEqual(JSON.parse(exchange.body), { repositories: ['flame-contractor'], permissions: { issues: 'write' } })
+  const [header, payload, signature] = exchange.headers.Authorization.slice(7).split('.')
+  const decode = (value) => JSON.parse(Buffer.from(value, 'base64url').toString())
+  assert.deepEqual(decode(header), { alg: 'RS256', typ: 'JWT' })
+  const { iat, exp, iss } = decode(payload)
+  assert.equal(iss, env.GITHUB_APP_CLIENT_ID)
+  const now = Math.floor(Date.now() / 1000)
+  assert.ok(iat <= now && iat >= now - 120 && exp > now && exp <= now + 600)
+  assert.ok(verify('RSA-SHA256', Buffer.from(`${header}.${payload}`), appKeys.publicKey, Buffer.from(signature, 'base64url')))
+  assert.deepEqual(requests.map((r) => [r.method, r.url.split('/issues')[1]]),
+    [['POST', ''], ['GET', '/42'], ['GET', '/42'], ['POST', '/42/comments']])
+  assert.ok(requests.every((r) => r.headers.Authorization === 'Bearer app-token'))
+  assert.ok(calls.every((r) => r.redirect === 'manual' && r.signal instanceof AbortSignal))
+  assert.ok(!JSON.stringify(calls).includes(oldEnv.GITHUB_TOKEN))
+  assert.match(JSON.parse(requests.at(-1).body).body, /^<!-- flame-user-reply -->/)
+})
+
+test('App 设置残缺或换取令牌失败时禁止回退到个人账号，不上传截图、不泄漏错误正文', async () => {
+  resetRelayCachesForTest()
+  const images = createMockKV()
+  const env = { ...appEnv, GITHUB_TOKEN: 'personal', FEEDBACK_IMAGES_KV: images }
+  const submit = (settings) => worker.fetch(makeFeedbackRequest({
+    content: '提交带图反馈测试', images: [{ dataBase64: toBase64(PNG_BYTES) }],
+  }), settings)
+  const urls = []
+  await withMockFetch(async (url) => {
+    urls.push(url)
+    return Response.json({ message: 'sensitive upstream detail' }, { status: 403 })
+  }, async () => {
+    for (const field of Object.keys(appEnv)) {
+      const broken = { ...env, [field]: '' }
+      assert.equal((await (await worker.fetch(new Request('https://feedback.example.com/health'), broken)).json()).configured, false)
+      assert.equal((await submit(broken)).status, 503)
+    }
+    assert.equal((await submit({ ...env, GITHUB_APP_PRIVATE_KEY: 'invalid' })).status, 503)
+    assert.equal((await submit({ GITHUB_TOKEN: 'personal', LEGACY_THREAD_TOKEN_SEED: 'legacy' })).status, 503)
+    assert.equal(urls.length, 0)
+    const unavailable = await submit(env)
+    assert.equal(unavailable.status, 503)
+    assert.doesNotMatch(await unavailable.text(), /personal|sensitive|PRIVATE KEY|secret/)
+    assert.deepEqual(urls, [appTokenUrl])
+    assert.equal(images.store.size, 0)
+    assert.equal(images.deleted.length, 0)
+  })
+})
+
+test('App 按仓库缓存令牌，提前换新，401 后仅刷新下次请求，绝不重放写入', async (t) => {
+  resetRelayCachesForTest()
+  let now = 1_800_000_000_000
+  t.mock.method(Date, 'now', () => now)
+  const exchanges = []
+  const writes = []
+  const submit = (env = appEnv) => worker.fetch(makeFeedbackRequest({ content: '测试反馈提交记录' }), env)
+  await withMockFetch(async (url, init) => {
+    if (url === appTokenUrl) {
+      exchanges.push(JSON.parse(init.body).repositories[0])
+      return mockInstallationToken(`installation-${exchanges.length}`)
+    }
+    writes.push(init.headers.Authorization)
+    if (writes.length === 2) return new Response(null, { status: 401 })
+    return Response.json({ number: 55 }, { status: 201 })
+  }, async () => {
+    assert.equal((await submit()).status, 201)
+    assert.equal((await submit()).status, 502)
+    assert.equal(writes.length, 2)
+    assert.equal((await submit()).status, 201)
+    now += 3550_000
+    assert.equal((await submit()).status, 201)
+    assert.equal((await submit({ ...appEnv, GITHUB_REPO: 'someone/other' })).status, 201)
+  })
+  assert.deepEqual(exchanges, ['flame-contractor', 'flame-contractor', 'flame-contractor', 'other'])
+  assert.deepEqual(writes, [1, 1, 2, 3, 4].map((n) => `Bearer installation-${n}`))
+})
+
+test('App 未读同步先验签，同批 20 条工单仅换一次令牌，区分机器人追评与作者回复', async () => {
+  resetRelayCachesForTest()
+  const env = { ...appEnv, RATE_LIMIT_KV: createMockKV() }
+  const items = await Promise.all(Array.from({ length: 20 }, async (_, i) => ({
+    issueNumber: i + 1, threadToken: await createThreadToken(i + 1, env),
+  })))
+  const sync = (list) => worker.fetch(makeFeedbackRequest({ items: list }, { url: `${threadUrl}/sync` }), env)
+  let exchanges = 0
+  const auth = []
+  await withMockEdgeCache(async (edge) => withMockFetch(async (url, init) => {
+    if (url === appTokenUrl) {
+      exchanges++
+      return mockInstallationToken('sync-bot')
+    }
+    auth.push(init.headers.Authorization)
+    if (url.includes('/comments')) return Response.json([
+      { id: 111, user: { login: 'oinzc' }, body: '这是作者回复' },
+      { id: 112, user: { login: 'feedback[bot]' }, body: '<!-- flame-user-reply -->\n谢谢' },
+    ])
+    return Response.json({ number: Number(url.split('/').at(-1)), comments: 2, labels: ['in-app-feedback'] })
+  }, async () => {
+    const invalid = await sync([{ issueNumber: 10, threadToken: items[0].threadToken }])
+    assert.deepEqual((await invalid.json()).items, [])
+    assert.equal(exchanges, 0)
+    const data = await (await sync(items)).json()
+    assert.equal(data.items.length, 20)
+    assert.ok(data.items.every((i) => i.latestCommentRole === 'user' && i.latestOtherCommentRole === 'maintainer'))
+    assert.equal(exchanges, 1)
+    assert.equal(auth.length, 40)
+    assert.ok(auth.every((header) => header === 'Bearer sync-bot'))
+    assert.ok(auth.length + exchanges + edge.calls + 2 <= 50)
+  }))
 })
 
 test('parseIssueDetailBody 与 parseCommentItem 正确清洗正文、提取附图并分类评论角色', () => {
