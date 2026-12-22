@@ -4,35 +4,43 @@
 
 > **为什么需要中转？**
 > 1. 国内用户无需代理、无需注册/登录 GitHub 即可在应用内直接提交反馈与截图；
-> 2. GitHub Token 仅保存在中转端 Secret，绝不写入开源仓库或客户端 APK / 安装包，防止滥用。
+> 2. 使用专用 GitHub App 后，应用内反馈和用户追评由 `应用名[bot]` 发表。维护者在 GitHub 上的回复仍显示本人，历史内容保留原署名。私钥和反馈签名密钥只放在 Worker Secret 中。
 
 ---
 
-## 3 分钟部署步骤
+## 部署步骤
 
-### 第 1 步：创建最小权限 GitHub Token
+### 第 1 步：为反馈创建私有 GitHub App
 
-1. 打开 GitHub → **Settings → Developer settings → Personal access tokens → Fine-grained tokens → Generate new token**。
-2. **Repository access** 选择 **Only select repositories** → 仅勾选 `oinzc/flame-contractor`。
-3. **Repository permissions** 仅勾选 **Issues → Read and write**（其余全部保持 `No access`）。
-4. 复制生成的 `github_pat_...` 备用。
+1. 打开 [New GitHub App](https://github.com/settings/apps/new?issues=write&public=false&webhook_active=false)，填入名称和项目主页。选择 **Only on this account**，关闭 Webhook 和安装时的用户授权。
+2. 在 **Repository permissions** 中仅授予 **Issues → Read and write**，保留 GitHub 必需的 **Metadata → Read-only**。创建后记下 **Client ID**，点击 **Generate a private key**，将下载的 PEM 文件保存在仓库之外。
+3. 在 **Install App → Install → Only select repositories** 中只选目标仓库。安装后从安装设置地址 `/settings/installations/<数字>` 取得安装 ID。Worker 每次仅申请这个仓库的 Issues 读写权限，在[安装令牌](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/authenticating-as-a-github-app-installation)到期前换新。
+4. 维护者在仓库页面选择 **Watch → Custom → Issues → Apply**，在 [GitHub 通知设置](https://github.com/settings/notifications) 中为 **Participating, @mentions and custom** 启用 **Email**，保留评论邮件。无需开启 **Includes your own updates**。只使用个人令牌时，GitHub 会把用户反馈视为令牌持有者自己的操作。
 
 ### 第 2 步：部署到 Cloudflare Workers（免费额度：每日 10 万次请求）
 
-**方式 A：命令行一键部署（推荐）**
+**新建中转服务**
 
-```bash
+先将 `wrangler.toml` 中的 `name` 和 `GITHUB_REPO` 改为自己的 Worker 名称和仓库，取消注释并填入 `GITHUB_APP_CLIENT_ID` 与 `GITHUB_APP_INSTALLATION_ID`。使用 Node.js 和 Wrangler 的 PowerShell 示例：
+
+```powershell
 cd docs/feedback-relay
-npx wrangler login
-npx wrangler secret put GITHUB_TOKEN   # 粘贴第 1 步的 Fine-Grained Token
-npx wrangler deploy
+npx.cmd wrangler login
+# 只在新建时生成独立密钥。更新已有部署时保留原值。
+node -e "process.stdout.write(require('node:crypto').randomBytes(32).toString('base64url'))" | npx.cmd wrangler secret put THREAD_TOKEN_SECRET
+# 将 GitHub 下载的私钥转换为 PKCS#8 PEM，通过管道交给 Wrangler
+node -e "process.stdout.write(require('node:crypto').createPrivateKey(require('node:fs').readFileSync(process.argv[1])).export({format:'pem',type:'pkcs8'}))" "C:\secure\feedback.private-key.pem" | npx.cmd wrangler secret put GITHUB_APP_PRIVATE_KEY
+npx.cmd wrangler deploy
 ```
 
-**方式 B：网页后台直接粘贴**
+也可以在 Cloudflare Dashboard 的 **Workers & Pages → 对应 Worker → Settings → Variables and Secrets** 中添加上述两个 ID 和两个 Secret，使用 `cloudflare-worker.js` 部署。私钥使用以 `-----BEGIN PRIVATE KEY-----` 开头的多行 PKCS#8 PEM。不要把私钥、短期安装令牌或签名密钥写进仓库、日志、安装包或前端环境变量。
 
-1. 登录 [Cloudflare Dashboard](https://dash.cloudflare.com/) → **Workers & Pages → Create Worker**。
-2. 将 `cloudflare-worker.js` 全文粘贴部署。
-3. 在该 Worker 的 **Settings → Variables and Secrets** 中新增 Secret：`GITHUB_TOKEN = <你的 Token>`（可选加变量 `GITHUB_REPO = oinzc/flame-contractor`）。
+**从个人令牌迁移已有服务**
+
+- 先按反馈域名核对实际 Worker 名称、当前部署版本、仓库名和图片存储绑定。仓库中的 `wrangler.toml` 是新部署示例，直接套用可能部署到另一服务或丢失存储绑定。
+- 原来已有 `THREAD_TOKEN_SECRET` 时原样保留。若旧服务只配置了 `GITHUB_TOKEN`，请生成新的独立 `THREAD_TOKEN_SECRET`，同时把原 `GITHUB_TOKEN` 作为 `LEGACY_THREAD_TOKEN_SEED` 保留用于验证旧反馈。Cloudflare [版本上传接口](https://developers.cloudflare.com/api/workers/legacy/scripts/versions/methods/create/) 支持在同一版本内继承并改名，绑定写作 `{"type":"inherit","old_name":"GITHUB_TOKEN","name":"LEGACY_THREAD_TOKEN_SEED"}`。使用 `bindings_inherit=strict` 并先确认最近上传的版本就是当前线上版本。
+- 将代码、App 配置、签名密钥和原有存储绑定作为同一版本上传，核对绑定后再切换流量。不要用每小时更新的安装令牌签发反馈凭证。旧版仅有 `GITHUB_TOKEN` 的部署仍可运行。只要配置了任一 App 字段或历史验证密钥，配置不全或授权失败时就会停止提交，绝不会退回个人账号。
+- 部署前运行 `node --test cloudflare-worker.test.mjs`。部署后检查 `/health` 和已有工单的 `GET /v1/feedback/<编号>?readonly=1`。前者只检查配置是否齐全，后者能验证实际授权和读取。用下一条真实反馈核对机器人署名和收件箱，不要向已有用户工单发送测试评论。
 
 ### 第 3 步：1 分钟绑定图片存储（支持反馈附图，可选）
 
@@ -64,7 +72,7 @@ npx wrangler deploy
 
 1. 在 Cloudflare Worker 的 **Settings → Domains & Routes → Add → Custom Domain** 填入自定义域名（如 `feedback.yourdomain.com`）。
    - 如需通过反代或独立域名暴露图片链接，可在 Vars 中可选设置 `PUBLIC_BASE_URL = https://feedback.yourdomain.com`（未设置时默认使用当前请求的 `url.origin`）。
-2. 浏览器访问 `https://feedback.yourdomain.com/health`，看到以下 JSON 即就绪：
+2. 浏览器访问 `https://feedback.yourdomain.com/health`，检查以下配置状态：
    ```json
    {
      "ok": true,
