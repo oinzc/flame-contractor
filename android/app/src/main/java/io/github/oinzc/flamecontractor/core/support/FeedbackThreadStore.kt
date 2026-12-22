@@ -302,9 +302,9 @@ class FeedbackThreadStore(
             list.count { it.hasUnread }
 
         private fun buildLocalPreview(comment: FeedbackCommentItem): String {
-            val flat = comment.bodyText.replace(Regex("\\s+"), " ").trim()
+            val clean = stripMarkdownForPreview(comment.bodyText, maxLength = 80)
             return when {
-                flat.isNotEmpty() -> if (flat.length > 80) "${flat.take(80)}…" else flat
+                clean.isNotEmpty() -> clean
                 comment.images.isNotEmpty() -> "[附图]"
                 else -> "收到一条新回复"
             }

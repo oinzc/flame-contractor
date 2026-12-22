@@ -5,6 +5,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import androidx.room.withTransaction
+import io.github.oinzc.flamecontractor.app.FlameApplication
 import io.github.oinzc.flamecontractor.core.identity.MatchStatus
 import io.github.oinzc.flamecontractor.core.storage.AndroidTemplateImageStore
 import io.github.oinzc.flamecontractor.core.storage.OfficialSparkLitRecord
@@ -23,9 +24,13 @@ import io.github.oinzc.flamecontractor.data.db.SendJobEntity
 import io.github.oinzc.flamecontractor.data.db.TemplateType
 import io.github.oinzc.flamecontractor.domain.ManualSendDecision
 import io.github.oinzc.flamecontractor.domain.SendGuard
+import io.github.oinzc.flamecontractor.execution.AccountExecutionSnapshot
+import io.github.oinzc.flamecontractor.execution.ExecutionCommandKind
 import io.github.oinzc.flamecontractor.execution.ExecutionForegroundService
 import io.github.oinzc.flamecontractor.execution.ExecutionLiveState
+import io.github.oinzc.flamecontractor.execution.ExecutionRequestPhase
 import io.github.oinzc.flamecontractor.execution.ExecutionRuntimeBus
+import io.github.oinzc.flamecontractor.execution.ExecutionSnapshot
 import io.github.oinzc.flamecontractor.execution.ScanReconciliationBuilder
 import io.github.oinzc.flamecontractor.execution.ScanReconciliationCodec
 import io.github.oinzc.flamecontractor.execution.ScanReconciliationSnapshot
@@ -33,20 +38,29 @@ import io.github.oinzc.flamecontractor.execution.ScannedChatCandidate
 import io.github.oinzc.flamecontractor.scheduler.DailySchedulePlanner
 import io.github.oinzc.flamecontractor.scheduler.ScheduleCoordinator
 import io.github.oinzc.flamecontractor.ui.components.officialSparkKindShortLabel
+import java.time.Duration
 import java.time.Instant
 import java.time.ZonedDateTime
 import java.util.UUID
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -87,6 +101,7 @@ interface TargetsRepository {
 
     suspend fun insertTarget(target: ContractTargetEntity)
     suspend fun updateTarget(target: ContractTargetEntity)
+    suspend fun setTargetEnabled(target: ContractTargetEntity, enabled: Boolean, nowMs: Long): Boolean
     suspend fun bindTemplateToTargets(
         targetIds: List<String>,
         templateId: String,
@@ -118,6 +133,7 @@ interface TargetsRepository {
 
 interface TargetExecutionGateway {
     val liveState: StateFlow<ExecutionLiveState>
+    val snapshot: StateFlow<ExecutionSnapshot> get() = ExecutionRuntimeBus.snapshot
     fun enqueueManualScan(accountId: String = DEFAULT_ACCOUNT_ID): Boolean
     fun enqueueSingleSend(
         targetId: String,
@@ -129,11 +145,36 @@ interface TargetExecutionGateway {
         targetId: String,
         accountId: String = DEFAULT_ACCOUNT_ID,
     ): Boolean
+
+    fun submitManualScan(accountId: String, requestId: String, queuedBusinessDate: String?): String? =
+        if (enqueueManualScan(accountId)) requestId else null
+
+    fun submitSingleSend(
+        targetId: String,
+        overrideText: String?,
+        accountId: String,
+        requestId: String,
+        queuedBusinessDate: String?,
+        forceResend: Boolean,
+    ): String? = if (enqueueSingleSend(targetId, overrideText, accountId)) requestId else null
+
+    fun submitSingleIdentityRepair(
+        targetId: String,
+        accountId: String,
+        requestId: String,
+        queuedBusinessDate: String?,
+    ): String? = if (enqueueSingleIdentityRepair(targetId, accountId)) requestId else null
+
+    fun cancelQueuedRequest(accountId: String, requestId: String): Boolean = false
 }
 
 interface TargetScheduleGateway {
     suspend fun rescheduleAll(now: Instant = Instant.now()): Instant?
 }
+
+internal fun ContractTargetEntity.canChangeEnabledFrom(displayed: ContractTargetEntity): Boolean =
+    id == displayed.id && accountId == displayed.accountId && deletedAt == null &&
+        displayed.deletedAt == null && enabled == displayed.enabled
 
 class RoomTargetsRepository(
     private val database: FlameDatabase,
@@ -197,6 +238,18 @@ class RoomTargetsRepository(
 
     override suspend fun updateTarget(target: ContractTargetEntity) {
         targetDao.update(target)
+    }
+
+    override suspend fun setTargetEnabled(
+        target: ContractTargetEntity,
+        enabled: Boolean,
+        nowMs: Long,
+    ): Boolean = database.withTransaction {
+        // 扫描和发送可能已刷新身份、模板或连续天数，只改当前记录的开关。
+        val current = targetDao.getById(target.id) ?: return@withTransaction false
+        if (!current.canChangeEnabledFrom(target)) return@withTransaction false
+        targetDao.update(current.copy(enabled = enabled, updatedAt = nowMs))
+        true
     }
 
     override suspend fun bindTemplateToTargets(
@@ -296,6 +349,32 @@ class AndroidTargetExecutionGateway(
             targetId = targetId,
             accountId = accountId,
         )
+
+    override fun submitManualScan(accountId: String, requestId: String, queuedBusinessDate: String?): String? =
+        ExecutionForegroundService.submitManualScan(appContext, accountId, requestId, queuedBusinessDate)
+
+    override fun submitSingleSend(
+        targetId: String,
+        overrideText: String?,
+        accountId: String,
+        requestId: String,
+        queuedBusinessDate: String?,
+        forceResend: Boolean,
+    ): String? = ExecutionForegroundService.submitSingleSend(
+        appContext, targetId, overrideText, accountId, requestId, queuedBusinessDate, forceResend,
+    )
+
+    override fun submitSingleIdentityRepair(
+        targetId: String,
+        accountId: String,
+        requestId: String,
+        queuedBusinessDate: String?,
+    ): String? = ExecutionForegroundService.submitSingleIdentityRepair(
+        appContext, targetId, accountId, requestId, queuedBusinessDate,
+    )
+
+    override fun cancelQueuedRequest(accountId: String, requestId: String): Boolean =
+        ExecutionForegroundService.cancelQueuedRequest(appContext, accountId, requestId)
 }
 
 class AndroidTargetScheduleGateway(
@@ -325,6 +404,7 @@ data class TargetItemUi(
     val todayStatusLabel: String?,
     val hasBlockingTodayJob: Boolean,
     val hasSucceededTodayJob: Boolean,
+    val savingEnabled: Boolean = false,
 )
 
 data class TargetEditorState(
@@ -431,6 +511,7 @@ private data class LocalUiControls(
     val reconcileDefaultTemplateExplicitlySet: Boolean = false,
     val isReconcileSheetOpen: Boolean = false,
     val importing: Boolean = false,
+    val togglingIds: Set<String> = emptySet(),
     val reconcileErrorMessage: String? = null,
     val editorState: TargetEditorState? = null,
     val deleteConfirmTarget: ContractTargetEntity? = null,
@@ -450,6 +531,8 @@ class TargetsViewModel(
     private val nowInstant: () -> Instant = { Instant.now() },
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val externalScope: CoroutineScope? = null,
+    private val calculationDispatcher: CoroutineDispatcher = if (externalScope == null) Dispatchers.Default else ioDispatcher,
+    private val currentAccountId: () -> String = { accountId },
 ) : ViewModel() {
 
     private val scope: CoroutineScope
@@ -458,21 +541,25 @@ class TargetsViewModel(
     private val selectionTracker = MutableStateFlow(SnapshotSelectionState())
     private val localControls = MutableStateFlow(LocalUiControls())
     private val refreshTick = MutableStateFlow(0L)
+    private val dateTick = MutableStateFlow(0L)
 
     private val _uiState = MutableStateFlow(TargetsUiState())
     val uiState: StateFlow<TargetsUiState> = _uiState.asStateFlow()
 
-    @Volatile
-    private var pendingOpenReconcileAfterScan: Boolean = false
+    private val executionSnapshots = executionGateway.snapshot
+    private val legacyLiveState = executionGateway.liveState.takeIf {
+        executionSnapshots === ExecutionRuntimeBus.snapshot && it !== ExecutionRuntimeBus.state
+    }
+    private val executionFlow: Flow<AccountRuntime> = legacyLiveState?.let { legacy ->
+        combine(executionSnapshots, legacy) { snapshot, live ->
+            AccountRuntime(snapshot.account(accountId), live.takeIf { snapshot.updatedAtEpochMs == 0L })
+        }
+    } ?: executionSnapshots.map { AccountRuntime(it.account(accountId)) }
 
-    @Volatile
-    private var scanOriginSnapshotKey: String? = null
-
-    @Volatile
-    private var scanRequestBusUpdatedAt: Long = 0L
-
-    @Volatile
-    private var sawRunningDuringScanRequest: Boolean = false
+    private var pendingScanRequestId: String? = null
+    private var scanOriginRunId: String? = null
+    private var legacyScanRequest: LegacyScanRequest? = null
+    private var singleSendConfirmation: Job? = null
 
     init {
         val accountFlow = repository.observeAccount(accountId)
@@ -492,56 +579,30 @@ class TargetsViewModel(
             }
             templates to missingIds
         }
-        val todayJobsFlow = accountFlow.flatMapLatest { account ->
-            val todayStr = computeBusinessDate(account?.timezone)
+        val timezoneFlow = accountFlow.map { it?.timezone }.distinctUntilChanged()
+        val todayJobsFlow = combine(timezoneFlow, dateTick) { timezone, _ ->
+            computeBusinessDate(timezone)
+        }.distinctUntilChanged().flatMapLatest { todayStr ->
             repository.observeJobsForDate(accountId, todayStr)
         }
+        val accountRuntimeFlow = executionFlow.distinctUntilChanged()
         val snapshotFlow = combine(
-            executionGateway.liveState,
+            accountRuntimeFlow,
             repository.observeLatestScanRun(accountId),
-        ) { live, scanRun ->
-            resolveLatestSnapshot(live, scanRun)
+        ) { runtime, scanRun ->
+            resolveLatestSnapshot(runtime.latestScanSnapshot, scanRun)
         }.onEach { snapshot ->
             if (snapshot != null) {
                 ensureOneTimePreselection(snapshot)
             }
         }
 
-        // 监听手动扫描完成生命周期，严格校验账号归属后再自动打开对账抽屉
         scope.launch {
-            executionGateway.liveState.collect { live ->
-                if (!pendingOpenReconcileAfterScan) return@collect
-                if (live.running) {
-                    if (isLiveEventForAccount(live)) {
-                        sawRunningDuringScanRequest = true
-                    }
-                    return@collect
-                }
-                val liveSnap = if (live.latestScanSnapshotAccountId == accountId) {
-                    live.latestScanSnapshot
+            accountRuntimeFlow.collect { runtime ->
+                if (runtime.legacy != null) {
+                    handleLegacyScanUpdate(runtime.legacy)
                 } else {
-                    null
-                }
-                val liveKey = liveSnap?.let(::snapshotIdentityKey)
-                if (liveSnap != null && liveKey != scanOriginSnapshotKey) {
-                    pendingOpenReconcileAfterScan = false
-                    sawRunningDuringScanRequest = false
-                    ensureOneTimePreselection(liveSnap)
-                    localControls.update {
-                        it.copy(
-                            isReconcileSheetOpen = true,
-                            reconcileErrorMessage = null,
-                        )
-                    }
-                } else if (sawRunningDuringScanRequest ||
-                    (isLiveEventForAccount(live) && live.lastUpdatedAtEpochMs != scanRequestBusUpdatedAt)
-                ) {
-                    pendingOpenReconcileAfterScan = false
-                    sawRunningDuringScanRequest = false
-                    val msg = live.lastMessage
-                    if (!msg.isNullOrBlank()) {
-                        localControls.update { it.copy(feedbackMessage = msg) }
-                    }
+                    handleScanReceipt(runtime.account)
                 }
             }
         }
@@ -569,25 +630,97 @@ class TargetsViewModel(
 
             combine(
                 dataBundleFlow,
-                executionGateway.liveState,
+                accountRuntimeFlow,
                 selectionTracker,
                 localControls,
                 officialSparkLitFlow,
-            ) { data, live, selection, controls, officialLitRecords ->
-                buildUiState(data, live, selection, controls, officialLitRecords)
-            }.collect { state ->
+            ) { data, runtime, selection, controls, officialLitRecords ->
+                buildUiState(data, runtime, selection, controls, officialLitRecords)
+            }.flowOn(calculationDispatcher).collect { state ->
                 _uiState.value = state
+            }
+        }
+
+        if (externalScope == null) {
+            scope.launch {
+                timezoneFlow.collectLatest { timezone ->
+                    while (true) {
+                        delay(millisUntilNextBusinessDate(timezone))
+                        dateTick.value += 1L
+                    }
+                }
             }
         }
     }
 
     fun refreshTemplateStates() {
         refreshTick.value += 1L
+        dateTick.value += 1L
     }
 
-    private fun isLiveEventForAccount(live: ExecutionLiveState): Boolean =
-        live.activeAccountId == accountId ||
-            (live.activeAccountId == null && accountId == DEFAULT_ACCOUNT_ID)
+    fun refreshBusinessDate() {
+        dateTick.value += 1L
+    }
+
+    private data class AccountRuntime(
+        val account: AccountExecutionSnapshot,
+        val legacy: ExecutionLiveState? = null,
+    ) {
+        val latestScanSnapshot: ScanReconciliationSnapshot?
+            get() = if (legacy != null) {
+                legacy.latestScanSnapshot.takeIf { legacy.latestScanSnapshotAccountId == account.accountId }
+            } else account.latestScanSnapshot
+    }
+
+    private data class LegacyScanRequest(
+        val originSnapshotKey: String?,
+        val busUpdatedAt: Long,
+        var sawRunning: Boolean = false,
+    )
+
+    private fun handleScanReceipt(account: AccountExecutionSnapshot) {
+        val requestId = pendingScanRequestId ?: return
+        val receipt = account.receiptFor(requestId)?.takeIf {
+            it.accountId == accountId && it.kind.isScan
+        } ?: return
+        if (receipt.phase != ExecutionRequestPhase.COMPLETED) {
+            finishPendingScan(receipt.message)
+            return
+        }
+
+        val snapshot = account.latestScanSnapshot ?: return
+        val matchesScan = receipt.scanRunId?.let { it == snapshot.scanRunId }
+            ?: (snapshot.scanRunId != scanOriginRunId)
+        if (matchesScan) openCompletedScan(snapshot)
+    }
+
+    private fun handleLegacyScanUpdate(live: ExecutionLiveState) {
+        val pending = legacyScanRequest ?: return
+        if (live.running) {
+            if (live.activeAccountId == accountId) pending.sawRunning = true
+            return
+        }
+        val snapshot = live.latestScanSnapshot.takeIf { live.latestScanSnapshotAccountId == accountId }
+        if (snapshot != null && snapshotIdentityKey(snapshot) != pending.originSnapshotKey) {
+            openCompletedScan(snapshot)
+        } else if (live.activeAccountId == accountId &&
+            (pending.sawRunning || live.lastUpdatedAtEpochMs != pending.busUpdatedAt)
+        ) {
+            finishPendingScan(live.lastMessage)
+        }
+    }
+
+    private fun openCompletedScan(snapshot: ScanReconciliationSnapshot) {
+        finishPendingScan(null)
+        ensureOneTimePreselection(snapshot)
+        openReconcileSheet()
+    }
+
+    private fun finishPendingScan(message: String?) {
+        pendingScanRequestId = null
+        legacyScanRequest = null
+        if (!message.isNullOrBlank()) localControls.update { it.copy(feedbackMessage = message) }
+    }
 
     private data class DataBundle(
         val account: AccountEntity?,
@@ -599,14 +732,9 @@ class TargetsViewModel(
     )
 
     private fun resolveLatestSnapshot(
-        live: ExecutionLiveState,
+        liveSnap: ScanReconciliationSnapshot?,
         scanRun: ScanRunEntity?,
     ): ScanReconciliationSnapshot? {
-        val liveSnap = if (live.latestScanSnapshotAccountId == accountId) {
-            live.latestScanSnapshot
-        } else {
-            null
-        }
         val dbSnap = scanRun
             ?.takeIf { it.accountId == accountId }
             ?.let { ScanReconciliationCodec.decodeOrNull(it.reconciliationJson) }
@@ -641,7 +769,7 @@ class TargetsViewModel(
 
     private fun buildUiState(
         data: DataBundle,
-        live: ExecutionLiveState,
+        runtime: AccountRuntime,
         selection: SnapshotSelectionState,
         controls: LocalUiControls,
         officialLitRecords: Map<String, OfficialSparkLitRecord>,
@@ -694,6 +822,7 @@ class TargetsViewModel(
                 todayStatusLabel = resolveTodayStatusLabel(targetJobs, target.enabled, officialSparkLitToday),
                 hasBlockingTodayJob = hasBlocking,
                 hasSucceededTodayJob = hasSucceeded,
+                savingEnabled = target.id in controls.togglingIds,
             )
         }
 
@@ -810,9 +939,24 @@ class TargetsViewModel(
             errorMessage = controls.reconcileErrorMessage,
         )
 
-        val belongsToThisAccount = isLiveEventForAccount(live)
-        val scanTaskActive = (live.running && belongsToThisAccount && live.currentTask?.contains("扫描") == true) ||
-            pendingOpenReconcileAfterScan
+        val execution = runtime.account
+        val activeScan = execution.active?.takeIf { it.kind.isScan }
+        val submittingScan = execution.submitting?.takeIf { it.kind.isScan }
+        val queuedScan = execution.queued.firstOrNull { it.kind.isScan }
+        val legacy = runtime.legacy?.takeIf { it.activeAccountId == accountId }
+        val legacyScanRunning = legacy?.let { it.running && it.currentTask?.contains("扫描") == true } == true
+        val scanTaskActive = activeScan != null || submittingScan != null || queuedScan != null ||
+            legacyScanRunning || legacyScanRequest != null
+        val scanTaskLabel = when {
+            activeScan != null -> activeScan.currentTask ?: activeScan.stage.userMessage
+            submittingScan != null -> "正在提交…"
+            queuedScan != null -> queuedScan.queueReason?.userMessage ?: "排队中"
+            legacyScanRunning -> legacy?.currentTask
+            else -> null
+        }
+        val singleSendBusy = execution.active?.kind == ExecutionCommandKind.MANUAL_SINGLE_SEND ||
+            execution.submitting?.kind == ExecutionCommandKind.MANUAL_SINGLE_SEND ||
+            execution.queued.any { it.kind == ExecutionCommandKind.MANUAL_SINGLE_SEND }
 
         val enabledTemplateIds = data.templates.filter { it.enabled }.mapTo(HashSet()) { it.id }
         val unboundEnabledCount = data.targets.count { target ->
@@ -831,8 +975,8 @@ class TargetsViewModel(
             templates = data.templates,
             missingImageTemplateIds = data.missingImageTemplateIds,
             scanRunning = scanTaskActive,
-            scanDiscoveredCount = if (belongsToThisAccount) live.scanDiscoveredCount else 0,
-            scanTaskLabel = if (scanTaskActive) live.currentTask else null,
+            scanDiscoveredCount = activeScan?.scanDiscoveredCount ?: legacy?.scanDiscoveredCount ?: 0,
+            scanTaskLabel = scanTaskLabel,
             hasAvailableSnapshot = snapshot != null,
             isReconcileSheetOpen = controls.isReconcileSheetOpen,
             reconcileState = reconcileState,
@@ -840,7 +984,7 @@ class TargetsViewModel(
             deleteConfirmTarget = controls.deleteConfirmTarget,
             singleSendDialog = controls.singleSendDialog,
             feedbackMessage = controls.feedbackMessage,
-            isBusy = controls.isBusy,
+            isBusy = controls.isBusy || singleSendBusy,
         )
     }
 
@@ -853,16 +997,35 @@ class TargetsViewModel(
     }
 
     fun startManualScan() {
-        val currentState = _uiState.value
-        scanOriginSnapshotKey = currentState.reconcileState.snapshotKey
-        scanRequestBusUpdatedAt = executionGateway.liveState.value.lastUpdatedAtEpochMs
-        sawRunningDuringScanRequest = false
-        pendingOpenReconcileAfterScan = true
-        val enqueued = executionGateway.enqueueManualScan(accountId)
-        if (!enqueued) {
-            pendingOpenReconcileAfterScan = false
-            localControls.update {
-                it.copy(feedbackMessage = "无法启动前台扫描服务，请检查应用通知与后台运行权限")
+        val current = _uiState.value
+        if (current.scanRunning) return
+        val snapshot = executionSnapshots.value
+        val requestId = UUID.randomUUID().toString()
+        val legacy = legacyLiveState?.value?.takeIf { snapshot.updatedAtEpochMs == 0L }
+        val trackSubmission = executionSnapshots === ExecutionRuntimeBus.snapshot && legacy == null
+        if (trackSubmission && !ExecutionRuntimeBus.markSubmitting(accountId, requestId, ExecutionCommandKind.MANUAL_SCAN)) {
+            return
+        }
+
+        pendingScanRequestId = requestId
+        scanOriginRunId = snapshot.account(accountId).latestScanSnapshot?.scanRunId ?: current.reconcileState.scanRunId
+        legacyScanRequest = legacy?.let { LegacyScanRequest(current.reconcileState.snapshotKey, it.lastUpdatedAtEpochMs) }
+        if (trackSubmission) ExecutionRuntimeBus.clearScanSnapshot(accountId)
+
+        // The service derives the scan date in the selected account's timezone.
+        val submitted = executionGateway.submitManualScan(accountId, requestId, queuedBusinessDate = null)
+        if (submitted == null) {
+            val message = "无法启动前台扫描服务，请检查应用通知与后台运行权限"
+            if (trackSubmission) ExecutionRuntimeBus.rejectSubmitting(accountId, requestId, message, System.currentTimeMillis())
+            finishPendingScan(message)
+            return
+        }
+
+        if (pendingScanRequestId == requestId) pendingScanRequestId = submitted
+        if (trackSubmission) {
+            scanSubmissionScope.launch {
+                delay(8_000L)
+                ExecutionRuntimeBus.rejectSubmitting(accountId, requestId, "扫描服务未响应，请重试", System.currentTimeMillis())
             }
         }
     }
@@ -1494,11 +1657,33 @@ class TargetsViewModel(
     }
 
     fun toggleTargetEnabled(target: ContractTargetEntity, enabled: Boolean) {
+        if (target.accountId != accountId || currentAccountId() != accountId ||
+            target.deletedAt != null || target.enabled == enabled
+        ) return
+        localControls.update {
+            if (target.id in it.togglingIds) return
+            it.copy(togglingIds = it.togglingIds + target.id)
+        }
         scope.launch {
-            withContext(ioDispatcher) {
-                val nowMs = nowInstant().toEpochMilli()
-                repository.updateTarget(target.copy(enabled = enabled, updatedAt = nowMs))
-                scheduleGateway.rescheduleAll(nowInstant())
+            var saved = false
+            try {
+                withContext(ioDispatcher) {
+                    if (currentAccountId() != accountId) return@withContext
+                    val now = nowInstant()
+                    saved = repository.setTargetEnabled(target, enabled, now.toEpochMilli())
+                    if (saved) {
+                        scheduleGateway.rescheduleAll(now)
+                    } else {
+                        localControls.update { it.copy(feedbackMessage = "好友状态已变化，请核对后重试") }
+                    }
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                val message = if (saved) "开关已保存，重新排程失败，请检查排程" else "开关保存失败，请重试"
+                localControls.update { it.copy(feedbackMessage = message) }
+            } finally {
+                localControls.update { it.copy(togglingIds = it.togglingIds - target.id) }
             }
         }
     }
@@ -1579,11 +1764,14 @@ class TargetsViewModel(
     }
 
     fun requestIdentityRepair(target: ContractTargetEntity) {
-        val ok = executionGateway.enqueueSingleIdentityRepair(target.id, accountId)
+        val requestId = UUID.randomUUID().toString()
+        val submitted = executionGateway.submitSingleIdentityRepair(
+            target.id, accountId, requestId, queuedBusinessDate = null,
+        )
         localControls.update {
             it.copy(
-                feedbackMessage = if (ok) {
-                    "已加入单独补采身份队列，正在离屏读取稳定 ID…"
+                feedbackMessage = if (submitted != null) {
+                    "已提交身份补采请求"
                 } else {
                     "无法启动后台补采服务，请检查应用通知与后台运行权限"
                 },
@@ -1650,6 +1838,7 @@ class TargetsViewModel(
     }
 
     fun confirmSingleSend() {
+        if (singleSendConfirmation?.isActive == true) return
         val dialog = localControls.value.singleSendDialog
         val (target, rawOverrideText) = when (dialog) {
             is SingleSendDialogState.ConfirmAlreadySucceeded -> dialog.target to dialog.overrideText
@@ -1659,13 +1848,14 @@ class TargetsViewModel(
             -> return
         }
 
-        scope.launch {
+        val forceResend = dialog is SingleSendDialogState.ConfirmAlreadySucceeded
+        singleSendConfirmation = scope.launch {
             // 二次硬校验 SendGuard：即使在弹窗期间产生了未决任务，也绝不允许绕过发送
-            val rechecked = withContext(ioDispatcher) {
+            val (rechecked, queuedBusinessDate) = withContext(ioDispatcher) {
                 val account = repository.getAccount(accountId)
                 val todayStr = computeBusinessDate(account?.timezone)
                 val todayJobs = repository.listJobsForTargetDate(accountId, target.id, todayStr)
-                SendGuard.checkManualSend(todayJobs)
+                SendGuard.checkManualSend(todayJobs) to todayStr
             }
 
             if (rechecked == ManualSendDecision.BLOCKED_UNKNOWN_OR_INFLIGHT) {
@@ -1689,16 +1879,19 @@ class TargetsViewModel(
                 return@launch
             }
 
-            val started = executionGateway.enqueueSingleSend(
+            val submitted = executionGateway.submitSingleSend(
                 targetId = target.id,
                 overrideText = overrideText,
                 accountId = accountId,
+                requestId = UUID.randomUUID().toString(),
+                queuedBusinessDate = queuedBusinessDate,
+                forceResend = forceResend,
             )
             localControls.update {
                 it.copy(
                     singleSendDialog = SingleSendDialogState.None,
-                    feedbackMessage = if (started) {
-                        "已发起单发测试，请稍候查看发送结果"
+                    feedbackMessage = if (submitted != null) {
+                        "已提交单发测试，请稍候查看发送结果"
                     } else {
                         "无法启动前台发送服务，请检查通知与后台运行权限"
                     },
@@ -1737,6 +1930,14 @@ class TargetsViewModel(
     ): String {
         val zoneId = DailySchedulePlanner.resolveZoneId(timezone)
         return ZonedDateTime.ofInstant(instant, zoneId).toLocalDate().toString()
+    }
+
+    private fun millisUntilNextBusinessDate(timezone: String?): Long {
+        val zoneId = DailySchedulePlanner.resolveZoneId(timezone)
+        val now = nowInstant()
+        val nextMidnight = ZonedDateTime.ofInstant(now, zoneId).toLocalDate().plusDays(1).atStartOfDay(zoneId).toInstant()
+        return (Duration.between(now, nextMidnight).toMillis() + MIDNIGHT_ROLLOVER_BUFFER_MS)
+            .coerceAtLeast(1_000L)
     }
 
     private fun checkIdentityConflict(
@@ -1784,6 +1985,7 @@ class TargetsViewModel(
     }
 
     companion object {
+        private val scanSubmissionScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         private const val DEFAULT_SPARK_TEMPLATE_NAME = "续火花"
         private val STRICT_HHMM_REGEX = Regex("""^\d{2}:\d{2}$""")
 
@@ -1847,6 +2049,8 @@ class TargetsViewModel(
         internal fun snapshotIdentityKey(snapshot: ScanReconciliationSnapshot): String =
             "${snapshot.scanRunId}:${snapshot.scannedAtEpochMs}"
 
+        private const val MIDNIGHT_ROLLOVER_BUFFER_MS = 250L
+
         fun factory(
             context: Context,
             database: FlameDatabase,
@@ -1859,6 +2063,8 @@ class TargetsViewModel(
             override fun <T : ViewModel> create(modelClass: Class<T>): T {
                 return TargetsViewModel(
                     repository = RoomTargetsRepository(database),
+                    currentAccountId = (context.applicationContext as FlameApplication)
+                        .container.activeAccountStore::currentAccountId,
                     executionGateway = AndroidTargetExecutionGateway(context),
                     scheduleGateway = AndroidTargetScheduleGateway(scheduleCoordinator),
                     accountId = accountId,

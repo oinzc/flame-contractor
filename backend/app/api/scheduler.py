@@ -20,23 +20,27 @@ router = APIRouter(prefix="/scheduler", tags=["scheduler"])
 
 
 def _today_schedules(
-    session: SessionDep, scheduler, user_id: str
+    session: SessionDep, scheduler, accounts: list[Account]
 ) -> list[SendScheduleRead]:
     """聚合当前用户各账号今日的调度计划（按账号本地时区的 business_date）。"""
-    records: list[SendScheduleRead] = []
-    accounts = session.exec(
-        select(Account).where(Account.user_id == user_id)
+    if not accounts:
+        return []
+    target_date_by_account = {
+        account.id: datetime.now(ZoneInfo(account.timezone)).date()
+        for account in accounts
+    }
+    dates = set(target_date_by_account.values())
+    rows = session.exec(
+        select(SendSchedule).where(
+            SendSchedule.account_id.in_(list(target_date_by_account.keys())),
+            SendSchedule.business_date.in_(dates),
+        )
     ).all()
-    for account in accounts:
-        business_date = datetime.now(ZoneInfo(account.timezone)).date()
-        schedule = session.exec(
-            select(SendSchedule).where(
-                SendSchedule.account_id == account.id,
-                SendSchedule.business_date == business_date,
-            )
-        ).first()
-        if schedule is not None:
-            records.append(SendScheduleRead.model_validate(schedule))
+    records = [
+        SendScheduleRead.model_validate(row)
+        for row in rows
+        if target_date_by_account.get(row.account_id) == row.business_date
+    ]
     records.sort(key=lambda r: (r.account_id, r.business_date))
     return records
 
@@ -47,12 +51,20 @@ def _scheduler_read(
     scheduler = request.app.state.scheduler
     settings = request.app.state.settings
     auto_scan_status = getattr(scheduler, "auto_scan_status", None)
+    accounts = list(session.exec(select(Account).where(Account.user_id == user_id)).all())
+    owned_ids = {account.id for account in accounts}
     runtime = detect_browser_runtime(explicit_executable=settings.browser_executable)
+    raw_scans = auto_scan_status(account_ids=owned_ids) if callable(auto_scan_status) else []
+    scoped_scans = [
+        item for item in raw_scans if item.get("account_id") in owned_ids
+    ]
     return SchedulerStatusRead(
         enabled=scheduler.enabled,
         paused=scheduler.paused,
-        running_accounts=sorted(scheduler.running_accounts),
-        today_schedules=_today_schedules(session, scheduler, user_id),
+        running_accounts=sorted(
+            account_id for account_id in scheduler.running_accounts if account_id in owned_ids
+        ),
+        today_schedules=_today_schedules(session, scheduler, accounts),
         auto_scan_interval_hours=getattr(scheduler, "auto_scan_interval_hours", 24),
         scheduled_always_send=getattr(scheduler, "scheduled_always_send", False),
         scheduled_skip_official_lit_today=getattr(
@@ -60,6 +72,7 @@ def _scheduler_read(
         ),
         fixed_time_grace_minutes=getattr(scheduler, "fixed_time_grace_minutes", 30),
         bark_configured=bool(getattr(scheduler, "notifier_enabled", False)),
+        bark_alerts_enabled=getattr(scheduler, "bark_alerts_enabled", True),
         bark_masked_url=getattr(scheduler, "bark_masked_url", None),
         bark_source=getattr(scheduler, "bark_source", "none"),
         browser_runtime=BrowserRuntimeRead(
@@ -67,7 +80,7 @@ def _scheduler_read(
             kind=runtime.kind,
             label=runtime.label,
         ),
-        auto_scans=auto_scan_status() if callable(auto_scan_status) else [],
+        auto_scans=scoped_scans,
     )
 
 
@@ -88,16 +101,18 @@ def update_scheduler_settings(
     """按需更新调度与通知设置：只应用请求里显式给出的字段。"""
     scheduler = request.app.state.scheduler
     provided = payload.model_fields_set
+    if {"bark_url", "bark_alerts_enabled"} & provided and not user.is_superuser:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="仅平台管理员可修改全局 Bark 推送设置",
+        )
     if "bark_url" in provided:
-        if not user.is_superuser:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="仅平台管理员可修改全局 Bark 推送地址",
-            )
         try:
             scheduler.update_bark_url(payload.bark_url)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if payload.bark_alerts_enabled is not None:
+        scheduler.update_bark_alerts(payload.bark_alerts_enabled)
     if "auto_scan_interval_hours" in provided:
         scheduler.update_auto_scan_interval(payload.auto_scan_interval_hours)
     if "scheduled_always_send" in provided:

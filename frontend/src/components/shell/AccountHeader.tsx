@@ -4,9 +4,10 @@ import {
   SCHEDULE_STATUS_LABELS,
 } from '../../lib/format.ts'
 import type { Account, DrawerState, SendSchedule } from '../../types.ts'
+import { GlassSwitch } from '../liquid-glass/controls/GlassSwitch.tsx'
+import { GlassCounter } from '../liquid-glass/glass-counter.tsx'
 import { QrIcon, ScanIcon, SendIcon } from '../ui/Icons.tsx'
 import { StatusPill } from '../ui/StatusPill.tsx'
-import { Switch } from '../ui/Switch.tsx'
 
 export interface AccountHeaderProps {
   account: Account
@@ -52,10 +53,12 @@ export function AccountHeader({
             {timeText}
           </button>
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12.5, color: 'var(--muted)' }}>
-            <Switch
+            <GlassSwitch
+              size="sm"
+              color="#ea580c"
               checked={account.enabled}
               disabled={togglingAccount}
-              label={`启用抖音账号 ${account.displayName}`}
+              ariaLabel={`启用抖音账号 ${account.displayName}`}
               onChange={onToggleAccount}
             />
             <span>{account.enabled ? '自动续火已开' : '账号已暂停'}</span>
@@ -64,14 +67,18 @@ export function AccountHeader({
 
         <div className="fc-page-meta fc-tabular">
           {account.douyinNickname && <span>抖音身份：{account.douyinNickname}</span>}
-          <span>今日已续火 {todaySucceededCount}</span>
+          <span>
+            今日已续火 <GlassCounter value={todaySucceededCount} />
+          </span>
           <span>·</span>
-          <span>待发 {todayPendingCount}</span>
+          <span>
+            待发 <GlassCounter value={todayPendingCount} />
+          </span>
           {unresolvedReviewCount > 0 && (
             <>
               <span>·</span>
               <span style={{ color: 'var(--warn)', fontWeight: 600 }}>
-                待复核 {unresolvedReviewCount}
+                待复核 <GlassCounter value={unresolvedReviewCount} />
               </span>
             </>
           )}

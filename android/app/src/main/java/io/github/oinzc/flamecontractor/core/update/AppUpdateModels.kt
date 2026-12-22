@@ -525,6 +525,7 @@ data class AppUpdateUiState(
     val installFeedback: AppUpdateInstallOutcome? = null,
     val wifiPreDownloadEnabled: Boolean = false,
     val pendingInstallConfirmation: Boolean = false,
+    val canInstallPackages: Boolean? = null,
 ) {
     /** 当前状态关联的目标更新版本（若已发现新版 / 正在下载 / 校验 / 待安装 / 下载出错）。 */
     val activeRelease: AppUpdateRelease?

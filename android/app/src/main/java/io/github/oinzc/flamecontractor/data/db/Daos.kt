@@ -21,6 +21,32 @@ data class TargetSucceededJobCounts(
     val distinctBusinessDates: Int,
 )
 
+data class AccountCountRow(
+    val accountId: String,
+    val count: Int,
+)
+
+data class AccountEnabledTargetRow(
+    val accountId: String,
+    val targetId: String,
+)
+
+data class AccountTargetDateRow(
+    val accountId: String,
+    val targetId: String,
+    val businessDate: String,
+)
+
+data class AccountDailyHeatmapRow(
+    val accountId: String,
+    val businessDate: String,
+    val batchSucceededTargetCount: Int,
+    val allSucceededTargetCount: Int,
+    val manualSucceededTargetCount: Int,
+    val failedJobCount: Int,
+    val unknownJobCount: Int,
+)
+
 @Dao
 interface AccountDao {
 
@@ -110,13 +136,15 @@ interface AccountDao {
         updatedAt: Long,
     ): Int
 
-    @Query("UPDATE accounts SET status = :status, auth_fail_count = :authFailCount, last_verified_at = :lastVerifiedAt, updated_at = :updatedAt WHERE id = :accountId")
+    @Query("UPDATE accounts SET status = :status, auth_fail_count = :authFailCount, page_load_failures = :pageLoadFailures, page_recheck_at = :pageRecheckAt, last_verified_at = :lastVerifiedAt, updated_at = :updatedAt WHERE id = :accountId")
     suspend fun updateAuthProbeTransition(
         accountId: String,
         status: AccountStatus,
         authFailCount: Int,
         lastVerifiedAt: Long?,
         updatedAt: Long,
+        pageLoadFailures: Int = 0,
+        pageRecheckAt: Long? = null,
     )
 
     @Query("UPDATE accounts SET status = :status, failure_streak = :failureStreak, last_success_at = :lastSuccessAt, updated_at = :updatedAt WHERE id = :accountId")
@@ -138,7 +166,7 @@ interface AccountDao {
         updatedAt: Long,
     )
 
-    @Query("UPDATE accounts SET display_name = :displayName, status = :status, auth_fail_count = :authFailCount, self_uid = :selfUid, douyin_nickname = :douyinNickname, last_verified_at = :lastVerifiedAt, updated_at = :updatedAt WHERE id = :accountId")
+    @Query("UPDATE accounts SET display_name = :displayName, status = :status, auth_fail_count = :authFailCount, page_load_failures = 0, page_recheck_at = NULL, self_uid = :selfUid, douyin_nickname = :douyinNickname, last_verified_at = :lastVerifiedAt, updated_at = :updatedAt WHERE id = :accountId")
     suspend fun updateLoginAuthenticatedSync(
         accountId: String,
         displayName: String,
@@ -150,7 +178,7 @@ interface AccountDao {
         updatedAt: Long,
     )
 
-    @Query("UPDATE accounts SET display_name = :displayName, status = :status, auth_fail_count = :authFailCount, failure_streak = :failureStreak, self_uid = :selfUid, douyin_nickname = :douyinNickname, last_verified_at = :lastVerifiedAt, updated_at = :updatedAt WHERE id = :accountId")
+    @Query("UPDATE accounts SET display_name = :displayName, status = :status, auth_fail_count = :authFailCount, page_load_failures = 0, page_recheck_at = NULL, failure_streak = :failureStreak, self_uid = :selfUid, douyin_nickname = :douyinNickname, last_verified_at = :lastVerifiedAt, updated_at = :updatedAt WHERE id = :accountId")
     suspend fun updateAccountSwitchReset(
         accountId: String,
         displayName: String,
@@ -216,6 +244,15 @@ interface TargetDao {
         """,
     )
     fun observeActiveTargets(accountId: String = DEFAULT_ACCOUNT_ID): Flow<List<ContractTargetEntity>>
+
+    @Query(
+        """
+        SELECT account_id AS accountId, id AS targetId
+        FROM contract_targets
+        WHERE enabled = 1 AND deleted_at IS NULL
+        """,
+    )
+    fun observeEnabledTargetsByAccount(): Flow<List<AccountEnabledTargetRow>>
 
     @Query(
         """
@@ -568,11 +605,85 @@ interface SendJobDao {
     @Query("SELECT * FROM send_jobs WHERE account_id = :accountId AND business_date >= :sinceDate ORDER BY business_date DESC, created_at DESC")
     fun observeJobsSince(accountId: String, sinceDate: String): Flow<List<SendJobEntity>>
 
+    @Query("SELECT * FROM send_jobs WHERE account_id = :accountId AND business_date >= :sinceDate ORDER BY business_date DESC, created_at DESC")
+    suspend fun listJobsSince(accountId: String, sinceDate: String): List<SendJobEntity>
+
+    @Query("SELECT COUNT(*) FROM send_jobs WHERE account_id = :accountId AND status = :status")
+    suspend fun countJobsByStatus(accountId: String, status: JobStatus): Int
+
+    @Query(COUNT_NETWORK_DEFERS_FOR_DATE_SQL)
+    suspend fun countNetworkDefersForDate(accountId: String, businessDate: String): Int
+
+    @Query(
+        """
+        SELECT account_id AS accountId, COUNT(*) AS count
+        FROM send_jobs
+        WHERE status = 'unknown_requires_review'
+        GROUP BY account_id
+        """,
+    )
+    fun observeUnknownCountsByAccount(): Flow<List<AccountCountRow>>
+
+    @Query(
+        """
+        SELECT
+            account_id AS accountId,
+            business_date AS businessDate,
+            COUNT(DISTINCT CASE
+                WHEN status = 'succeeded'
+                 AND (message_slot_id = 'daily' OR message_slot_id LIKE 'manual_batch:%')
+                THEN target_id
+            END) AS batchSucceededTargetCount,
+            COUNT(DISTINCT CASE
+                WHEN status = 'succeeded'
+                THEN target_id
+            END) AS allSucceededTargetCount,
+            COUNT(DISTINCT CASE
+                WHEN status = 'succeeded'
+                 AND message_slot_id LIKE 'manual:%'
+                THEN target_id
+            END) AS manualSucceededTargetCount,
+            COALESCE(SUM(CASE WHEN status IN ('failed_retryable', 'failed_terminal') THEN 1 ELSE 0 END), 0) AS failedJobCount,
+            COALESCE(SUM(CASE WHEN status = 'unknown_requires_review' THEN 1 ELSE 0 END), 0) AS unknownJobCount
+        FROM send_jobs
+        WHERE business_date >= :sinceDate
+        GROUP BY account_id, business_date
+        """,
+    )
+    fun observeDailyHeatmapAggregatesSince(sinceDate: String): Flow<List<AccountDailyHeatmapRow>>
+
+    @Query(
+        """
+        SELECT DISTINCT account_id AS accountId, target_id AS targetId, business_date AS businessDate
+        FROM send_jobs
+        WHERE business_date >= :sinceDate
+          AND status = 'succeeded'
+        """,
+    )
+    fun observeSucceededTargetsSince(sinceDate: String): Flow<List<AccountTargetDateRow>>
+
     @Query("SELECT * FROM send_jobs WHERE account_id = :accountId ORDER BY business_date ASC, created_at ASC")
     suspend fun listAllJobs(accountId: String = DEFAULT_ACCOUNT_ID): List<SendJobEntity>
 
     @Query("SELECT a.* FROM send_attempts a INNER JOIN send_jobs j ON a.job_id = j.id WHERE j.account_id = :accountId ORDER BY a.started_at ASC, a.attempt_no ASC")
     suspend fun listAllAttemptsForAccount(accountId: String = DEFAULT_ACCOUNT_ID): List<SendAttemptEntity>
+
+    @Query(
+        """
+        SELECT a.*
+        FROM (
+            SELECT id, created_at
+            FROM send_jobs
+            WHERE account_id = :accountId
+            ORDER BY created_at DESC, id
+            LIMIT :recentJobLimit
+        ) j
+        JOIN send_attempts a ON a.job_id = j.id
+        ORDER BY a.started_at DESC, j.created_at DESC, j.id, a.attempt_no
+        LIMIT :limit
+        """,
+    )
+    suspend fun listRecentAttemptsByAccount(accountId: String, recentJobLimit: Int, limit: Int): List<SendAttemptEntity>
 
     @Upsert
     suspend fun upsertJob(job: SendJobEntity)
@@ -606,6 +717,205 @@ interface SendJobDao {
         updatedAt: Long,
     )
 
+    // Room wraps these defaults in a real transaction. Reuse the mapped queries so existing
+    // SendJobDao implementations can still implement the original set of abstract methods.
+    @Transaction
+    suspend fun updateJobOutcomeIfStatus(
+        accountId: String,
+        id: String,
+        expectedStatuses: List<JobStatus>,
+        status: JobStatus,
+        failureClass: FailureClass?,
+        summaryDetail: String?,
+        confirmedAt: Long?,
+        updatedAt: Long,
+    ): Int {
+        matchingJob(accountId, id, expectedStatuses) ?: return 0
+        updateJobOutcome(id, status, failureClass, summaryDetail, confirmedAt, updatedAt)
+        return 1
+    }
+
+    @Transaction
+    suspend fun updateJobStatusIfExpected(
+        accountId: String,
+        id: String,
+        expectedStatuses: List<JobStatus>,
+        status: JobStatus,
+        updatedAt: Long,
+    ): Int {
+        val job = matchingJob(accountId, id, expectedStatuses) ?: return 0
+        updateJob(job.copy(status = status, updatedAt = updatedAt))
+        return 1
+    }
+
+    @Transaction
+    suspend fun updateAttemptOutcomeIfStatus(
+        accountId: String,
+        jobId: String,
+        attemptNo: Int,
+        expectedStatuses: List<AttemptStatus>,
+        status: AttemptStatus,
+        failureClass: FailureClass?,
+        inputMethodUsed: String?,
+        errorCode: String?,
+        finishedAt: Long?,
+        stage: String? = null,
+    ): Int {
+        if (getJobById(jobId)?.accountId != accountId) return 0
+        val attempt = listAttemptsForJob(jobId).firstOrNull {
+            it.attemptNo == attemptNo && it.status in expectedStatuses
+        } ?: return 0
+        updateAttempt(attempt.copy(
+            stage = stage ?: attempt.stage,
+            status = status,
+            failureClass = failureClass,
+            inputMethodUsed = inputMethodUsed ?: attempt.inputMethodUsed,
+            errorCode = errorCode,
+            finishedAt = finishedAt,
+        ))
+        return 1
+    }
+
+    @Transaction
+    suspend fun transitionJobAndAttemptToConfirming(
+        accountId: String,
+        jobId: String,
+        attemptNo: Int,
+        expectedStatuses: List<JobStatus>,
+        inputMethodUsed: String,
+        updatedAt: Long,
+    ): Boolean {
+        require(JobStatus.CONFIRMING !in expectedStatuses)
+        val job = matchingJob(accountId, jobId, expectedStatuses) ?: return false
+        val attempt = latestRunningAttempt(jobId, attemptNo) ?: return false
+        updateJob(job.copy(status = JobStatus.CONFIRMING, updatedAt = updatedAt))
+        updateAttempt(attempt.copy(stage = "confirming", inputMethodUsed = inputMethodUsed))
+        return true
+    }
+
+    @Transaction
+    suspend fun finalizeJobAndAttemptCas(
+        accountId: String,
+        jobId: String,
+        attemptNo: Int,
+        expectedStatuses: List<JobStatus>,
+        status: JobStatus,
+        failureClass: FailureClass?,
+        summaryDetail: String?,
+        updatedAt: Long,
+        inputMethodUsed: String? = null,
+        errorCode: String? = failureClass?.wireValue,
+    ): Boolean {
+        require(status == JobStatus.FAILED_RETRYABLE || status == JobStatus.FAILED_TERMINAL ||
+            status == JobStatus.UNKNOWN_REQUIRES_REVIEW || status == JobStatus.CANCELLED)
+        val attempt = latestRunningAttempt(jobId, attemptNo) ?: return false
+        return finalizeMatchedAttempt(
+            accountId, attempt, expectedStatuses, status, failureClass, summaryDetail,
+            confirmedAt = null, updatedAt = updatedAt, inputMethodUsed = inputMethodUsed, errorCode = errorCode,
+        )
+    }
+
+    /**
+     * 不可逆发送点击前因窗口推迟或计划顺延而取消本次尝试时，事务性将 `daily` 槽位恢复到本次分配前的
+     * 可调度状态与重试计数，避免写入终态 `CANCELLED` 导致当天新窗口到来时被 SendGuard 永久跳过。
+     */
+    @Transaction
+    suspend fun deferJobAndAttemptCas(
+        accountId: String,
+        jobId: String,
+        attemptNo: Int,
+        expectedStatuses: List<JobStatus>,
+        restoreStatus: JobStatus,
+        restoreAttemptCount: Int,
+        restoreFailureClass: FailureClass?,
+        restoreUpdatedAt: Long,
+        summaryDetail: String?,
+        errorCode: String?,
+        finishedAt: Long,
+    ): Boolean {
+        require(restoreStatus == JobStatus.SCHEDULED || restoreStatus == JobStatus.FAILED_RETRYABLE)
+        val job = matchingJob(accountId, jobId, expectedStatuses) ?: return false
+        val attempt = latestRunningAttempt(jobId, attemptNo) ?: return false
+        updateJob(
+            job.copy(
+                status = restoreStatus,
+                attemptCount = restoreAttemptCount,
+                failureClass = restoreFailureClass,
+                summaryDetail = summaryDetail,
+                updatedAt = restoreUpdatedAt,
+            ),
+        )
+        updateAttempt(
+            attempt.copy(
+                status = AttemptStatus.FAILED,
+                failureClass = null,
+                errorCode = errorCode,
+                finishedAt = finishedAt,
+            ),
+        )
+        return true
+    }
+
+    /** `targetDao` must come from the same FlameDatabase instance as this DAO. */
+    @Transaction
+    suspend fun finalizeConfirmedSuccessCas(
+        accountId: String,
+        jobId: String,
+        attemptNo: Int,
+        expectedStatuses: List<JobStatus>,
+        summaryDetail: String?,
+        confirmedAt: Long,
+        zoneId: ZoneId,
+        targetDao: TargetDao,
+        updatedAt: Long = confirmedAt,
+        inputMethodUsed: String? = null,
+    ): Boolean {
+        val job = matchingJob(accountId, jobId, expectedStatuses) ?: return false
+        val attempt = latestRunningAttempt(jobId, attemptNo) ?: return false
+        if (targetDao.getById(job.targetId)?.accountId != accountId) return false
+        if (!finalizeMatchedAttempt(
+                accountId, attempt, expectedStatuses, JobStatus.SUCCEEDED, failureClass = null, summaryDetail,
+                confirmedAt, updatedAt, inputMethodUsed, errorCode = null,
+            )
+        ) return false
+        targetDao.recordSendConfirmedOncePerDay(job.targetId, confirmedAt, zoneId)
+        return true
+    }
+
+    private suspend fun matchingJob(accountId: String, id: String, expectedStatuses: List<JobStatus>): SendJobEntity? =
+        getJobById(id)?.takeIf { it.accountId == accountId && it.status in expectedStatuses }
+
+    private suspend fun latestRunningAttempt(jobId: String, attemptNo: Int): SendAttemptEntity? =
+        listAttemptsForJob(jobId).lastOrNull()?.takeIf {
+            it.attemptNo == attemptNo && it.status == AttemptStatus.RUNNING && it.finishedAt == null
+        }
+
+    private suspend fun finalizeMatchedAttempt(
+        accountId: String,
+        attempt: SendAttemptEntity,
+        expectedStatuses: List<JobStatus>,
+        status: JobStatus,
+        failureClass: FailureClass?,
+        summaryDetail: String?,
+        confirmedAt: Long?,
+        updatedAt: Long,
+        inputMethodUsed: String?,
+        errorCode: String?,
+    ): Boolean {
+        if (updateJobOutcomeIfStatus(
+                accountId, attempt.jobId, expectedStatuses, status, failureClass, summaryDetail, confirmedAt, updatedAt,
+            ) != 1
+        ) return false
+        updateAttempt(attempt.copy(
+            status = if (status == JobStatus.SUCCEEDED) AttemptStatus.SUCCEEDED else AttemptStatus.FAILED,
+            failureClass = failureClass,
+            inputMethodUsed = inputMethodUsed ?: attempt.inputMethodUsed,
+            errorCode = errorCode,
+            finishedAt = updatedAt,
+        ))
+        return true
+    }
+
     @Query("DELETE FROM send_jobs WHERE account_id = :accountId")
     suspend fun deleteAllByAccount(accountId: String)
 
@@ -635,6 +945,24 @@ interface SendJobDao {
         status: JobStatus = JobStatus.SUCCEEDED,
     ): List<TargetSucceededJobCounts>
 }
+
+internal const val COUNT_NETWORK_DEFERS_FOR_DATE_SQL = """
+    SELECT COALESCE(SUM(
+        CASE
+            WHEN failed_network_attempts > 0 THEN failed_network_attempts
+            WHEN status = 'failed_retryable' AND failure_class = 'network' THEN 1
+            ELSE 0
+        END
+    ), 0)
+    FROM (
+        SELECT j.status, j.failure_class, COUNT(a.job_id) AS failed_network_attempts
+        FROM send_jobs j
+        LEFT JOIN send_attempts a ON a.job_id = j.id
+            AND a.status = 'failed' AND a.failure_class = 'network'
+        WHERE j.account_id = :accountId AND j.business_date = :businessDate
+        GROUP BY j.id
+    )
+"""
 
 @Dao
 interface ScanRunDao {

@@ -68,6 +68,17 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import io.github.oinzc.flamecontractor.core.theme.UiDisplayMode
 import io.github.oinzc.flamecontractor.ui.theme.FlameThemeTokens
+import io.github.oinzc.flamecontractor.ui.theme.liquidglass.LiquidGlassDefaults
+import io.github.oinzc.flamecontractor.ui.theme.liquidglass.LocalLiquidGlassBackdrop
+import io.github.oinzc.flamecontractor.ui.theme.liquidglass.blur
+import io.github.oinzc.flamecontractor.ui.theme.liquidglass.drawLiquidBackdrop
+import io.github.oinzc.flamecontractor.ui.theme.liquidglass.lens
+import io.github.oinzc.flamecontractor.ui.theme.liquidglass.liquidBackdropSource
+import io.github.oinzc.flamecontractor.ui.theme.liquidglass.liquidGlassRimOverlay
+import io.github.oinzc.flamecontractor.ui.theme.liquidglass.rememberAmbientFlameBackdrop
+import io.github.oinzc.flamecontractor.ui.theme.liquidglass.rememberLayerLiquidBackdrop
+import io.github.oinzc.flamecontractor.ui.theme.liquidglass.rememberLiquidInteractiveHighlight
+import io.github.oinzc.flamecontractor.ui.theme.liquidglass.vibrancy
 
 /**
  * 手机端悬浮圆角胶囊底栏的统一列表底部预留高度，确保末行内容与按钮永远不被遮挡。
@@ -347,8 +358,16 @@ fun FlameFeedbackTopButton(
     unreadCount: Int = 0,
 ) {
     val palette = FlameThemeTokens.palette
+    val isDark = FlameThemeTokens.isDark
+    val reducedMotion = rememberReducedMotion()
     val haptics = LocalHapticFeedback.current
     val interactionSource = remember { MutableInteractionSource() }
+    val highlight = rememberLiquidInteractiveHighlight(reducedMotion = reducedMotion, glowColor = palette.ember)
+    val backdrop = LocalLiquidGlassBackdrop.current ?: rememberAmbientFlameBackdrop(
+        isDark = isDark,
+        baseColor = palette.canvas,
+        accentColor = palette.ember,
+    )
     val normalizedUnread = unreadCount.coerceAtLeast(0)
     val unreadBadgeLabel = if (normalizedUnread > 99) "99+" else normalizedUnread.toString()
     val a11yDescription = if (normalizedUnread > 0) {
@@ -359,30 +378,59 @@ fun FlameFeedbackTopButton(
 
     if (compact) {
         Box(modifier = modifier) {
-            Surface(
-                onClick = {
-                    haptics.performFlameLightTick()
-                    onClick()
-                },
-                interactionSource = interactionSource,
+            Box(
                 modifier = Modifier
-                    .flamePressScale(interactionSource = interactionSource)
                     .size(38.dp)
+                    .drawLiquidBackdrop(
+                        backdrop = backdrop,
+                        shape = { CircleShape },
+                        effects = {
+                            vibrancy()
+                            blur(10.dp.toPx())
+                            lens(
+                                refractionHeight = 8.dp.toPx(),
+                                refractionAmount = 13.dp.toPx(),
+                                chromaticAberration = true,
+                                chromaticStrength = 0.6f,
+                            )
+                        },
+                        highlight = { LiquidGlassDefaults.highlight(isDark, intensity = 0.85f) },
+                        shadow = { LiquidGlassDefaults.shadow(isDark, elevationDp = 8.dp) },
+                        layerBlock = highlight.createJellyLayerBlock(maxBoostDp = 2.4f),
+                        onDrawSurface = {
+                            drawRect(palette.emberContainer.copy(alpha = if (isDark) 0.78f else 0.86f))
+                        },
+                        onDrawFallbackSurface = {
+                            drawRect(palette.emberContainer)
+                        },
+                    )
+                    .liquidGlassRimOverlay(
+                        shape = CircleShape,
+                        isDark = isDark,
+                        accentBorder = palette.emberBorder,
+                    )
+                    .then(highlight.drawModifier)
+                    .then(highlight.gestureModifier)
+                    .clickable(
+                        interactionSource = interactionSource,
+                        indication = null,
+                        role = Role.Button,
+                        onClick = {
+                            haptics.performFlameLightTick()
+                            onClick()
+                        },
+                    )
                     .semantics {
                         contentDescription = a11yDescription
                     },
-                shape = CircleShape,
-                color = palette.emberContainer,
-                contentColor = palette.ember,
-                border = BorderStroke(1.dp, palette.emberBorder),
+                contentAlignment = Alignment.Center,
             ) {
-                Box(contentAlignment = Alignment.Center) {
-                    Icon(
-                        imageVector = Icons.Outlined.Feedback,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp),
-                    )
-                }
+                Icon(
+                    imageVector = Icons.Outlined.Feedback,
+                    contentDescription = null,
+                    tint = palette.ember,
+                    modifier = Modifier.size(18.dp),
+                )
             }
             if (normalizedUnread > 0) {
                 Surface(
@@ -406,55 +454,84 @@ fun FlameFeedbackTopButton(
             }
         }
     } else {
-        Surface(
-            onClick = {
-                haptics.performFlameLightTick()
-                onClick()
-            },
-            interactionSource = interactionSource,
+        val pillShape = RoundedCornerShape(999.dp)
+        Row(
             modifier = modifier
-                .flamePressScale(interactionSource = interactionSource)
                 .heightIn(min = 38.dp)
+                .drawLiquidBackdrop(
+                    backdrop = backdrop,
+                    shape = { pillShape },
+                    effects = {
+                        vibrancy()
+                        blur(10.dp.toPx())
+                        lens(
+                            refractionHeight = 8.dp.toPx(),
+                            refractionAmount = 13.dp.toPx(),
+                            chromaticAberration = true,
+                            chromaticStrength = 0.6f,
+                        )
+                    },
+                    highlight = { LiquidGlassDefaults.highlight(isDark, intensity = 0.85f) },
+                    shadow = { LiquidGlassDefaults.shadow(isDark, elevationDp = 8.dp) },
+                    layerBlock = highlight.createJellyLayerBlock(maxBoostDp = 2.4f),
+                    onDrawSurface = {
+                        drawRect(palette.emberContainer.copy(alpha = if (isDark) 0.78f else 0.86f))
+                    },
+                    onDrawFallbackSurface = {
+                        drawRect(palette.emberContainer)
+                    },
+                )
+                .liquidGlassRimOverlay(
+                    shape = pillShape,
+                    isDark = isDark,
+                    accentBorder = palette.emberBorder,
+                )
+                .then(highlight.drawModifier)
+                .then(highlight.gestureModifier)
+                .clickable(
+                    interactionSource = interactionSource,
+                    indication = null,
+                    role = Role.Button,
+                    onClick = {
+                        haptics.performFlameLightTick()
+                        onClick()
+                    },
+                )
                 .semantics(mergeDescendants = true) {
                     contentDescription = a11yDescription
-                },
-            shape = RoundedCornerShape(999.dp),
-            color = palette.emberContainer,
-            contentColor = palette.ember,
-            border = BorderStroke(1.dp, palette.emberBorder),
+                }
+                .padding(horizontal = 10.dp, vertical = 7.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            Row(
-                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                Icon(
-                    imageVector = Icons.Outlined.Feedback,
-                    contentDescription = null,
-                    modifier = Modifier.size(15.dp),
-                )
-                Text(
-                    text = "反馈",
-                    style = MaterialTheme.typography.labelMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    softWrap = false,
-                )
-                if (normalizedUnread > 0) {
-                    Surface(
-                        shape = CircleShape,
-                        color = palette.ember,
-                        contentColor = Color.White,
-                    ) {
-                        Text(
-                            text = unreadBadgeLabel,
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.Bold,
-                            maxLines = 1,
-                            softWrap = false,
-                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
-                        )
-                    }
+            Icon(
+                imageVector = Icons.Outlined.Feedback,
+                contentDescription = null,
+                tint = palette.ember,
+                modifier = Modifier.size(15.dp),
+            )
+            Text(
+                text = "反馈",
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = palette.ember,
+                maxLines = 1,
+                softWrap = false,
+            )
+            if (normalizedUnread > 0) {
+                Surface(
+                    shape = CircleShape,
+                    color = palette.ember,
+                    contentColor = Color.White,
+                ) {
+                    Text(
+                        text = unreadBadgeLabel,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        softWrap = false,
+                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                    )
                 }
             }
         }
@@ -588,90 +665,115 @@ fun FlameDisplayModeToggle(
     val segHeight = if (compact) 28.dp else 30.dp
     val gapWidth = 2.dp
     val textAnimMs = if (reducedMotion) 0 else 160
+    val capsuleShape = RoundedCornerShape(999.dp)
+    val trackBackdrop = rememberLayerLiquidBackdrop()
     val thumbFraction by animateFloatAsState(
         targetValue = if (mode == UiDisplayMode.SIMPLE) 0f else 1f,
         animationSpec = if (reducedMotion) {
             snap()
         } else {
-            spring(dampingRatio = 0.86f, stiffness = 520f)
+            spring(dampingRatio = 0.82f, stiffness = 500f)
         },
         label = "display_mode_thumb_fraction",
     )
 
-    Surface(
-        modifier = modifier,
-        shape = RoundedCornerShape(999.dp),
-        color = palette.surfaceSubtle,
-        border = BorderStroke(1.dp, palette.hairline),
+    Box(
+        modifier = modifier
+            .clip(capsuleShape)
+            .background(if (isDark) Color(0xCC1B1F27) else Color(0xDCEEEFF3))
+            .liquidGlassRimOverlay(shape = capsuleShape, isDark = isDark)
+            .padding(3.dp),
     ) {
-        Box(modifier = Modifier.padding(3.dp)) {
-            Box(
-                modifier = Modifier
-                    .width(segWidth)
-                    .height(segHeight)
-                    .graphicsLayer {
-                        translationX = thumbFraction * with(density) { (segWidth + gapWidth).toPx() }
-                    }
-                    .clip(RoundedCornerShape(999.dp))
-                    .background(palette.surface)
-                    .then(
-                        if (isDark) {
-                            Modifier.border(1.dp, palette.hairlineStrong, RoundedCornerShape(999.dp))
-                        } else {
-                            Modifier.border(0.5.dp, palette.hairline, RoundedCornerShape(999.dp))
-                        },
-                    ),
-            )
+        // 轨道背景采样层（供上方滑动液态玻璃透镜实时折射）
+        Box(
+            modifier = Modifier
+                .matchParentSize()
+                .liquidBackdropSource(trackBackdrop)
+                .background(if (isDark) Color(0xFF1D222B) else Color(0xFFEBEFF5)),
+        )
 
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(gapWidth),
-            ) {
-                listOf(
-                    UiDisplayMode.SIMPLE to "极简",
-                    UiDisplayMode.STANDARD to "标准",
-                ).forEach { (option, label) ->
-                    val isSelected = mode == option
-                    val interaction = remember(option) { MutableInteractionSource() }
-                    val fgColor by animateColorAsState(
-                        targetValue = if (isSelected) palette.ink else palette.inkTertiary,
-                        animationSpec = tween(durationMillis = textAnimMs, easing = FlameMotionSpec.easeOut),
-                        label = "display_mode_seg_fg_${option.name}",
-                    )
-
-                    Box(
-                        modifier = Modifier
-                            .width(segWidth)
-                            .height(segHeight)
-                            .flamePressScale(interactionSource = interaction)
-                            .clip(RoundedCornerShape(999.dp))
-                            .clickable(
-                                interactionSource = interaction,
-                                indication = null,
-                                role = Role.Tab,
-                                onClick = {
-                                    if (!isSelected) {
-                                        haptics.performFlameLightTick()
-                                        onSelectMode(option)
-                                    }
-                                },
-                            )
-                            .semantics {
-                                role = Role.Tab
-                                selected = isSelected
-                                contentDescription = "切换至${label}模式"
-                            },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            text = label,
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
-                            color = fgColor,
-                            maxLines = 1,
-                            softWrap = false,
+        // 滑动液态玻璃折射透镜指示器
+        Box(
+            modifier = Modifier
+                .width(segWidth)
+                .height(segHeight)
+                .graphicsLayer {
+                    translationX = thumbFraction * with(density) { (segWidth + gapWidth).toPx() }
+                }
+                .drawLiquidBackdrop(
+                    backdrop = trackBackdrop,
+                    shape = { capsuleShape },
+                    effects = {
+                        vibrancy()
+                        blur(6.dp.toPx())
+                        lens(
+                            refractionHeight = 7.dp.toPx(),
+                            refractionAmount = 12.dp.toPx(),
+                            depthEffect = true,
+                            chromaticAberration = true,
+                            chromaticStrength = 0.7f,
                         )
-                    }
+                    },
+                    highlight = { LiquidGlassDefaults.highlight(isDark, intensity = 0.92f) },
+                    shadow = { LiquidGlassDefaults.shadow(isDark, elevationDp = 6.dp) },
+                    onDrawSurface = {
+                        drawRect(if (isDark) Color(0xCC2A303C) else Color(0xE8FFFFFF))
+                    },
+                    onDrawFallbackSurface = {
+                        drawRect(palette.surface)
+                    },
+                )
+                .liquidGlassRimOverlay(shape = capsuleShape, isDark = isDark),
+        )
+
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(gapWidth),
+        ) {
+            listOf(
+                UiDisplayMode.SIMPLE to "极简",
+                UiDisplayMode.STANDARD to "标准",
+            ).forEach { (option, label) ->
+                val isSelected = mode == option
+                val interaction = remember(option) { MutableInteractionSource() }
+                val fgColor by animateColorAsState(
+                    targetValue = if (isSelected) palette.ink else palette.inkTertiary,
+                    animationSpec = tween(durationMillis = textAnimMs, easing = FlameMotionSpec.easeOut),
+                    label = "display_mode_seg_fg_${option.name}",
+                )
+
+                Box(
+                    modifier = Modifier
+                        .width(segWidth)
+                        .height(segHeight)
+                        .flamePressScale(interactionSource = interaction)
+                        .clip(capsuleShape)
+                        .clickable(
+                            interactionSource = interaction,
+                            indication = null,
+                            role = Role.Tab,
+                            onClick = {
+                                if (!isSelected) {
+                                    haptics.performFlameLightTick()
+                                    onSelectMode(option)
+                                }
+                            },
+                        )
+                        .semantics {
+                            role = Role.Tab
+                            selected = isSelected
+                            contentDescription = "切换至${label}模式"
+                        },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = label,
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                        color = fgColor,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
                 }
             }
         }

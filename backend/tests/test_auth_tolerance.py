@@ -111,6 +111,13 @@ def test_relogin_clears_failure_counter(settings):
 
         # 截图扫码登录成功：进程内计数应被清掉（页面已登录，无需真正扫码）
         client.post(f"/api/accounts/{account['id']}/login/qr")
+        import time
+
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if client.get(f"/api/accounts/{account['id']}/login/qr").json()["state"] == "succeeded":
+                break
+            time.sleep(0.02)
         assert _status(app, account["id"]) == AccountStatus.HEALTHY
 
         manager: BrowserManager = app.state.browser_manager

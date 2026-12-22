@@ -569,6 +569,52 @@ object LoginResourceFilter {
         ".gif",
     )
 
+    private val EXECUTION_PROTECTED_TOKENS = listOf(
+        "flame_icon", "emoji", "sticker", "emoticon", "upload", "imagex", "tos-cn-i-im", "/im_", "/im",
+    )
+    private val EXECUTION_MEDIA_EXTENSIONS = SKIPPED_EXTENSIONS.takeWhile { it != ".webp" }
+    private val EXECUTION_TELEMETRY_MARKERS = listOf(
+        "/monitor_browser/collect/", "/monitor_web/collect/", "/service/2/app_log/", "/slardar/", "/collect/batch/",
+    )
+    private val EXECUTION_TELEMETRY_HOST_LABELS = setOf("mon", "log", "applog", "slardar", "mcs")
+    private val FEED_IMAGE_MARKER = Regex("(?:^|[/_-])(?:feed|cover|poster)(?:[/_.@-]|$)")
+    private val LARGE_IMAGE_SIZE = Regex("(?:^|[^0-9])(?:[1-9][0-9]{3,4})x(?:[0-9]{2,5})(?:[^0-9]|$)")
+
+    fun classifyExecutionSubresource(
+        rawUrl: String?,
+        isForMainFrame: Boolean,
+        method: String = "GET",
+    ): LoginSubresourceAction {
+        if (isForMainFrame || rawUrl.isNullOrBlank()) return LoginSubresourceAction.ALLOW
+        val uri = runCatching { URI(rawUrl) }.getOrNull() ?: return LoginSubresourceAction.ALLOW
+        if (!uri.scheme.equals("https", ignoreCase = true) && !uri.scheme.equals("http", ignoreCase = true)) {
+            return LoginSubresourceAction.ALLOW
+        }
+        val host = uri.host?.lowercase(Locale.ROOT)?.trimEnd('.') ?: return LoginSubresourceAction.ALLOW
+        val path = uri.rawPath?.lowercase(Locale.ROOT).orEmpty()
+        val query = uri.rawQuery?.lowercase(Locale.ROOT).orEmpty()
+        if ((PROTECTED_KEYWORDS + EXECUTION_PROTECTED_TOKENS).any { host.contains(it) || path.contains(it) } ||
+            query.contains("flame_icon")
+        ) return LoginSubresourceAction.ALLOW
+
+        if (EXECUTION_TELEMETRY_MARKERS.any { path.contains(it) } ||
+            host.substringBefore('.') in EXECUTION_TELEMETRY_HOST_LABELS
+        ) return LoginSubresourceAction.BLOCK_EMPTY
+        if (!method.equals("GET", ignoreCase = true)) return LoginSubresourceAction.ALLOW
+
+        if (EMPTY_FEED_PATHS.any { path.contains(it) }) return LoginSubresourceAction.STUB_EMPTY_FEED
+        if (SKIPPED_HOST_SUFFIXES.any { it != "douyinpic.com" && isDomain(host, it) } ||
+            SKIPPED_URL_SUBSTRINGS.any { path.contains(it) || query.contains(it) } ||
+            EXECUTION_MEDIA_EXTENSIONS.any { path.endsWith(it) } ||
+            (isDomain(host, "douyinpic.com") && FEED_IMAGE_MARKER.containsMatchIn(path) &&
+                (LARGE_IMAGE_SIZE.containsMatchIn(path) || LARGE_IMAGE_SIZE.containsMatchIn(query)))
+        ) return LoginSubresourceAction.BLOCK_EMPTY
+
+        return LoginSubresourceAction.ALLOW
+    }
+
+    private fun isDomain(host: String, suffix: String): Boolean = host == suffix || host.endsWith(".$suffix")
+
     fun classifySubresource(
         rawUrl: String?,
         isForMainFrame: Boolean,

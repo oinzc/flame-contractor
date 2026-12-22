@@ -31,15 +31,20 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -49,6 +54,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.HelpOutline
 import androidx.compose.material.icons.filled.LocalFireDepartment
 import androidx.compose.material.icons.outlined.Cancel
@@ -77,6 +83,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -106,8 +113,10 @@ import io.github.oinzc.flamecontractor.data.db.FailureClass
 import io.github.oinzc.flamecontractor.data.db.FlameDatabase
 import io.github.oinzc.flamecontractor.data.db.JobStatus
 import io.github.oinzc.flamecontractor.data.db.SendAttemptEntity
+import io.github.oinzc.flamecontractor.domain.AccountHeatmapSnapshot
 import io.github.oinzc.flamecontractor.domain.DailyJobBucket
 import io.github.oinzc.flamecontractor.domain.HistoryStatsSummary
+import io.github.oinzc.flamecontractor.execution.AccountExecutionSnapshot
 import io.github.oinzc.flamecontractor.ui.components.DiagnosticScreenshotCard
 import io.github.oinzc.flamecontractor.ui.components.FLAME_TWO_PANE_CONTENT_MIN_WIDTH
 import io.github.oinzc.flamecontractor.ui.components.FlameBentoCard
@@ -115,6 +124,8 @@ import io.github.oinzc.flamecontractor.ui.components.FlameCard
 import io.github.oinzc.flamecontractor.ui.components.FlameEmptyStateCard
 import io.github.oinzc.flamecontractor.ui.components.FlameFeedbackTopButton
 import io.github.oinzc.flamecontractor.ui.components.FlameFilterChipItem
+import io.github.oinzc.flamecontractor.app.FlameApplication
+import io.github.oinzc.flamecontractor.domain.HistoryCleanup
 import io.github.oinzc.flamecontractor.ui.components.FlameFilterChipRow
 import io.github.oinzc.flamecontractor.ui.components.FlameFormFactor
 import io.github.oinzc.flamecontractor.ui.components.FlameGroupedSection
@@ -132,6 +143,7 @@ import io.github.oinzc.flamecontractor.ui.components.FlameStatusPill
 import io.github.oinzc.flamecontractor.ui.components.FlameTone
 import io.github.oinzc.flamecontractor.ui.components.FlameTopBar
 import io.github.oinzc.flamecontractor.ui.components.FlameTopPillButton
+import io.github.oinzc.flamecontractor.ui.components.GitHeatmap7x12Card
 import io.github.oinzc.flamecontractor.ui.components.LocalFlameChromeHandlesGlobalNav
 import io.github.oinzc.flamecontractor.ui.components.LocalFlameWindowLayout
 import io.github.oinzc.flamecontractor.ui.components.flameContentBottomPadding
@@ -164,7 +176,15 @@ fun HistoryRoute(
     onBuildDiagnosticsReportText: (suspend () -> String)? = null,
     modifier: Modifier = Modifier,
     accountId: String = DEFAULT_ACCOUNT_ID,
+    accountTimezone: String? = null,
+    expectedBusinessDate: LocalDate? = null,
     diagnosticScreenshotStore: DiagnosticScreenshotStore? = null,
+    onBack: (() -> Unit)? = null,
+    onNavigateToTodayReviewJob: ((String?) -> Unit)? = null,
+    initialSelectedDate: LocalDate? = null,
+    onConsumeInitialSelectedDate: () -> Unit = {},
+    heatmapSnapshot: AccountHeatmapSnapshot? = null,
+    accountExecution: AccountExecutionSnapshot = AccountExecutionSnapshot(accountId = accountId),
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -172,7 +192,11 @@ fun HistoryRoute(
         DiagnosticScreenshotStore(context)
     }
     val factory = remember(database, accountId) {
-        HistoryViewModel.factory(database = database, accountId = accountId)
+        HistoryViewModel.factory(
+            database = database,
+            accountId = accountId,
+            initialAccountTimezone = accountTimezone,
+        )
     }
     val viewModel: HistoryViewModel = viewModel(
         key = "history_$accountId",
@@ -182,9 +206,47 @@ fun HistoryRoute(
     val snackbarHostState = remember { SnackbarHostState() }
     val coroutineScope = rememberCoroutineScope()
     var isExportingCsv by remember { mutableStateOf(false) }
+    var showCleanup by remember(accountId) { mutableStateOf(false) }
 
-    LaunchedEffect(accountId) {
+    if (showCleanup) {
+        key(accountId) {
+            val cleanup = remember(database, resolvedScreenshotStore) {
+                HistoryCleanup(
+                    database,
+                    resolvedScreenshotStore,
+                    (context.applicationContext as FlameApplication).container.activeAccountStore::currentAccountId,
+                )
+            }
+            HistoryCleanupSheet(
+                accountId = accountId,
+                cleanup = cleanup,
+                snackbarHostState = snackbarHostState,
+                onDismiss = { showCleanup = false },
+                onDone = { message ->
+                    showCleanup = false
+                    viewModel.dismissJobDetail()
+                    viewModel.refresh()
+                    coroutineScope.launch { snackbarHostState.showSnackbar(message) }
+                },
+            )
+        }
+    }
+
+    LaunchedEffect(accountId, accountTimezone, expectedBusinessDate) {
+        if (!accountTimezone.isNullOrBlank()) {
+            viewModel.setAccountTimezone(accountTimezone)
+        }
         viewModel.refresh()
+    }
+
+    LaunchedEffect(initialSelectedDate, accountId, accountTimezone) {
+        if (initialSelectedDate != null) {
+            if (!accountTimezone.isNullOrBlank()) {
+                viewModel.setAccountTimezone(accountTimezone)
+            }
+            viewModel.focusDate(initialSelectedDate)
+            onConsumeInitialSelectedDate()
+        }
     }
 
     DisposableEffect(lifecycleOwner, viewModel) {
@@ -252,6 +314,7 @@ fun HistoryRoute(
         snackbarHostState = snackbarHostState,
         isExportingCsv = isExportingCsv,
         onSelectWindowDays = viewModel::setWindowDays,
+        onCleanupClick = { showCleanup = true },
         onExportCsvClick = {
             try {
                 exportCsvLauncher.launch(viewModel.defaultExportFileName())
@@ -268,6 +331,7 @@ fun HistoryRoute(
         onSelectJob = viewModel::selectJob,
         onDismissJobDetail = viewModel::dismissJobDetail,
         onNavigateToTodayReview = onNavigateToTodayReview,
+        onNavigateToTodayReviewJob = onNavigateToTodayReviewJob,
         onOpenSettings = { onOpenSettings(null) },
         onOpenFeedback = onOpenFeedback,
         unreadFeedbackCount = unreadFeedbackCount,
@@ -290,8 +354,41 @@ fun HistoryRoute(
         resolveJobScreenshotFile = { jobId ->
             resolvedScreenshotStore.resolveJobLatestFile(jobId)
         },
+        onBack = onBack,
+        heatmapSnapshot = heatmapSnapshot,
+        accountExecution = accountExecution,
         modifier = modifier,
     )
+}
+
+@Composable
+private fun HistoryRangeControls(
+    chips: List<FlameFilterChipItem>,
+    windowDays: Int,
+    startDate: LocalDate,
+    today: LocalDate,
+    onSelectWindowDays: (Int) -> Unit,
+    onCleanupClick: () -> Unit,
+    exporting: Boolean,
+) {
+    FlameFilterChipRow(
+        items = chips,
+        selectedKey = windowDays.toString(),
+        onSelect = { key -> key.toIntOrNull()?.let(onSelectWindowDays) },
+    )
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(start = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Text(
+            text = "$startDate 至 $today\nCSV 仅导出脱敏字段",
+            style = MaterialTheme.typography.labelSmall,
+            color = FlameThemeTokens.palette.inkTertiary,
+            modifier = Modifier.weight(1f),
+        )
+        FlameTopPillButton(text = "批量清理", onClick = onCleanupClick, enabled = !exporting)
+    }
 }
 
 @Composable
@@ -301,6 +398,7 @@ fun HistoryScreen(
     isExportingCsv: Boolean,
     onSelectWindowDays: (Int) -> Unit,
     onExportCsvClick: () -> Unit,
+    onCleanupClick: () -> Unit,
     onToggleDate: (LocalDate) -> Unit,
     onClearDateFilter: () -> Unit,
     onClearAllFilters: () -> Unit,
@@ -308,6 +406,7 @@ fun HistoryScreen(
     onSelectJob: (String) -> Unit,
     onDismissJobDetail: () -> Unit,
     onNavigateToTodayReview: () -> Unit,
+    onNavigateToTodayReviewJob: ((String?) -> Unit)? = null,
     onOpenSettings: () -> Unit = {},
     onOpenFeedback: () -> Unit = {},
     unreadFeedbackCount: Int = 0,
@@ -315,6 +414,9 @@ fun HistoryScreen(
     onFeedbackIssueJob: ((HistoryJobDetailUiState) -> Unit)? = null,
     resolveAttemptScreenshotFile: (String) -> File? = { null },
     resolveJobScreenshotFile: (String) -> File? = { null },
+    onBack: (() -> Unit)? = null,
+    heatmapSnapshot: AccountHeatmapSnapshot? = null,
+    accountExecution: AccountExecutionSnapshot = AccountExecutionSnapshot(accountId = ""),
     modifier: Modifier = Modifier,
 ) {
     val palette = FlameThemeTokens.palette
@@ -351,6 +453,7 @@ fun HistoryScreen(
             FlameFilterChipItem(key = "7", label = "近 7 天"),
             FlameFilterChipItem(key = "14", label = "近 14 天"),
             FlameFilterChipItem(key = "30", label = "近 30 天"),
+            FlameFilterChipItem(key = "90", label = "近 90 天"),
         )
     }
     val statusChips = remember(state.filterCounts) {
@@ -366,8 +469,10 @@ fun HistoryScreen(
         state.today.minusDays((state.windowDays - 1).toLong())
     }
     val chromeHandlesGlobalNav = LocalFlameChromeHandlesGlobalNav.current
+    val hideGlobalTopActions = onBack == null && chromeHandlesGlobalNav
+    val hasBottomDock = onBack == null && layout.hasBottomFloatingDock
     val dockBottomClearance = flameDockBottomPadding()
-    val contentBottomPadding = flameContentBottomPadding(layout.hasBottomFloatingDock)
+    val contentBottomPadding = flameContentBottomPadding(hasBottomDock)
 
     Scaffold(
         modifier = modifier.fillMaxSize(),
@@ -380,44 +485,94 @@ fun HistoryScreen(
                 modifier = Modifier
                     .navigationBarsPadding()
                     .padding(
-                        bottom = if (layout.hasBottomFloatingDock) dockBottomClearance - 12.dp else 16.dp,
+                        bottom = if (hasBottomDock) dockBottomClearance - 12.dp else 16.dp,
                     ),
             )
         },
         topBar = {
-            FlameTopBar(
-                title = "记录",
-                subtitle = if (chromeHandlesGlobalNav) {
-                    "近 ${state.windowDays} 天统计与执行明细"
-                } else {
-                    null
-                },
-                actions = {
+            if (onBack != null) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .statusBarsPadding()
+                        .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))
+                        .padding(
+                            horizontal = layout.horizontalGutter,
+                            vertical = if (layout.isShortLandscape) 6.dp else 12.dp,
+                        ),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    FlameIconButton(
+                        icon = Icons.AutoMirrored.Outlined.ArrowBack,
+                        contentDescription = "返回今日主页",
+                        onClick = onBack,
+                    )
+                    Text(
+                        text = "续火记录",
+                        style = if (layout.isShortLandscape) {
+                            MaterialTheme.typography.titleLarge
+                        } else {
+                            MaterialTheme.typography.headlineSmall
+                        },
+                        color = palette.ink,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
                     FlameTopPillButton(
                         text = if (isExportingCsv) "导出中…" else "导出 CSV",
                         leadingIcon = if (isExportingCsv) null else Icons.Outlined.FileDownload,
                         enabled = !isExportingCsv,
                         onClick = onExportCsvClick,
                     )
-                    if (!chromeHandlesGlobalNav) {
-                        FlameFeedbackTopButton(
-                            onClick = onOpenFeedback,
-                            unreadCount = unreadFeedbackCount,
+                    FlameFeedbackTopButton(
+                        onClick = onOpenFeedback,
+                        compact = true,
+                        unreadCount = unreadFeedbackCount,
+                    )
+                    FlameIconButton(
+                        icon = Icons.Outlined.Settings,
+                        contentDescription = "设置与维护",
+                        onClick = onOpenSettings,
+                    )
+                }
+            } else {
+                FlameTopBar(
+                    title = "记录",
+                    subtitle = if (hideGlobalTopActions) {
+                        "近 ${state.windowDays} 天统计与执行明细"
+                    } else {
+                        null
+                    },
+                    actions = {
+                        FlameTopPillButton(
+                            text = if (isExportingCsv) "导出中…" else "导出 CSV",
+                            leadingIcon = if (isExportingCsv) null else Icons.Outlined.FileDownload,
+                            enabled = !isExportingCsv,
+                            onClick = onExportCsvClick,
                         )
-                        FlameIconButton(
-                            icon = Icons.Outlined.Settings,
-                            contentDescription = "设置与维护",
-                            onClick = onOpenSettings,
-                        )
-                    }
-                },
-            )
+                        if (!hideGlobalTopActions) {
+                            FlameFeedbackTopButton(
+                                onClick = onOpenFeedback,
+                                unreadCount = unreadFeedbackCount,
+                            )
+                            FlameIconButton(
+                                icon = Icons.Outlined.Settings,
+                                contentDescription = "设置与维护",
+                                onClick = onOpenSettings,
+                            )
+                        }
+                    },
+                )
+            }
         },
     ) { innerPadding ->
         BoxWithConstraints(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(innerPadding),
+                .padding(innerPadding)
+                .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal)),
             contentAlignment = Alignment.TopCenter,
         ) {
             val useTwoPane = maxWidth >= FLAME_TWO_PANE_CONTENT_MIN_WIDTH
@@ -449,18 +604,9 @@ fun HistoryScreen(
                             verticalArrangement = Arrangement.spacedBy(if (layout.isShortLandscape) 8.dp else 12.dp),
                         ) {
                             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                FlameFilterChipRow(
-                                    items = windowChips,
-                                    selectedKey = state.windowDays.toString(),
-                                    onSelect = { key ->
-                                        key.toIntOrNull()?.let(onSelectWindowDays)
-                                    },
-                                )
-                                Text(
-                                    text = "统计区间：$startDate 至 ${state.today} · CSV 导出仅含脱敏字段",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = palette.inkTertiary,
-                                    modifier = Modifier.padding(horizontal = 4.dp),
+                                HistoryRangeControls(
+                                    windowChips, state.windowDays, startDate, state.today,
+                                    onSelectWindowDays, onCleanupClick, isExportingCsv,
                                 )
                             }
 
@@ -469,6 +615,18 @@ fun HistoryScreen(
                                 compactMetrics = compactMetrics,
                                 onNavigateToTodayReview = onNavigateToTodayReview,
                             )
+
+                            if (heatmapSnapshot != null) {
+                                GitHeatmap7x12Card(
+                                    snapshot = heatmapSnapshot,
+                                    execution = accountExecution,
+                                    selectedDate = state.selectedDate,
+                                    onSelectCell = { cell -> onToggleDate(cell.date) },
+                                    caption = "近 12 周热力图（点格筛选）",
+                                    showInspector = true,
+                                    compact = layout.isShortLandscape,
+                                )
+                            }
 
                             DailyTrendChartCard(
                                 summary = state.summary,
@@ -533,18 +691,9 @@ fun HistoryScreen(
                             modifier = Modifier.padding(top = 4.dp),
                             verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
-                            FlameFilterChipRow(
-                                items = windowChips,
-                                selectedKey = state.windowDays.toString(),
-                                onSelect = { key ->
-                                    key.toIntOrNull()?.let(onSelectWindowDays)
-                                },
-                            )
-                            Text(
-                                text = "统计区间：$startDate 至 ${state.today} · CSV 导出仅含脱敏字段",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = palette.inkTertiary,
-                                modifier = Modifier.padding(horizontal = 4.dp),
+                            HistoryRangeControls(
+                                windowChips, state.windowDays, startDate, state.today,
+                                onSelectWindowDays, onCleanupClick, isExportingCsv,
                             )
                         }
 
@@ -552,6 +701,18 @@ fun HistoryScreen(
                             summary = state.summary,
                             onNavigateToTodayReview = onNavigateToTodayReview,
                         )
+
+                        if (heatmapSnapshot != null) {
+                            GitHeatmap7x12Card(
+                                snapshot = heatmapSnapshot,
+                                execution = accountExecution,
+                                selectedDate = state.selectedDate,
+                                onSelectCell = { cell -> onToggleDate(cell.date) },
+                                caption = "近 12 周热力图（点格筛选）",
+                                showInspector = true,
+                                compact = false,
+                            )
+                        }
 
                         DailyTrendChartCard(
                             summary = state.summary,
@@ -617,18 +778,9 @@ fun HistoryScreen(
                         // 时间窗分段器 + 区间说明
                         item(key = "window_chips") {
                             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                FlameFilterChipRow(
-                                    items = windowChips,
-                                    selectedKey = state.windowDays.toString(),
-                                    onSelect = { key ->
-                                        key.toIntOrNull()?.let(onSelectWindowDays)
-                                    },
-                                )
-                                Text(
-                                    text = "统计区间：$startDate 至 ${state.today} · CSV 导出仅含脱敏字段",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = palette.inkTertiary,
-                                    modifier = Modifier.padding(horizontal = 4.dp),
+                                HistoryRangeControls(
+                                    windowChips, state.windowDays, startDate, state.today,
+                                    onSelectWindowDays, onCleanupClick, isExportingCsv,
                                 )
                             }
                         }
@@ -639,6 +791,21 @@ fun HistoryScreen(
                                 summary = state.summary,
                                 onNavigateToTodayReview = onNavigateToTodayReview,
                             )
+                        }
+
+                        // 近 12 周 Git 热力图（点格联动筛选明细）
+                        if (heatmapSnapshot != null) {
+                            item(key = "heatmap_12w") {
+                                GitHeatmap7x12Card(
+                                    snapshot = heatmapSnapshot,
+                                    execution = accountExecution,
+                                    selectedDate = state.selectedDate,
+                                    onSelectCell = { cell -> onToggleDate(cell.date) },
+                                    caption = "近 12 周热力图（点格筛选）",
+                                    showInspector = true,
+                                    compact = false,
+                                )
+                            }
                         }
 
                         // 可交互圆角堆叠每日趋势柱状图卡（含当前连胜 · 最佳连胜）
@@ -806,8 +973,13 @@ fun HistoryScreen(
             resolveJobScreenshotFile = resolveJobScreenshotFile,
             onDismiss = onDismissJobDetail,
             onNavigateToTodayReview = {
+                val targetJobId = detail.item.job.id
                 onDismissJobDetail()
-                onNavigateToTodayReview()
+                if (onNavigateToTodayReviewJob != null) {
+                    onNavigateToTodayReviewJob(targetJobId)
+                } else {
+                    onNavigateToTodayReview()
+                }
             },
             onFeedbackIssueJob = onFeedbackIssueJob?.let { handler ->
                 {

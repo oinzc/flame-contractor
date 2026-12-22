@@ -25,6 +25,7 @@ object ExecutionDispatchContract {
     const val ACTION_RUN_AUTO_SCAN = "io.github.oinzc.flamecontractor.action.RUN_AUTO_SCAN"
     const val ACTION_EVALUATE_SCHEDULE = "io.github.oinzc.flamecontractor.action.EVALUATE_SCHEDULE"
     const val ACTION_RUN_WAKE_SELF_TEST = "io.github.oinzc.flamecontractor.action.RUN_WAKE_SELF_TEST"
+    const val ACTION_CANCEL_QUEUED = "io.github.oinzc.flamecontractor.action.CANCEL_QUEUED"
     const val EXTRA_ALARM_KIND = "alarm_kind"
     const val EXTRA_WAKE_HANDOFF_ID = "wake_handoff_id"
     const val EXTRA_RECEIVED_AT_MS = "received_at_ms"
@@ -32,6 +33,9 @@ object ExecutionDispatchContract {
     const val EXTRA_RECOVERY_GENERATION = "recovery_generation"
     const val EXTRA_TRIGGER_REASON = "trigger_reason"
     const val EXTRA_ACCOUNT_ID = "account_id"
+    const val EXTRA_REQUEST_ID = "request_id"
+    const val EXTRA_QUEUED_BUSINESS_DATE = "queued_business_date"
+    const val EXTRA_WINDOW_END_EPOCH_MS = "window_end_epoch_ms"
 
     fun createExecutionServiceIntent(
         context: Context,
@@ -71,11 +75,21 @@ object ExecutionDispatchContract {
             accountId = accountId,
             triggerReason = triggerReason,
         )
-        val safeAccountTag = DiagnosticLogStore.safeAccountTag(accountId)
         alarmKind?.let { intent.putExtra(EXTRA_ALARM_KIND, it) }
         handoffId?.let { intent.putExtra(EXTRA_WAKE_HANDOFF_ID, it) }
         receivedAtMs?.let { intent.putExtra(EXTRA_RECEIVED_AT_MS, it) }
         selfTestGeneration?.let { intent.putExtra(EXTRA_SELF_TEST_GENERATION, it) }
+        return startServiceIntent(appContext, intent, accountId, triggerReason)
+    }
+
+    private fun startServiceIntent(
+        appContext: Context,
+        intent: Intent,
+        accountId: String,
+        triggerReason: String,
+    ): DispatchStartResult {
+        val safeAccountTag = DiagnosticLogStore.safeAccountTag(accountId)
+        val action = intent.action.orEmpty()
         val shortAction = action.substringAfterLast('.')
         return try {
             ContextCompat.startForegroundService(appContext, intent)
@@ -135,11 +149,11 @@ object ExecutionDispatchContract {
             ACTION_RUN_AUTO_SCAN -> "auto_scan"
             else -> "unknown"
         }
-        return startExecutionForegroundService(
-            context = context,
-            action = action,
-            accountId = accountId,
-            triggerReason = "${triggerSource}_$reasonSuffix",
-        )
+        val reason = "${triggerSource}_$reasonSuffix"
+        val appContext = context.applicationContext ?: context
+        val intent = createExecutionServiceIntent(appContext, action, accountId, reason)
+            .putExtra(EXTRA_QUEUED_BUSINESS_DATE, evaluation.businessDate.toString())
+        evaluation.earliestDueCutoffAt?.let { intent.putExtra(EXTRA_WINDOW_END_EPOCH_MS, it.toEpochMilli()) }
+        return startServiceIntent(appContext, intent, accountId, reason) == DispatchStartResult.SUBMITTED
     }
 }

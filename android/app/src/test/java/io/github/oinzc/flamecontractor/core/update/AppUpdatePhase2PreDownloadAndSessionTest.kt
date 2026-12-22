@@ -397,6 +397,119 @@ class AppUpdatePhase2PreDownloadAndSessionTest {
         Unit
     }
 
+    @Test
+    fun `skips package installer session on Xiaomi Android 13 and below while keeping Android 14 and other OEMs`() {
+        assertFalse(
+            AppUpdateManager.shouldPreferPackageInstallerSession(
+                sdkInt = 33,
+                manufacturer = "Xiaomi",
+                brand = "Xiaomi",
+                hasMiuiPackageInstaller = true,
+            ),
+        )
+        assertFalse(
+            AppUpdateManager.shouldPreferPackageInstallerSession(
+                sdkInt = 33,
+                manufacturer = "Redmi",
+                brand = "Redmi",
+                hasMiuiPackageInstaller = false,
+            ),
+        )
+        assertFalse(
+            AppUpdateManager.shouldPreferPackageInstallerSession(
+                sdkInt = 31,
+                manufacturer = "Unknown",
+                brand = "Unknown",
+                hasMiuiPackageInstaller = true,
+            ),
+        )
+        assertTrue(
+            AppUpdateManager.shouldPreferPackageInstallerSession(
+                sdkInt = 34,
+                manufacturer = "Xiaomi",
+                brand = "Xiaomi",
+                hasMiuiPackageInstaller = true,
+            ),
+        )
+        assertTrue(
+            AppUpdateManager.shouldPreferPackageInstallerSession(
+                sdkInt = 35,
+                manufacturer = "Xiaomi",
+                brand = "Xiaomi",
+                hasMiuiPackageInstaller = true,
+            ),
+        )
+        assertTrue(
+            AppUpdateManager.shouldPreferPackageInstallerSession(
+                sdkInt = 33,
+                manufacturer = "Google",
+                brand = "google",
+                hasMiuiPackageInstaller = false,
+            ),
+        )
+    }
+
+    @Test
+    fun `instant aborted right after confirmation launch switches to ACTION_VIEW for next retry without surprise relaunch`() = runBlocking {
+        var session = 70
+        val manager = preDownload { _, _, commit ->
+            val id = session++
+            commit(id) {}
+            ApkPackageInstallerOutcome.SessionCommitted(id)
+        }
+        manager.setHostForeground(true)
+        assertEquals(AppUpdateInstallOutcome.Launched, manager.requestSafeInstall(context))
+        assertEquals(0, launcherCalls)
+
+        val confirmIntent = Intent("android.content.pm.action.CONFIRM_INSTALL")
+        var confirmStarted = 0
+        assertTrue(manager.onPackageInstallerPendingUserAction(70, confirmIntent) { confirmStarted++ })
+        assertEquals(1, confirmStarted)
+
+        // 模拟 OEM InstallStart 在 255ms 内硬拒（未弹框即返回 STATUS_FAILURE_ABORTED）
+        now += 255L
+        manager.onPackageInstallerSessionResult(
+            status = PackageInstaller.STATUS_FAILURE_ABORTED,
+            statusMessage = null,
+            sessionId = 70,
+        )
+
+        // 不在回调内突兀二次拉起安装器，先干净释放预约、提示重试并切换 preferActionView
+        assertEquals(0, launcherCalls)
+        assertFalse(ExecutionMutex.isInstallHandoffActive())
+        assertTrue(manager.state.value.installFeedback is AppUpdateInstallOutcome.Failed)
+        assertEquals(1, reschedules)
+
+        // 用户再次点击「立即安装更新」直接走 ACTION_VIEW，不再重踩被拦截的 Session
+        assertEquals(AppUpdateInstallOutcome.Launched, manager.requestSafeInstall(context))
+        assertEquals(1, launcherCalls)
+        assertTrue(ExecutionMutex.isInstallHandoffActive())
+        assertEquals(71, session) // 未再次创建 PackageInstaller session
+    }
+
+    @Test
+    fun `delayed aborted after confirmation launch stays user cancellation without ACTION_VIEW fallback`() = runBlocking {
+        val manager = preDownload { _, _, commit ->
+            commit(80) {}
+            ApkPackageInstallerOutcome.SessionCommitted(80)
+        }
+        manager.setHostForeground(true)
+        assertEquals(AppUpdateInstallOutcome.Launched, manager.requestSafeInstall(context))
+        assertTrue(manager.onPackageInstallerPendingUserAction(80, Intent("android.content.pm.action.CONFIRM_INSTALL")) {})
+
+        // 用户看了 2.5 秒后手动点取消
+        now += 2_500L
+        manager.onPackageInstallerSessionResult(
+            status = PackageInstaller.STATUS_FAILURE_ABORTED,
+            statusMessage = "user cancelled",
+            sessionId = 80,
+        )
+        assertEquals(0, launcherCalls)
+        assertFalse(ExecutionMutex.isInstallHandoffActive())
+        assertEquals(AppUpdateInstallOutcome.Cancelled, manager.state.value.installFeedback)
+        assertEquals(1, reschedules)
+    }
+
     private fun manager(
         prefs: AppUpdatePreferencesStore = store,
         session: (android.content.Context, File, (Int, () -> Unit) -> Unit) -> ApkPackageInstallerOutcome =

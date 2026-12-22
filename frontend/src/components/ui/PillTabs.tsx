@@ -1,3 +1,5 @@
+import { GlassLens } from '../liquid-glass/glass-lens.tsx'
+
 export interface PillTabItem<K extends string> {
   key: K
   label: string
@@ -18,7 +20,8 @@ export function PillTabs<K extends string>({
   ariaLabel,
 }: PillTabsProps<K>) {
   return (
-    <div className="fc-pill-group" role="tablist" aria-label={ariaLabel}>
+    <div className="fc-pill-group" role="tablist" aria-label={ariaLabel} data-glass-host="">
+      <GlassLens value={value} />
       {items.map((item) => {
         const active = item.key === value
         return (
@@ -27,13 +30,17 @@ export function PillTabs<K extends string>({
             type="button"
             role="tab"
             aria-selected={active}
+            data-value={item.key}
             className={`fc-pill-tab${active ? ' is-active' : ''}`}
             onClick={() => onChange(item.key)}
           >
-            <span>{item.label}</span>
-            {item.count !== undefined && (
-              <span style={{ opacity: active ? 0.85 : 0.65 }}>{item.count}</span>
-            )}
+            {active && <span data-glass-highlight="" className="fc-glass-highlight" />}
+            <span className="fc-glass-tab-label">
+              <span>{item.label}</span>
+              {item.count !== undefined && (
+                <span style={{ opacity: active ? 0.85 : 0.65 }}>{item.count}</span>
+              )}
+            </span>
           </button>
         )
       })}

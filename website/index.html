@@ -53,7 +53,7 @@
             <strong>焰之契约者</strong>
             <span class="brand-sub">Flame Contractor</span>
           </span>
-          <span class="version-pill" id="nav-version">v0.10.0</span>
+          <span class="version-pill" id="nav-version">v0.12.3</span>
         </a>
 
         <nav class="nav-links" aria-label="主导航">
@@ -132,10 +132,12 @@
                     type="button"
                     data-platform="android"
                   >
-                    <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                      <path d="M10 3v9.5M6.2 9.2 10 13l3.8-3.8M3.5 15.8h13" />
-                    </svg>
                     <span id="hero-download-label">下载 Android 独立版 APK</span>
+                    <span class="download-drop" aria-hidden="true">
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M4 12h15m-7-7 7 7-7 7" />
+                      </svg>
+                    </span>
                   </button>
                   <button
                     class="btn btn-primary download-caret-btn"
@@ -198,7 +200,7 @@
               </div>
 
               <a
-                class="btn btn-ghost"
+                class="btn btn-ghost hero-version-card"
                 href="https://github.com/oinzc/flame-contractor"
                 target="_blank"
                 rel="noopener noreferrer"
@@ -209,7 +211,7 @@
                   />
                 </svg>
                 <span>查看 GitHub</span>
-                <span class="meta-chip" id="hero-version-tag">v0.10.0</span>
+                <span class="meta-chip" id="hero-version-tag">v0.12.3</span>
                 <span class="meta-chip" id="hero-stars" hidden></span>
               </a>
             </div>
@@ -221,8 +223,8 @@
 
             <div class="hero-facts" aria-label="核心特性摘要">
               <div class="fact-item">
-                <strong>极简 / 标准双模式</strong>
-                <span>顶栏弹簧胶囊 0px 零跳变切换</span>
+                <strong>无框极简 + 热力图</strong>
+                <span>3 套首页样式 · 5 套自定义色盘</span>
               </div>
               <div class="fact-item">
                 <strong>熄屏独立保活</strong>
@@ -303,20 +305,23 @@
           <div class="android-spotlight">
             <div class="android-spotlight-copy">
               <div class="section-eyebrow">ANDROID 独立客户端 · 手机 &amp; 平板</div>
-              <h2>打开默认极简模式，横竖屏与平板一体适配</h2>
+              <h2>统一无框极简体验，热力图与多号并发一体适配</h2>
               <p class="section-desc">
-                日常续火不需要满屏复杂按钮。打开即见今日待续计数与点亮圆点，单手一点即可续火；需要细调模板、对账或 30 日审计时，点顶栏 <code>极简 | 标准</code> 弹簧胶囊 0px 零跳变切入完整四栏工作台。
+                日常续火不需要满屏边框与复杂按钮。打开即见大号等宽计数、单行状态排班与无框微染热力图（点格原地摘要、未来日留白），底部直达「好友 / 模板 / 记录」与 90 天趋势审计；在「外观与主题」可自由切换 <strong>无框草坪 / 多号丝带 / 单行焰迹</strong> 与 5 套精选色盘。
               </p>
 
               <ul class="android-highlights">
                 <li>
+                  <strong>多账号安全并行 &amp; 一键补发</strong>：按设备内存自动 1/2 档位并发调度，<code>MULTI_PROFILE</code> 隔离、重复 UID 自动串行降级、顶栏无框实时状态方格，支持逐项取消排队与「一键全账号补发未完成」。
+                </li>
+                <li>
                   <strong>24 小时闹钟式选时与防漏护栏</strong>：告别手输冒号出错，「时间段内自动发 / 每天固定时刻发」二选一；自动提醒未绑定模板的好友并支持一键批量绑定默认模板。
                 </li>
                 <li>
-                  <strong>手机与平板双形态布局</strong>：横屏与平板自动切为黄金双栏与主从分栏工作台（支持 Xiaomi Pad 等大屏设备），单手、横屏都顺手。
+                  <strong>手机与平板横竖屏一体布局</strong>：横屏与平板自动切为居中对称无框双栏与分栏视图（支持 Xiaomi Pad 等大屏设备），单手、横屏都干净顺手。
                 </li>
                 <li>
-                  <strong>可选「跳过今日抖音已亮火花」</strong>：识别全部 6 类官方火花图标与亮/灰态，已聊过的好友可按需自动跳过。
+                  <strong>可选「跳过今日抖音已亮火花」</strong>：识别全部 6 类官方火花图标与亮/灰态，已聊过的好友可按需自动跳过，官方状态绝不覆写本地累计天数。
                 </li>
               </ul>
             </div>
@@ -363,7 +368,7 @@
               <span class="craft-tag">03 · 免代理更新</span>
               <h3>Wi-Fi 预下载 &amp; 全端闭环升级</h3>
               <p>
-                国内 R2 直连静默检查新版本并原地展开跨版本日志；Android 支持可选「仅 Wi-Fi 静默预下载」与 <code>PackageInstaller</code> 闭环安装，自动避让续火闹钟；Windows 支持 Ed25519 验签原地升级。
+                国内 R2 直连静默检查新版本并原地展开跨版本日志；Android 内置「允许安装应用更新」一键授权入口、可选「仅 Wi-Fi 静默预下载」就绪提醒与 <code>PackageInstaller</code> 闭环安装，自动避让续火闹钟；Windows 支持 Ed25519 验签原地升级。
               </p>
             </article>
 
@@ -539,7 +544,7 @@
               <li class="pipe-node">
                 <span class="pipe-index">01</span>
                 <strong>到点抢租约</strong>
-                <p>按账号自然日防重复，多账号自动串行错峰执行。</p>
+                <p>按账号自然日防重复，多账号隔离 Profile 安全并发或错峰执行。</p>
               </li>
               <li class="pipe-arrow" aria-hidden="true">→</li>
               <li class="pipe-node">
@@ -564,7 +569,7 @@
             <div class="pipeline-guard">
               <span class="guard-pill">安全兜底 · UNKNOWN_REQUIRES_REVIEW</span>
               <p>
-                若遇到网络超时或无法确认消息是否发出，系统自动停发、留存脱敏现场截图并通过本机通知 / Bark 推送提醒——<strong>人工终裁前绝不自动重发</strong>。
+                无法确认消息是否发出时，系统会保留待核对记录，并按你的设置通过本机通知或 Bark 提醒。<strong>人工确认前绝不自动重发</strong>。
               </p>
             </div>
           </div>
@@ -600,7 +605,7 @@
             <div class="section-eyebrow">下载与获取</div>
             <h2>立即安装 焰之契约者</h2>
             <p class="section-desc">
-              始终指向最新发布版本（当前 <code id="dl-version-text">v0.10.0</code>），支持国内直连流式下载，所有安装包均附带官方 SHA-256 校验清单。
+              始终指向最新发布版本（当前 <code id="dl-version-text">v0.12.3</code>），支持国内直连流式下载，所有安装包均附带官方 SHA-256 校验清单。
             </p>
           </div>
 
@@ -619,7 +624,7 @@
               </div>
 
               <div class="dl-file-row">
-                <p class="dl-file" data-asset-name="android">FlameContractor-0.10.0-android-universal-release.apk</p>
+                <p class="dl-file" data-asset-name="android">FlameContractor-0.12.3-android-universal-release.apk</p>
                 <span class="meta-size" data-asset-size="android" hidden></span>
               </div>
 
@@ -628,7 +633,7 @@
                   <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                     <path d="M10 3v9.5M6.2 9.2 10 13l3.8-3.8M3.5 15.8h13" />
                   </svg>
-                  <span id="dl-android-btn-label">国内直连下载 APK（v0.10.0）</span>
+                  <span id="dl-android-btn-label">国内直连下载 APK（v0.12.3）</span>
                 </button>
                 <a
                   class="btn btn-secondary"
@@ -676,9 +681,9 @@
                 </div>
                 <p class="dl-arch">Windows 10 / 11 x64 · 免 Docker，自动复用本机 Edge / Chrome</p>
                 <p class="dl-file">
-                  <span data-asset-name="windows">Flame.Contractor_0.10.0_x64-setup.exe</span>
+                  <span data-asset-name="windows">Flame.Contractor_0.12.3_x64-setup.exe</span>
                   <span class="meta-size" data-asset-size="windows" hidden></span><br />
-                  <span data-asset-name="windows-portable">FlameContractor-0.10.0-windows-x64-portable.zip</span>
+                  <span data-asset-name="windows-portable">FlameContractor-0.12.3-windows-x64-portable.zip</span>
                   <span class="meta-size" data-asset-size="windows-portable" hidden></span>
                 </p>
               </div>
@@ -714,9 +719,9 @@
               </div>
 
               <ol class="dl-steps">
-                <li>标准版免管理员权限双击安装，内置 Ed25519 公钥支持后续版本验签原地升级；便携版解压即用，删目录即卸载；</li>
-                <li>扫码支持两步自动接管短信验证码，关闭窗口缩入系统托盘保活与新版提醒，支持开机自启与 Bark 低打扰发版推送；</li>
-                <li>数据默认留在同目录 <code>data/</code> 下，覆盖升级不丢配置，支持模板安全强删、历史记录批量预览清理与「我的反馈」双向对话。</li>
+                <li>旧版启动后或下载更新时闪退？请直接在这里下载新版。安装版选原目录安装，无需先卸载。便携版请先保留旧目录里的 <code>data</code> 文件夹。</li>
+                <li>扫码登录后，默认关闭窗口会缩入系统托盘，后台继续续火。支持开机自启和 Bark 新版提醒。</li>
+                <li>数据默认保存在程序旁的 <code>data</code> 文件夹。应用内更新会在安装前校验文件和数字签名。</li>
               </ol>
             </article>
 
@@ -765,7 +770,7 @@ docker compose up -d</code></pre>
         <div class="wrap wrap-narrow">
           <div class="section-head">
             <div class="section-eyebrow">常见问题</div>
-            <h2>你可能最关心的 5 件事</h2>
+            <h2>你可能最关心的问题</h2>
           </div>
 
           <div class="faq-list">
@@ -779,11 +784,45 @@ docker compose up -d</code></pre>
             </details>
 
             <details class="faq-item">
+              <summary>怎样暂停好友续火、调整排程或关闭提醒？</summary>
+              <div class="faq-body">
+                <p>Android 在好友列表右侧就能暂停或恢复单个好友的自动续火，点名字可以打开详情。</p>
+                <p>先选账号，打开「系统与调度」。Windows 选择「调度与桌面设置」，Web 选择「调度与外观」。在「账号自动续火」选择时间段或每天固定时刻，滚动选时后点「保存账号排程」。管理员可在同页单独关闭 Bark 异常与待复核提醒。</p>
+                <p>Windows 还可以在「桌面应用与运行环境」选择关窗后留在托盘或安全退出。完全退出后，这台电脑将停止自动续火。</p>
+              </div>
+            </details>
+
+            <details class="faq-item">
+              <summary>清理记录会影响好友的连续天数吗？</summary>
+              <div class="faq-body">
+                <p>不会。Android 在「续火记录 → 批量清理」查看当前账号 30 天前已结束的记录。Windows 和 Web 在「记录与统计 → 清理历史记录」选择范围。先看记录和截图数量，再右滑确认。清理无法撤销，今天和待核对的记录会保留。</p>
+                <p>Windows 和 Web 可以切换本号或全部账号查看成功率、连续成功天数和趋势。累计成功次数按保留的历史记录计算，清理后可能减少，好友的本机累计天数不变。</p>
+              </div>
+            </details>
+
+            <details class="faq-item">
               <summary>Android 手机熄屏或划掉后台后，到点还能准点续火吗？</summary>
               <div class="faq-body">
                 <p>
-                  可以。首次打开 App 会进入 7 步新手向导，逐项引导并核查通知、精确闹钟、电池优化与全品牌后台省电策略（小米 / HyperOS 常驻独立「省电策略」直达入口；全部完成后自动隐藏引导入口，未完成项支持从未完成处直接续做）。放行后主定时采用 <code>AlarmManager.setAlarmClock</code> + 窗内受控兜底恢复闹钟 + 30 分钟 <code>WorkManager</code> 静默唤醒，并对 Android 13–16 上滑划卡冷启动与前台提权做了完整交接守护；日常可在「设置 → 初始化与权限清单」首屏跑一次 30 秒真机上滑自测确认本机固件表现。
+                  可以。首次打开 App 会进入 7 步新手向导，逐项引导并核查通知、精确闹钟、电池优化与全品牌后台省电策略（小米 / HyperOS 常驻独立「省电策略」直达入口，无蜂窝平板同时提示关闭「夜间休眠省电」防夜间断 Wi-Fi；全部完成后自动隐藏引导入口，未完成项支持直接续做）。放行后主定时采用 <code>AlarmManager.setAlarmClock</code> + 窗内受控兜底恢复闹钟 + 30 分钟 <code>WorkManager</code> 静默唤醒，并对 Android 13–16 上滑划卡冷启动、夜间断网整批平滑退避与当日联网恢复自动补发做了完整守护；日常可在「设置 → 初始化与权限清单」首屏跑一次 30 秒真机上滑自测确认本机固件表现。
                 </p>
+              </div>
+            </details>
+
+            <details class="faq-item">
+              <summary>安卓首页的「正在续火」按钮有个缺口，进度看不全怎么办？</summary>
+              <div class="faq-body">
+                <p>请打开「设置 → 应用版本与更新」，点「立即检查更新」。如果旧版无法安装，请用浏览器<a href="/download/android">下载最新版安卓安装包</a>，打开后直接覆盖安装，无需卸载。</p>
+                <p>旧版开始续火时，右侧箭头收起后留下的缺口有时会挡住数字。更新后，进度会完整显示，结束后箭头会重新出现。遇到这个显示问题，无需重新发送。</p>
+              </div>
+            </details>
+
+            <details class="faq-item">
+              <summary>安卓提示聊天页还没加载好，或者找不到好友，怎么办？</summary>
+              <div class="faq-body">
+                <p>聊天页加载慢时，应用会在 10 分钟后自动检查，首页能看到下次检查时间。恢复后只处理当天还在发送时间内的任务。若抖音要求登录或验证，请先按提示完成。</p>
+                <p>好友改了备注或群聊改名后，应用会尝试用新名字查找。遇到重名时，请先在抖音给好友设一个容易区分的备注，再回到应用重新扫描。</p>
+                <p>如果旧版已提示页面结构异常，更新后请打开「设置 → 网页诊断与定位器维护 → 运行网页结构体检」。</p>
               </div>
             </details>
 
@@ -791,8 +830,25 @@ docker compose up -d</code></pre>
               <summary>网络卡顿或页面抖动时，会不会给好友连续乱发好几条消息？</summary>
               <div class="faq-body">
                 <p>
-                  不会。同一天同一好友按账号自然日最多执行一次成功发送；若发送后因网络超时无法确认新气泡出现，任务会立即转入「待人工复核（<code>UNKNOWN_REQUIRES_REVIEW</code>）」并保存现场截图，在你手动终裁前全路径硬禁止自动重发。
+                  如果已经点了发送，但网页卡住了，应用会把这条消息标为「待复核」，不会自动重发。请先打开抖音，看看当天的聊天记录，再回到应用首页按提示确认结果。
                 </p>
+              </div>
+            </details>
+
+            <details class="faq-item">
+              <summary>安卓手机或平板点「立即安装」没反应，怎么更新？</summary>
+              <div class="faq-body">
+                <p>请用手机或平板的浏览器<a href="/download/android">下载最新版安卓安装包</a>，下载完成后点开文件，选择「更新」或「安装」。<strong>直接覆盖安装，别先卸载或清除数据。</strong></p>
+                <p>部分设备会中断旧版应用发起的安装。新版已调整安装方式，以后可以在「设置 → 应用版本与更新」里检查更新。</p>
+              </div>
+            </details>
+
+            <details class="faq-item">
+              <summary>Windows 启动几秒就闪退，或一点下载更新就退出，怎么升级？</summary>
+              <div class="faq-body">
+                <p>部分旧版在读取更新信息或下载安装包时会意外退出。新版已修复。请直接到<a href="#download-windows">本页的 Windows 下载区</a>下载新版。如果程序还在托盘运行，先右键图标选择「彻底退出」。</p>
+                <p><strong>安装版</strong>请点「下载安装版」，运行安装程序，选原来的安装目录，无需先卸载。</p>
+                <p><strong>便携版</strong>请点「下载绿色便携版」，解压到新目录。把旧目录里的 <code>data</code> 文件夹完整复制到新版程序旁再启动。确认账号和记录都在后再处理旧目录。</p>
               </div>
             </details>
 

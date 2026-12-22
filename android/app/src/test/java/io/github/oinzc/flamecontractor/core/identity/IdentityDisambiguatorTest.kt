@@ -53,6 +53,8 @@ class IdentityDisambiguatorTest {
     fun bindsSingleExactUserAndStripsUnreadCountSuffix() {
         assertEquals("测试好友", IdentityDisambiguator.stripUnreadSuffix("测试好友\n(9)"))
         assertEquals("测试好友", IdentityDisambiguator.stripUnreadSuffix("测试好友(9)\n861"))
+        assertEquals("测试好友", IdentityDisambiguator.stripUnreadSuffix("测试好友 （９９＋）"))
+        assertEquals("测试好友", IdentityDisambiguator.stripUnreadSuffix("测试好友(99+)"))
         assertEquals("测试好友", IdentityDisambiguator.stripUnreadSuffix("测试好友 (12)\n重燃中 2/3"))
         assertEquals("测试好友(备注)", IdentityDisambiguator.stripUnreadSuffix("测试好友(备注)\n16"))
         assertEquals("测试好友(9)特别版", IdentityDisambiguator.stripUnreadSuffix("测试好友(9)特别版\n4 天后消失"))

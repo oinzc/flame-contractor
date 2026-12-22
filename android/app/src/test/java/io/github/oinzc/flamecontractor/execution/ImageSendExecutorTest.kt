@@ -67,6 +67,37 @@ class ImageSendExecutorTest {
     }
 
     @Test
+    fun fileChooserSlotRejectsUnacceptableCallbackWithoutConsumingArmedRequest() {
+        val slot = DouyinWebExecutor.PendingFileChooserSlot<String>()
+        val req = slot.arm("content://flame/img1.png")
+
+        var rejectedPayload: Array<String>? = arrayOf("sentinel")
+        assertTrue(
+            slot.handleShowFileChooser(isAcceptable = { false }) { delivered ->
+                rejectedPayload = delivered
+            },
+        )
+        assertNull(rejectedPayload)
+        assertFalse(req.triggered.isCompleted)
+
+        var acceptedPayload: Array<String>? = null
+        assertTrue(
+            slot.handleShowFileChooser(isAcceptable = { true }) { delivered ->
+                acceptedPayload = delivered
+            },
+        )
+        assertArrayEquals(arrayOf("content://flame/img1.png"), acceptedPayload)
+        assertTrue(req.triggered.isCompleted)
+
+        assertTrue(DouyinWebExecutor.isAcceptableImageChooserParams(mode = 0, acceptTypes = listOf("image/*")))
+        assertTrue(DouyinWebExecutor.isAcceptableImageChooserParams(mode = 0, acceptTypes = listOf(".jpg,.png")))
+        assertTrue(DouyinWebExecutor.isAcceptableImageChooserParams(mode = 0, acceptTypes = emptyList()))
+        assertFalse(DouyinWebExecutor.isAcceptableImageChooserParams(mode = 3, acceptTypes = listOf("image/*")))
+        assertFalse(DouyinWebExecutor.isAcceptableImageChooserParams(mode = 0, acceptTypes = listOf("video/*")))
+        assertFalse(DouyinWebExecutor.isAcceptableImageChooserParams(mode = 0, acceptTypes = listOf(".pdf")))
+    }
+
+    @Test
     fun missingUploadEntryReturnsDomChangedTerminal() = runTest {
         val imgFile = createValidPngFile()
         val transport = ScriptedImageTransport(

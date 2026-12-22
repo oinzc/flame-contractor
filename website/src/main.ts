@@ -1,5 +1,8 @@
 import { initHeroWater } from './hero-water.ts'
 import { initHeroParticles } from './hero-particles.ts'
+import { sweepFrom, sweepPage } from './liquid/glass-sweep.ts'
+import { connectDownloadButton } from './liquid/optics.ts'
+import { attachLiquidSpecularSheen, attachSlidingGlassPill } from './liquid/sliding-pill.ts'
 import {
   DEFAULT_RELEASE,
   applyReleaseToDom,
@@ -33,6 +36,10 @@ import {
   type FeedbackThreadDetail,
   type LocalFeedbackThread,
 } from './feedback.ts'
+import {
+  renderFeedbackMarkdownDom,
+  stripMarkdownForPreview,
+} from './feedbackMarkdown.ts'
 
 declare global {
   interface Window {
@@ -81,6 +88,12 @@ const PLATFORM_TIPS: Record<
 // 2. Hero stage switcher (Android Phone default)
 const stageImg = document.getElementById('hero-stage-img') as HTMLImageElement | null
 const stageTabs = [...document.querySelectorAll<HTMLButtonElement>('[data-stage]')]
+const stagePill = attachSlidingGlassPill({
+  container: document.querySelector<HTMLElement>('.stage-bar'),
+  itemSelector: '[data-stage]',
+  refract: true,
+  variant: 'neutral',
+})
 let activeStage: HeroStage = 'android-phone'
 
 function getStageAsset(stage: HeroStage): { src: string; caption: string } {
@@ -114,7 +127,9 @@ function getStageAsset(stage: HeroStage): { src: string; caption: string } {
       }
 }
 
+let stageTimer: number | undefined
 function renderHeroStage(stage: HeroStage, animate = true): void {
+  window.clearTimeout(stageTimer)
   activeStage = stage
   const asset = getStageAsset(stage)
   stageTabs.forEach((btn) => {
@@ -122,18 +137,20 @@ function renderHeroStage(stage: HeroStage, animate = true): void {
     btn.classList.toggle('is-active', selected)
     btn.setAttribute('aria-selected', String(selected))
   })
+  stagePill?.sync(!animate)
   if (!stageImg) return
+  stageImg.classList.remove('is-swapping')
   if (stageImg.getAttribute('src') === asset.src) {
     stageImg.alt = asset.caption
     return
   }
-  if (!animate) {
+  if (!animate || window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
     stageImg.src = asset.src
     stageImg.alt = asset.caption
     return
   }
   stageImg.classList.add('is-swapping')
-  window.setTimeout(() => {
+  stageTimer = window.setTimeout(() => {
     stageImg.src = asset.src
     stageImg.alt = asset.caption
     stageImg.classList.remove('is-swapping')
@@ -141,9 +158,9 @@ function renderHeroStage(stage: HeroStage, animate = true): void {
 }
 
 stageTabs.forEach((btn) => {
-  btn.addEventListener('click', () => {
+  btn.addEventListener('click', (event) => {
     const next = btn.getAttribute('data-stage') as HeroStage | null
-    if (next) renderHeroStage(next, true)
+    if (next) renderHeroStage(next, event.detail > 0 || !event.isTrusted)
   })
 })
 
@@ -157,6 +174,7 @@ window.__heroParticleCount = heroParticles ? heroParticles.pointCount : 0
 function applyTheme(theme: 'dark' | 'light'): void {
   root.dataset.theme = theme
   root.style.colorScheme = theme
+  root.classList.toggle('dark', theme === 'dark')
   try {
     localStorage.setItem('flame_site_theme', theme)
   } catch {
@@ -171,10 +189,30 @@ function applyTheme(theme: 'dark' | 'light'): void {
   heroParticles?.setTheme(theme === 'light')
 }
 
+root.classList.toggle('dark', root.dataset.theme !== 'light')
 renderHeroStage(activeStage, false)
+attachLiquidSpecularSheen('.android-dl-primary, .hero-eyebrow, #theme-toggle')
 
-themeBtn?.addEventListener('click', () => {
-  applyTheme(root.dataset.theme === 'dark' ? 'light' : 'dark')
+let pendingTheme: 'dark' | 'light' | undefined
+let themeChangeId = 0
+themeBtn?.addEventListener('click', (event) => {
+  const nextTheme = (pendingTheme ?? root.dataset.theme) === 'dark' ? 'light' : 'dark'
+  const id = ++themeChangeId
+  pendingTheme = nextTheme
+  const change = () => {
+    if (id !== themeChangeId) return
+    pendingTheme = undefined
+    applyTheme(nextTheme)
+  }
+  const played = event.detail > 0 && sweepPage({
+    ...sweepFrom(themeBtn, 'center'),
+    from: 'center',
+    colors: ['#9a3412', '#ea580c', '#fb923c', '#ffedd5'],
+    tune: { gather: 250 },
+    work: Promise.resolve(),
+    change,
+  })
+  if (!played) change()
 })
 
 // 4. Hero download dropdown
@@ -204,6 +242,12 @@ document.getElementById('menu-docker-link')?.addEventListener('click', () => set
 const widgetsCanvas = document.getElementById('widgets-canvas')
 const surfaceBtns = [...document.querySelectorAll<HTMLButtonElement>('[data-widget-surface]')]
 const widgetPanels = [...document.querySelectorAll<HTMLElement>('[data-widget-panel]')]
+const surfacePill = attachSlidingGlassPill({
+  container: document.querySelector<HTMLElement>('.surface-switcher'),
+  itemSelector: '[data-widget-surface]',
+  refract: true,
+  variant: 'ember-card',
+})
 
 surfaceBtns.forEach((btn) => {
   btn.addEventListener('click', () => {
@@ -215,6 +259,7 @@ surfaceBtns.forEach((btn) => {
       b.classList.toggle('is-active', active)
       b.setAttribute('aria-selected', String(active))
     })
+    surfacePill?.sync()
     widgetPanels.forEach((panel) => {
       panel.classList.toggle('is-active', panel.getAttribute('data-widget-panel') === surface)
     })
@@ -244,6 +289,8 @@ function openModal(el: HTMLElement | null, trigger?: HTMLElement | null): void {
   lastTrigger = trigger ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null)
   el.hidden = false
   document.body.style.overflow = 'hidden'
+  heroWater?.pause()
+  heroParticles?.pause()
   const closeBtn = el.querySelector<HTMLElement>('[data-close-modal]')
   closeBtn?.focus()
 }
@@ -253,6 +300,8 @@ function closeAllModals(): void {
     m.hidden = true
   })
   document.body.style.overflow = ''
+  heroWater?.resume()
+  heroParticles?.resume()
   if (lastTrigger && typeof lastTrigger.focus === 'function') {
     lastTrigger.focus()
   }
@@ -361,6 +410,7 @@ function triggerDownload(platformRaw: string, trigger?: HTMLElement | null): voi
 }
 
 const primaryBtn = document.getElementById('hero-primary-download')
+connectDownloadButton(primaryBtn)
 primaryBtn?.addEventListener('click', (e) => {
   triggerDownload(primaryBtn.getAttribute('data-platform') || 'android', e.currentTarget as HTMLElement)
 })
@@ -383,6 +433,11 @@ void fetchLatestRelease().then((release) => {
 // 10. Real Two-Way Feedback Modal (Compose + My Feedback Threads)
 const fbModal = document.getElementById('feedback-modal')
 const fbTabBtns = [...document.querySelectorAll<HTMLButtonElement>('[data-fb-tab]')]
+const fbTabsPill = attachSlidingGlassPill({
+  container: document.querySelector<HTMLElement>('.fb-tabs'),
+  itemSelector: '[data-fb-tab]',
+  variant: 'neutral',
+})
 const fbThreadsCountEl = document.getElementById('fb-threads-count')
 const fbUnreadBadgeEl = document.getElementById('fb-unread-badge')
 
@@ -398,6 +453,11 @@ const fbThumbs = document.getElementById('fb-thumbs')
 const fbResult = document.getElementById('fb-result')
 const fbSubmitBtn = document.getElementById('fb-submit-btn') as HTMLButtonElement | null
 const kindBtns = [...document.querySelectorAll<HTMLButtonElement>('[data-kind]')]
+const kindPill = attachSlidingGlassPill({
+  container: document.querySelector<HTMLElement>('.kind-row'),
+  itemSelector: '[data-kind]',
+  variant: 'cta',
+})
 
 const fbPanelThreads = document.getElementById('fb-panel-threads')
 const fbThreadsListView = document.getElementById('fb-threads-list-view')
@@ -437,7 +497,13 @@ let activeDetailData: FeedbackThreadDetail | null = null
 let replyImages: FeedbackImagePayload[] = []
 let syncingThreads = false
 let submittingReply = false
-let lastAutoSyncAtMs = 0
+const nowAtLoadMs = Date.now()
+let lastAutoSyncAtMs = localThreads.reduce(
+  (latest, thread) => thread.lastSyncedAtEpochMs <= nowAtLoadMs
+    ? Math.max(latest, thread.lastSyncedAtEpochMs)
+    : latest,
+  0,
+)
 
 function formatFeedbackTime(iso: string | null | undefined): string {
   if (!iso) return ''
@@ -508,17 +574,22 @@ function updateThreadsBadges(): void {
     fbUnreadBadgeEl.textContent = unread > 9 ? '9+' : String(unread)
     fbUnreadBadgeEl.hidden = unread === 0
   }
+  fbTabsPill?.sync(true)
 }
 
-function switchFeedbackTab(tab: FeedbackModalTab): void {
+function switchFeedbackTab(tab: FeedbackModalTab, immediate = false): void {
   activeFbTab = tab
   fbTabBtns.forEach((btn) => {
     const selected = btn.getAttribute('data-fb-tab') === tab
     btn.classList.toggle('is-active', selected)
     btn.setAttribute('aria-selected', String(selected))
   })
+  fbTabsPill?.sync(immediate)
   if (fbForm) fbForm.hidden = tab !== 'compose'
   if (fbPanelThreads) fbPanelThreads.hidden = tab !== 'threads'
+  if (tab === 'compose') {
+    window.requestAnimationFrame(() => kindPill?.sync(true))
+  }
   if (tab === 'threads') {
     if (activeDetailIssueNumber === null) {
       showThreadsListView()
@@ -631,11 +702,14 @@ function renderThreadsList(): void {
     card.appendChild(titleEl)
 
     if (thread.latestOtherCommentPreview) {
-      const previewEl = document.createElement('div')
-      previewEl.className = 'fb-thread-preview'
-      const rolePrefix = thread.latestOtherCommentRole === 'maintainer' ? '作者回复：' : '最新评论：'
-      previewEl.textContent = `${rolePrefix}${thread.latestOtherCommentPreview}`
-      card.appendChild(previewEl)
+      const cleanPreview = stripMarkdownForPreview(thread.latestOtherCommentPreview)
+      if (cleanPreview) {
+        const previewEl = document.createElement('div')
+        previewEl.className = 'fb-thread-preview'
+        const rolePrefix = thread.latestOtherCommentRole === 'maintainer' ? '作者回复：' : '最新评论：'
+        previewEl.textContent = `${rolePrefix}${cleanPreview}`
+        card.appendChild(previewEl)
+      }
     }
 
     const foot = document.createElement('div')
@@ -675,8 +749,8 @@ function renderMessageCard(opts: {
 
   if (opts.bodyText) {
     const body = document.createElement('div')
-    body.className = 'fb-msg-body'
-    body.textContent = opts.bodyText
+    body.className = 'fb-msg-body fb-md'
+    renderFeedbackMarkdownDom(body, opts.bodyText)
     item.appendChild(body)
   }
 
@@ -948,8 +1022,13 @@ document.querySelectorAll<HTMLElement>('[data-open-feedback]').forEach((btn) => 
     if (fbResult) fbResult.hidden = true
     setBannerNotice(fbThreadsNotice, null)
     const defaultTab: FeedbackModalTab = getUnreadThreadCount(localThreads) > 0 ? 'threads' : 'compose'
-    switchFeedbackTab(defaultTab)
     openModal(fbModal, e.currentTarget as HTMLElement)
+    switchFeedbackTab(defaultTab, true)
+    window.requestAnimationFrame(() => {
+      fbTabsPill?.sync(true)
+      kindPill?.sync(true)
+    })
+    void maybeAutoSyncThreads(false)
   })
 })
 
@@ -1076,6 +1155,7 @@ kindBtns.forEach((btn) => {
     if (!k) return
     activeKind = k
     kindBtns.forEach((b) => b.classList.toggle('is-active', b === btn))
+    kindPill?.sync()
   })
 })
 
@@ -1098,8 +1178,8 @@ updateCharHint()
 renderThumbs()
 renderReplyThumbs()
 renderThreadsList()
-if (localThreads.some((t) => Boolean(t.threadToken))) {
-  void maybeAutoSyncThreads(false)
+if (localThreads.some((t) => Boolean(t.threadToken)) && typeof window.requestIdleCallback === 'function') {
+  window.requestIdleCallback(() => void maybeAutoSyncThreads(false))
 }
 
 fbDropzone?.addEventListener('click', () => fbFileInput?.click())

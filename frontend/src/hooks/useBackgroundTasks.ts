@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { api, ApiError } from '../api.ts'
+import { startForegroundPolling } from '../lib/foregroundPolling.ts'
 import { sparkLabelForSnapshot } from '../lib/spark.ts'
 import { shouldFinalizeRecoveredScan } from '../lib/workspace.ts'
 import type {
@@ -16,6 +17,10 @@ import type {
 
 const SYNCED_SCAN_IDS_KEY = 'flame_synced_scan_task_ids'
 const MAX_SYNCED_IDS = 50
+
+function isUnauthorized(error: unknown): boolean {
+  return error instanceof ApiError && error.status === 401
+}
 
 function readSyncedScanIds(): Set<string> {
   try {
@@ -88,34 +93,63 @@ export function useBackgroundTasks(params: {
   const [autoScanVisible, setAutoScanVisible] = useState(false)
   const [identityTask, setIdentityTask] = useState<IdentityHydrationTaskState | null>(null)
   const [identityVisible, setIdentityVisible] = useState(false)
-  const [sendTask, setSendTask] = useState<ActiveSendTaskState | null>(null)
+  const [sendTask, setSendTask] = useState<(ActiveSendTaskState & { generation: number }) | null>(null)
   const [sendVisible, setSendVisible] = useState(false)
 
+  const sessionGenRef = useRef(0)
+  const scanStartGenRef = useRef(0)
+  const identityStartGenRef = useRef(0)
+  const sendGenRef = useRef(0)
   const scanRecoveryRef = useRef(false)
   const identityRecoveryRef = useRef(false)
   const finalizedScanRef = useRef<string | null>(null)
+  const autoScanShownRef = useRef<string | null>(null)
   const autoScanHandledRef = useRef<string | null>(null)
   const identityHandledRef = useRef<string | null>(null)
   const targetsRef = useRef(targets)
-  targetsRef.current = targets
+  const onDataChangedRef = useRef(onDataChanged)
 
-  // Recover latest scan snapshot once accounts load
+  useLayoutEffect(() => {
+    targetsRef.current = targets
+    onDataChangedRef.current = onDataChanged
+  }, [targets, onDataChanged])
+
+  // The authenticated workspace owns this hook; unmount invalidates unfinished actions.
+  useLayoutEffect(() => () => {
+    sessionGenRef.current += 1
+    scanRecoveryRef.current = false
+    identityRecoveryRef.current = false
+  }, [])
+
+  const notifyDataChanged = useCallback(async () => {
+    try {
+      await onDataChangedRef.current()
+    } catch {
+      // The workspace reports refresh errors independently of task execution.
+    }
+  }, [])
+
+  const scanTaskId = scanTask?.taskId ?? null
+  const scanStatus = scanTask?.status ?? null
+  const scanAccountId = scanTask?.accountId ?? null
+
+  // Recover latest scan snapshot once accounts load.
   useEffect(() => {
-    if (scanRecoveryRef.current || accounts.length === 0 || scanTask !== null) return undefined
-    scanRecoveryRef.current = true
-    let cancelled = false
-
-    async function recover() {
+    if (scanRecoveryRef.current || accounts.length === 0 || scanTaskId !== null) return
+    const startGeneration = scanStartGenRef.current
+    return startForegroundPolling(async (signal) => {
       const snapshots = await Promise.all(
         accounts.map(async (acct) => {
           try {
-            return await api.latestScanChats(acct.id)
-          } catch {
+            return await api.latestScanChats(acct.id, { signal })
+          } catch (err) {
+            if (isUnauthorized(err)) throw err
             return null
           }
         }),
       )
-      if (cancelled) return
+      if (signal.aborted) return false
+      scanRecoveryRef.current = true
       const valid = snapshots
         .filter((s): s is NonNullable<typeof s> => s !== null)
         .sort((a, b) => {
@@ -126,7 +160,7 @@ export function useBackgroundTasks(params: {
 
       const syncedIds = readSyncedScanIds()
       const manual = valid.find((s) => s.source !== 'automatic')
-      if (manual) {
+      if (manual && scanStartGenRef.current === startGeneration) {
         const needsFinalize = shouldFinalizeRecoveredScan(manual, syncedIds)
         setScanTask({
           ...manual,
@@ -135,13 +169,13 @@ export function useBackgroundTasks(params: {
           syncError: null,
           pollError: null,
         })
-        if (manual.status === 'running') {
-          setScanVisible(true)
-        }
+        if (manual.status === 'running') setScanVisible(true)
       }
 
       const automatic = valid.find((s) => s.source === 'automatic')
-      if (automatic && (automatic.status === 'running' || automatic.status === 'interrupted')) {
+      if (!autoScanShownRef.current && automatic &&
+          (automatic.status === 'running' || automatic.status === 'interrupted')) {
+        autoScanShownRef.current = automatic.taskId
         setAutoScanTask({
           ...automatic,
           syncStatus: 'done',
@@ -151,33 +185,31 @@ export function useBackgroundTasks(params: {
         })
         setAutoScanVisible(true)
       }
-    }
+      return false
+    }, { intervalMs: 800, onError: () => false })
+  }, [accounts, scanTaskId])
 
-    void recover()
-    return () => {
-      cancelled = true
-    }
-  }, [accounts, scanTask])
+  const idTaskId = identityTask?.taskId ?? null
+  const idStatus = identityTask?.status ?? null
+  const idAccountId = identityTask?.accountId ?? null
 
-  // Recover latest identity hydration once
+  // Recover latest identity hydration once.
   useEffect(() => {
-    if (identityRecoveryRef.current || accounts.length === 0 || identityTask !== null) {
-      return undefined
-    }
-    identityRecoveryRef.current = true
-    let cancelled = false
-
-    async function recover() {
+    if (identityRecoveryRef.current || accounts.length === 0 || idTaskId !== null) return
+    const startGeneration = identityStartGenRef.current
+    return startForegroundPolling(async (signal) => {
       const snapshots = await Promise.all(
         accounts.map(async (acct) => {
           try {
-            return await api.latestIdentityHydration(acct.id)
-          } catch {
+            return await api.latestIdentityHydration(acct.id, { signal })
+          } catch (err) {
+            if (isUnauthorized(err)) throw err
             return null
           }
         }),
       )
-      if (cancelled) return
+      if (signal.aborted) return false
+      identityRecoveryRef.current = true
       const latest = snapshots
         .filter((s): s is NonNullable<typeof s> => s !== null)
         .sort((a, b) => {
@@ -185,49 +217,39 @@ export function useBackgroundTasks(params: {
           const tb = Date.parse(b.finishedAt ?? b.startedAt ?? '') || 0
           return tb - ta
         })[0]
-      if (latest && latest.status === 'running') {
+      if (latest?.status === 'running' && identityStartGenRef.current === startGeneration) {
         setIdentityTask({ ...latest, pollError: null })
         setIdentityVisible(true)
       }
-    }
+      return false
+    }, { intervalMs: 800, onError: () => false })
+  }, [accounts, idTaskId])
 
-    void recover()
-    return () => {
-      cancelled = true
-    }
-  }, [accounts, identityTask])
-
-  // Poll running manual scan
-  const scanTaskId = scanTask?.taskId ?? null
-  const scanStatus = scanTask?.status ?? null
-  const scanAccountId = scanTask?.accountId ?? null
   useEffect(() => {
-    if (!scanTaskId || !scanAccountId || scanStatus !== 'running') return undefined
-    let cancelled = false
-    let timer: number | null = null
-
-    const poll = async () => {
-      try {
-        const next = await api.scanChatsProgress(scanAccountId, scanTaskId)
-        if (cancelled) return
+    if (!scanTaskId || !scanAccountId || scanStatus !== 'running') return
+    return startForegroundPolling(async (signal) => {
+      const next = await api.scanChatsProgress(scanAccountId, scanTaskId, { signal })
+      if (signal.aborted) return false
+      setScanTask((prev) =>
+        prev?.taskId === scanTaskId && prev.status === 'running'
+          ? {
+              ...prev,
+              ...next,
+              syncStatus: next.status === 'completed' ? 'pending' : prev.syncStatus,
+              pollError: null,
+            }
+          : prev,
+      )
+      return next.status === 'running'
+    }, {
+      intervalMs: 800,
+      retryBaseMs: 1200,
+      onError: (err) => {
+        if (isUnauthorized(err)) return false
+        const missing = err instanceof ApiError && err.status === 404
         setScanTask((prev) =>
-          prev && prev.taskId === scanTaskId
-            ? {
-                ...prev,
-                ...next,
-                syncStatus: next.status === 'completed' ? 'pending' : prev.syncStatus,
-                pollError: null,
-              }
-            : prev,
-        )
-        if (next.status === 'running') {
-          timer = window.setTimeout(() => void poll(), 800)
-        }
-      } catch (err) {
-        if (cancelled) return
-        if (err instanceof ApiError && err.status === 404) {
-          setScanTask((prev) =>
-            prev && prev.taskId === scanTaskId
+          prev?.taskId === scanTaskId && prev.status === 'running'
+            ? missing
               ? {
                   ...prev,
                   status: 'failed',
@@ -237,24 +259,12 @@ export function useBackgroundTasks(params: {
                   currentItem: null,
                   pollError: null,
                 }
-              : prev,
-          )
-          return
-        }
-        setScanTask((prev) =>
-          prev && prev.taskId === scanTaskId
-            ? { ...prev, pollError: '进度读取暂时失败，自动重试中…' }
+              : { ...prev, pollError: '进度读取暂时失败，自动重试中…' }
             : prev,
         )
-        timer = window.setTimeout(() => void poll(), 1200)
-      }
-    }
-
-    void poll()
-    return () => {
-      cancelled = true
-      if (timer !== null) window.clearTimeout(timer)
-    }
+        return !missing
+      },
+    })
   }, [scanTaskId, scanAccountId, scanStatus])
 
   // Finalize manual scan ONLY once per taskId and ONLY for already-existing targets
@@ -267,6 +277,9 @@ export function useBackgroundTasks(params: {
       return
     }
     finalizedScanRef.current = scanTask.taskId
+
+    const sessionGeneration = sessionGenRef.current
+    const isCurrentSession = () => sessionGenRef.current === sessionGeneration
 
     async function finalize(task: ScanTaskState) {
       const acctTargets = targetsRef.current.filter(
@@ -309,13 +322,16 @@ export function useBackgroundTasks(params: {
           })
         }
         recordSyncedScanId(task.taskId)
-        await onDataChanged()
+        if (!isCurrentSession()) return
+        await notifyDataChanged()
+        if (!isCurrentSession()) return
         setScanTask((prev) =>
           prev && prev.taskId === task.taskId
             ? { ...prev, syncStatus: 'done', batchResult, syncError: null }
             : prev,
         )
       } catch (err) {
+        if (!isCurrentSession()) return
         const msg =
           err instanceof ApiError
             ? `扫描完成，但同步官方快照失败：${err.message}`
@@ -329,126 +345,91 @@ export function useBackgroundTasks(params: {
     }
 
     void finalize(scanTask)
-  }, [scanTask, onDataChanged])
+  }, [scanTask, notifyDataChanged])
 
-  // Discover & poll automatic scans from schedulerStatus
+  // Discovery and progress share one loop so the first result doesn't restart polling.
+  const scheduledAuto = schedulerStatus?.autoScans.find(
+    (scan) => scan.status === 'running' && scan.taskId && scan.taskId !== autoScanTask?.taskId,
+  )
+  const autoTaskId = autoScanTask?.status === 'running' ? autoScanTask.taskId : scheduledAuto?.taskId
+  const autoAccountId = autoScanTask?.status === 'running' ? autoScanTask.accountId : scheduledAuto?.accountId
   useEffect(() => {
-    const runningAuto = schedulerStatus?.autoScans.find(
-      (s) => s.status === 'running' && s.taskId,
-    )
-    if (!runningAuto?.taskId || autoScanTask?.taskId === runningAuto.taskId) return undefined
-    let cancelled = false
-    api
-      .scanChatsProgress(runningAuto.accountId, runningAuto.taskId)
-      .then((next) => {
-        if (cancelled || next.source !== 'automatic') return
-        setAutoScanTask({
-          ...next,
-          syncStatus: next.status === 'completed' ? 'pending' : 'done',
-          batchResult: null,
-          syncError: null,
-          pollError: null,
-        })
+    if (!autoTaskId || !autoAccountId) return
+    return startForegroundPolling(async (signal) => {
+      const next = await api.scanChatsProgress(autoAccountId, autoTaskId, { signal })
+      if (signal.aborted || next.source !== 'automatic') return false
+      setAutoScanTask({
+        ...next,
+        syncStatus: 'done',
+        batchResult: null,
+        syncError: null,
+        pollError: null,
+      })
+      if (autoScanShownRef.current !== next.taskId) {
+        autoScanShownRef.current = next.taskId
         setAutoScanVisible(true)
-      })
-      .catch(() => {
-        /* ignore transient race */
-      })
-    return () => {
-      cancelled = true
-    }
-  }, [schedulerStatus, autoScanTask?.taskId])
-
-  const autoTaskId = autoScanTask?.taskId ?? null
-  const autoStatus = autoScanTask?.status ?? null
-  const autoAccountId = autoScanTask?.accountId ?? null
-  useEffect(() => {
-    if (!autoTaskId || !autoAccountId || autoStatus !== 'running') return undefined
-    let cancelled = false
-    let timer: number | null = null
-
-    const poll = async () => {
-      try {
-        const next = await api.scanChatsProgress(autoAccountId, autoTaskId)
-        if (cancelled) return
+      }
+      return next.status === 'running'
+    }, {
+      intervalMs: 800,
+      retryBaseMs: 1500,
+      onError: (err) => {
+        if (isUnauthorized(err)) return false
+        const missing = err instanceof ApiError && err.status === 404
         setAutoScanTask((prev) =>
-          prev && prev.taskId === autoTaskId
-            ? {
-                ...prev,
-                ...next,
-                syncStatus: next.status === 'completed' ? 'done' : prev.syncStatus,
-                pollError: null,
-              }
+          prev?.taskId === autoTaskId
+            ? missing
+              ? { ...prev, status: 'failed', stage: '自动同步任务已失效', pollError: null }
+              : { ...prev, pollError: '进度读取暂时失败，自动重试中…' }
             : prev,
         )
-        if (next.status === 'running') {
-          timer = window.setTimeout(() => void poll(), 800)
-        }
-      } catch {
-        if (!cancelled) timer = window.setTimeout(() => void poll(), 1500)
-      }
-    }
-
-    void poll()
-    return () => {
-      cancelled = true
-      if (timer !== null) window.clearTimeout(timer)
-    }
-  }, [autoTaskId, autoAccountId, autoStatus])
+        return !missing
+      },
+    })
+  }, [autoTaskId, autoAccountId])
 
   useEffect(() => {
     if (!autoScanTask || autoScanTask.status === 'running') return
     if (autoScanHandledRef.current === autoScanTask.taskId) return
     autoScanHandledRef.current = autoScanTask.taskId
-    void onDataChanged()
-  }, [autoScanTask, onDataChanged])
+    void notifyDataChanged()
+  }, [autoScanTask, notifyDataChanged])
 
-  // Poll identity hydration
-  const idTaskId = identityTask?.taskId ?? null
-  const idStatus = identityTask?.status ?? null
-  const idAccountId = identityTask?.accountId ?? null
   useEffect(() => {
-    if (!idTaskId || !idAccountId || idStatus !== 'running') return undefined
-    let cancelled = false
-    let timer: number | null = null
-
-    const poll = async () => {
-      try {
-        const next = await api.identityHydrationProgress(idAccountId, idTaskId)
-        if (cancelled) return
+    if (!idTaskId || !idAccountId || idStatus !== 'running') return
+    return startForegroundPolling(async (signal) => {
+      const next = await api.identityHydrationProgress(idAccountId, idTaskId, { signal })
+      if (signal.aborted) return false
+      setIdentityTask((prev) =>
+        prev?.taskId === idTaskId && prev.status === 'running'
+          ? { ...prev, ...next, pollError: null }
+          : prev,
+      )
+      return next.status === 'running'
+    }, {
+      intervalMs: 800,
+      retryBaseMs: 1200,
+      onError: (err) => {
+        if (isUnauthorized(err)) return false
+        const missing = err instanceof ApiError && err.status === 404
         setIdentityTask((prev) =>
-          prev?.taskId === idTaskId ? { ...prev, ...next, pollError: null } : prev,
+          prev?.taskId === idTaskId && prev.status === 'running'
+            ? missing
+              ? { ...prev, status: 'failed', stage: '任务失效', detail: '身份补采任务已结束', pollError: null }
+              : { ...prev, pollError: '进度读取暂时失败，自动重试中…' }
+            : prev,
         )
-        if (next.status === 'running') {
-          timer = window.setTimeout(() => void poll(), 800)
-        }
-      } catch (err) {
-        if (cancelled) return
-        if (err instanceof ApiError && err.status === 404) {
-          setIdentityTask((prev) =>
-            prev?.taskId === idTaskId
-              ? { ...prev, status: 'failed', stage: '任务失效', detail: '身份补采任务已结束' }
-              : prev,
-          )
-          return
-        }
-        timer = window.setTimeout(() => void poll(), 1200)
-      }
-    }
-
-    void poll()
-    return () => {
-      cancelled = true
-      if (timer !== null) window.clearTimeout(timer)
-    }
+        return !missing
+      },
+    })
   }, [idTaskId, idAccountId, idStatus])
 
   useEffect(() => {
     if (!identityTask || identityTask.status === 'running') return
     if (identityHandledRef.current === identityTask.taskId) return
     identityHandledRef.current = identityTask.taskId
-    void onDataChanged()
-  }, [identityTask, onDataChanged])
+    void notifyDataChanged()
+  }, [identityTask, notifyDataChanged])
 
   // Auto-hide clean completions after 4.5s
   useEffect(() => {
@@ -477,36 +458,30 @@ export function useBackgroundTasks(params: {
     return () => window.clearTimeout(t)
   }, [sendVisible, sendTask])
 
-  // Poll sendProgress while sendTask is running
   const sendRunningAccount = sendTask?.status === 'running' ? sendTask.accountId : null
+  const sendGeneration = sendTask?.generation
   useEffect(() => {
-    if (!sendRunningAccount) return undefined
-    let cancelled = false
-    let timer: number | null = null
-
-    const poll = async () => {
-      try {
-        const prog = await api.sendProgress(sendRunningAccount)
-        if (cancelled) return
-        setSendTask((prev) => (prev ? { ...prev, progress: prog } : prev))
-      } catch {
-        /* ignore transient progress error while POST is in flight */
-      }
-      if (!cancelled) {
-        timer = window.setTimeout(() => void poll(), 800)
-      }
-    }
-
-    void poll()
-    return () => {
-      cancelled = true
-      if (timer !== null) window.clearTimeout(timer)
-    }
-  }, [sendRunningAccount])
+    if (!sendRunningAccount || sendGeneration === undefined) return
+    return startForegroundPolling(async (signal) => {
+      const progress = await api.sendProgress(sendRunningAccount, { signal })
+      if (signal.aborted) return false
+      setSendTask((prev) =>
+        prev?.generation === sendGeneration && prev.status === 'running' ? { ...prev, progress } : prev,
+      )
+      return true
+    }, {
+      intervalMs: 800,
+      retryBaseMs: 1200,
+      onError: (err) => !isUnauthorized(err),
+    })
+  }, [sendRunningAccount, sendGeneration])
 
   const startManualScan = useCallback(async (accountId: string) => {
-    finalizedScanRef.current = null
+    const sessionGeneration = sessionGenRef.current
+    const startGeneration = ++scanStartGenRef.current
     const started = await api.startScanChats(accountId)
+    if (sessionGeneration !== sessionGenRef.current || startGeneration !== scanStartGenRef.current) return
+    finalizedScanRef.current = null
     setScanTask({
       ...started,
       syncStatus: started.status === 'completed' ? 'pending' : 'done',
@@ -518,101 +493,98 @@ export function useBackgroundTasks(params: {
   }, [])
 
   const cancelManualScan = useCallback(async () => {
-    if (!scanTask || scanTask.status !== 'running') return
-    const next = await api.cancelScanChats(scanTask.accountId, scanTask.taskId)
-    setScanTask((prev) => (prev ? { ...prev, ...next, syncStatus: 'done' } : prev))
-  }, [scanTask])
+    if (!scanTaskId || !scanAccountId || scanStatus !== 'running') return
+    const sessionGeneration = sessionGenRef.current
+    try {
+      const next = await api.cancelScanChats(scanAccountId, scanTaskId)
+      if (sessionGeneration !== sessionGenRef.current) return
+      setScanTask((prev) =>
+        prev?.taskId === scanTaskId && prev.status === 'running'
+          ? { ...prev, ...next, syncStatus: next.status === 'completed' ? 'pending' : 'done', pollError: null }
+          : prev,
+      )
+    } catch (err) {
+      if (sessionGeneration === sessionGenRef.current) {
+        setScanTask((prev) =>
+          prev?.taskId === scanTaskId && prev.status === 'running'
+            ? { ...prev, pollError: err instanceof ApiError ? err.message : '取消扫描失败' }
+            : prev,
+        )
+      }
+      throw err
+    }
+  }, [scanTaskId, scanAccountId, scanStatus])
 
   const startIdentityHydration = useCallback(async (accountId: string, targetIds: string[]) => {
-    identityHandledRef.current = null
+    const sessionGeneration = sessionGenRef.current
+    const startGeneration = ++identityStartGenRef.current
     const started = await api.startIdentityHydration(accountId, targetIds)
+    if (sessionGeneration !== sessionGenRef.current || startGeneration !== identityStartGenRef.current) return
+    identityHandledRef.current = null
     setIdentityTask({ ...started, pollError: null })
     setIdentityVisible(true)
   }, [])
 
   const cancelIdentityHydration = useCallback(async () => {
-    if (!identityTask || identityTask.status !== 'running') return
-    const next = await api.cancelIdentityHydration(identityTask.accountId, identityTask.taskId)
-    setIdentityTask((prev) => (prev ? { ...prev, ...next } : prev))
-  }, [identityTask])
-
-  const runAccountSend = useCallback(
-    async (accountId: string, force: boolean): Promise<SendRead | null> => {
-      setSendTask({
-        accountId,
-        mode: 'account',
-        force,
-        targetName: null,
-        status: 'running',
-        progress: null,
-        result: null,
-        error: null,
-      })
-      setSendVisible(true)
-      try {
-        const res = await api.sendNow(accountId, { force })
-        setSendTask((prev) =>
-          prev
-            ? {
-                ...prev,
-                status: res.overall === 'ok' ? 'completed' : 'failed',
-                result: res,
-                error: res.overall === 'ok' ? null : (res.detail ?? '部分或全部发送需查看明细'),
-              }
+    if (!idTaskId || !idAccountId || idStatus !== 'running') return
+    const sessionGeneration = sessionGenRef.current
+    try {
+      const next = await api.cancelIdentityHydration(idAccountId, idTaskId)
+      if (sessionGeneration !== sessionGenRef.current) return
+      setIdentityTask((prev) =>
+        prev?.taskId === idTaskId && prev.status === 'running'
+          ? { ...prev, ...next, pollError: null }
+          : prev,
+      )
+    } catch (err) {
+      if (sessionGeneration === sessionGenRef.current) {
+        setIdentityTask((prev) =>
+          prev?.taskId === idTaskId && prev.status === 'running'
+            ? { ...prev, pollError: err instanceof ApiError ? err.message : '取消身份补采失败' }
             : prev,
         )
-        await onDataChanged()
-        return res
-      } catch (err) {
-        const msg = err instanceof ApiError ? err.message : '群发执行失败'
-        setSendTask((prev) => (prev ? { ...prev, status: 'failed', error: msg } : prev))
-        await onDataChanged()
-        return null
       }
-    },
-    [onDataChanged],
-  )
+      throw err
+    }
+  }, [idTaskId, idAccountId, idStatus])
 
-  const runTargetSend = useCallback(
-    async (
-      accountId: string,
-      target: ContractTarget,
-      input: SendTargetInput,
-    ): Promise<SendRead | null> => {
-      setSendTask({
-        accountId,
-        mode: 'target',
-        force: false,
-        targetName: target.nicknameSnapshot,
-        status: 'running',
-        progress: null,
-        result: null,
-        error: null,
-      })
-      setSendVisible(true)
-      try {
-        const res = await api.sendTarget(accountId, target.id, input)
-        setSendTask((prev) =>
-          prev
-            ? {
-                ...prev,
-                status: res.overall === 'ok' ? 'completed' : 'failed',
-                result: res,
-                error: res.overall === 'ok' ? null : (res.detail ?? '发送结果需人工确认'),
-              }
-            : prev,
-        )
-        await onDataChanged()
-        return res
-      } catch (err) {
-        const msg = err instanceof ApiError ? err.message : '单人发送失败'
-        setSendTask((prev) => (prev ? { ...prev, status: 'failed', error: msg } : prev))
-        await onDataChanged()
-        return null
-      }
-    },
-    [onDataChanged],
-  )
+  const runSend = useCallback(async (
+    input: Pick<ActiveSendTaskState, 'accountId' | 'mode' | 'force' | 'targetName'>,
+    request: () => Promise<SendRead>,
+  ): Promise<SendRead | null> => {
+    const sessionGeneration = sessionGenRef.current
+    const generation = ++sendGenRef.current
+    setSendTask({ ...input, generation, status: 'running', progress: null, result: null, error: null })
+    setSendVisible(true)
+    let result: SendRead | null = null
+    let error: string | null
+    try {
+      result = await request()
+      error = result.overall === 'ok' ? null : (result.detail ?? (
+        input.mode === 'account' ? '部分或全部发送需查看明细' : '发送结果需人工确认'
+      ))
+    } catch (err) {
+      error = err instanceof ApiError ? err.message : input.mode === 'account' ? '群发执行失败' : '单人发送失败'
+    }
+    if (sessionGeneration !== sessionGenRef.current) return null
+    setSendTask((prev) =>
+      prev?.generation === generation
+        ? { ...prev, status: error === null ? 'completed' : 'failed', result, error }
+        : prev,
+    )
+    await notifyDataChanged()
+    return sessionGeneration === sessionGenRef.current ? result : null
+  }, [notifyDataChanged])
+
+  const runAccountSend = useCallback((accountId: string, force: boolean) => runSend(
+    { accountId, mode: 'account', force, targetName: null },
+    () => api.sendNow(accountId, { force }),
+  ), [runSend])
+
+  const runTargetSend = useCallback((accountId: string, target: ContractTarget, input: SendTargetInput) => runSend(
+    { accountId, mode: 'target', force: false, targetName: target.nicknameSnapshot },
+    () => api.sendTarget(accountId, target.id, input),
+  ), [runSend])
 
   const dismissTask = useCallback((kind: 'scan' | 'autoScan' | 'identity' | 'send') => {
     if (kind === 'scan') setScanVisible(false)
@@ -621,7 +593,7 @@ export function useBackgroundTasks(params: {
     else setSendVisible(false)
   }, [])
 
-  return {
+  return useMemo(() => ({
     scanTask,
     scanVisible,
     autoScanTask,
@@ -637,5 +609,21 @@ export function useBackgroundTasks(params: {
     runAccountSend,
     runTargetSend,
     dismissTask,
-  }
+  }), [
+    scanTask,
+    scanVisible,
+    autoScanTask,
+    autoScanVisible,
+    identityTask,
+    identityVisible,
+    sendTask,
+    sendVisible,
+    startManualScan,
+    cancelManualScan,
+    startIdentityHydration,
+    cancelIdentityHydration,
+    runAccountSend,
+    runTargetSend,
+    dismissTask,
+  ])
 }

@@ -80,6 +80,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -161,7 +162,7 @@ data class LoginScreenState(
 @Composable
 fun LoginScreen(
     state: LoginScreenState,
-    webView: WebView,
+    webView: WebView?,
     snackbarHostState: SnackbarHostState,
     onBack: () -> Unit,
     onToggleDisplayMode: () -> Unit,
@@ -225,30 +226,62 @@ fun LoginScreen(
                     )
                 }
 
-                AndroidView(
-                    factory = {
-                        (webView.parent as? ViewGroup)?.removeView(webView)
-                        webView
-                    },
-                    update = { view ->
-                        val hiddenUnderNative = state.displayMode == LoginDisplayMode.NATIVE_QR
-                        view.importantForAccessibility = if (hiddenUnderNative) {
-                            View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
-                        } else {
-                            View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
-                        }
-                        view.setOnTouchListener(
-                            if (hiddenUnderNative) {
-                                View.OnTouchListener { _, _ -> true }
-                            } else {
-                                null
+                if (webView != null) {
+                    key(webView) {
+                        AndroidView(
+                            factory = {
+                                (webView.parent as? ViewGroup)?.removeView(webView)
+                                webView
                             },
+                            update = { view ->
+                                val hiddenUnderNative = state.displayMode == LoginDisplayMode.NATIVE_QR
+                                view.importantForAccessibility = if (hiddenUnderNative) {
+                                    View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+                                } else {
+                                    View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
+                                }
+                                view.setOnTouchListener(
+                                    if (hiddenUnderNative) {
+                                        View.OnTouchListener { _, _ -> true }
+                                    } else {
+                                        null
+                                    },
+                                )
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .weight(1f),
                         )
-                    },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .weight(1f),
-                )
+                    }
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f)
+                            .background(palette.canvas)
+                            .padding(horizontal = 24.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            CircularProgressIndicator(
+                                color = palette.ink,
+                                strokeWidth = 2.5.dp,
+                            )
+                            Text(
+                                text = state.statusHint,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = palette.inkSecondary,
+                                textAlign = TextAlign.Center,
+                            )
+                            TextButton(onClick = onBack) {
+                                Text("先返回")
+                            }
+                        }
+                    }
+                }
             }
 
             // 顶层不透明原生登录工作台：默认遮蔽电脑版网页，切换网页/风控时零重载平滑露出

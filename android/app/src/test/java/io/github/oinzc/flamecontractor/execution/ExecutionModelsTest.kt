@@ -7,6 +7,12 @@ import io.github.oinzc.flamecontractor.data.db.DEFAULT_ACCOUNT_ID
 import io.github.oinzc.flamecontractor.data.db.JobStatus
 import io.github.oinzc.flamecontractor.data.db.SendJobEntity
 import io.github.oinzc.flamecontractor.domain.SendGuard
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.flow.take
+import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -14,6 +20,126 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ExecutionModelsTest {
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    @Test
+    fun accountObservationEmitsOnlyChangesForTheSelectedAccount() = runTest {
+        val bus = ExecutionRuntimeBus
+        bus.resetForTest()
+        try {
+            val seen = mutableListOf<AccountExecutionSnapshot>()
+            val collection = launch(start = CoroutineStart.UNDISPATCHED) {
+                bus.observeAccount("a").take(3).toList(seen)
+            }
+            bus.markSubmitting("b", "b1", ExecutionCommandKind.MANUAL_SCAN, nowMs = 10L)
+            runCurrent()
+            assertEquals(listOf(AccountExecutionSnapshot("a")), seen)
+            bus.markSubmitting("a", "a1", ExecutionCommandKind.MANUAL_SCAN, nowMs = 11L)
+            runCurrent()
+            assertTrue(seen.last().isSubmitting)
+            val active = ActiveRunSummary("a1", "a", ExecutionCommandKind.MANUAL_SCAN, startedAtEpochMs = 12L)
+            bus.applyCoordinatorState(mapOf("a" to active), emptyMap(), ExecutionSummary(runningAccountCount = 1), 12L)
+            collection.join()
+            assertTrue(seen.last().isRunning)
+            assertFalse(seen.last().isSubmitting)
+            assertTrue(bus.currentAccount("b").isSubmitting)
+            assertFalse(bus.rejectSubmitting("a", "a1", "已超时", 13L))
+            assertEquals("a", bus.state.value.activeAccountId)
+        } finally {
+            bus.resetForTest()
+        }
+    }
+
+    @Test
+    fun queuedAcknowledgementReceiptAndProgressMatchRequestIdentity() {
+        val bus = ExecutionRuntimeBus
+        bus.resetForTest()
+        try {
+            val kind = ExecutionCommandKind.MANUAL_SINGLE_SEND
+            bus.markSubmitting("a", "first", kind, nowMs = 20L)
+            val queued = QueuedTaskInfo("first", "a", kind, enqueuedAtEpochMs = 21L)
+            bus.applyCoordinatorState(emptyMap(), mapOf("a" to listOf(queued)), ExecutionSummary(queuedTaskCount = 1), 21L)
+            assertEquals(queued, bus.currentAccount("a").primaryQueued)
+            assertFalse(bus.currentAccount("a").isSubmitting)
+            val active = ActiveRunSummary("first", "a", kind, startedAtEpochMs = 22L)
+            bus.applyCoordinatorState(mapOf("a" to active), emptyMap(), ExecutionSummary(runningAccountCount = 1), 22L)
+            assertFalse(bus.updateActiveProgress("a", "old", stage = ExecutionRunStage.SENDING, nowMs = 23L))
+            assertTrue(bus.updateActiveProgress("a", "first", stage = ExecutionRunStage.CONFIRMING, progressTotal = 2, nowMs = 24L))
+            bus.applyCoordinatorState(mapOf("a" to active), emptyMap(), ExecutionSummary(runningAccountCount = 1), 25L)
+            assertEquals(ExecutionRunStage.CONFIRMING, bus.currentAccount("a").active?.stage)
+            assertEquals(2, bus.state.value.progressTotal)
+            val receipt = ExecutionReceipt("first", "a", kind, ExecutionRequestPhase.COMPLETED, "发送成功", successCount = 1, finishedAtEpochMs = 26L)
+            bus.recordReceipt(receipt)
+            bus.applyCoordinatorState(emptyMap(), emptyMap(), ExecutionSummary(), 27L)
+            assertEquals(receipt, bus.currentAccount("a").lastReceipt)
+            assertFalse(bus.state.value.running)
+            assertEquals("发送成功", bus.state.value.lastMessage)
+        } finally {
+            bus.resetForTest()
+        }
+    }
+
+    @Test
+    fun rejectionBlocksLateSubmissionAndLeavesOtherAccountsUntouched() {
+        val bus = ExecutionRuntimeBus
+        bus.resetForTest()
+        try {
+            val kind = ExecutionCommandKind.MANUAL_SCAN
+            assertTrue(bus.markSubmitting("a", "late", kind, nowMs = 10L))
+            assertTrue(bus.markSubmitting("b", "valid", kind, nowMs = 11L))
+            assertTrue(bus.rejectSubmitting("a", "late", "未收到服务确认", 12L))
+            assertFalse(bus.markSubmitting("a", "late", kind, nowMs = 13L))
+            assertFalse(bus.clearSubmitting("b", "late"))
+            assertTrue(bus.isRequestStaleOrRejected("late"))
+            assertEquals(ExecutionRequestPhase.REJECTED, bus.currentAccount("a").lastReceipt?.phase)
+            assertTrue(bus.currentAccount("b").isSubmitting)
+        } finally {
+            bus.resetForTest()
+        }
+    }
+
+    @Test
+    fun scanProbeAndLoginPromptCanBeClearedByAccountOrThroughLegacyApi() {
+        val bus = ExecutionRuntimeBus
+        bus.resetForTest()
+        try {
+            val scanA = ScanReconciliationSnapshot("scan-a", 10L, 1, 1, emptyList())
+            val scanB = scanA.copy(scanRunId = "scan-b")
+            val probeA = StructureProbeReport(10L, true, true, "digest", "version", emptyList(), "A")
+            val probeB = probeA.copy(summary = "B")
+            bus.recordAccountScanSnapshot("a", scanA, 10L)
+            bus.recordAccountScanSnapshot("b", scanB, 11L)
+            bus.recordAccountProbeReport("a", probeA, 12L)
+            bus.recordAccountProbeReport("b", probeB, 13L)
+            bus.setLoginChoicePrompt("a", true, 14L)
+            bus.setLoginChoicePrompt("b", true, 15L)
+            assertEquals("b", bus.state.value.latestScanSnapshotAccountId)
+            assertEquals(probeB, bus.state.value.latestProbeReport)
+            bus.clearScanSnapshot("a")
+            bus.clearProbeReport("a")
+            bus.clearLoginChoicePrompt("a")
+            assertNull(bus.currentAccount("a").latestScanSnapshot)
+            assertNull(bus.currentAccount("a").latestProbeReport)
+            assertFalse(bus.currentAccount("a").needsLoginChoicePrompt)
+            assertEquals(scanB, bus.currentAccount("b").latestScanSnapshot)
+            assertEquals(probeB, bus.currentAccount("b").latestProbeReport)
+            assertTrue(bus.currentAccount("b").needsLoginChoicePrompt)
+            bus.clearScanSnapshot()
+            bus.clearProbeReport()
+            bus.clearLoginChoicePrompt()
+            assertNull(bus.state.value.latestScanSnapshot)
+            assertNull(bus.state.value.latestProbeReport)
+            assertFalse(bus.state.value.needsLoginChoicePrompt)
+
+            val legacy = ExecutionLiveState(running = true, activeAccountId = "legacy", latestScanSnapshot = scanA)
+            bus.update { legacy }
+            assertEquals(legacy, bus.state.value)
+            bus.clearScanSnapshot()
+            assertEquals(legacy.copy(latestScanSnapshot = null), bus.state.value)
+        } finally {
+            bus.resetForTest()
+        }
+    }
 
     @Test
     fun inferSparkLitTodayDistinguishesGrayIconsLitIconsAndConservativeUnknownCases() {
@@ -363,4 +489,82 @@ class ExecutionModelsTest {
         messageSlotId = SendGuard.DAILY_SLOT_ID,
         status = status,
     )
+
+    @Test
+    fun recentReceiptsPreservesEarlierScanReceiptAfterSubsequentAccountReceipts() {
+        ExecutionRuntimeBus.resetForTest()
+        try {
+            val scanReceipt = ExecutionReceipt(
+                requestId = "scan-1",
+                accountId = "acct-a",
+                kind = ExecutionCommandKind.MANUAL_SCAN,
+                phase = ExecutionRequestPhase.FAILED,
+                message = "服务中断，未开始",
+                finishedAtEpochMs = 1_000L,
+            )
+            val sendReceipt = ExecutionReceipt(
+                requestId = "send-2",
+                accountId = "acct-a",
+                kind = ExecutionCommandKind.MANUAL_SINGLE_SEND,
+                phase = ExecutionRequestPhase.FAILED,
+                message = "服务中断，未开始",
+                finishedAtEpochMs = 1_001L,
+            )
+            ExecutionRuntimeBus.recordReceipt(scanReceipt)
+            ExecutionRuntimeBus.recordReceipt(sendReceipt)
+
+            val snap = ExecutionRuntimeBus.currentAccount("acct-a")
+            assertEquals("send-2", snap.lastReceipt?.requestId)
+            assertEquals(scanReceipt, snap.receiptFor("scan-1"))
+            assertEquals(sendReceipt, snap.receiptFor("send-2"))
+            assertNull(snap.receiptFor("missing"))
+        } finally {
+            ExecutionRuntimeBus.resetForTest()
+        }
+    }
+
+    @Test
+    fun requestAliasResolvesDeduplicatedScanReceiptAndClearsSubmitting() {
+        ExecutionRuntimeBus.resetForTest()
+        try {
+            assertTrue(
+                ExecutionRuntimeBus.markSubmitting(
+                    accountId = "acct-a",
+                    requestId = "scan-dup",
+                    kind = ExecutionCommandKind.MANUAL_SCAN,
+                    nowMs = 1_000L,
+                ),
+            )
+            ExecutionRuntimeBus.recordRequestAlias(
+                accountId = "acct-a",
+                duplicateRequestId = "scan-dup",
+                existingRequestId = "scan-orig",
+                nowMs = 1_100L,
+            )
+            assertFalse(ExecutionRuntimeBus.currentAccount("acct-a").isSubmitting)
+            assertNull(ExecutionRuntimeBus.currentAccount("acct-a").receiptFor("scan-dup"))
+
+            val completed = ExecutionReceipt(
+                requestId = "scan-orig",
+                accountId = "acct-a",
+                kind = ExecutionCommandKind.MANUAL_SCAN,
+                phase = ExecutionRequestPhase.COMPLETED,
+                message = "扫描完成",
+                scanRunId = "run-42",
+                finishedAtEpochMs = 2_000L,
+            )
+            ExecutionRuntimeBus.recordReceipt(completed)
+
+            val snap = ExecutionRuntimeBus.currentAccount("acct-a")
+            assertEquals(completed, snap.receiptFor("scan-dup"))
+            assertEquals("run-42", snap.receiptFor("scan-dup")?.scanRunId)
+
+            // Guard against cyclic aliases
+            ExecutionRuntimeBus.recordRequestAlias("acct-a", "cycle-a", "cycle-b", nowMs = 2_100L)
+            ExecutionRuntimeBus.recordRequestAlias("acct-a", "cycle-b", "cycle-a", nowMs = 2_101L)
+            assertNull(ExecutionRuntimeBus.currentAccount("acct-a").receiptFor("cycle-a"))
+        } finally {
+            ExecutionRuntimeBus.resetForTest()
+        }
+    }
 }

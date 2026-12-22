@@ -12,8 +12,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import io.github.oinzc.flamecontractor.data.db.AccountDao
+import io.github.oinzc.flamecontractor.data.db.AccountCountRow
+import io.github.oinzc.flamecontractor.data.db.AccountDailyHeatmapRow
 import io.github.oinzc.flamecontractor.data.db.AccountEntity
 import io.github.oinzc.flamecontractor.data.db.AccountStatus
+import io.github.oinzc.flamecontractor.data.db.AccountTargetDateRow
 import io.github.oinzc.flamecontractor.data.db.AttemptStatus
 import io.github.oinzc.flamecontractor.data.db.ContractTargetEntity
 import io.github.oinzc.flamecontractor.data.db.DEFAULT_ACCOUNT_ID
@@ -27,6 +30,7 @@ import io.github.oinzc.flamecontractor.domain.AuthProbeOutcome
 import io.github.oinzc.flamecontractor.domain.SendGuard
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -37,6 +41,28 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class DouyinJsScriptsTest {
+    @Test
+    fun lookupFailuresRecordOnlyFixedCodesAndRuntimeVersionsWithoutEnablingRetries() {
+        val cases = mapOf(
+            "input_missing" to "no_input", "input_reset" to "reset", "no_panel" to "no_panel",
+            "scroll_stuck" to "incomplete", "page_pending" to "incomplete", "not_found" to "not_found",
+            "uid_mismatch" to "identity", "unexpectedPrivateName" to "identity", "duplicate_rows" to "ambiguous",
+        )
+        val appVersion = io.github.oinzc.flamecontractor.BuildConfig.VERSION_NAME.substringBefore('-')
+        for ((reason, code) in cases) {
+            val failure = DouyinWebExecutor.OpenConversationResult(
+                opened = false, exact = false, ambiguous = reason == "duplicate_rows", reason = reason,
+            ).lookupFailure()
+            assertEquals(JobStatus.FAILED_TERMINAL, failure.jobStatus)
+            assertEquals(FailureClass.TARGET_UNCERTAIN, failure.failureClass)
+            assertEquals("lookup.$code.$appVersion.w133", failure.attemptErrorCode("133.0.6943.137"))
+            assertEquals("lookup.$code.$appVersion.w0", failure.attemptErrorCode("unknown"))
+        }
+        assertEquals(FailureClass.NETWORK.wireValue, SendExecutionResult(
+            JobStatus.FAILED_RETRYABLE, FailureClass.NETWORK,
+        ).attemptErrorCode("133"))
+    }
+
 
     @Test
     fun indexedDbScriptUsesPerStoreClosureAndEventTargetResultWithoutSharedVar() {
@@ -1199,7 +1225,8 @@ class DouyinJsScriptsTest {
     fun scanScrollPolicyComputesOverlapStepAndWaitsForLateProtoPagination() {
         // 1) 动态重叠步长：小视口 454px -> 272px，避免 900px 跳漏虚拟列表行
         assertEquals(272, DouyinWebExecutor.computeScanScrollStepPx(454))
-        assertEquals(240, DouyinWebExecutor.computeScanScrollStepPx(200))
+        assertEquals(120, DouyinWebExecutor.computeScanScrollStepPx(200))
+        assertEquals(1, DouyinWebExecutor.computeScanScrollStepPx(1))
         assertEquals(520, DouyinWebExecutor.computeScanScrollStepPx(1000))
         assertEquals(450, DouyinWebExecutor.computeScanScrollStepPx(0))
 
@@ -1321,6 +1348,27 @@ class DouyinJsScriptsTest {
     }
 
     @Test
+    fun lookupNamesUseOnlyUniqueAccountScopedAliasesAndDoNotTrustStaleCache() {
+        val store = DouyinWebExecutor.IdentityStore()
+        store.ingestIdentityJson("""[{"uid":"u1","nickname":"新名","remark_name":"甲"},{"uid":"u2","nickname":"乙"}]""")
+        store.ingestIdentityJson("""[{"uid":"u1","nickname":"旧名"}]""", fromCache = true)
+        assertEquals(listOf("甲", "新名", "原名"), store.lookupNames("原名", "u1", null))
+        assertEquals(listOf("甲", "新名"), store.lookupNames("乙", "u1", null))
+        assertTrue(store.lookupNames("甲", "u9", null).isEmpty())
+        assertEquals(listOf("甲", "新名"), store.lookupNames("甲", "u1", null))
+        assertEquals(listOf("原名"), DouyinWebExecutor.IdentityStore().lookupNames("原名", "u1", null))
+        store.ingestIdentityJson("""[{"uid":"u3","nickname":"甲"}]""")
+        assertEquals(listOf("新名", "原名"), store.lookupNames("原名", "u1", null))
+        val group = "7310000000000000101"
+        store.ingestGroupRecord(group, "新名")
+        assertEquals(listOf("原名"), store.lookupNames("原名", "u1", null))
+        assertEquals(listOf("旧群名"), store.lookupNames("旧群名", null, group))
+        store.ingestGroupRecord(group, "新群名")
+        assertEquals(listOf("新群名", "旧群名"), store.lookupNames("旧群名", null, group))
+        assertTrue(store.lookupNames("旧名", "u1", group).isEmpty())
+    }
+
+    @Test
     fun openConversationListScrollPolicyProbesBottomAndResetsReactSearchState() {
         // 1) 未触底时按可见高度 60%（454 -> 272）推进，避免 900px 跳过中间行或遗漏最底屏
         var state = DouyinWebExecutor.OpenListScrollState()
@@ -1356,8 +1404,26 @@ class DouyinJsScriptsTest {
             clientHeight = 454,
             scrollHeight = 3600,
         )
-        assertFalse(sBottomDone.shouldContinue)
-        assertEquals("bottom_probed", sBottomDone.stopReason)
+        assertTrue(sBottomDone.shouldContinue)
+        assertTrue(sBottomDone.waitForPage)
+        val pending = DouyinWebExecutor.decideNextOpenListScrollStep(
+            sBottomDone.nextState, 6, true, 3146, 454, 3600, protoInFlight = 1,
+        )
+        assertTrue(pending.shouldContinue)
+        val paged = DouyinWebExecutor.decideNextOpenListScrollStep(
+            pending.nextState, 7, false, 3146, 454, 4200,
+        )
+        assertTrue(paged.shouldContinue)
+        assertFalse(paged.waitForPage)
+        val settled = DouyinWebExecutor.decideNextOpenListScrollStep(
+            sBottomDone.nextState, 6, true, 3146, 454, 3600,
+        )
+        assertFalse(settled.shouldContinue)
+        assertEquals("bottom_probed", settled.stopReason)
+        val capped = DouyinWebExecutor.decideNextOpenListScrollStep(
+            pending.nextState, 39, true, 3146, 454, 3600, protoInFlight = 1,
+        )
+        assertEquals("max_scrolls", capped.stopReason)
 
         // 3) 连续卡死在相同 scrollTop（非底且无高度增长）2 轮 -> scroll_stuck 安全退出
         val stuck1 = DouyinWebExecutor.decideNextOpenListScrollStep(
@@ -1496,11 +1562,25 @@ class DouyinJsScriptsTest {
 
         val submitJs = DouyinJsScripts.buildClickVerificationSubmitJs()
         assertTrue(submitJs.contains(".uc-ui-verify_sms-verify_button.primary:not(.second)"))
+        assertTrue(submitJs.contains("""[class*="uc_verification_component_btn"][class*="primary"]:not([class*="secondary"])"""))
         assertTrue(submitJs.contains("验证并登录"))
         assertTrue(submitJs.contains("__flameIsCancelControl"))
         assertTrue(submitJs.contains("取消"))
         assertTrue(submitJs.contains("button_disabled"))
         assertTrue(submitJs.contains("enter_fallback"))
+
+        // 回归：抖音新版验证弹窗含 <p class="uc-ui-verify_footer"> 与背景区号框，
+        // 必须优先定位外层 uc_verification_component_layout 容器（并可按需扩展到紧邻验证 dialog 页脚），
+        // 排除 _footer 叶子节点与 area-code 输入框，且提交按钮限定在验证弹窗内并过滤非提交文案。
+        assertTrue(inspectJs.contains("uc_verification_component_layout"))
+        assertTrue(inspectJs.contains("__flameIsVerifySubPartClass"))
+        assertTrue(inspectJs.contains("__flameExpandToVerifyDialog"))
+        assertTrue(inspectJs.contains("__flameContainsBackgroundLoginForm"))
+        assertTrue(inspectJs.contains("_footer"))
+        assertTrue(inspectJs.contains("area-code"))
+        assertTrue(fillJs.contains("_valueTracker"))
+        assertTrue(sendJs.contains("uc_verification_component_button_input"))
+        assertTrue(submitJs.contains("__flameIsNonSubmitButtonText"))
     }
 
     private class InMemoryAccountDao : io.github.oinzc.flamecontractor.data.db.TargetedAccountDaoFake() {
@@ -1575,6 +1655,19 @@ class DouyinJsScriptsTest {
     }
 
     private class InMemoryStrictSendJobDao : SendJobDao {
+        override suspend fun listJobsSince(accountId: String, sinceDate: String): List<SendJobEntity> = error("Not needed")
+        override suspend fun countJobsByStatus(accountId: String, status: JobStatus): Int = error("Not needed")
+        override suspend fun countNetworkDefersForDate(accountId: String, businessDate: String): Int = error("Not needed")
+        override suspend fun listRecentAttemptsByAccount(accountId: String, recentJobLimit: Int, limit: Int): List<SendAttemptEntity> = error("Not needed")
+
+        override fun observeUnknownCountsByAccount(): Flow<List<AccountCountRow>> = flowOf(emptyList())
+
+        override fun observeDailyHeatmapAggregatesSince(sinceDate: String): Flow<List<AccountDailyHeatmapRow>> =
+            flowOf(emptyList())
+
+        override fun observeSucceededTargetsSince(sinceDate: String): Flow<List<AccountTargetDateRow>> =
+            flowOf(emptyList())
+
         private val jobs = LinkedHashMap<String, SendJobEntity>()
         private val attempts = mutableListOf<SendAttemptEntity>()
 

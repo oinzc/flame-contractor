@@ -30,6 +30,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
@@ -235,8 +236,16 @@ class TemplatesViewModel(
     private val _uiState = MutableStateFlow(TemplatesUiState())
     val uiState: StateFlow<TemplatesUiState> = _uiState.asStateFlow()
 
+    private data class TemplateListControls(
+        val expandedOverrides: Map<String, Boolean>,
+        val inlineInputs: Map<String, InlinePoolInputState>,
+        val selectedPreviewTargetId: String?,
+    )
+
+    private data class TemplateImageState(val file: File?, val summary: String?)
+
     init {
-        val templatesFlow = repository.observeTemplates(accountId)
+        val templatesFlow = repository.observeTemplates(accountId).distinctUntilChanged()
         val targetsFlow = repository.observeActiveTargets(accountId)
         val poolMapFlow = templatesFlow.flatMapLatest { templates ->
             val pools = templates.filter { it.type == TemplateType.POOL }
@@ -251,17 +260,45 @@ class TemplatesViewModel(
             }
         }
 
-        scope.launch {
-            combine(
-                templatesFlow,
-                poolMapFlow,
-                targetsFlow,
-                localControls,
-                refreshTick,
-            ) { templates, poolMap, targets, controls, _ ->
-                withContext(ioDispatcher) {
-                    buildUiState(templates, poolMap, targets, controls)
+        val templatesWithImagesFlow = combine(templatesFlow, refreshTick) { templates, _ ->
+            val imageStates = withContext(ioDispatcher) {
+                templates.filter { it.type == TemplateType.IMAGE }.associate { template ->
+                    val file = imageStore?.resolveExistingFile(template.imagePath)
+                    val summary = file?.let {
+                        formatImageSummary(
+                            mimeType = mimeFromExtension(it.extension),
+                            sizeBytes = it.length(),
+                            widthPx = null,
+                            heightPx = null,
+                        )
+                    }
+                    template.id to TemplateImageState(file, summary)
                 }
+            }
+            templates to imageStates
+        }
+        val listControls = localControls.map {
+            TemplateListControls(it.expandedOverrides, it.inlineInputs, it.selectedPreviewTargetId)
+        }.distinctUntilChanged()
+        val cardsFlow = combine(
+            templatesWithImagesFlow,
+            poolMapFlow,
+            targetsFlow,
+            listControls,
+        ) { (templates, imageStates), poolMap, targets, controls ->
+            withContext(ioDispatcher) {
+                buildUiState(templates, poolMap, targets, controls, imageStates)
+            }
+        }
+        scope.launch {
+            combine(cardsFlow, localControls) { cards, controls ->
+                cards.copy(
+                    editorState = controls.editorState,
+                    poolItemEditDialog = controls.poolItemEditDialog,
+                    deleteConfirmState = controls.deleteConfirmState,
+                    feedbackMessage = controls.feedbackMessage,
+                    isBusy = controls.isBusy,
+                )
             }.collect { state ->
                 _uiState.value = state
             }
@@ -276,7 +313,8 @@ class TemplatesViewModel(
         templates: List<MessageTemplateEntity>,
         poolMap: Map<String, List<TemplatePoolItemEntity>>,
         targets: List<ContractTargetEntity>,
-        controls: TemplatesLocalControls,
+        controls: TemplateListControls,
+        imageStates: Map<String, TemplateImageState>,
     ): TemplatesUiState {
         val zoneId = zoneIdProvider()
         val nowZdt = ZonedDateTime.ofInstant(nowInstant(), zoneId)
@@ -302,29 +340,11 @@ class TemplatesViewModel(
             } else {
                 null
             }
-            val resolvedFile = if (template.type == TemplateType.IMAGE) {
-                imageStore?.resolveExistingFile(template.imagePath)
+            val imageState = imageStates[template.id]
+            val imageAvailable = template.type == TemplateType.IMAGE && if (imageStore != null) {
+                imageState?.file != null
             } else {
-                null
-            }
-            val imageAvailable = if (template.type == TemplateType.IMAGE) {
-                if (imageStore != null) {
-                    resolvedFile != null
-                } else {
-                    !template.imagePath.isNullOrBlank()
-                }
-            } else {
-                false
-            }
-            val imageSummary = if (template.type == TemplateType.IMAGE && resolvedFile != null) {
-                formatImageSummary(
-                    mimeType = mimeFromExtension(resolvedFile.extension),
-                    sizeBytes = resolvedFile.length(),
-                    widthPx = null,
-                    heightPx = null,
-                )
-            } else {
-                null
+                !template.imagePath.isNullOrBlank()
             }
             val expanded = controls.expandedOverrides[template.id] ?: (template.type == TemplateType.POOL)
             val inlineInput = controls.inlineInputs[template.id] ?: InlinePoolInputState()
@@ -335,9 +355,9 @@ class TemplatesViewModel(
                 nextPoolPreviewText = nextPick,
                 expanded = expanded,
                 inlineInput = inlineInput,
-                imageFile = resolvedFile,
+                imageFile = imageState?.file,
                 imageAvailable = imageAvailable,
-                imageSummary = imageSummary,
+                imageSummary = imageState?.summary,
             )
         }
 
@@ -348,11 +368,6 @@ class TemplatesViewModel(
             imageTemplates = cards.filter { it.template.type == TemplateType.IMAGE },
             sampleTargets = targets,
             selectedPreviewTargetId = previewTarget?.id,
-            editorState = controls.editorState,
-            poolItemEditDialog = controls.poolItemEditDialog,
-            deleteConfirmState = controls.deleteConfirmState,
-            feedbackMessage = controls.feedbackMessage,
-            isBusy = controls.isBusy,
         )
     }
 

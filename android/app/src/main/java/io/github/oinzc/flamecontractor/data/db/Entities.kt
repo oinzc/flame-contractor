@@ -57,6 +57,11 @@ data class AccountEntity(
     val autoScanIntervalHours: Int = 24,
     @ColumnInfo(name = "last_auto_scan_attempt_at")
     val lastAutoScanAttemptAt: Long? = null,
+    // 页面没准备好不代表登录已过期，复查时间也不能因编辑设置而推迟。
+    @ColumnInfo(name = "page_load_failures", defaultValue = "0")
+    val pageLoadFailures: Int = 0,
+    @ColumnInfo(name = "page_recheck_at")
+    val pageRecheckAt: Long? = null,
 )
 
 @Entity(
@@ -78,6 +83,8 @@ data class AccountEntity(
     indices = [
         Index(value = ["account_id"]),
         Index(value = ["template_id"]),
+        Index(value = ["account_id", "deleted_at", "enabled"]),
+        Index(value = ["enabled", "deleted_at"]),
         Index(
             value = ["account_id", "nickname_snapshot"],
             unique = true,
@@ -240,6 +247,10 @@ data class TemplatePoolItemEntity(
         Index(value = ["template_id"]),
         Index(value = ["business_date"]),
         Index(value = ["status"]),
+        Index(value = ["account_id", "business_date", "created_at"]),
+        Index(value = ["account_id", "status", "updated_at"]),
+        Index(value = ["account_id", "created_at"]),
+        Index(value = ["status", "account_id"]),
         Index(
             value = ["account_id", "target_id", "business_date", "message_slot_id"],
             unique = true,
@@ -330,6 +341,8 @@ data class SendAttemptEntity(
     indices = [
         Index(value = ["account_id"]),
         Index(value = ["started_at"]),
+        Index(value = ["account_id", "started_at"]),
+        Index(value = ["account_id", "source", "started_at"]),
     ],
 )
 data class ScanRunEntity(

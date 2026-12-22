@@ -1,9 +1,11 @@
 import { useEffect, useMemo, useState } from 'react'
 import { api, ApiError } from '../../api.ts'
 import type { BackgroundTasksController } from '../../hooks/useBackgroundTasks.ts'
+import { useDrawerLifetime } from '../../hooks/useDrawerLifetime.ts'
 import { paginateItems } from '../../lib/pagination.ts'
 import { mergeAccountSendPreview, type TargetDaySummary } from '../../lib/workspace.ts'
 import type { Account, ContractTarget, SendPreviewRead } from '../../types.ts'
+import { GlassSlideToConfirm } from '../liquid-glass/glass-slide-to-confirm.tsx'
 import { DrawerShell } from '../ui/DrawerShell.tsx'
 import { PaginationBar } from '../ui/PaginationBar.tsx'
 import { StatusPill } from '../ui/StatusPill.tsx'
@@ -17,49 +19,51 @@ export interface SendAccountDrawerProps {
   onClose: () => void
 }
 
-export function SendAccountDrawer({
-  open,
+export function SendAccountDrawer(props: SendAccountDrawerProps) {
+  if (!props.open || !props.account) return null
+  return <SendAccountContent {...props} key={props.account.id} account={props.account} />
+}
+
+function SendAccountContent({
   account,
   targets,
   dayMap,
   tasks,
   onClose,
-}: SendAccountDrawerProps) {
+}: Omit<SendAccountDrawerProps, 'account'> & { account: Account }) {
+  const lifetime = useDrawerLifetime()
   const [preview, setPreview] = useState<SendPreviewRead | null>(null)
-  const [loading, setLoading] = useState(false)
+  const [loading, setLoading] = useState(true)
   const [force, setForce] = useState(false)
   const [page, setPage] = useState(1)
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
+  const accountId = account.id
   useEffect(() => {
-    if (!open || !account) return undefined
-    let active = true
-    setLoading(true)
-    setError(null)
-    setForce(false)
-    setPage(1)
+    const controller = new AbortController()
+    const signal = controller.signal
+    const drawerSignal = lifetime.current
+    const isCurrent = () => !signal.aborted && !drawerSignal?.aborted
     api
-      .sendPreview(account.id)
+      .sendPreview(accountId, { signal })
       .then((res) => {
-        if (active) setPreview(res)
+        if (isCurrent()) setPreview(res)
       })
       .catch((err) => {
-        if (active) {
+        if (isCurrent()) {
           setError(err instanceof ApiError ? err.message : '读取整号发送预览失败')
         }
       })
       .finally(() => {
-        if (active) setLoading(false)
+        if (isCurrent()) setLoading(false)
       })
-    return () => {
-      active = false
-    }
-  }, [open, account?.id])
+    return () => controller.abort()
+  }, [accountId, lifetime])
 
   const accountTargets = useMemo(
-    () => (account ? targets.filter((t) => t.accountId === account.id && t.deletedAt === null) : []),
-    [account, targets],
+    () => targets.filter((t) => t.accountId === accountId && t.deletedAt === null),
+    [accountId, targets],
   )
 
   const rows = useMemo(
@@ -67,29 +71,34 @@ export function SendAccountDrawer({
     [accountTargets, dayMap, preview, force],
   )
 
-  if (!open || !account) return null
-
+  const paged = useMemo(() => paginateItems(rows, page, 7), [rows, page])
   const willSendCount = rows.filter((r) => r.willSend).length
-  const canStart = account.enabled && account.status === 'healthy' && willSendCount > 0 && !submitting
+  const canStart =
+    account.enabled && account.status === 'healthy' && !loading && willSendCount > 0 && !submitting
 
-  async function handleStartSend() {
-    if (!account || !canStart) return
+  function handleStartSend() {
+    const signal = lifetime.current
+    if (!signal || signal.aborted || !canStart) return
     setSubmitting(true)
     // Start root-level send task; user may keep drawer open or close it freely
-    void tasks.runAccountSend(account.id, force).finally(() => {
-      setSubmitting(false)
-    })
+    void tasks.runAccountSend(accountId, force)
+      .catch((err) => {
+        if (!signal.aborted) setError(err instanceof ApiError ? err.message : '发起发送失败')
+      })
+      .finally(() => {
+        if (!signal.aborted) setSubmitting(false)
+      })
     onClose()
   }
 
   return (
     <DrawerShell
-      open={open}
+      open
       title={`${account.displayName} · 今日群发预览`}
       subtitle="发送前逐位核对今日命中内容与幂等跳过原因"
       onClose={onClose}
       footer={
-        <>
+        <div className="fc-drawer-footer-stack">
           <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12.5, cursor: 'pointer' }}>
             <input
               type="checkbox"
@@ -98,15 +107,18 @@ export function SendAccountDrawer({
             />
             <span>强制重发（忽略今日已成功记录）</span>
           </label>
-          <button
-            type="button"
-            className="fc-btn fc-btn-primary"
+          <GlassSlideToConfirm
+            key={`${force}-${willSendCount}`}
+            size="sm"
+            fillClassName="bg-ember-fill text-white"
             disabled={!canStart}
-            onClick={() => void handleStartSend()}
+            pendingLabel="正在发起群发任务…"
+            successLabel="已转入后台执行"
+            onConfirm={handleStartSend}
           >
-            确认发送 ({willSendCount})
-          </button>
-        </>
+            {willSendCount > 0 ? `右滑确认发送（${willSendCount} 位好友）` : '当前无待发送好友'}
+          </GlassSlideToConfirm>
+        </div>
       }
     >
       {!account.enabled && (
@@ -131,7 +143,7 @@ export function SendAccountDrawer({
       ) : (
         <>
           <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-            {paginateItems(rows, page, 7).pageItems.map((row) => (
+            {paged.pageItems.map((row) => (
               <div key={row.target.id} className="fc-preview-stage" style={{ padding: '9px 12px', gap: 4 }}>
                 <div className="fc-preview-head">
                   <span style={{ color: 'var(--ink)', fontWeight: 600, fontSize: 13 }}>
@@ -160,11 +172,11 @@ export function SendAccountDrawer({
           {rows.length > 7 && (
             <PaginationBar
               compact
-              page={paginateItems(rows, page, 7).safePage}
-              totalPages={paginateItems(rows, page, 7).totalPages}
+              page={paged.safePage}
+              totalPages={paged.totalPages}
               totalItems={rows.length}
-              rangeStart={paginateItems(rows, page, 7).rangeStart}
-              rangeEnd={paginateItems(rows, page, 7).rangeEnd}
+              rangeStart={paged.rangeStart}
+              rangeEnd={paged.rangeEnd}
               onPageChange={setPage}
             />
           )}

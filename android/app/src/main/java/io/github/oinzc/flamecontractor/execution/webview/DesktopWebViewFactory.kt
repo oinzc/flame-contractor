@@ -5,6 +5,7 @@ import android.content.Context
 import android.util.Log
 import android.view.View
 import android.view.ViewGroup
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
@@ -42,6 +43,20 @@ object DesktopWebViewFactory {
             "(KHTML, like Gecko) Chrome/$chromeVer Safari/537.36"
     }
 
+    internal fun applyProfileIfSupported(
+        webView: WebView,
+        profileName: String,
+    ): String {
+        val resolvedProfileName = profileName.trim().ifEmpty { WebViewProfileRegistry.DEFAULT_PROFILE_NAME }
+        if (resolvedProfileName != WebViewProfileRegistry.DEFAULT_PROFILE_NAME &&
+            WebViewProfileRegistry.isMultiProfileSupported() &&
+            WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)
+        ) {
+            WebViewCompat.setProfile(webView, resolvedProfileName)
+        }
+        return resolvedProfileName
+    }
+
     @SuppressLint("SetJavaScriptEnabled")
     fun configureDesktopWebView(
         webView: WebView,
@@ -54,13 +69,14 @@ object DesktopWebViewFactory {
         webChromeClient: WebChromeClient? = null,
         shouldBlockSubresource: ((WebResourceRequest) -> Boolean)? = null,
         interceptSubresource: ((WebResourceRequest) -> WebResourceResponse?)? = null,
+        onRenderProcessGone: ((didCrash: Boolean, rendererPriorityAtExit: Int) -> Boolean)? = null,
+        flushCookiesOnPageFinished: Boolean = false,
+        applyProfile: Boolean = true,
     ): WebViewConfigResult {
-        val resolvedProfileName = profileName.trim().ifEmpty { WebViewProfileRegistry.DEFAULT_PROFILE_NAME }
-        if (resolvedProfileName != WebViewProfileRegistry.DEFAULT_PROFILE_NAME &&
-            WebViewProfileRegistry.isMultiProfileSupported() &&
-            WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)
-        ) {
-            WebViewCompat.setProfile(webView, resolvedProfileName)
+        val resolvedProfileName = if (applyProfile) {
+            applyProfileIfSupported(webView, profileName)
+        } else {
+            profileName.trim().ifEmpty { WebViewProfileRegistry.DEFAULT_PROFILE_NAME }
         }
 
         val defaultUa = WebSettings.getDefaultUserAgent(webView.context)
@@ -133,11 +149,21 @@ object DesktopWebViewFactory {
 
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
-                try {
-                    cookieManager.flush()
-                } catch (_: Throwable) {
+                if (flushCookiesOnPageFinished) {
+                    CookieFlushCoordinator.requestFlush(resolvedProfileName, cookieManager)
                 }
                 onPageFinished?.invoke(safeOriginPath(url))
+            }
+
+            override fun onRenderProcessGone(
+                view: WebView?,
+                detail: RenderProcessGoneDetail?,
+            ): Boolean {
+                val didCrash = detail?.didCrash() ?: false
+                val priority = detail?.rendererPriorityAtExit() ?: -1
+                Log.w(TAG, "WEBVIEW_RENDER_PROCESS_GONE profile=$resolvedProfileName didCrash=$didCrash priority=$priority")
+                val handled = onRenderProcessGone?.invoke(didCrash, priority) ?: false
+                return if (handled) true else super.onRenderProcessGone(view, detail)
             }
 
             override fun onReceivedError(
@@ -189,10 +215,12 @@ object DesktopWebViewFactory {
         onReceivedHttpError: ((Int, String) -> Unit)? = null,
         profileName: String = WebViewProfileRegistry.DEFAULT_PROFILE_NAME,
         webChromeClient: WebChromeClient? = null,
+        onRenderProcessGone: ((didCrash: Boolean, rendererPriorityAtExit: Int) -> Boolean)? = null,
     ): Pair<WebView, WebViewConfigResult> {
-        val webView = WebView(context).apply {
-            layoutParams = ViewGroup.LayoutParams(widthPx, heightPx)
-        }
+        val webView = WebView(context)
+        // setProfile 必须在访问 WebSettings / layout / CookieManager 之前最先执行
+        val resolvedProfileName = applyProfileIfSupported(webView, profileName)
+        webView.layoutParams = ViewGroup.LayoutParams(widthPx, heightPx)
         val widthSpec = View.MeasureSpec.makeMeasureSpec(widthPx, View.MeasureSpec.EXACTLY)
         val heightSpec = View.MeasureSpec.makeMeasureSpec(heightPx, View.MeasureSpec.EXACTLY)
         webView.measure(widthSpec, heightSpec)
@@ -205,8 +233,10 @@ object DesktopWebViewFactory {
             onMainFrameError = onMainFrameError,
             documentStartScript = documentStartScript,
             onReceivedHttpError = onReceivedHttpError,
-            profileName = profileName,
+            profileName = resolvedProfileName,
             webChromeClient = webChromeClient,
+            onRenderProcessGone = onRenderProcessGone,
+            applyProfile = false,
         )
         return webView to config
     }

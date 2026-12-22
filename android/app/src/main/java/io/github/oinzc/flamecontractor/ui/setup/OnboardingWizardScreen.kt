@@ -32,6 +32,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.IntrinsicSize
@@ -89,6 +90,7 @@ import androidx.compose.material3.RadioButtonDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -130,6 +132,14 @@ import io.github.oinzc.flamecontractor.ui.components.rememberReducedMotion
 import io.github.oinzc.flamecontractor.ui.components.resolveFlameToneColors
 import io.github.oinzc.flamecontractor.ui.settings.RomSurvivalChecker
 import io.github.oinzc.flamecontractor.ui.theme.FlameThemeTokens
+import io.github.oinzc.flamecontractor.ui.theme.liquidglass.LiquidGlassSlideToConfirm
+import io.github.oinzc.flamecontractor.ui.theme.liquidglass.LocalLiquidGlassBackdrop
+import io.github.oinzc.flamecontractor.ui.theme.liquidglass.OnboardingFluidFlameBackdrop
+import io.github.oinzc.flamecontractor.ui.theme.liquidglass.LiquidGlassDefaults
+import io.github.oinzc.flamecontractor.ui.theme.liquidglass.blur
+import io.github.oinzc.flamecontractor.ui.theme.liquidglass.drawLiquidBackdrop
+import io.github.oinzc.flamecontractor.ui.theme.liquidglass.lens
+import io.github.oinzc.flamecontractor.ui.theme.liquidglass.liquidGlassRimOverlay
 
 enum class OnboardingEntryMode {
     FIRST_RUN,
@@ -179,9 +189,9 @@ internal enum class OnboardingStep(
         isCorePermissionGate = false,
     ),
     CHOOSE_MODE(
-        shortTitle = "界面模式",
-        headline = "选择适合你的界面模式",
-        icon = Icons.Outlined.Palette,
+        shortTitle = "配置完成",
+        headline = "一切准备就绪",
+        icon = Icons.Outlined.CheckCircle,
         isCorePermissionGate = false,
     ),
 }
@@ -617,9 +627,15 @@ fun OnboardingWizardScreen(
     )
 
     val layout = LocalFlameWindowLayout.current
-    Surface(
+    val isDark = FlameThemeTokens.isDark
+    OnboardingFluidFlameBackdrop(
+        isDark = isDark,
+        baseColor = palette.canvas,
         modifier = modifier.fillMaxSize(),
-        color = palette.canvas,
+    ) {
+    Surface(
+        modifier = Modifier.fillMaxSize(),
+        color = Color.Transparent,
         contentColor = palette.ink,
     ) {
         Column(modifier = Modifier.fillMaxSize()) {
@@ -627,7 +643,7 @@ fun OnboardingWizardScreen(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(palette.surface),
+                    .background(palette.surface.copy(alpha = 0.86f)),
                 contentAlignment = Alignment.Center,
             ) {
                 Column(
@@ -944,7 +960,7 @@ fun OnboardingWizardScreen(
                             OnboardingStep.SELECT_TARGETS -> {
                                 val item = readiness.itemById(SetupItemId.SELECT_TARGETS)
                                 OnboardingWhyBox(whyText = item.whyNeeded)
-                                FlameCard(contentPadding = PaddingValues(15.dp)) {
+                                OnboardingGlassCard(contentPadding = PaddingValues(15.dp)) {
                                     Text(
                                         text = "当前整体就绪度：${readiness.completedCount} / ${readiness.totalCount} 项",
                                         style = MaterialTheme.typography.titleSmall,
@@ -1051,7 +1067,7 @@ fun OnboardingWizardScreen(
             HorizontalDivider(thickness = 1.dp, color = palette.hairline)
             Surface(
                 modifier = Modifier.fillMaxWidth(),
-                color = palette.surface,
+                color = palette.surface.copy(alpha = if (isDark) 0.88f else 0.90f),
                 contentColor = palette.ink,
             ) {
                 Box(
@@ -1356,28 +1372,16 @@ fun OnboardingWizardScreen(
                             }
 
                             currentStep == OnboardingStep.CHOOSE_MODE -> {
-                                Button(
-                                    onClick = {
-                                        haptics.performFlameLightTick()
-                                        onFinishToToday()
-                                    },
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .heightIn(min = 46.dp),
-                                    shape = RoundedCornerShape(12.dp),
-                                    colors = ButtonDefaults.buttonColors(
-                                        containerColor = palette.monoCtaContainer,
-                                        contentColor = palette.monoCtaContent,
-                                    ),
-                                ) {
-                                    Text(
-                                        text = "完成设置，进入应用",
-                                        style = MaterialTheme.typography.labelLarge,
-                                        fontWeight = FontWeight.SemiBold,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
+                                LiquidGlassSlideToConfirm(
+                                    label = "右滑完成并开启",
+                                    confirmedLabel = "已就绪，正在进入首页…",
+                                    accentColor = FlameThemeTokens.heatmapColors.accent,
+                                    leadingIcon = Icons.Filled.LocalFireDepartment,
+                                    trackHeight = 52.dp,
+                                    resetKey = launchNonce,
+                                    onConfirmed = onFinishToToday,
+                                    modifier = Modifier.weight(1f),
+                                )
                             }
 
                             isResumeMode && nextStepIfCompleted == null -> {
@@ -1478,6 +1482,7 @@ fun OnboardingWizardScreen(
                 }
             }
         }
+    }
     }
 
     if (showSkipConfirmSheet) {
@@ -1612,11 +1617,47 @@ private fun OnboardingStepHeroHeader(
 }
 
 @Composable
+private fun OnboardingGlassCard(
+    contentPadding: PaddingValues,
+    modifier: Modifier = Modifier,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    val backdrop = LocalLiquidGlassBackdrop.current
+    if (backdrop == null) {
+        FlameCard(modifier = modifier, contentPadding = contentPadding, content = content)
+        return
+    }
+    val dark = FlameThemeTokens.isDark
+    val surface = FlameThemeTokens.palette.surface
+    val shape = RoundedCornerShape(20.dp)
+    FlameCard(
+        modifier = modifier.drawLiquidBackdrop(
+            backdrop = backdrop,
+            shape = { shape },
+            effects = {
+                blur(7.dp.toPx())
+                lens(
+                    refractionHeight = 18.dp.toPx(),
+                    refractionAmount = 24.dp.toPx(),
+                    chromaticAberration = true,
+                    chromaticStrength = 0.5f,
+                )
+            },
+            highlight = { LiquidGlassDefaults.highlight(dark, intensity = 0.7f) },
+            onDrawSurface = { drawRect(surface.copy(alpha = if (dark) 0.49f else 0.56f)) },
+            onDrawFallbackSurface = { drawRect(LiquidGlassDefaults.fallbackSurfaceTint(dark)) },
+        ).liquidGlassRimOverlay(shape, dark),
+        containerColor = Color.Transparent,
+        borderColor = Color.Transparent,
+        contentPadding = contentPadding,
+        content = content,
+    )
+}
+
+@Composable
 private fun OnboardingWhyBox(whyText: String) {
     val palette = FlameThemeTokens.palette
-    FlameCard(
-        containerColor = palette.surfaceSubtle,
-        borderColor = palette.hairline,
+    OnboardingGlassCard(
         contentPadding = PaddingValues(14.dp),
     ) {
         Row(
@@ -1662,7 +1703,7 @@ private fun SingleItemStepBody(
 
     OnboardingWhyBox(whyText = item.whyNeeded)
 
-    FlameCard(contentPadding = PaddingValues(15.dp)) {
+    OnboardingGlassCard(contentPadding = PaddingValues(15.dp)) {
         Text(
             text = "怎么操作",
             style = MaterialTheme.typography.labelLarge,
@@ -1820,7 +1861,7 @@ private fun CompactSetupActionCard(
     val tone = if (item.completed) FlameTone.HEALTHY else FlameTone.WARNING
     val toneColors = resolveFlameToneColors(tone)
 
-    FlameCard(contentPadding = PaddingValues(14.dp)) {
+    OnboardingGlassCard(contentPadding = PaddingValues(14.dp)) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
@@ -1899,114 +1940,45 @@ private fun CompactSetupActionCard(
 
 @Composable
 private fun OnboardingChooseModeStepBody(
-    selectedDisplayMode: UiDisplayMode,
-    onSelectDisplayMode: (UiDisplayMode) -> Unit,
+    @Suppress("UNUSED_PARAMETER") selectedDisplayMode: UiDisplayMode,
+    @Suppress("UNUSED_PARAMETER") onSelectDisplayMode: (UiDisplayMode) -> Unit,
 ) {
     val palette = FlameThemeTokens.palette
-    val isDark = FlameThemeTokens.isDark
-    val layout = LocalFlameWindowLayout.current
-    val reducedMotion = rememberReducedMotion()
-    val animMs = if (reducedMotion) 0 else 180
+    val semantics = FlameThemeTokens.semanticColors
 
     OnboardingWhyBox(
-        whyText = "默认推荐「极简模式」，打开就能看今日续火进度并直达好友、模板与定时设置；如果你想看 30 日发送记录和完整控制台，也可以选「标准模式」。两种模式在首页顶栏随时点一下就能切换。",
+        whyText = "应用已统一为轻量清晰的极简首页：默认展示当前账号近 12 周 Git 风格活跃热力图、今日进度圆点与一键续火按钮；底部可直达好友、模板与完整续火记录。",
     )
 
-    BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
-        val sideBySide = maxWidth >= 560.dp ||
-            layout.formFactor == FlameFormFactor.TABLET_LANDSCAPE ||
-            layout.isShortLandscape
-        if (sideBySide) {
+    OnboardingGlassCard(
+        modifier = Modifier.fillMaxWidth(),
+        contentPadding = PaddingValues(16.dp),
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(IntrinsicSize.Max),
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                OnboardingDisplayModeCard(
-                    mode = UiDisplayMode.SIMPLE,
-                    title = "极简模式",
-                    badgeText = "默认推荐",
-                    summary = "无底栏单页排版数字流，配齐续火、好友、模板与闹钟定时四大核心能力。",
-                    highlights = listOf(
-                        "醒目数字进度与单手主按钮，自动区分待发与已续完",
-                        "首页直达续火好友、续火模板与闹钟式定时设置",
-                    ),
-                    selected = selectedDisplayMode == UiDisplayMode.SIMPLE,
-                    accentColor = palette.ember,
-                    selectedContainerColor = palette.emberContainer.copy(alpha = if (isDark) 0.55f else 0.72f),
-                    animMs = animMs,
-                    onClick = { onSelectDisplayMode(UiDisplayMode.SIMPLE) },
-                    previewContent = { SimpleModeWireframePreview() },
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxHeight(),
+                Icon(
+                    imageVector = Icons.Outlined.CheckCircle,
+                    contentDescription = null,
+                    tint = semantics.healthy,
+                    modifier = Modifier.size(20.dp),
                 )
-
-                OnboardingDisplayModeCard(
-                    mode = UiDisplayMode.STANDARD,
-                    title = "标准模式",
-                    badgeText = "完整工作台",
-                    summary = "完整 4 栏工作台，包含好友管理、消息模板库与 30 日发送记录。",
-                    highlights = listOf(
-                        "底部 / 侧边快速切换：今日 / 好友 / 模板 / 记录",
-                        "展示完整执行动态时间线、模板维护与火花统计",
-                    ),
-                    selected = selectedDisplayMode == UiDisplayMode.STANDARD,
-                    accentColor = palette.monoCtaContainer,
-                    selectedContainerColor = palette.surfaceSubtle,
-                    animMs = animMs,
-                    onClick = { onSelectDisplayMode(UiDisplayMode.STANDARD) },
-                    previewContent = { StandardModeWireframePreview() },
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxHeight(),
+                Text(
+                    text = "核心引导已完成",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = palette.ink,
                 )
             }
-        } else {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                OnboardingDisplayModeCard(
-                    mode = UiDisplayMode.SIMPLE,
-                    title = "极简模式",
-                    badgeText = "默认推荐",
-                    summary = "无底栏单页排版数字流，配齐续火、好友、模板与闹钟定时四大核心能力。",
-                    highlights = listOf(
-                        "醒目数字进度与单手主按钮，自动区分待发与已续完",
-                        "首页直达续火好友、续火模板与闹钟式定时设置",
-                    ),
-                    selected = selectedDisplayMode == UiDisplayMode.SIMPLE,
-                    accentColor = palette.ember,
-                    selectedContainerColor = palette.emberContainer.copy(alpha = if (isDark) 0.55f else 0.72f),
-                    animMs = animMs,
-                    onClick = { onSelectDisplayMode(UiDisplayMode.SIMPLE) },
-                    previewContent = { SimpleModeWireframePreview() },
-                )
-
-                OnboardingDisplayModeCard(
-                    mode = UiDisplayMode.STANDARD,
-                    title = "标准模式",
-                    badgeText = "完整工作台",
-                    summary = "完整 4 栏工作台，包含好友管理、消息模板库与 30 日发送记录。",
-                    highlights = listOf(
-                        "底部 4 栏快速切换：今日 / 好友 / 模板 / 记录",
-                        "展示完整执行动态时间线、模板维护与火花统计",
-                    ),
-                    selected = selectedDisplayMode == UiDisplayMode.STANDARD,
-                    accentColor = palette.monoCtaContainer,
-                    selectedContainerColor = palette.surfaceSubtle,
-                    animMs = animMs,
-                    onClick = { onSelectDisplayMode(UiDisplayMode.STANDARD) },
-                    previewContent = { StandardModeWireframePreview() },
-                )
-            }
+            Text(
+                text = "• 首页顶部：单账号直显 7×12 周活跃草坪，多账号自动附带实时状态方格胶囊。\n• 个性化定制：随时前往「设置 → 外观与主题」切换 5 套热力配色与 3 种首页布局（周草坪 / 多号横条直切 / 极简留白）。\n• 熄屏守护：按设定时间自动唤醒续火，结果未明时绝不自动重发。",
+                style = MaterialTheme.typography.bodySmall,
+                color = palette.inkSecondary,
+            )
         }
     }
-
-    Text(
-        text = "提示：两种模式共用同一套账号、好友与定时任务，后续随时可在首页顶栏或「设置 → 外观与主题」中一键切换。",
-        style = MaterialTheme.typography.bodySmall,
-        color = palette.inkTertiary,
-    )
 }
 
 @Composable
@@ -2305,8 +2277,7 @@ private fun stepStatusLabel(
     OnboardingStep.OEM_BACKGROUND -> readiness.itemById(SetupItemId.OEM_BACKGROUND_AUTOSTART).statusLabel
     OnboardingStep.DOUYIN_LOGIN -> readiness.itemById(SetupItemId.DOUYIN_LOGIN).statusLabel
     OnboardingStep.SELECT_TARGETS -> readiness.itemById(SetupItemId.SELECT_TARGETS).statusLabel
-    OnboardingStep.CHOOSE_MODE ->
-        "当前选择：${if (selectedDisplayMode == UiDisplayMode.SIMPLE) "极简模式" else "标准模式"}"
+    OnboardingStep.CHOOSE_MODE -> "配置完成 · 可随时自定义主题"
 }
 
 @SuppressLint("BatteryLife")

@@ -1,6 +1,9 @@
-import { useEffect, useState, type FormEvent } from 'react'
+import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { api, ApiError, setToken } from '../../api.ts'
 import type { ThemePreference } from '../../lib/theme.ts'
+import { FluidFlameCanvas } from '../liquid-glass/fluid-flame.tsx'
+import { GlassActionButton } from '../liquid-glass/glass-action-button.tsx'
+import { GlassCard } from '../liquid-glass/glass-card.tsx'
 import { ThemeSwitcher } from '../ui/ThemeSwitcher.tsx'
 
 export interface LoginViewProps {
@@ -26,6 +29,7 @@ export function LoginView({
   const [recoveryOpen, setRecoveryOpen] = useState(false)
   const [recoveryNotice, setRecoveryNotice] = useState<string | null>(null)
   const [recoveryBusy, setRecoveryBusy] = useState(false)
+  const shellRef = useRef<HTMLElement>(null)
 
   useEffect(() => {
     let active = true
@@ -104,8 +108,34 @@ export function LoginView({
   }
 
   return (
-    <main className="fc-auth-shell">
-      <section className="fc-auth-card" aria-labelledby="auth-heading">
+    <main ref={shellRef} className="fc-auth-shell">
+      <FluidFlameCanvas className="fc-auth-fluid" stageRef={shellRef} />
+      <GlassCard
+        live
+        tint={0.04}
+        blur={0.55}
+        optics={{
+          bendMode: 'bezel',
+          bendDepth: 0.42,
+          refraction: 2.1,
+          dispersion: 0.72,
+          zoom: 1.03,
+          rimShine: 0.82,
+          light: 1,
+          rim: 1.15,
+          fresnel: 1.08,
+          cursorLight: true,
+          borderColor: '#ffffff',
+          borderAlpha: 0.34,
+          dark: { tint: 0.08, borderColor: '#ffffff', borderAlpha: 0.38 },
+        }}
+        className="fc-auth-glass-wrap"
+      >
+      <section
+        className="fc-auth-card"
+        aria-labelledby="auth-heading"
+        style={{ background: 'color-mix(in srgb, var(--canvas) 82%, transparent)' }}
+      >
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
           <div className="fc-auth-brand">
             <span className="fc-auth-mark">
@@ -217,14 +247,16 @@ export function LoginView({
             </div>
           )}
 
-          <button
+          <GlassActionButton
             type="submit"
-            className="fc-btn fc-btn-primary"
-            style={{ width: '100%', marginTop: 4 }}
+            material="tinted"
+            className="fc-auth-submit"
+            submitState={submitting ? 'pending' : 'idle'}
+            pendingLabel="正在验证…"
             disabled={needsSetup === null || submitting}
           >
-            {submitting ? '正在验证…' : needsSetup ? '创建管理员并进入' : '登录'}
-          </button>
+            {needsSetup ? '创建管理员并进入' : '登录'}
+          </GlassActionButton>
         </form>
 
         {needsSetup === false && (
@@ -259,6 +291,7 @@ export function LoginView({
           <span>· 待复核不自动重发</span>
         </div>
       </section>
+      </GlassCard>
     </main>
   )
 }

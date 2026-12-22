@@ -216,7 +216,7 @@ class MainNavigationStateTest {
     }
 
     @Test
-    fun `simple mode converges hidden tabs and launch intents safely to today or targets`() {
+    fun `simple mode opens all tabs from selection and supported shortcuts`() {
         val switchedInSettings = MainNavState(
             selectedTab = MainTab.HISTORY,
             isSettingsOpen = true,
@@ -229,7 +229,7 @@ class MainNavigationStateTest {
         val base = MainNavState(MainTab.TODAY)
         assertEquals(MainTab.TARGETS, base.selectTab(MainTab.TARGETS, UiDisplayMode.SIMPLE).selectedTab)
         assertEquals(MainTab.TEMPLATES, base.selectTab(MainTab.TEMPLATES, UiDisplayMode.SIMPLE).selectedTab)
-        assertEquals(MainTab.TODAY, base.selectTab(MainTab.HISTORY, UiDisplayMode.SIMPLE).selectedTab)
+        assertEquals(MainTab.HISTORY, base.selectTab(MainTab.HISTORY, UiDisplayMode.SIMPLE).selectedTab)
 
         assertEquals(
             MainNavState(MainTab.TARGETS),
@@ -244,8 +244,12 @@ class MainNavigationStateTest {
             base.applyLaunchIntent(MainNavState.SHORTCUT_TEMPLATES, false, UiDisplayMode.SIMPLE),
         )
         assertEquals(
-            MainNavState(MainTab.TODAY),
+            MainNavState(MainTab.HISTORY),
             base.applyLaunchIntent(MainNavState.SHORTCUT_HISTORY, false, UiDisplayMode.SIMPLE),
+        )
+        assertEquals(
+            base to true,
+            MainNavState(MainTab.HISTORY).navigateBack(UiDisplayMode.SIMPLE),
         )
     }
 

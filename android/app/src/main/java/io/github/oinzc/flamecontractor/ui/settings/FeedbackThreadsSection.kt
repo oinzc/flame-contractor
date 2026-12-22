@@ -23,9 +23,11 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -37,6 +39,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.OpenInNew
@@ -79,11 +82,22 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.LinkAnnotation
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLinkStyles
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withLink
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import io.github.oinzc.flamecontractor.BuildConfig
@@ -92,13 +106,17 @@ import io.github.oinzc.flamecontractor.core.support.FeedbackAuthorRole
 import io.github.oinzc.flamecontractor.core.support.FeedbackCommentItem
 import io.github.oinzc.flamecontractor.core.support.FeedbackCommentPostResult
 import io.github.oinzc.flamecontractor.core.support.FeedbackImageEncoder
+import io.github.oinzc.flamecontractor.core.support.FeedbackInlineNode
 import io.github.oinzc.flamecontractor.core.support.FeedbackKind
+import io.github.oinzc.flamecontractor.core.support.FeedbackMarkdownBlock
 import io.github.oinzc.flamecontractor.core.support.FeedbackSubmitter
 import io.github.oinzc.flamecontractor.core.support.FeedbackSyncResult
 import io.github.oinzc.flamecontractor.core.support.FeedbackThreadDetail
 import io.github.oinzc.flamecontractor.core.support.FeedbackThreadFetchResult
 import io.github.oinzc.flamecontractor.core.support.FeedbackThreadManager
 import io.github.oinzc.flamecontractor.core.support.LocalFeedbackThread
+import io.github.oinzc.flamecontractor.core.support.parseFeedbackMarkdown
+import io.github.oinzc.flamecontractor.core.support.stripMarkdownForPreview
 import io.github.oinzc.flamecontractor.ui.components.FlameMiniTag
 import io.github.oinzc.flamecontractor.ui.components.FlameMotionSpec
 import io.github.oinzc.flamecontractor.ui.components.FlameRowAvatar
@@ -684,10 +702,9 @@ internal fun FeedbackThreadsSection(
                         )
                     }
                     if (detail.issue.bodyText.isNotBlank()) {
-                        Text(
-                            text = detail.issue.bodyText,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = palette.ink,
+                        FeedbackMarkdownContent(
+                            markdown = detail.issue.bodyText,
+                            accentColor = palette.inkSecondary,
                         )
                     }
                     if (detail.issue.images.isNotEmpty()) {
@@ -888,10 +905,13 @@ private fun FeedbackThreadListCard(
                     )
                 }
             }
-            val previewText = thread.latestOtherCommentPreview?.takeIf { it.isNotBlank() }?.let { prev ->
-                val roleLabel = thread.latestOtherCommentRole?.defaultLabel ?: "新回复"
-                "$roleLabel：$prev"
-            } ?: if (thread.commentCount > 0) {
+            val previewText = thread.latestOtherCommentPreview
+                ?.let(::stripMarkdownForPreview)
+                ?.takeIf { it.isNotBlank() }
+                ?.let { prev ->
+                    val roleLabel = thread.latestOtherCommentRole?.defaultLabel ?: "新回复"
+                    "$roleLabel：$prev"
+                } ?: if (thread.commentCount > 0) {
                 "共 ${thread.commentCount} 条讨论，点击查看详情"
             } else {
                 "已提交至 GitHub Issues，点击查看状态"
@@ -981,10 +1001,13 @@ private fun FeedbackCommentBubble(
                 )
             }
             if (comment.bodyText.isNotBlank()) {
-                Text(
-                    text = comment.bodyText,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = palette.ink,
+                FeedbackMarkdownContent(
+                    markdown = comment.bodyText,
+                    accentColor = if (comment.authorRole == FeedbackAuthorRole.MAINTAINER) {
+                        palette.ember
+                    } else {
+                        palette.inkSecondary
+                    },
                 )
             }
             if (comment.images.isNotEmpty()) {
@@ -992,6 +1015,295 @@ private fun FeedbackCommentBubble(
                     urls = comment.images,
                     onOpenImage = onOpenImage,
                 )
+            }
+        }
+    }
+}
+
+@Composable
+internal fun FeedbackMarkdownContent(
+    markdown: String,
+    accentColor: Color,
+    modifier: Modifier = Modifier,
+) {
+    val palette = FlameThemeTokens.palette
+    val isDark = FlameThemeTokens.isDark
+    val blocks = remember(markdown) { parseFeedbackMarkdown(markdown) }
+    if (blocks.isEmpty()) return
+
+    val bodyColor = palette.ink.copy(alpha = if (isDark) 0.90f else 0.92f)
+    val strongColor = palette.ink
+    val codeBackground = if (isDark) {
+        Color.White.copy(alpha = 0.09f)
+    } else {
+        Color.Black.copy(alpha = 0.06f)
+    }
+    val quoteBackground = if (isDark) {
+        Color.White.copy(alpha = 0.05f)
+    } else {
+        Color.Black.copy(alpha = 0.035f)
+    }
+    val linkColor = palette.ember
+    val bodyStyle = MaterialTheme.typography.bodySmall.copy(
+        fontSize = 13.5.sp,
+        lineHeight = 21.sp,
+    )
+
+    SelectionContainer(modifier = modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(7.dp),
+        ) {
+            blocks.forEachIndexed { index, block ->
+                when (block) {
+                    is FeedbackMarkdownBlock.Heading -> {
+                        val headingStyle = if (block.level <= 2) {
+                            MaterialTheme.typography.titleSmall.copy(
+                                fontSize = 15.sp,
+                                lineHeight = 22.sp,
+                                fontWeight = FontWeight.Bold,
+                            )
+                        } else {
+                            MaterialTheme.typography.titleSmall.copy(
+                                fontSize = 14.sp,
+                                lineHeight = 20.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+                        val annotated = remember(block.inlines, strongColor, codeBackground, linkColor) {
+                            buildFeedbackAnnotatedString(
+                                nodes = block.inlines,
+                                strongColor = strongColor,
+                                codeBackground = codeBackground,
+                                linkColor = linkColor,
+                            )
+                        }
+                        Text(
+                            text = annotated,
+                            style = headingStyle,
+                            color = strongColor,
+                            modifier = Modifier.padding(
+                                top = if (index > 0) 6.dp else 0.dp,
+                                bottom = 1.dp,
+                            ),
+                        )
+                    }
+
+                    is FeedbackMarkdownBlock.Paragraph -> {
+                        val annotated = remember(block.inlines, strongColor, codeBackground, linkColor) {
+                            buildFeedbackAnnotatedString(
+                                nodes = block.inlines,
+                                strongColor = strongColor,
+                                codeBackground = codeBackground,
+                                linkColor = linkColor,
+                            )
+                        }
+                        Text(
+                            text = annotated,
+                            style = bodyStyle,
+                            color = bodyColor,
+                        )
+                    }
+
+                    is FeedbackMarkdownBlock.BulletListItem -> {
+                        val annotated = remember(block.inlines, strongColor, codeBackground, linkColor) {
+                            buildFeedbackAnnotatedString(
+                                nodes = block.inlines,
+                                strongColor = strongColor,
+                                codeBackground = codeBackground,
+                                linkColor = linkColor,
+                            )
+                        }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 2.dp),
+                            horizontalArrangement = Arrangement.spacedBy(7.dp),
+                            verticalAlignment = Alignment.Top,
+                        ) {
+                            Text(
+                                text = "•",
+                                style = bodyStyle,
+                                fontWeight = FontWeight.Bold,
+                                color = accentColor,
+                            )
+                            Text(
+                                text = annotated,
+                                style = bodyStyle,
+                                color = bodyColor,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
+
+                    is FeedbackMarkdownBlock.OrderedListItem -> {
+                        val annotated = remember(block.inlines, strongColor, codeBackground, linkColor) {
+                            buildFeedbackAnnotatedString(
+                                nodes = block.inlines,
+                                strongColor = strongColor,
+                                codeBackground = codeBackground,
+                                linkColor = linkColor,
+                            )
+                        }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 2.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.Top,
+                        ) {
+                            Text(
+                                text = block.marker,
+                                style = bodyStyle.copy(fontFeatureSettings = "tnum"),
+                                fontWeight = FontWeight.SemiBold,
+                                color = accentColor,
+                            )
+                            Text(
+                                text = annotated,
+                                style = bodyStyle,
+                                color = bodyColor,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
+
+                    is FeedbackMarkdownBlock.Quote -> {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(IntrinsicSize.Min)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(quoteBackground),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .width(3.dp)
+                                    .fillMaxHeight()
+                                    .background(accentColor.copy(alpha = 0.72f)),
+                            )
+                            Column(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                block.lines.forEach { quoteLine ->
+                                    val annotated = remember(quoteLine, strongColor, codeBackground, linkColor) {
+                                        buildFeedbackAnnotatedString(
+                                            nodes = quoteLine,
+                                            strongColor = strongColor,
+                                            codeBackground = codeBackground,
+                                            linkColor = linkColor,
+                                        )
+                                    }
+                                    Text(
+                                        text = annotated,
+                                        style = bodyStyle.copy(fontSize = 12.5.sp, lineHeight = 19.sp),
+                                        color = palette.inkSecondary,
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    is FeedbackMarkdownBlock.CodeBlock -> {
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(8.dp),
+                            color = codeBackground,
+                            border = BorderStroke(1.dp, palette.hairline),
+                        ) {
+                            Text(
+                                text = block.code,
+                                style = MaterialTheme.typography.bodySmall.copy(
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 12.sp,
+                                    lineHeight = 18.sp,
+                                ),
+                                color = palette.ink,
+                                modifier = Modifier
+                                    .horizontalScroll(rememberScrollState())
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                            )
+                        }
+                    }
+
+                    FeedbackMarkdownBlock.Divider -> {
+                        HorizontalDivider(
+                            thickness = 1.dp,
+                            color = palette.hairline,
+                            modifier = Modifier.padding(vertical = 3.dp),
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun buildFeedbackAnnotatedString(
+    nodes: List<FeedbackInlineNode>,
+    strongColor: Color,
+    codeBackground: Color,
+    linkColor: Color,
+): AnnotatedString = buildAnnotatedString {
+    appendFeedbackInlineNodes(
+        nodes = nodes,
+        strongColor = strongColor,
+        codeBackground = codeBackground,
+        linkColor = linkColor,
+    )
+}
+
+private fun AnnotatedString.Builder.appendFeedbackInlineNodes(
+    nodes: List<FeedbackInlineNode>,
+    strongColor: Color,
+    codeBackground: Color,
+    linkColor: Color,
+) {
+    for (node in nodes) {
+        when (node) {
+            is FeedbackInlineNode.Text -> append(node.text)
+            is FeedbackInlineNode.Bold -> {
+                withStyle(SpanStyle(fontWeight = FontWeight.Bold, color = strongColor)) {
+                    appendFeedbackInlineNodes(node.children, strongColor, codeBackground, linkColor)
+                }
+            }
+            is FeedbackInlineNode.Italic -> {
+                withStyle(SpanStyle(fontStyle = FontStyle.Italic)) {
+                    appendFeedbackInlineNodes(node.children, strongColor, codeBackground, linkColor)
+                }
+            }
+            is FeedbackInlineNode.Code -> {
+                withStyle(
+                    SpanStyle(
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = strongColor,
+                        background = codeBackground,
+                    ),
+                ) {
+                    append(" ")
+                    append(node.text)
+                    append(" ")
+                }
+            }
+            is FeedbackInlineNode.Link -> {
+                withLink(
+                    LinkAnnotation.Url(
+                        url = node.url,
+                        styles = TextLinkStyles(
+                            style = SpanStyle(
+                                color = linkColor,
+                                fontWeight = FontWeight.SemiBold,
+                                textDecoration = TextDecoration.Underline,
+                            ),
+                        ),
+                    ),
+                ) {
+                    append(node.label)
+                }
             }
         }
     }

@@ -1,5 +1,9 @@
 package io.github.oinzc.flamecontractor.core.storage
 
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -153,5 +157,87 @@ class OfficialSparkLitStoreTest {
         assertNull(OfficialSparkLitStore.globalOrNull())
         OfficialSparkLitStore.attachGlobal(store)
         assertTrue(OfficialSparkLitStore.globalOrNull() === store)
+    }
+
+    @Test
+    fun concurrentWritesPersistLatestSnapshotInOrderWithoutLosingUpdates() {
+        val firstEntered = CountDownLatch(1)
+        val allowFirstFinish = CountDownLatch(1)
+        val persistCalls = AtomicInteger(0)
+        val persisted = CopyOnWriteArrayList<Map<String, OfficialSparkLitRecord>>()
+        val store = OfficialSparkLitStore(
+            onPersist = { snapshot ->
+                val callNo = persistCalls.incrementAndGet()
+                if (callNo == 1) {
+                    firstEntered.countDown()
+                    allowFirstFinish.await(3, TimeUnit.SECONDS)
+                }
+                persisted.add(snapshot)
+            },
+        )
+
+        val tA = Thread {
+            store.recordScanResults(
+                accountId = "acct_a",
+                businessDate = "2026-12-06",
+                updates = mapOf("ta1" to true),
+                scannedAtEpochMs = 1_000L,
+            )
+        }
+        val tB = Thread {
+            assertTrue(firstEntered.await(3, TimeUnit.SECONDS))
+            store.recordScanResults(
+                accountId = "acct_b",
+                businessDate = "2026-12-06",
+                updates = mapOf("tb1" to true),
+                scannedAtEpochMs = 2_000L,
+            )
+        }
+        tA.start()
+        tB.start()
+        assertTrue(firstEntered.await(3, TimeUnit.SECONDS))
+        // 等待 B 完成内存写入并阻塞在 persistLock 上，再放行 A
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
+        while (!store.records.value.containsKey("tb1") && System.nanoTime() < deadline) {
+            Thread.yield()
+        }
+        assertTrue(store.records.value.containsKey("tb1"))
+        allowFirstFinish.countDown()
+        tA.join(3_000)
+        tB.join(3_000)
+
+        // 最终持久化快照必须同时包含 ta1 和 tb1，绝不可被 A 的旧快照覆盖
+        val lastPersisted = persisted.last()
+        assertEquals(setOf("ta1", "tb1"), lastPersisted.keys)
+    }
+
+    @Test
+    fun preservesTwoDayExtremeTimezoneSpreadAcrossAccountsAndPurgesOver48Hours() {
+        val store = OfficialSparkLitStore()
+        // UTC-12 与 UTC+14 最大可差 2 个自然日，但采集时间仅差 10 分钟
+        val baseTs = 1_765_000_000_000L
+        store.recordScanResults(
+            accountId = "acct_west",
+            businessDate = "2026-12-04",
+            updates = mapOf("tw" to true),
+            scannedAtEpochMs = baseTs,
+        )
+        store.recordScanResults(
+            accountId = "acct_east",
+            businessDate = "2026-12-06",
+            updates = mapOf("te" to true),
+            scannedAtEpochMs = baseTs + 600_000L,
+        )
+        assertTrue(store.isOfficiallyLitToday("tw", "2026-12-04"))
+        assertTrue(store.isOfficiallyLitToday("te", "2026-12-06"))
+
+        // 超过 48 小时的跨账号记录即便日期差 <= 2 天也会被按年龄清理
+        store.recordScanResults(
+            accountId = "acct_east",
+            businessDate = "2026-12-06",
+            updates = mapOf("te" to true),
+            scannedAtEpochMs = baseTs + 49L * 60L * 60L * 1000L,
+        )
+        assertNull(store.records.value["tw"])
     }
 }

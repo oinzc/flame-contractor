@@ -10,6 +10,7 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import androidx.annotation.RequiresApi
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
@@ -166,6 +167,19 @@ class LoginKeepAliveService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        timeoutJob?.cancel()
+        timeoutJob = null
+        stopSelfSafely(startId)
+    }
+
+    @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+    override fun onTimeout(startId: Int) {
+        timeoutJob?.cancel()
+        timeoutJob = null
+        stopSelfSafely(startId)
+    }
+
     private fun armAutoStopTimeout() {
         timeoutJob?.cancel()
         timeoutJob = serviceScope.launch {
@@ -174,11 +188,15 @@ class LoginKeepAliveService : Service() {
         }
     }
 
-    private fun stopSelfSafely() {
+    private fun stopSelfSafely(startId: Int? = null) {
         runCatching {
             ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         }
-        stopSelf()
+        if (startId != null) {
+            stopSelf(startId)
+        } else {
+            stopSelf()
+        }
     }
 
     private fun ensureChannel() {

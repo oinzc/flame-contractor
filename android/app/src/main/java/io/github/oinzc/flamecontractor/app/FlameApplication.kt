@@ -1,9 +1,9 @@
 package io.github.oinzc.flamecontractor.app
 
 import android.app.Application
+import android.os.SystemClock
 import android.util.Log
 import androidx.room.withTransaction
-import io.github.oinzc.flamecontractor.core.account.PendingProfileCleanupStore
 import io.github.oinzc.flamecontractor.core.diagnostics.SystemBackgroundDiagnosticsCollector
 import io.github.oinzc.flamecontractor.core.notify.LocalNotifier
 import io.github.oinzc.flamecontractor.core.notify.UrgentCategory
@@ -17,17 +17,16 @@ import io.github.oinzc.flamecontractor.data.db.JobStatus
 import io.github.oinzc.flamecontractor.data.db.SendJobDao
 import io.github.oinzc.flamecontractor.data.db.ScanRunDao
 import io.github.oinzc.flamecontractor.domain.SendGuard
-import io.github.oinzc.flamecontractor.execution.ExecutionForegroundService
 import io.github.oinzc.flamecontractor.execution.ExecutionMutex
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 
 /**
  * 应用入口：
- * - 在任何 WebView 初始化前执行待清理非默认 Profile 延迟销毁；
  * - 懒加载创建 [AppContainer] 并向后台服务注入共享数据库实例；
  * - 确保通知通道注册；
  * - 在 IO 协程执行冷启动僵尸单收敛（`SENDING`/`CONFIRMING` 必转 `UNKNOWN_REQUIRES_REVIEW`），
@@ -38,50 +37,77 @@ class FlameApplication : Application() {
     val container: AppContainer by lazy { AppContainer(this) }
 
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val recoveryLock = Any()
+    private var recoveryJob: Job? = null
+    private var lastRecoveryStartedAt: Long? = null
+    private var lastFailureWasLockContention: Boolean = false
 
     override fun onCreate() {
         super.onCreate()
-        // 必须抢在任何 WebView 或后台执行服务初始化之前销毁待清理的已删除账号 Profile
-        try {
-            PendingProfileCleanupStore(this).cleanupPendingProfiles()
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (exc: Throwable) {
-            Log.w(TAG, "Pending profile cleanup failed: ${exc.javaClass.simpleName}")
+        requestColdStartRecovery()
+        appScope.launch {
+            runStartupMaintenance("startup_update_work") {
+                val manager = container.appUpdateManager
+                manager.handleUpgradeCompletedIfNeeded()
+                manager.cleanupStaleApks()
+                val updateState = manager.state.value
+                AppUpdateScheduler.syncPeriodicWork(this@FlameApplication, updateState.autoCheckEnabled, updateState.isConfigured)
+                container.syncAppUpdatePreDownloadWork(updateState)
+            }
+        }
+    }
+
+    internal fun requestColdStartRecovery() = synchronized(recoveryLock) {
+        val gate = ProcessSessionRuntime.coldStartRecoveryGate
+        val now = SystemClock.elapsedRealtime()
+        val inCooldown = lastRecoveryStartedAt?.let { now - it < RECOVERY_RETRY_COOLDOWN_MS } == true
+        val canBypassCooldown = lastFailureWasLockContention && !ExecutionMutex.isAnyLocked()
+        if (gate.isReady || recoveryJob?.isActive == true || (inCooldown && !canBypassCooldown)) {
+            return@synchronized
         }
 
-        val appContainer = container
-        ExecutionForegroundService.attachDatabase(appContainer.database)
-        appContainer.localNotifier.ensureChannels()
-        appContainer.appUpdateManager.handleUpgradeCompletedIfNeeded()
-        val updateState = appContainer.appUpdateManager.state.value
-        AppUpdateScheduler.syncPeriodicWork(this, updateState.autoCheckEnabled, updateState.isConfigured)
-        appContainer.syncAppUpdatePreDownloadWork(updateState)
-
-        appScope.launch {
-            var recoverySucceeded = false
-            try {
-                SystemBackgroundDiagnosticsCollector.captureProcessStartSnapshot(applicationContext)
-                val token = ExecutionMutex.acquireSession(
-                    COLD_START_OWNER, timeoutMs = 60_000L, allowDuringInstallHandoff = true,
-                )
-                val recoveryReport = if (token != null) {
-                    try {
-                        performColdStartRecovery(database = appContainer.database).also { recoverySucceeded = true }
-                    } finally {
-                        ExecutionMutex.releaseSession(token)
+        lastRecoveryStartedAt = now
+        lastFailureWasLockContention = false
+        gate.beginRetry()
+        recoveryJob = appScope.launch {
+            var sawLockContention = false
+            val recoveryReport = gate.recover(
+                retryDelaysMs = listOf(250L, 1_000L),
+                onFailure = { ex ->
+                    if (ExecutionMutex.isAnyLocked() || ex is IllegalStateException) {
+                        sawLockContention = true
                     }
-                } else {
-                    // Fail closed rather than treating a skipped recovery as successful.
-                    ColdStartRecoveryReport()
+                    Log.w(TAG, "Cold-start recovery attempt failed: ${ex.javaClass.simpleName}")
+                },
+            ) {
+                val database = container.database
+                ExecutionMutex.withColdStartRecoveryLock(COLD_START_OWNER) {
+                    performColdStartRecovery(database)
                 }
+            }
+            if (recoveryReport == null) {
+                synchronized(recoveryLock) {
+                    lastFailureWasLockContention = sawLockContention
+                }
+                return@launch
+            }
+            synchronized(recoveryLock) {
+                lastFailureWasLockContention = false
+            }
 
-                // Release before optional notifications/rescheduling; failure stays closed to business execution.
-                ProcessSessionRuntime.coldStartRecoveryGate.complete(recoverySucceeded)
-                appContainer.wakeSelfTestManager.inspectAndReconcile(
+            runStartupMaintenance("startup_reschedule") {
+                container.scheduleCoordinator.ensureSafetyNetPeriodicWork()
+                container.scheduleCoordinator.rescheduleAll(source = "app_cold_start")
+            }
+            runStartupMaintenance("startup_diagnostics") {
+                SystemBackgroundDiagnosticsCollector.captureProcessStartSnapshot(applicationContext)
+                container.wakeSelfTestManager.inspectAndReconcile(
                     wasForceStopped = SystemBackgroundDiagnosticsCollector.wasForceStoppedOnLastStart,
                 )
-
+            }
+            runStartupMaintenance("startup_unknown_alerts") {
+                val notifier = container.localNotifier
+                notifier.ensureChannels()
                 for (alert in recoveryReport.unknownAlerts) {
                     val isMultiAccount = recoveryReport.totalAccountCount > 1 ||
                         alert.accountId != DEFAULT_ACCOUNT_ID
@@ -95,23 +121,25 @@ class FlameApplication : Application() {
                         accountDisplayName = alert.displayName,
                         isMultiAccount = isMultiAccount,
                     )
-                    appContainer.localNotifier.notifyUrgentAlert(
+                    notifier.notifyUrgentAlert(
                         category = UrgentCategory.UNKNOWN_REQUIRES_REVIEW,
                         title = title,
                         body = body,
                         accountId = alert.accountId,
                     )
                 }
-
-                appContainer.scheduleCoordinator.ensureSafetyNetPeriodicWork()
-                appContainer.scheduleCoordinator.rescheduleAll(source = "app_cold_start")
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (exc: Throwable) {
-                Log.w(TAG, "Cold-start recovery failed: ${exc.javaClass.simpleName}")
-            } finally {
-                ProcessSessionRuntime.coldStartRecoveryGate.complete(recoverySucceeded)
             }
+        }
+        Unit
+    }
+
+    private suspend fun runStartupMaintenance(event: String, block: suspend () -> Unit) {
+        try {
+            block()
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (ex: Exception) {
+            Log.w(TAG, "$event failed: ${ex.javaClass.simpleName}")
         }
     }
 
@@ -130,6 +158,7 @@ class FlameApplication : Application() {
     companion object {
         private const val TAG = "FlameApplication"
         private const val COLD_START_OWNER = "app_cold_start"
+        private const val RECOVERY_RETRY_COOLDOWN_MS = 30_000L
         private const val FALLBACK_DEFAULT_ACCOUNT_NAME = "默认抖音号"
 
         internal suspend fun performColdStartRecovery(

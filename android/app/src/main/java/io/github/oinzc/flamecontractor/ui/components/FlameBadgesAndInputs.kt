@@ -9,6 +9,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -48,12 +49,15 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -66,6 +70,16 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import io.github.oinzc.flamecontractor.ui.theme.FlameThemeTokens
+import io.github.oinzc.flamecontractor.ui.theme.liquidglass.LiquidGlassDefaults
+import io.github.oinzc.flamecontractor.ui.theme.liquidglass.LiquidGlassRollingCounter
+import io.github.oinzc.flamecontractor.ui.theme.liquidglass.LiquidGlassScrollableFilterRow
+import io.github.oinzc.flamecontractor.ui.theme.liquidglass.LocalLiquidGlassBackdrop
+import io.github.oinzc.flamecontractor.ui.theme.liquidglass.blur
+import io.github.oinzc.flamecontractor.ui.theme.liquidglass.drawLiquidBackdrop
+import io.github.oinzc.flamecontractor.ui.theme.liquidglass.lens
+import io.github.oinzc.flamecontractor.ui.theme.liquidglass.liquidGlassRimOverlay
+import io.github.oinzc.flamecontractor.ui.theme.liquidglass.rememberAmbientFlameBackdrop
+import io.github.oinzc.flamecontractor.ui.theme.liquidglass.vibrancy
 
 @Immutable
 data class FlameFilterChipItem(
@@ -172,12 +186,13 @@ fun FlameStreakBadge(
                 tint = semantics.sparkGold,
                 modifier = Modifier.size(13.dp),
             )
-            Text(
+            LiquidGlassRollingCounter(
                 text = labelText,
-                style = MaterialTheme.typography.labelMedium,
-                fontWeight = FontWeight.Bold,
-                maxLines = 1,
-                softWrap = false,
+                style = MaterialTheme.typography.labelMedium.copy(
+                    fontWeight = FontWeight.Bold,
+                    fontFeatureSettings = "tnum",
+                ),
+                color = semantics.sparkGold,
             )
         }
     }
@@ -252,13 +267,10 @@ fun FlameOfficialSparkBadge(
                             tint = palette.inkTertiary,
                             modifier = Modifier.size(13.dp),
                         )
-                        Text(
+                        LiquidGlassRollingCounter(
                             text = "${sparkDays}天",
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.SemiBold,
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
                             color = palette.inkSecondary,
-                            maxLines = 1,
-                            softWrap = false,
                         )
                         Text(
                             text = "·",
@@ -296,12 +308,10 @@ fun FlameOfficialSparkBadge(
                             tint = semantics.sparkGold,
                             modifier = Modifier.size(13.dp),
                         )
-                        Text(
+                        LiquidGlassRollingCounter(
                             text = "${sparkDays}天",
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.Bold,
-                            maxLines = 1,
-                            softWrap = false,
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                            color = semantics.sparkGold,
                         )
                         if (litToday == true) {
                             Text(
@@ -543,49 +553,19 @@ fun FlameFilterChipRow(
     onSelect: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val palette = FlameThemeTokens.palette
-    LazyRow(
-        modifier = modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-        contentPadding = PaddingValues(horizontal = 0.dp),
-    ) {
-        items(items = items, key = { it.key }) { item ->
-            val selected = item.key == selectedKey
-            val containerColor by animateColorAsState(
-                targetValue = if (selected) palette.monoCtaContainer else palette.surface,
-                animationSpec = tween(durationMillis = 160, easing = FastOutSlowInEasing),
-                label = "filter_chip_bg",
-            )
-            val contentColor by animateColorAsState(
-                targetValue = if (selected) palette.monoCtaContent else palette.inkSecondary,
-                animationSpec = tween(durationMillis = 160, easing = FastOutSlowInEasing),
-                label = "filter_chip_fg",
-            )
-            val borderColor by animateColorAsState(
-                targetValue = if (selected) palette.monoCtaContainer else palette.hairline,
-                animationSpec = tween(durationMillis = 160, easing = FastOutSlowInEasing),
-                label = "filter_chip_border",
-            )
+    if (items.isEmpty()) return
+    val options = remember(items) {
+        items.map { item ->
             val text = if (item.count != null) "${item.label} ${item.count}" else item.label
-
-            Surface(
-                onClick = { onSelect(item.key) },
-                shape = RoundedCornerShape(999.dp),
-                color = containerColor,
-                contentColor = contentColor,
-                border = BorderStroke(1.dp, borderColor),
-            ) {
-                Text(
-                    text = text,
-                    style = MaterialTheme.typography.labelMedium,
-                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                    maxLines = 1,
-                    softWrap = false,
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
-                )
-            }
+            item.key to text
         }
     }
+    LiquidGlassScrollableFilterRow(
+        options = options,
+        selected = selectedKey,
+        onSelect = onSelect,
+        modifier = modifier,
+    )
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -603,13 +583,20 @@ fun FlameModalSheet(
 ) {
     val palette = FlameThemeTokens.palette
     val isDark = FlameThemeTokens.isDark
+    val heatmap = FlameThemeTokens.heatmapColors
     val layout = LocalFlameWindowLayout.current
     val screenHeightDp = LocalConfiguration.current.screenHeightDp
+    val sheetBackdrop = rememberAmbientFlameBackdrop(
+        isDark = isDark,
+        baseColor = palette.surface,
+        accentColor = heatmap.accent,
+    )
 
     if (layout.useCenterDialogForSheets) {
         val maxDialogHeight = (screenHeightDp * 0.86f).dp
         val dialogHorizontalPadding = if (layout.isShortLandscape) 20.dp else 24.dp
         val dialogVerticalPadding = if (layout.isShortLandscape) 12.dp else 20.dp
+        val dialogShape = RoundedCornerShape(24.dp)
         val showHeader = !title.isNullOrBlank() ||
             !subtitle.isNullOrBlank() ||
             trailingHeader != null ||
@@ -623,86 +610,117 @@ fun FlameModalSheet(
                 dismissOnBackPress = dismissOnBackPress,
             ),
         ) {
-            Surface(
-                modifier = Modifier
-                    .imePadding()
-                    .padding(horizontal = dialogHorizontalPadding, vertical = dialogVerticalPadding)
-                    .widthIn(max = maxDialogWidth)
-                    .fillMaxWidth()
-                    .heightIn(max = maxDialogHeight),
-                shape = RoundedCornerShape(24.dp),
-                color = palette.surface,
-                contentColor = palette.ink,
-                border = BorderStroke(1.dp, palette.hairlineStrong),
-                shadowElevation = if (isDark) 18.dp else 14.dp,
-                tonalElevation = 0.dp,
-            ) {
-                Column(
+            CompositionLocalProvider(LocalLiquidGlassBackdrop provides sheetBackdrop) {
+                Box(
                     modifier = Modifier
+                        .imePadding()
+                        .padding(horizontal = dialogHorizontalPadding, vertical = dialogVerticalPadding)
+                        .widthIn(max = maxDialogWidth)
                         .fillMaxWidth()
-                        .padding(
-                            horizontal = if (layout.isShortLandscape) 18.dp else 22.dp,
-                            vertical = if (layout.isShortLandscape) 14.dp else 20.dp,
-                        ),
+                        .heightIn(max = maxDialogHeight)
+                        .drawLiquidBackdrop(
+                            backdrop = sheetBackdrop,
+                            shape = { dialogShape },
+                            effects = {
+                                vibrancy()
+                                blur(18.dp.toPx())
+                                lens(
+                                    refractionHeight = 14.dp.toPx(),
+                                    refractionAmount = 16.dp.toPx(),
+                                    depthEffect = false,
+                                    chromaticAberration = true,
+                                    chromaticStrength = 0.55f,
+                                )
+                            },
+                            highlight = { LiquidGlassDefaults.highlight(isDark, intensity = 0.88f) },
+                            shadow = { LiquidGlassDefaults.shadow(isDark, elevationDp = if (isDark) 20.dp else 16.dp) },
+                            innerShadow = { LiquidGlassDefaults.innerShadow(isDark) },
+                            onDrawSurface = {
+                                drawRect(palette.surface.copy(alpha = if (isDark) 0.90f else 0.93f))
+                                drawRect(
+                                    brush = Brush.verticalGradient(
+                                        colors = listOf(
+                                            Color.White.copy(alpha = if (isDark) 0.08f else 0.45f),
+                                            Color.Transparent,
+                                        ),
+                                        endY = 48.dp.toPx(),
+                                    ),
+                                )
+                            },
+                            onDrawFallbackSurface = {
+                                drawRect(palette.surface.copy(alpha = if (isDark) 0.96f else 0.98f))
+                            },
+                        )
+                        .liquidGlassRimOverlay(shape = dialogShape, isDark = isDark),
                 ) {
-                    if (showHeader) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        ) {
-                            Column(
-                                modifier = Modifier.weight(1f),
-                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(
+                                horizontal = if (layout.isShortLandscape) 18.dp else 22.dp,
+                                vertical = if (layout.isShortLandscape) 14.dp else 20.dp,
+                            ),
+                    ) {
+                        if (showHeader) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
                             ) {
-                                if (!title.isNullOrBlank()) {
-                                    Text(
-                                        text = title,
-                                        style = if (layout.isShortLandscape) {
-                                            MaterialTheme.typography.titleMedium
-                                        } else {
-                                            MaterialTheme.typography.titleLarge
-                                        },
-                                        color = palette.ink,
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
-                                if (!subtitle.isNullOrBlank()) {
-                                    Text(
-                                        text = subtitle,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = palette.inkSecondary,
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
-                            }
-                            trailingHeader?.invoke()
-                            if (showCloseButton) {
-                                Surface(
-                                    onClick = onDismissRequest,
-                                    modifier = Modifier.size(34.dp),
-                                    shape = CircleShape,
-                                    color = palette.surfaceSubtle,
-                                    contentColor = palette.inkSecondary,
-                                    border = BorderStroke(1.dp, palette.hairline),
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp),
                                 ) {
-                                    Box(contentAlignment = Alignment.Center) {
-                                        Icon(
-                                            imageVector = Icons.Outlined.Close,
-                                            contentDescription = "关闭",
-                                            modifier = Modifier.size(17.dp),
+                                    if (!title.isNullOrBlank()) {
+                                        Text(
+                                            text = title,
+                                            style = if (layout.isShortLandscape) {
+                                                MaterialTheme.typography.titleMedium
+                                            } else {
+                                                MaterialTheme.typography.titleLarge
+                                            },
+                                            color = palette.ink,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                    if (!subtitle.isNullOrBlank()) {
+                                        Text(
+                                            text = subtitle,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = palette.inkSecondary,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
                                         )
                                     }
                                 }
+                                trailingHeader?.invoke()
+                                if (showCloseButton) {
+                                    Surface(
+                                        onClick = onDismissRequest,
+                                        modifier = Modifier
+                                            .size(34.dp)
+                                            .liquidGlassRimOverlay(shape = CircleShape, isDark = isDark),
+                                        shape = CircleShape,
+                                        color = palette.surfaceSubtle.copy(alpha = if (isDark) 0.80f else 0.88f),
+                                        contentColor = palette.inkSecondary,
+                                    ) {
+                                        Box(contentAlignment = Alignment.Center) {
+                                            Icon(
+                                                imageVector = Icons.Outlined.Close,
+                                                contentDescription = "关闭",
+                                                modifier = Modifier.size(17.dp),
+                                            )
+                                        }
+                                    }
+                                }
                             }
+                            Spacer(modifier = Modifier.height(if (layout.isShortLandscape) 10.dp else 12.dp))
+                            HorizontalDivider(thickness = 1.dp, color = palette.hairline)
+                            Spacer(modifier = Modifier.height(if (layout.isShortLandscape) 10.dp else 12.dp))
                         }
-                        Spacer(modifier = Modifier.height(if (layout.isShortLandscape) 10.dp else 12.dp))
-                        HorizontalDivider(thickness = 1.dp, color = palette.hairline)
-                        Spacer(modifier = Modifier.height(if (layout.isShortLandscape) 10.dp else 12.dp))
+                        content()
                     }
-                    content()
                 }
             }
         }
@@ -717,6 +735,7 @@ fun FlameModalSheet(
         },
     )
     val maxSheetHeight = (screenHeightDp * 0.88f).dp
+    val bottomSheetShape = RoundedCornerShape(topStart = 26.dp, topEnd = 26.dp)
 
     ModalBottomSheet(
         onDismissRequest = onDismissRequest,
@@ -724,71 +743,107 @@ fun FlameModalSheet(
         properties = ModalBottomSheetProperties(
             shouldDismissOnBackPress = dismissOnBackPress,
         ),
-        shape = RoundedCornerShape(topStart = 26.dp, topEnd = 26.dp),
-        containerColor = palette.surface,
+        shape = bottomSheetShape,
+        containerColor = Color.Transparent,
         contentColor = palette.ink,
         scrimColor = Color.Black.copy(alpha = if (isDark) 0.62f else 0.36f),
         contentWindowInsets = { WindowInsets(0, 0, 0, 0) },
-        dragHandle = {
-            Box(
+        dragHandle = null,
+    ) {
+        CompositionLocalProvider(LocalLiquidGlassBackdrop provides sheetBackdrop) {
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(top = 10.dp, bottom = 6.dp),
-                contentAlignment = Alignment.Center,
+                    .heightIn(max = maxSheetHeight)
+                    .drawLiquidBackdrop(
+                        backdrop = sheetBackdrop,
+                        shape = { bottomSheetShape },
+                        effects = {
+                            vibrancy()
+                            blur(18.dp.toPx())
+                            lens(
+                                refractionHeight = 14.dp.toPx(),
+                                refractionAmount = 16.dp.toPx(),
+                                depthEffect = false,
+                                chromaticAberration = true,
+                                chromaticStrength = 0.55f,
+                            )
+                        },
+                        highlight = { LiquidGlassDefaults.highlight(isDark, intensity = 0.90f) },
+                        innerShadow = { LiquidGlassDefaults.innerShadow(isDark) },
+                        onDrawSurface = {
+                            drawRect(palette.surface.copy(alpha = if (isDark) 0.91f else 0.94f))
+                            drawRect(
+                                brush = Brush.verticalGradient(
+                                    colors = listOf(
+                                        Color.White.copy(alpha = if (isDark) 0.09f else 0.50f),
+                                        Color.Transparent,
+                                    ),
+                                    endY = 44.dp.toPx(),
+                                ),
+                            )
+                        },
+                        onDrawFallbackSurface = {
+                            drawRect(palette.surface.copy(alpha = if (isDark) 0.97f else 0.99f))
+                        },
+                    )
+                    .liquidGlassRimOverlay(shape = bottomSheetShape, isDark = isDark)
+                    .imePadding()
+                    .navigationBarsPadding()
+                    .padding(start = 18.dp, end = 18.dp, top = 10.dp, bottom = 18.dp),
             ) {
                 Box(
                     modifier = Modifier
-                        .size(width = 36.dp, height = 4.dp)
-                        .clip(RoundedCornerShape(999.dp))
-                        .background(palette.hairlineStrong),
-                )
-            }
-        },
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(max = maxSheetHeight)
-                .imePadding()
-                .navigationBarsPadding()
-                .padding(start = 18.dp, end = 18.dp, top = 4.dp, bottom = 18.dp),
-        ) {
-            if (!title.isNullOrBlank() || !subtitle.isNullOrBlank() || trailingHeader != null) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        .fillMaxWidth()
+                        .padding(bottom = 10.dp),
+                    contentAlignment = Alignment.Center,
                 ) {
-                    Column(
-                        modifier = Modifier.weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(2.dp),
-                    ) {
-                        if (!title.isNullOrBlank()) {
-                            Text(
-                                text = title,
-                                style = MaterialTheme.typography.titleLarge,
-                                color = palette.ink,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                        if (!subtitle.isNullOrBlank()) {
-                            Text(
-                                text = subtitle,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = palette.inkSecondary,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                    }
-                    trailingHeader?.invoke()
+                    Box(
+                        modifier = Modifier
+                            .size(width = 38.dp, height = 4.dp)
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(
+                                if (isDark) Color.White.copy(alpha = 0.24f) else Color(0xFF111318).copy(alpha = 0.16f),
+                            ),
+                    )
                 }
-                Spacer(modifier = Modifier.height(12.dp))
-                HorizontalDivider(thickness = 1.dp, color = palette.hairline)
-                Spacer(modifier = Modifier.height(12.dp))
+                if (!title.isNullOrBlank() || !subtitle.isNullOrBlank() || trailingHeader != null) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            if (!title.isNullOrBlank()) {
+                                Text(
+                                    text = title,
+                                    style = MaterialTheme.typography.titleLarge,
+                                    color = palette.ink,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            if (!subtitle.isNullOrBlank()) {
+                                Text(
+                                    text = subtitle,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = palette.inkSecondary,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                        trailingHeader?.invoke()
+                    }
+                    Spacer(modifier = Modifier.height(12.dp))
+                    HorizontalDivider(thickness = 1.dp, color = palette.hairline)
+                    Spacer(modifier = Modifier.height(12.dp))
+                }
+                content()
             }
-            content()
         }
     }
 }

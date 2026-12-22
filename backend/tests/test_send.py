@@ -425,8 +425,10 @@ def test_bubble_evidence_upgrades_unknown_to_succeeded(settings):
     from tests.fakes import FakePage
 
     class BubblePage(FakePage):
-        async def wait_for_function(self, _script, arg=None, timeout=None):
-            return True  # 模拟消息列表已出现目标文本
+        async def press_key(self, key):
+            await super().press_key(key)
+            if key == "Enter":
+                self.outgoing_text_bubbles.append(("message-1", self.editor_text))
 
     app = make_app(
         settings,

@@ -113,72 +113,62 @@ def target_snapshot(target: Any) -> dict[str, Any]:
     }
 
 
+class ScanTargetIndex:
+    """Index active targets for a scan, keeping identity and title ambiguity."""
+
+    def __init__(self, targets: Iterable[dict[str, Any]]) -> None:
+        self._by_conversation: dict[str, dict[str, Any] | None] = {}
+        self._by_user: dict[str, dict[str, Any] | None] = {}
+        self._by_title: dict[tuple[str, str | None], dict[str, Any] | None] = {}
+        self._all_by_title: dict[str, dict[str, Any] | None] = {}
+        self._titles_with_user_id: set[str] = set()
+        for target in targets:
+            conversation_id = _target_value(target, "platformConversationId")
+            user_id = _target_value(target, "platformUserId")
+            title = _target_value(target, "title")
+            kind = _target_value(target, "conversationType")
+            if conversation_id:
+                self._put(self._by_conversation, conversation_id, target)
+            if user_id and kind != "group":
+                self._put(self._by_user, user_id, target)
+                if title:
+                    self._titles_with_user_id.add(title)
+            # A stored conversation ID has to be present in the scan to match it.
+            if title and not conversation_id:
+                self._put(self._by_title, (title, kind or None), target)
+                self._put(self._all_by_title, title, target)
+
+    @staticmethod
+    def _put(index: dict, key, target: dict[str, Any]) -> None:
+        index[key] = target if key not in index else None
+
+    def match(self, entry: dict[str, Any]) -> dict[str, Any] | None:
+        conversation_id = _clean_text(entry.get("platform_conversation_id"))
+        kind = _clean_text(entry.get("conversation_type"))
+        user_id = _clean_text(entry.get("platform_user_id")) if kind != "group" else None
+        title = _clean_text(entry.get("title"))
+
+        if conversation_id in self._by_conversation:
+            return self._by_conversation[conversation_id]
+        if user_id in self._by_user:
+            return self._by_user[user_id]
+        if not title or (user_id and title in self._titles_with_user_id):
+            return None
+
+        if kind is None:
+            return self._all_by_title.get(title)
+        typed = (title, kind)
+        untyped = (title, None)
+        if typed in self._by_title and untyped in self._by_title:
+            return None
+        return self._by_title.get(typed, self._by_title.get(untyped))
+
+
 def match_scan_entry_to_target(
     entry: dict[str, Any], targets: Iterable[dict[str, Any]]
 ) -> dict[str, Any] | None:
-    """Match one scan row using stable identity first, then exact nickname.
-
-    A stable identity mismatch blocks the nickname fallback for that target.  A
-    nickname is only a strict equality fallback; no fuzzy or contains matching
-    is allowed.  Group conversations use their conversation ID and never a
-    user ID.
-    """
-
-    entry_user_id = _clean_text(entry.get("platform_user_id"))
-    entry_conversation_id = _clean_text(entry.get("platform_conversation_id"))
-    entry_type = entry.get("conversation_type")
-    entry_title = _clean_text(entry.get("title"))
-    targets_list = list(targets)
-
-    if entry_conversation_id:
-        for target in targets_list:
-            if _target_value(target, "platformConversationId") == entry_conversation_id:
-                return target
-        # An unbound group target may still be safely connected by its exact
-        # name so the scan can hydrate its conversation ID.  If another
-        # same-named target already owns a different ID, keep it unresolved.
-
-    if entry_user_id:
-        for target in targets_list:
-            if _target_value(target, "platformUserId") == entry_user_id:
-                return target
-        # A user ID is a stronger fact than a name.  Do not fall back to a
-        # same-named target that already owns another stable user ID.
-        if entry_title:
-            for target in targets_list:
-                if (
-                    _target_value(target, "title") == entry_title
-                    and _target_value(target, "platformUserId")
-                ):
-                    return None
-
-    if not entry_title:
-        return None
-
-    for target in targets_list:
-        if _target_value(target, "title") != entry_title:
-            continue
-        target_type = target.get("conversationType")
-        if target_type is None:
-            target_type = _target_value(target, "conversationType")
-        if target_type and entry_type and target_type != entry_type:
-            continue
-        target_user_id = _target_value(target, "platformUserId")
-        target_conversation_id = _target_value(target, "platformConversationId")
-        if target_user_id and entry_user_id:
-            # Mismatched stable user IDs were handled above; keep this guard
-            # explicit for readability and future callers.
-            if target_user_id != entry_user_id:
-                continue
-        if target_conversation_id and entry_conversation_id:
-            if target_conversation_id != entry_conversation_id:
-                continue
-        if target_conversation_id and entry_conversation_id is None:
-            # A saved group ID must be present in the scan before it can be
-            # considered the same conversation; a same-named row is unsafe.
-            continue
-        return target
-    return None
+    """Resolve one observation by stable identity or exact unambiguous title."""
+    return ScanTargetIndex(targets).match(entry)
 
 
 def _has_official_spark(entry: dict[str, Any]) -> bool:
@@ -238,13 +228,14 @@ def build_reconciliation(
     """
 
     targets = [target for target in targets_before_scan if isinstance(target, dict)]
+    index = ScanTargetIndex(targets)
     scan_entries = [entry for entry in entries if isinstance(entry, dict)]
     result = empty_reconciliation()
     result["schemaVersion"] = 1
     matched_ids: set[str] = set()
 
     for entry in scan_entries:
-        matched = match_scan_entry_to_target(entry, targets)
+        matched = index.match(entry)
         current = current_scan_state(entry)
         if matched is None:
             category = "new"

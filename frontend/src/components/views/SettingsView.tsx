@@ -11,10 +11,12 @@ import packageMeta from '../../../package.json'
 import { api, ApiError } from '../../api.ts'
 import {
   getDesktopAutostart,
+  getCloseToTray,
   isTauriDesktop,
   openDesktopDataDir,
   openDesktopExternalUrl,
   setDesktopAutostart,
+  setCloseToTray,
   type DesktopBootstrap,
 } from '../../lib/desktop.ts'
 import {
@@ -28,6 +30,7 @@ import {
 } from '../../lib/links.ts'
 import { getConfiguredFeedbackEndpoint } from '../../lib/feedback.ts'
 import { paginateItems } from '../../lib/pagination.ts'
+import { schedulerDraftFromStatus, syncSchedulerDraft } from '../../lib/schedulerDraft.ts'
 import type { ResolvedTheme, ThemePreference } from '../../lib/theme.ts'
 import {
   MAX_BACKUP_UPLOAD_BYTES,
@@ -40,6 +43,9 @@ import {
 } from '../../lib/workspace.ts'
 import type { AppUpdateController } from '../../hooks/useAppUpdate.ts'
 import type { Account, AuthSessionRead, SchedulerStatus, User } from '../../types.ts'
+import { GlassSwitch } from '../liquid-glass/controls/GlassSwitch.tsx'
+import { GlassSlideToConfirm } from '../liquid-glass/glass-slide-to-confirm.tsx'
+import { FeedbackTabs, type FeedbackTab } from '../shell/FeedbackTabs.tsx'
 import { FeedbackComposer } from '../shell/FeedbackComposer.tsx'
 import { FeedbackThreadsPanel } from '../shell/FeedbackThreadsPanel.tsx'
 import {
@@ -55,14 +61,15 @@ import {
 import { PaginationBar } from '../ui/PaginationBar.tsx'
 import { PillTabs, type PillTabItem } from '../ui/PillTabs.tsx'
 import { StatusPill } from '../ui/StatusPill.tsx'
-import { Switch } from '../ui/Switch.tsx'
 import { ThemeSwitcher } from '../ui/ThemeSwitcher.tsx'
+import { AccountScheduleCard } from './AccountScheduleCard.tsx'
 
 type SettingsTabKey = 'scheduler' | 'security' | 'admin'
 
 export interface SettingsViewProps {
   user: User
   accounts: Account[]
+  selectedAccount: Account | null
   schedulerStatus: SchedulerStatus | null
   desktopBootstrap?: DesktopBootstrap | null
   themePreference: ThemePreference
@@ -78,6 +85,7 @@ export interface SettingsViewProps {
 export function SettingsView({
   user,
   accounts,
+  selectedAccount,
   schedulerStatus,
   desktopBootstrap = null,
   themePreference,
@@ -93,7 +101,7 @@ export function SettingsView({
   const appVersionLabel = formatProjectVersion(desktopBootstrap?.version ?? packageMeta.version)
   const feedbackEndpoint = useMemo(() => getConfiguredFeedbackEndpoint(), [])
   const [tab, setTab] = useState<SettingsTabKey>('scheduler')
-  const [feedbackCardTab, setFeedbackCardTab] = useState<'compose' | 'threads'>('compose')
+  const [feedbackCardTab, setFeedbackCardTab] = useState<FeedbackTab>('compose')
   const [selectedFeedbackIssue, setSelectedFeedbackIssue] = useState<number | null>(null)
   const [copiedRepoUrl, setCopiedRepoUrl] = useState(false)
   const copyRepoTimerRef = useRef<number | null>(null)
@@ -130,10 +138,19 @@ export function SettingsView({
   }
 
   // Scheduler form
-  const [scanInterval, setScanInterval] = useState('6')
-  const [graceMinutes, setGraceMinutes] = useState('30')
-  const [alwaysSend, setAlwaysSend] = useState(false)
-  const [skipOfficialLitToday, setSkipOfficialLitToday] = useState(false)
+  const serverDraft = schedulerDraftFromStatus(schedulerStatus)
+  const [schedulerDraft, setSchedulerDraft] = useState(() => ({
+    server: serverDraft,
+    values: serverDraft,
+  }))
+  const { scanInterval, graceMinutes, alwaysSend, skipOfficialLitToday } = schedulerDraft.values
+  const hasSchedulerStatus = schedulerStatus !== null
+  const {
+    scanInterval: serverScanInterval,
+    graceMinutes: serverGraceMinutes,
+    alwaysSend: serverAlwaysSend,
+    skipOfficialLitToday: serverSkipOfficialLitToday,
+  } = serverDraft
   const [savingScheduler, setSavingScheduler] = useState(false)
   const [togglingPause, setTogglingPause] = useState(false)
   const [barkUrlInput, setBarkUrlInput] = useState('')
@@ -141,6 +158,10 @@ export function SettingsView({
   const [testingBark, setTestingBark] = useState(false)
   const [autostartEnabled, setAutostartEnabled] = useState(false)
   const [togglingAutostart, setTogglingAutostart] = useState(false)
+  const [closeToTray, setTrayPreference] = useState<boolean | null>(null)
+  const [savingTray, setSavingTray] = useState(false)
+  const [trayError, setTrayError] = useState<string | null>(null)
+  const [savingAlerts, setSavingAlerts] = useState(false)
   const [schedulePage, setSchedulePage] = useState(1)
 
   // Profile & password
@@ -164,6 +185,7 @@ export function SettingsView({
 
   // Local backup & restore (.zip / .json)
   const [backupAction, setBackupAction] = useState<'idle' | 'export-zip' | 'export-json' | 'import'>('idle')
+  const [pendingBackupFile, setPendingBackupFile] = useState<File | null>(null)
   const [backupImportResult, setBackupImportResult] = useState<{
     fileName: string
     summary: BackupImportSummaryView
@@ -172,12 +194,27 @@ export function SettingsView({
   const backupFileInputRef = useRef<HTMLInputElement | null>(null)
 
   useEffect(() => {
-    if (!schedulerStatus) return
-    setScanInterval(String(schedulerStatus.autoScanIntervalHours))
-    setGraceMinutes(String(schedulerStatus.fixedTimeGraceMinutes))
-    setAlwaysSend(schedulerStatus.scheduledAlwaysSend)
-    setSkipOfficialLitToday(Boolean(schedulerStatus.scheduledSkipOfficialLitToday))
-  }, [schedulerStatus])
+    if (!hasSchedulerStatus) return
+    setSchedulerDraft((current) => syncSchedulerDraft(current, {
+      scanInterval: serverScanInterval,
+      graceMinutes: serverGraceMinutes,
+      alwaysSend: serverAlwaysSend,
+      skipOfficialLitToday: serverSkipOfficialLitToday,
+    }))
+  }, [
+    hasSchedulerStatus,
+    serverScanInterval,
+    serverGraceMinutes,
+    serverAlwaysSend,
+    serverSkipOfficialLitToday,
+  ])
+
+  function editSchedulerDraft(patch: Partial<typeof serverDraft>) {
+    setSchedulerDraft((current) => ({
+      ...current,
+      values: { ...current.values, ...patch },
+    }))
+  }
 
   const loadSessions = () => {
     api
@@ -198,12 +235,20 @@ export function SettingsView({
       })
   }
 
+  function loadTrayPreference() {
+    setTrayError(null)
+    getCloseToTray()
+      .then(setTrayPreference)
+      .catch(() => setTrayError('无法读取关闭设置，请检查桌面端版本。'))
+  }
+
   useEffect(() => {
     if (!isDesktop) {
       loadSessions()
       loadAdminUsers()
       return
     }
+    loadTrayPreference()
     getDesktopAutostart()
       .then(setAutostartEnabled)
       .catch(() => {
@@ -245,7 +290,10 @@ export function SettingsView({
     setError(null)
     setNotice(null)
     try {
-      await api.schedulerUpdateSettings(parsed.patch)
+      const updated = await api.schedulerUpdateSettings(parsed.patch)
+      setSchedulerDraft((current) =>
+        syncSchedulerDraft(current, schedulerDraftFromStatus(updated), schedulerDraft.values),
+      )
       setNotice('全局调度设置已更新')
       await onChanged()
     } catch (err) {
@@ -298,6 +346,35 @@ export function SettingsView({
       setError(err instanceof ApiError ? err.message : '清空 Bark 推送地址失败')
     } finally {
       setSavingBark(false)
+    }
+  }
+
+  async function handleAlertsChange(enabled: boolean) {
+    if (!user.isSuperuser || savingAlerts) return
+    setSavingAlerts(true)
+    setError(null)
+    setNotice(null)
+    try {
+      await api.schedulerUpdateSettings({ barkAlertsEnabled: enabled })
+      await onChanged()
+      setNotice(enabled ? '已开启 Bark 异常提醒' : '已关闭 Bark 异常提醒')
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : '保存 Bark 提醒设置失败')
+    } finally {
+      setSavingAlerts(false)
+    }
+  }
+
+  async function handleCloseToTray(enabled: boolean) {
+    if (savingTray || closeToTray === null) return
+    setSavingTray(true)
+    setTrayError(null)
+    try {
+      setTrayPreference(await setCloseToTray(enabled))
+    } catch {
+      setTrayError('保存失败，原设置已保留。')
+    } finally {
+      setSavingTray(false)
     }
   }
 
@@ -369,7 +446,7 @@ export function SettingsView({
     }
   }
 
-  async function handleImportBackupFile(e: ChangeEvent<HTMLInputElement>) {
+  function handleImportBackupFile(e: ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0]
     e.target.value = ''
     if (!file || backupBusy) return
@@ -381,11 +458,20 @@ export function SettingsView({
       setBackupError('备份文件超过 60 MB 上限，无法导入')
       return
     }
+    setBackupError(null)
+    setBackupImportResult(null)
+    setPendingBackupFile(file)
+  }
+
+  async function executeImportBackup() {
+    if (!pendingBackupFile || backupBusy) return
+    const file = pendingBackupFile
     setBackupAction('import')
     setBackupError(null)
     setBackupImportResult(null)
     try {
       const result = await api.importBackupArchive(file)
+      setPendingBackupFile(null)
       setBackupImportResult({
         fileName: file.name,
         summary: formatBackupImportSummary(result),
@@ -393,6 +479,7 @@ export function SettingsView({
       await onChanged()
     } catch (err) {
       setBackupError(err instanceof ApiError ? err.message : '备份导入恢复失败')
+      throw err
     } finally {
       setBackupAction('idle')
     }
@@ -530,10 +617,12 @@ export function SettingsView({
                       <StatusPill tone={schedulerStatus.paused ? 'warn' : 'ok'} dot>
                         {schedulerStatus.paused ? '已全局暂停' : '自动调度运行中'}
                       </StatusPill>
-                      <Switch
+                      <GlassSwitch
+                        size="sm"
+                        color="#ea580c"
                         checked={!schedulerStatus.paused}
                         disabled={togglingPause}
-                        label="启用全局自动调度"
+                        ariaLabel="启用全局自动调度"
                         onChange={() => void handleTogglePause()}
                       />
                     </div>
@@ -556,7 +645,7 @@ export function SettingsView({
                         max={168}
                         className="fc-input fc-mono"
                         value={scanInterval}
-                        onChange={(e) => setScanInterval(e.target.value)}
+                        onChange={(e) => editSchedulerDraft({ scanInterval: e.target.value })}
                       />
                       <span className="fc-hint">
                         每隔几小时后台静默核对一次好友火花状态；数值越小越及时，越大越省资源。
@@ -574,7 +663,7 @@ export function SettingsView({
                         max={1440}
                         className="fc-input fc-mono"
                         value={graceMinutes}
-                        onChange={(e) => setGraceMinutes(e.target.value)}
+                        onChange={(e) => editSchedulerDraft({ graceMinutes: e.target.value })}
                       />
                       <span className="fc-hint">
                         若账号设置了固定发送时刻但到点时服务未在线，上线后在该分钟数内仍会自动补发；填 0 表示超时不补。
@@ -591,10 +680,12 @@ export function SettingsView({
                           : '默认关闭（按本机今日记录照常发）；开启后到点先只读核对官方火花，今日已亮自动跳过、仅发灰火或未续好友'}
                       </div>
                     </div>
-                    <Switch
+                    <GlassSwitch
+                      size="sm"
+                      color="#ea580c"
                       checked={skipOfficialLitToday}
-                      label="定时跳过今日抖音已亮火花"
-                      onChange={setSkipOfficialLitToday}
+                      ariaLabel="定时跳过今日抖音已亮火花"
+                      onChange={(next) => editSchedulerDraft({ skipOfficialLitToday: next })}
                     />
                   </div>
 
@@ -603,10 +694,12 @@ export function SettingsView({
                       <div style={{ fontWeight: 500 }}>到点强制再发一遍（scheduledAlwaysSend）</div>
                       <div className="fc-hint">开启后定时排程到点忽略当天已成功记录；默认建议关闭</div>
                     </div>
-                    <Switch
+                    <GlassSwitch
+                      size="sm"
+                      color="#ea580c"
                       checked={alwaysSend}
-                      label="到点强制再发一遍"
-                      onChange={setAlwaysSend}
+                      ariaLabel="到点强制再发一遍"
+                      onChange={(next) => editSchedulerDraft({ alwaysSend: next })}
                     />
                   </div>
 
@@ -651,12 +744,21 @@ export function SettingsView({
                 )}
               </section>
 
+              {selectedAccount && (
+                <AccountScheduleCard
+                  key={selectedAccount.id}
+                  account={selectedAccount}
+                  paused={schedulerStatus?.paused ?? false}
+                  onChanged={onChanged}
+                />
+              )}
+
               {isDesktop && desktopBootstrap && (
                 <section className="fc-card">
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
                     <div>
                       <h2 style={{ fontSize: 15.5, fontWeight: 600 }}>桌面应用与运行环境</h2>
-                      <p className="fc-hint">关闭窗口将缩进右下角系统托盘，继续准点续火</p>
+                      <p className="fc-hint">这些设置只对这台电脑生效。</p>
                     </div>
                     {schedulerStatus?.browserRuntime && (
                       <StatusPill tone={schedulerStatus.browserRuntime.ready ? 'ok' : 'warn'} dot>
@@ -667,13 +769,39 @@ export function SettingsView({
 
                   <div className="fc-settings-row" style={{ marginTop: 8 }}>
                     <div>
+                      <div style={{ fontWeight: 500 }}>关闭窗口时最小化到系统托盘</div>
+                      <div className="fc-hint">
+                        {trayError ? (
+                          <span role="alert">
+                            {trayError}
+                            {closeToTray === null && (
+                              <button type="button" className="fc-btn fc-btn-ghost fc-btn-sm" onClick={loadTrayPreference}>重试</button>
+                            )}
+                          </span>
+                        ) : savingTray ? '正在保存…' : closeToTray === null ? '正在读取关闭设置…' : closeToTray
+                          ? '点 × 后继续在后台按时续火。'
+                          : '点 × 会尝试安全退出。退出后，这台电脑将停止自动续火。'}
+                      </div>
+                    </div>
+                    <GlassSwitch
+                      size="sm"
+                      checked={closeToTray ?? true}
+                      disabled={savingTray || closeToTray === null}
+                      ariaLabel="关闭窗口时最小化到系统托盘"
+                      onChange={(next) => void handleCloseToTray(next)}
+                    />
+                  </div>
+                  <div className="fc-settings-row">
+                    <div>
                       <div style={{ fontWeight: 500 }}>开机自动启动</div>
                       <div className="fc-hint">登录 Windows 后自动在托盘就绪，避免遗忘开启续火</div>
                     </div>
-                    <Switch
+                    <GlassSwitch
+                      size="sm"
+                      color="#ea580c"
                       checked={autostartEnabled}
                       disabled={togglingAutostart}
-                      label="开机自动启动"
+                      ariaLabel="开机自动启动"
                       onChange={(next) => void handleToggleAutostart(next)}
                     />
                   </div>
@@ -691,7 +819,7 @@ export function SettingsView({
                     <button
                       type="button"
                       className="fc-btn fc-btn-secondary fc-btn-sm"
-                      onClick={() => void openDesktopDataDir()}
+                      onClick={() => void openDesktopDataDir().catch(() => setError('打开本机数据目录失败'))}
                     >
                       打开目录
                     </button>
@@ -741,9 +869,44 @@ export function SettingsView({
                     accept=".zip,.json,application/zip,application/json"
                     aria-label="选择备份文件（支持 .zip 或 .json）"
                     style={{ display: 'none' }}
-                    onChange={(e) => void handleImportBackupFile(e)}
+                    onChange={(e) => handleImportBackupFile(e)}
                   />
                 </div>
+
+                {pendingBackupFile && (
+                  <div
+                    className="fc-preview-stage"
+                    style={{ padding: '10px 12px', gap: 8 }}
+                    role="region"
+                    aria-label="确认导入恢复备份"
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                      <div style={{ fontSize: 12.5, color: 'var(--body)', minWidth: 0 }}>
+                        待导入备份：<strong className="fc-mono">{pendingBackupFile.name}</strong>
+                      </div>
+                      <button
+                        type="button"
+                        className="fc-btn fc-btn-ghost fc-btn-sm"
+                        disabled={backupBusy}
+                        onClick={() => setPendingBackupFile(null)}
+                      >
+                        取消
+                      </button>
+                    </div>
+                    <GlassSlideToConfirm
+                      key={`${pendingBackupFile.name}-${pendingBackupFile.lastModified}`}
+                      size="sm"
+                      fillClassName="bg-ember-fill text-white"
+                      disabled={backupBusy}
+                      pendingLabel="正在校验并导入恢复配置…"
+                      successLabel="备份导入恢复完成"
+                      errorLabel="导入失败，右滑重试"
+                      onConfirm={executeImportBackup}
+                    >
+                      右滑确认导入并合并恢复本地配置
+                    </GlassSlideToConfirm>
+                  </div>
+                )}
 
                 {backupError && (
                   <div className="fc-alert is-error" role="alert">
@@ -860,10 +1023,12 @@ export function SettingsView({
                             : '服务端每 3–6 小时静默检查一次正式版镜像清单，发现新版时在侧边栏轻提示。'}
                         </p>
                       </div>
-                      <Switch
+                      <GlassSwitch
+                        size="sm"
+                        color="#ea580c"
                         checked={appUpdate.autoCheckEnabled}
                         disabled={appUpdate.busyAction}
-                        label="自动低频检查新版本"
+                        ariaLabel="自动低频检查新版本"
                         onChange={(next) => void appUpdate.setAutoCheckEnabled(next)}
                       />
                     </div>
@@ -884,10 +1049,12 @@ export function SettingsView({
                               : '请先在下方配置 Bark 推送地址，保存后即可开启新版本发布提醒。'}
                           </p>
                         </div>
-                        <Switch
+                        <GlassSwitch
+                          size="sm"
+                          color="#ea580c"
                           checked={appUpdate.barkNotifyOnUpdateEnabled}
                           disabled={appUpdate.busyAction || !effectiveBarkConfigured}
-                          label="新版本发布时发送 Bark 提醒"
+                          ariaLabel="新版本发布时发送 Bark 提醒"
                           onChange={(next) => void appUpdate.setBarkNotifyOnUpdateEnabled(next)}
                         />
                       </div>
@@ -934,6 +1101,22 @@ export function SettingsView({
                   </button>
                 </div>
 
+                <div className="fc-settings-row">
+                  <div>
+                    <div style={{ fontWeight: 500 }}>异常与待复核提醒</div>
+                    <p className="fc-hint">
+                      {savingAlerts ? '正在保存提醒设置…' : '登录异常、发送失败、需要人工复核或火花告急时分级推送。关闭后仍保留待复核记录。'}
+                    </p>
+                    {!user.isSuperuser && <p className="fc-hint">仅管理员可修改。</p>}
+                  </div>
+                  <GlassSwitch
+                    size="sm"
+                    ariaLabel="Bark 异常与待复核提醒"
+                    checked={schedulerStatus?.barkAlertsEnabled ?? true}
+                    disabled={!user.isSuperuser || !schedulerStatus || savingAlerts || savingBark}
+                    onChange={(next) => void handleAlertsChange(next)}
+                  />
+                </div>
                 {user.isSuperuser && (
                   <>
                     <details className="fc-bark-guide">
@@ -1031,34 +1214,15 @@ export function SettingsView({
                   </div>
                 </div>
 
-                <div className="fc-feedback-tabs-bar is-embedded" role="tablist" aria-label="设置页反馈切换">
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={feedbackCardTab === 'compose'}
-                    className={`fc-feedback-tab-btn${feedbackCardTab === 'compose' ? ' is-active' : ''}`}
-                    onClick={() => setFeedbackCardTab('compose')}
-                  >
-                    提交新反馈
-                  </button>
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={feedbackCardTab === 'threads'}
-                    className={`fc-feedback-tab-btn${feedbackCardTab === 'threads' ? ' is-active' : ''}`}
-                    onClick={() => {
-                      setFeedbackCardTab('threads')
-                      setSelectedFeedbackIssue(null)
-                    }}
-                  >
-                    <span>我的反馈</span>
-                    {unreadFeedbackCount > 0 && (
-                      <span className="fc-feedback-tab-badge">
-                        {unreadFeedbackCount > 99 ? '99+' : unreadFeedbackCount}
-                      </span>
-                    )}
-                  </button>
-                </div>
+                <FeedbackTabs
+                  embedded
+                  value={feedbackCardTab}
+                  unread={unreadFeedbackCount}
+                  onChange={(next) => {
+                    setFeedbackCardTab(next)
+                    if (next === 'threads') setSelectedFeedbackIssue(null)
+                  }}
+                />
 
                 {feedbackCardTab === 'compose' ? (
                   <FeedbackComposer
@@ -1270,7 +1434,9 @@ export function SettingsView({
                             type="button"
                             className="fc-btn fc-btn-secondary fc-btn-sm"
                             onClick={() =>
-                              void api.authRevokeSession(s.id).then(loadSessions)
+                              void api.authRevokeSession(s.id).then(loadSessions).catch((err) => {
+                                setError(err instanceof ApiError ? err.message : '吊销会话失败')
+                              })
                             }
                           >
                             吊销

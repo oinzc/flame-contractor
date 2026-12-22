@@ -84,7 +84,7 @@ object SendConfirmer {
      * - 若求值超时或异常返回 `null`（点击结果未知），绝不退回可重试，必须进入确认轮询并在未证实时落 `UNKNOWN_REQUIRES_REVIEW`。
      */
     fun classifyIrreversibleClickResult(clickResult: Map<String, Any?>?): ClickDispatchOutcome {
-        if (clickResult != null && !clickResult.boolOrDefault("clicked", false)) {
+        if (clickResult != null && clickResult["clicked"] == false) {
             return ClickDispatchOutcome.ABORT_RETRYABLE
         }
         return ClickDispatchOutcome.PROCEED_TO_CONFIRM
@@ -96,11 +96,13 @@ object SendConfirmer {
         pollIntervalMs: Long = DEFAULT_POLL_INTERVAL_MS,
         clockMs: () -> Long = { System.currentTimeMillis() },
         delayFn: (suspend (Long) -> Unit)? = null,
+        baselineAvailable: Boolean = true,
         pollSample: suspend () -> TextPollSample,
     ): ConfirmOutcome {
         if (classifyIrreversibleClickResult(clickResult) == ClickDispatchOutcome.ABORT_RETRYABLE) {
             return ConfirmOutcome.RETRYABLE_FAILURE
         }
+        if (!baselineAvailable) return ConfirmOutcome.UNKNOWN_REQUIRES_REVIEW
         val tracker = TextConfirmTracker()
         val deadline = clockMs() + timeoutMs
         while (true) {
@@ -158,6 +160,12 @@ object SendConfirmer {
             counts[sig] = (counts[sig] ?: 0) + 1
         }
         return counts
+    }
+
+    internal fun textOutgoingMultiset(snapshot: Map<String, Any?>?): Map<String, Int>? {
+        val raw = snapshot?.get("outgoingSignatures") as? List<*> ?: return null
+        val signatures = raw.filterIsInstance<String>()
+        return if (signatures.size == raw.size) toMultiset(signatures) else null
     }
 
     /**

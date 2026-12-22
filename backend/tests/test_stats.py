@@ -83,3 +83,52 @@ def test_stats_export_csv(settings):
         assert body[0].startswith("business_date")
         assert len(body) == 2
         assert "unknown_requires_review" in body[1]
+
+
+
+def test_daily_rows_aggregates_in_sql(engine):
+    from sqlalchemy import event
+
+    from app.api.stats import _daily_rows
+
+    statements = []
+
+    def record(connection, cursor, statement, parameters, context, executemany):
+        statements.append(statement)
+
+    with Session(engine) as session:
+        event.listen(engine, "before_cursor_execute", record)
+        try:
+            assert _daily_rows(session, date.today(), ["account-test"]) == []
+        finally:
+            event.remove(engine, "before_cursor_execute", record)
+    assert len(statements) == 1
+    assert "GROUP BY send_job.business_date, send_job.status" in statements[0]
+    assert "count(" in statements[0]
+
+
+def test_summary_and_csv_scope_counts_only_owned_retained_successes(settings):
+    app = make_app(settings, [])
+    with TestClient(app) as client:
+        first, second = [create_account(client, name)["id"] for name in ("A", "B")]
+        tid = client.post("/api/templates", json={"name": "T", "content": "x"}).json()["id"]
+        today = date.today()
+        for account_id, status in [(first, JobStatus.SUCCEEDED), (second, JobStatus.FAILED_TERMINAL)]:
+            target = client.post("/api/targets", json={
+                "accountId": account_id, "nicknameSnapshot": "好友",
+            }).json()
+            _seed_job(app.state.engine, account_id, target["id"], tid, today, status)
+            _seed_job(app.state.engine, account_id, target["id"], tid, today - timedelta(days=30), JobStatus.SUCCEEDED)
+
+        combined = client.get("/api/stats/summary").json()
+        assert combined["totalJobs"] == 2 and combined["successRate"] == 0.5
+        assert combined["cumulativeSuccesses"] == 3
+        mine = client.get("/api/stats/summary", params={"accountId": first}).json()
+        assert mine["totalJobs"] == mine["succeededJobs"] == mine["currentSuccessStreak"] == 1
+        assert mine["cumulativeSuccesses"] == 2 and mine["daily"][0]["failed"] == 0
+        other = client.get("/api/stats/summary", params={"accountId": second}).json()
+        assert other["currentSuccessStreak"] == 0 and other["cumulativeSuccesses"] == 1
+        rows = client.get("/api/stats/export.csv", params={"accountId": first}).text.splitlines()
+        assert len(rows) == 3 and all(first in row and second not in row for row in rows[1:])
+        for endpoint in ("summary", "export.csv"):
+            assert client.get(f"/api/stats/{endpoint}", params={"accountId": "missing"}).status_code == 404

@@ -97,6 +97,15 @@ import io.github.oinzc.flamecontractor.ui.components.flamePressScale
 import io.github.oinzc.flamecontractor.ui.components.performFlameLightTick
 import io.github.oinzc.flamecontractor.ui.components.rememberReducedMotion
 import io.github.oinzc.flamecontractor.ui.theme.FlameThemeTokens
+import io.github.oinzc.flamecontractor.ui.theme.liquidglass.LiquidBackdrop
+import io.github.oinzc.flamecontractor.ui.theme.liquidglass.LiquidGlassDefaults
+import io.github.oinzc.flamecontractor.ui.theme.liquidglass.blur
+import io.github.oinzc.flamecontractor.ui.theme.liquidglass.drawLiquidBackdrop
+import io.github.oinzc.flamecontractor.ui.theme.liquidglass.lens
+import io.github.oinzc.flamecontractor.ui.theme.liquidglass.liquidBackdropSource
+import io.github.oinzc.flamecontractor.ui.theme.liquidglass.liquidGlassRimOverlay
+import io.github.oinzc.flamecontractor.ui.theme.liquidglass.rememberLayerLiquidBackdrop
+import io.github.oinzc.flamecontractor.ui.theme.liquidglass.vibrancy
 
 private sealed interface ShellContentKey {
     data class Tab(val tab: MainTab) : ShellContentKey
@@ -121,6 +130,7 @@ fun AdaptiveNavShell(
     currentAccount: AccountEntity? = null,
     totalAccountCount: Int = 1,
     otherAccountAlertBadge: Boolean = false,
+    executionSummaryPillText: String? = null,
     enabledTargetCount: Int? = null,
     isSettingsSelected: Boolean = false,
     appVersionLabel: String? = null,
@@ -259,6 +269,7 @@ fun AdaptiveNavShell(
                             currentAccount = currentAccount,
                             totalAccountCount = totalAccountCount,
                             otherAccountAlertBadge = otherAccountAlertBadge,
+                            executionSummaryPillText = executionSummaryPillText,
                             appVersionLabel = appVersionLabel,
                             unreadFeedbackCount = unreadFeedbackCount,
                             onOpenAccountSwitcher = onOpenAccountSwitcher,
@@ -290,12 +301,17 @@ fun AdaptiveNavShell(
             }
         }
     } else {
+        val shellDockBackdrop = rememberLayerLiquidBackdrop()
         Box(
             modifier = modifier
                 .fillMaxSize()
                 .background(palette.canvas),
         ) {
-            Box(modifier = Modifier.fillMaxSize()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .liquidBackdropSource(shellDockBackdrop),
+            ) {
                 activeContent()
             }
 
@@ -328,6 +344,7 @@ fun AdaptiveNavShell(
                     selectedTab = selectedTab,
                     onSelectTab = onSelectTab,
                     todayAlertBadge = todayAlertBadge,
+                    backdrop = shellDockBackdrop,
                 )
             }
         }
@@ -339,6 +356,7 @@ private fun FlameFloatingPillDock(
     selectedTab: MainTab,
     onSelectTab: (MainTab) -> Unit,
     todayAlertBadge: Boolean,
+    backdrop: LiquidBackdrop,
 ) {
     val palette = FlameThemeTokens.palette
     val isDark = FlameThemeTokens.isDark
@@ -347,26 +365,47 @@ private fun FlameFloatingPillDock(
     val reducedMotion = rememberReducedMotion()
     val tabs = MainTab.entries
     val selectedIndex = tabs.indexOf(selectedTab).coerceAtLeast(0)
+    val dockShape = RoundedCornerShape(26.dp)
+    val indicatorShape = RoundedCornerShape(20.dp)
     val indicatorIndex by animateFloatAsState(
         targetValue = selectedIndex.toFloat(),
         animationSpec = if (reducedMotion) {
             snap()
         } else {
-            spring(dampingRatio = 0.88f, stiffness = 540f)
+            spring(dampingRatio = 0.85f, stiffness = 520f)
         },
         label = "dock_indicator_index",
     )
 
-    Surface(
+    Box(
         modifier = Modifier
             .widthIn(max = 460.dp)
-            .fillMaxWidth(),
-        shape = RoundedCornerShape(26.dp),
-        color = palette.dockContainer,
-        contentColor = palette.ink,
-        border = BorderStroke(1.dp, palette.hairline),
-        shadowElevation = if (isDark) 10.dp else 8.dp,
-        tonalElevation = 0.dp,
+            .fillMaxWidth()
+            .drawLiquidBackdrop(
+                backdrop = backdrop,
+                shape = { dockShape },
+                effects = {
+                    vibrancy()
+                    blur(16.dp.toPx())
+                    lens(
+                        refractionHeight = 14.dp.toPx(),
+                        refractionAmount = 22.dp.toPx(),
+                        depthEffect = true,
+                        chromaticAberration = true,
+                        chromaticStrength = 0.85f,
+                    )
+                },
+                highlight = { LiquidGlassDefaults.highlight(isDark, intensity = 0.95f) },
+                shadow = { LiquidGlassDefaults.shadow(isDark, elevationDp = if (isDark) 18.dp else 14.dp) },
+                innerShadow = { LiquidGlassDefaults.innerShadow(isDark) },
+                onDrawSurface = {
+                    drawRect(LiquidGlassDefaults.surfaceTint(isDark, strong = true))
+                },
+                onDrawFallbackSurface = {
+                    drawRect(LiquidGlassDefaults.fallbackSurfaceTint(isDark, strong = true))
+                },
+            )
+            .liquidGlassRimOverlay(shape = dockShape, isDark = isDark),
     ) {
         BoxWithConstraints(
             modifier = Modifier
@@ -391,8 +430,11 @@ private fun FlameFloatingPillDock(
                         .graphicsLayer {
                             translationX = indicatorIndex * stepPx
                         }
-                        .clip(RoundedCornerShape(20.dp))
-                        .background(palette.dockActiveContainer),
+                        .clip(indicatorShape)
+                        .background(
+                            if (isDark) Color.White.copy(alpha = 0.11f) else Color(0xFF111318).copy(alpha = 0.065f),
+                        )
+                        .liquidGlassRimOverlay(shape = indicatorShape, isDark = isDark),
                 )
 
                 Row(
@@ -850,6 +892,7 @@ private fun FlamePermanentSidebar(
     currentAccount: AccountEntity?,
     totalAccountCount: Int,
     otherAccountAlertBadge: Boolean,
+    executionSummaryPillText: String? = null,
     appVersionLabel: String?,
     unreadFeedbackCount: Int = 0,
     onOpenAccountSwitcher: (() -> Unit)?,
@@ -983,7 +1026,16 @@ private fun FlamePermanentSidebar(
                                         text = statusStyle.label,
                                         tone = statusTone,
                                     )
-                                    if (totalAccountCount > 1) {
+                                    if (!executionSummaryPillText.isNullOrBlank()) {
+                                        FlameMiniTag(
+                                            text = executionSummaryPillText,
+                                            tone = if (executionSummaryPillText.contains("执行")) {
+                                                FlameTone.EMBER
+                                            } else {
+                                                FlameTone.NEUTRAL
+                                            },
+                                        )
+                                    } else if (totalAccountCount > 1) {
                                         FlameMiniTag(
                                             text = "共${totalAccountCount}号",
                                             tone = FlameTone.NEUTRAL,

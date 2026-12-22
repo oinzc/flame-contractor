@@ -335,6 +335,9 @@ def test_history_ownership(client, engine, graph):
     assert client.delete(f"/api/jobs/{jid}").status_code == 404
     assert client.delete("/api/jobs/missing").status_code == 404
     assert client.post("/api/jobs/cleanup", json={"accountId": graph.account}).status_code == 404
+    for path in ("summary", "export.csv"):
+        assert client.get(f"/api/stats/{path}", params={"accountId": graph.account}).status_code == 404
+    assert client.get("/api/stats/summary").json()["cumulativeSuccesses"] == 0
     result = client.post("/api/jobs/cleanup", json={}).json()
     assert result["matchedCount"] == result["protectedActiveCount"] == 0
 
@@ -350,7 +353,7 @@ def test_cleanup_disjoint_counts_and_actual_cleanup(client, engine, graph, setti
     for day in (date(2026, 12, 5), date(2026, 12, 6)):
         add_job(engine, graph, day=day)
     expected = dict(deletedCount=0, matchedCount=3, protectedTodayCount=2,
-                    protectedReviewCount=2, protectedActiveCount=2, cleanedScreenshots=0)
+                    protectedReviewCount=2, protectedActiveCount=2, cleanedScreenshots=0, estimatedScreenshots=1)
     response = client.post("/api/jobs/cleanup", json={"dryRun": True, "beforeDate": "2099-01-01"})
     assert response.status_code == 200, response.text
     assert response.json() == expected
@@ -414,7 +417,7 @@ def test_cleanup_local_dates_busy_skip_and_shared_review_shot(client, engine, gr
         session.commit()
     monkeypatch.setattr(client.app.state.scheduler, "_running", {busy_id})
     expected = dict(matchedCount=1, protectedTodayCount=1, protectedReviewCount=1,
-                    protectedActiveCount=1, cleanedScreenshots=0)
+                    protectedActiveCount=1, cleanedScreenshots=0, estimatedScreenshots=0)
     assert client.post("/api/jobs/cleanup", json={"dryRun": True}).json() == {**expected, "deletedCount": 0}
     assert client.post("/api/jobs/cleanup", json={}).json() == {**expected, "deletedCount": 1}
     assert path.exists()  # 未终裁尝试仍引用它，不能当作孤儿截图回收
@@ -635,3 +638,15 @@ def test_failed_retryable_screenshot_survives_startup_and_scheduler_prune(
     assert path.exists()
 
 
+
+
+def test_screenshot_estimate_skips_expired_invalid_and_retained_aliases(client, engine, graph, settings):
+    path, ref = shot(settings, graph.account, "retained.png")
+    for i, artifact in enumerate([ref, "../../outside.png", f"{graph.account}/shots/gone.png"]):
+        add_job(engine, graph, slot=f"preview-{i}", ref=artifact)
+    add_job(engine, graph, slot="keep", ref=ref.replace("/", "\\"), status=JobStatus.UNKNOWN_REQUIRES_REVIEW)
+    preview = client.post("/api/jobs/cleanup", json={"dryRun": True}).json()
+    assert preview["matchedCount"] == 3 and preview["estimatedScreenshots"] == 0
+    assert path.is_file()
+    assert client.post("/api/jobs/cleanup", json={}).json()["cleanedScreenshots"] == 0
+    assert path.is_file()

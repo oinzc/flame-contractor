@@ -20,6 +20,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
@@ -353,7 +354,7 @@ class HistoryViewModelTest {
             clock = fixedClock,
             ioDispatcher = dispatcher,
             customScope = scope,
-        )
+        ).also { vm -> scope.launch { vm.uiState.collect {} } }
     }
 
     private fun sampleTarget(
@@ -392,6 +393,46 @@ class HistoryViewModelTest {
         createdAt = 2_000L,
         updatedAt = 2_000L,
     )
+
+    @Test
+    fun `uses account timezone for today and focusDate when device clock is behind UTC`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        Dispatchers.setMain(dispatcher)
+        val utcClock = Clock.fixed(Instant.parse("2026-12-07T16:05:00Z"), ZoneId.of("UTC"))
+        val shanghaiToday = LocalDate.of(2026, 12, 8)
+        val repo = FakeHistoryRepository(
+            initialTargets = listOf(
+                ContractTargetEntity(id = "t1", accountId = DEFAULT_ACCOUNT_ID, nicknameSnapshot = "跨时区好友"),
+            ),
+            initialJobs = listOf(
+                sampleJob(
+                    id = "job-cn-today",
+                    targetId = "t1",
+                    businessDate = shanghaiToday,
+                    status = JobStatus.SUCCEEDED,
+                ),
+            ),
+        )
+        val scope = CoroutineScope(SupervisorJob() + dispatcher)
+        createdScopes += scope
+        val vm = HistoryViewModel(
+            repository = repo,
+            accountId = DEFAULT_ACCOUNT_ID,
+            clock = utcClock,
+            ioDispatcher = dispatcher,
+            customScope = scope,
+            initialAccountTimezone = "Asia/Shanghai",
+        )
+        scope.launch { vm.uiState.collect {} }
+        vm.focusDate(shanghaiToday)
+        advanceUntilIdle()
+
+        val state = vm.uiState.value
+        assertEquals(shanghaiToday, state.today)
+        assertEquals(shanghaiToday, state.selectedDate)
+        assertEquals(listOf("job-cn-today"), state.filteredJobs.map { it.job.id })
+        assertTrue(vm.defaultExportFileName().contains("2026-12-08"))
+    }
 
     private class FakeHistoryRepository(
         initialTargets: List<ContractTargetEntity> = emptyList(),

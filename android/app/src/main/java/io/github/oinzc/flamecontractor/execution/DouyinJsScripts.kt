@@ -53,7 +53,7 @@ object DouyinJsScripts {
     private fun searchInputSelectors(bundle: SelectorBundle): List<String> =
         (bundle.searchInputs + listOf(bundle.searchInput)).distinct()
 
-    private const val DOM_HELPERS_JS = """
+    private const val VISIBILITY_HELPERS_JS = """
         function __flameIsVisible(el) {
           if (!el) return false;
           var r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
@@ -62,6 +62,22 @@ object DouyinJsScripts {
           if (st && (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0')) return false;
           return true;
         }
+        function __flameIsEffectivelyVisible(el) {
+          if (!__flameIsVisible(el) || el.closest('[hidden],[inert],[aria-hidden="true"]')) return false;
+          for (var p = el.parentElement; p; p = p.parentElement) {
+            var st = window.getComputedStyle(p);
+            if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;
+          }
+          return true;
+        }
+        function __flameUniqueVisible(selector) {
+          var els = Array.from(document.querySelectorAll(selector)).filter(__flameIsEffectivelyVisible);
+          return els.length === 1 ? els[0] : null;
+        }
+    """
+
+    private const val DOM_HELPERS_JS = """
+        $VISIBILITY_HELPERS_JS
         function __flameResolveClickTarget(el, preferImgChild) {
           if (!el) return null;
           try { el.scrollIntoView({ block: 'center', inline: 'nearest' }); } catch (_) {}
@@ -1186,7 +1202,8 @@ object DouyinJsScripts {
               var pathname = String(window.location && window.location.pathname ? window.location.pathname : '');
               var isBlankPage = !href || href === 'about:blank';
               var isErrorPage = href.indexOf('chrome-error://') === 0;
-              var isChatRoute = pathname.indexOf('/chat') === 0;
+              var isChatRoute = pathname === '/chat' || pathname.indexOf('/chat/') === 0;
+              var isDouyinHost = host === 'douyin.com' || host.endsWith('.douyin.com');
               var pageTitleLen = String(document.title || '').trim().length;
               var bodyText = '';
               try { bodyText = String(document.body ? (document.body.innerText || '') : ''); } catch (_) {}
@@ -1194,8 +1211,9 @@ object DouyinJsScripts {
               var loggedIn = false;
               var conversationCount = 0;
               try {
-                loggedIn = !!document.querySelector($convListLit);
-                conversationCount = document.querySelectorAll($convItemLit).length;
+                var list = __flameUniqueVisible($convListLit);
+                loggedIn = isDouyinHost && isChatRoute && !!list;
+                conversationCount = list ? Array.from(list.querySelectorAll($convItemLit)).filter(__flameIsEffectivelyVisible).length : 0;
               } catch (_) {}
 
               var captchaIframeSelectors = [
@@ -1219,7 +1237,7 @@ object DouyinJsScripts {
                     var list = document.querySelectorAll(selectors[si]);
                     for (var sj = 0; sj < list.length; sj++) {
                       var node = list[sj];
-                      if (!__flameIsVisible(node)) continue;
+                      if (!__flameIsEffectivelyVisible(node)) continue;
                       var rect = node.getBoundingClientRect ? node.getBoundingClientRect() : null;
                       if (rect && rect.width >= minW && rect.height >= minH) {
                         return true;
@@ -1247,9 +1265,9 @@ object DouyinJsScripts {
 
               var hasUcVerifyDom = false;
               try {
-                var ucEls = document.querySelectorAll('.uc-ui-verify_sms-verify_button, .uc-ui-input_textbox, [class*="uc-ui-verify"]');
+                var ucEls = document.querySelectorAll('.uc-ui-verify_sms-verify_button, .uc-ui-input_textbox, [class*="uc-ui-verify"], [class*="uc_verification"]');
                 for (var ui = 0; ui < ucEls.length; ui++) {
-                  if (__flameIsVisible(ucEls[ui])) {
+                  if (__flameIsEffectivelyVisible(ucEls[ui])) {
                     hasUcVerifyDom = true;
                     break;
                   }
@@ -1272,7 +1290,7 @@ object DouyinJsScripts {
 
               var verificationSignal = hasVisibleVerifyIframe
                 ? 'iframe_verify'
-                : (hasVisibleVerifyDom ? 'dom_captcha' : (hasVerifyText ? 'text_verify' : 'none'));
+                : ((hasVisibleVerifyDom || hasUcVerifyDom) ? 'dom_captcha' : (hasVerifyText ? 'text_verify' : 'none'));
               var verificationRequired = verificationSignal !== 'none';
 
               var qrFound = false;
@@ -1282,6 +1300,7 @@ object DouyinJsScripts {
                 for (var i = 0; i < imgs.length; i++) {
                   var src = imgs[i].src || '';
                   if (src.indexOf('data:image/png;base64,') !== 0) continue;
+                  if (!__flameIsEffectivelyVisible(imgs[i])) continue;
                   var r = imgs[i].getBoundingClientRect();
                   if (r.width >= 120 && r.width <= 260 && r.height >= 120 && r.height <= 260) {
                     qrFound = true;
@@ -1341,13 +1360,14 @@ object DouyinJsScripts {
 
               return {
                 originPath: (host ? (String(window.location.protocol || '') + '//' + host + pathname) : pathname),
-                isDouyinHost: host.indexOf('douyin.com') !== -1,
+                isDouyinHost: isDouyinHost,
                 isBlankPage: isBlankPage,
                 isErrorPage: isErrorPage,
                 isChatRoute: isChatRoute,
                 pageTitleLen: pageTitleLen,
                 readyState: String(document.readyState || ''),
-                loggedIn: loggedIn,
+                loggedIn: loggedIn && !hasNormalLoginTab,
+                loginOverlay: hasNormalLoginTab,
                 verificationRequired: verificationRequired,
                 captchaRequired: captchaRequired,
                 verificationSignal: verificationSignal,
@@ -1463,28 +1483,251 @@ object DouyinJsScripts {
           } catch (_) {}
           return false;
         }
+        function __flameIsVerifyVisible(el) {
+          if (!__flameIsVisible(el)) return false;
+          var cur = el.parentElement;
+          var depth = 0;
+          while (cur && cur.tagName !== 'HTML' && depth < 12) {
+            if (cur.getAttribute && cur.getAttribute('aria-hidden') === 'true') return false;
+            var st = window.getComputedStyle ? window.getComputedStyle(cur) : null;
+            if (st && (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0')) return false;
+            cur = cur.parentElement;
+            depth++;
+          }
+          return true;
+        }
+        function __flameIsVerifyContainerTag(el) {
+          if (!el || !el.tagName) return false;
+          var tag = String(el.tagName).toUpperCase();
+          return tag !== 'P' && tag !== 'SPAN' && tag !== 'A' && tag !== 'BUTTON' &&
+            tag !== 'INPUT' && tag !== 'LABEL' && tag !== 'IMG' && tag !== 'SVG' && tag !== 'I';
+        }
+        function __flameIsVerifySubPartClass(cls) {
+          var c = String(cls || '').toLowerCase();
+          return c.indexOf('_footer') !== -1 || c.indexOf('-footer') !== -1 ||
+            c.indexOf('_header') !== -1 || c.indexOf('-header') !== -1 ||
+            c.indexOf('_btn') !== -1 || c.indexOf('_button') !== -1 ||
+            c.indexOf('_typography') !== -1 || c.indexOf('_avatar') !== -1 ||
+            c.indexOf('_list_item') !== -1 || c.indexOf('_button_input') !== -1;
+        }
+        function __flameHasVerifyContent(el) {
+          if (!el) return false;
+          try {
+            if (el.querySelector && el.querySelector(
+              '[class*="uc_verification"], [class*="uc-ui-verify"], .uc-ui-input_textbox, .uc-ui-verify_sms-verify_button'
+            )) {
+              return true;
+            }
+            var txt = String(el.innerText || el.textContent || '');
+            return txt.indexOf('身份验证') !== -1 || txt.indexOf('安全验证') !== -1 ||
+              txt.indexOf('为了你的账号安全') !== -1 || txt.indexOf('请选择验证方式') !== -1 ||
+              txt.indexOf('接收短信验证码') !== -1 || txt.indexOf('接收短信验证') !== -1 ||
+              txt.indexOf('手机验证码验证') !== -1 || txt.indexOf('选择其他验证方式') !== -1 ||
+              txt.indexOf('短信已发送') !== -1 || txt.indexOf('验证码已发送') !== -1 ||
+              txt.indexOf('已发送至') !== -1;
+          } catch (_) {
+            return false;
+          }
+        }
+        function __flameRectArea(el) {
+          try {
+            var r = el && el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+            if (!r || r.width <= 0 || r.height <= 0) return { w: 0, h: 0, area: 0 };
+            return { w: r.width, h: r.height, area: r.width * r.height };
+          } catch (_) {
+            return { w: 0, h: 0, area: 0 };
+          }
+        }
+        function __flamePickBestVerifyContainer(candidates) {
+          if (!candidates || !candidates.length) return null;
+          var unique = [];
+          for (var i = 0; i < candidates.length; i++) {
+            var c = candidates[i];
+            if (!c || unique.indexOf(c) !== -1) continue;
+            unique.push(c);
+          }
+          var outermost = [];
+          for (var u = 0; u < unique.length; u++) {
+            var node = unique[u];
+            var containedByOther = false;
+            for (var v = 0; v < unique.length; v++) {
+              if (u !== v && unique[v].contains && unique[v].contains(node)) {
+                containedByOther = true;
+                break;
+              }
+            }
+            if (!containedByOther) outermost.push(node);
+          }
+          var pool = outermost.length ? outermost : unique;
+          var best = pool[0];
+          var bestScore = -1;
+          for (var p = 0; p < pool.length; p++) {
+            var el = pool[p];
+            var m = __flameRectArea(el);
+            var cls = typeof el.className === 'string' ? el.className.toLowerCase() : '';
+            var hasInputs = false;
+            try { hasInputs = el.querySelectorAll('input').length > 0; } catch (_) {}
+            var score = m.area;
+            if (cls.indexOf('uc_verification_component_layout') !== -1) score += 2000000;
+            else if (cls.indexOf('uc_verification_component') !== -1) score += 1500000;
+            if (hasInputs) score += 500000;
+            if (score >= bestScore) {
+              bestScore = score;
+              best = el;
+            }
+          }
+          return best;
+        }
+        function __flameIsNonSubmitButtonText(txt) {
+          var t = String(txt || '').replace(/\s+/g, '').trim();
+          if (!t) return false;
+          return t.indexOf('其他验证') !== -1 || t.indexOf('切换验证') !== -1 ||
+            t.indexOf('获取验证码') !== -1 || t.indexOf('发送验证码') !== -1 ||
+            t.indexOf('重新发送') !== -1 || t.indexOf('重新获取') !== -1 ||
+            t.indexOf('刷新') !== -1 || t === '取消' || t === '返回' || t === '关闭';
+        }
+        function __flameContainsBackgroundLoginForm(el) {
+          if (!el) return false;
+          try {
+            var inputs = el.querySelectorAll ? el.querySelectorAll('input') : [];
+            for (var i = 0; i < inputs.length; i++) {
+              var inp = inputs[i];
+              if (!__flameIsVisible(inp)) continue;
+              var meta = (
+                String(inp.getAttribute('name') || '') + ' ' +
+                String(inp.getAttribute('placeholder') || '') + ' ' +
+                String(inp.className || '')
+              ).toLowerCase();
+              if (meta.indexOf('area-code') !== -1 || meta.indexOf('areacode') !== -1 ||
+                  meta.indexOf('请输入手机号') !== -1 || meta.indexOf('phone') !== -1 ||
+                  meta.indexOf('mobile') !== -1) {
+                return true;
+              }
+            }
+            var txt = String(el.innerText || el.textContent || '');
+            if (txt.indexOf('扫码登录') !== -1 && txt.indexOf('验证码登录') !== -1) {
+              return true;
+            }
+          } catch (_) {}
+          return false;
+        }
+        function __flameExpandToVerifyDialog(el, doc) {
+          if (!el || !doc) return el;
+          var cur = el.parentElement;
+          var depth = 0;
+          while (cur && cur !== doc.body && cur !== doc.documentElement && depth < 4) {
+            var cls = typeof cur.className === 'string' ? cur.className.toLowerCase() : '';
+            var isDialog = (cur.getAttribute && cur.getAttribute('role') === 'dialog') ||
+              cls.indexOf('semi-modal') !== -1 ||
+              cls.indexOf('verify-modal') !== -1 ||
+              cls.indexOf('verifydialog') !== -1 ||
+              cls.indexOf('modal') !== -1 ||
+              cls.indexOf('dialog') !== -1;
+            if (isDialog && __flameIsVerifyVisible(cur) && __flameIsVerifyContainerTag(cur) &&
+                !__flameIsVerifySubPartClass(cls) && !__flameContainsBackgroundLoginForm(cur)) {
+              var m = __flameRectArea(cur);
+              if (m.w >= 160 && m.h >= 80) {
+                return cur;
+              }
+            }
+            cur = cur.parentElement;
+            depth++;
+          }
+          return el;
+        }
         function __flameFindVerifyRoot(doc) {
           if (!doc) return null;
-          var rootSelectors = [
-            '[class*="uc-ui-verify"]',
+          var explicitSelectors = [
+            '[class*="uc_verification_component_layout"]',
             '.uc_verification_component',
-            '[class*="uc_verification"]',
-            '[role="dialog"]',
+            '[class*="uc-ui-verify"][class*="container"]',
+            '[class*="uc-ui-verify"][class*="modal"]',
+            '[class*="uc-ui-verify"][class*="dialog"]',
+            '[class*="uc-ui-verify"][class*="wrapper"]',
+            '[class*="uc-ui-verify"][class*="layout"]',
             '[class*="verify-modal"]',
             '[class*="verifyDialog"]'
           ];
-          for (var s = 0; s < rootSelectors.length; s++) {
+          var explicitHits = [];
+          for (var s = 0; s < explicitSelectors.length; s++) {
             try {
-              var nodes = doc.querySelectorAll(rootSelectors[s]);
+              var nodes = doc.querySelectorAll(explicitSelectors[s]);
               for (var i = 0; i < nodes.length; i++) {
-                if (__flameIsVisible(nodes[i])) return nodes[i];
+                var n = nodes[i];
+                var cls = typeof n.className === 'string' ? n.className : '';
+                if (!__flameIsVerifyVisible(n) || !__flameIsVerifyContainerTag(n) || __flameIsVerifySubPartClass(cls)) continue;
+                var m = __flameRectArea(n);
+                if (m.w >= 120 && m.h >= 60) explicitHits.push(n);
               }
             } catch (_) {}
+          }
+          if (explicitHits.length) {
+            return __flameExpandToVerifyDialog(__flamePickBestVerifyContainer(explicitHits), doc);
+          }
+
+          var ucHits = [];
+          try {
+            var ucNodes = doc.querySelectorAll('[class*="uc_verification"], [class*="uc-ui-verify"]');
+            for (var u = 0; u < ucNodes.length; u++) {
+              var el = ucNodes[u];
+              if (!__flameIsVerifyVisible(el)) continue;
+              var elCls = typeof el.className === 'string' ? el.className : '';
+              var elM = __flameRectArea(el);
+              if (__flameIsVerifyContainerTag(el) && !__flameIsVerifySubPartClass(elCls) && elM.w >= 120 && elM.h >= 60) {
+                ucHits.push(el);
+                continue;
+              }
+              var cur = el.parentElement;
+              var depth = 0;
+              while (cur && cur !== doc.body && cur !== doc.documentElement && depth < 8) {
+                var pCls = typeof cur.className === 'string' ? cur.className : '';
+                var pm = __flameRectArea(cur);
+                if (__flameIsVerifyVisible(cur) && __flameIsVerifyContainerTag(cur) &&
+                    !__flameIsVerifySubPartClass(pCls) && pm.w >= 200 && pm.h >= 120 &&
+                    !__flameContainsBackgroundLoginForm(cur)) {
+                  var hasDialogHint = cur.tagName === 'ARTICLE' ||
+                    cur.getAttribute('role') === 'dialog' ||
+                    pCls.toLowerCase().indexOf('uc_verification') !== -1 ||
+                    pCls.toLowerCase().indexOf('uc-ui-verify') !== -1 ||
+                    pCls.toLowerCase().indexOf('verify') !== -1 ||
+                    pCls.toLowerCase().indexOf('modal') !== -1 ||
+                    pCls.toLowerCase().indexOf('dialog') !== -1;
+                  var hasInnerInput = false;
+                  try { hasInnerInput = cur.querySelectorAll('input').length > 0; } catch (_) {}
+                  if (hasDialogHint || hasInnerInput) {
+                    ucHits.push(cur);
+                    break;
+                  }
+                }
+                cur = cur.parentElement;
+                depth++;
+              }
+            }
+          } catch (_) {}
+          if (ucHits.length) {
+            return __flameExpandToVerifyDialog(__flamePickBestVerifyContainer(ucHits), doc);
+          }
+
+          var dialogHits = [];
+          try {
+            var dialogs = doc.querySelectorAll('[role="dialog"], .semi-modal, [class*="modal"]');
+            for (var di = 0; di < dialogs.length; di++) {
+              var dlg = dialogs[di];
+              if (!__flameIsVerifyVisible(dlg) || !__flameIsVerifyContainerTag(dlg)) continue;
+              if (__flameContainsBackgroundLoginForm(dlg)) continue;
+              var dm = __flameRectArea(dlg);
+              if (dm.w >= 160 && dm.h >= 80 && __flameHasVerifyContent(dlg)) {
+                dialogHits.push(dlg);
+              }
+            }
+          } catch (_) {}
+          if (dialogHits.length) {
+            return dialogHits[dialogHits.length - 1];
           }
           return doc.body || null;
         }
         function __flameIsCodeInputCandidate(inp) {
-          if (!inp || !__flameIsVisible(inp) || inp.disabled || inp.readOnly) return false;
+          if (!inp || !__flameIsVerifyVisible(inp) || inp.disabled || inp.readOnly) return false;
           var tp = String(inp.type || '').toLowerCase();
           if (tp === 'hidden' || tp === 'password' || tp === 'checkbox' || tp === 'radio' || tp === 'file' || tp === 'submit' || tp === 'button') {
             return false;
@@ -1496,12 +1739,16 @@ object DouyinJsScripts {
           var combined = (ph + ' ' + aria + ' ' + name + ' ' + cls).toLowerCase();
           if (combined.indexOf('搜索') !== -1 || combined.indexOf('search') !== -1 ||
               combined.indexOf('手机号') !== -1 || combined.indexOf('phone') !== -1 ||
-              combined.indexOf('mobile') !== -1 || combined.indexOf('邮箱') !== -1) {
+              combined.indexOf('mobile') !== -1 || combined.indexOf('邮箱') !== -1 ||
+              combined.indexOf('area-code') !== -1 || combined.indexOf('areacode') !== -1 ||
+              combined.indexOf('country-code') !== -1 || combined.indexOf('区号') !== -1) {
             return false;
           }
           var ac = String(inp.getAttribute('autocomplete') || '').toLowerCase();
           var maxLen = String(inp.getAttribute('maxlength') || '');
-          if (inp.closest && inp.closest('.uc-ui-input_textbox, [class*="uc-ui-verify"]')) {
+          if (inp.closest && inp.closest(
+            '.uc-ui-input_textbox, [class*="uc-ui-verify"], [class*="uc_verification_component_button_input"], [class*="uc_verification_component_layout"]'
+          )) {
             return true;
           }
           if (ac === 'one-time-code' || ph.indexOf('验证码') !== -1 || aria.indexOf('验证码') !== -1 ||
@@ -1519,17 +1766,24 @@ object DouyinJsScripts {
           for (var d = 0; d < docs.length; d++) {
             var root = __flameFindVerifyRoot(docs[d]);
             if (!root) continue;
+            var hasVisibleUcInDoc = false;
+            try {
+              var ucCheck = docs[d].querySelectorAll('[class*="uc-ui-verify"], [class*="uc_verification"], .uc-ui-input_textbox');
+              for (var uci = 0; uci < ucCheck.length; uci++) {
+                if (__flameIsVerifyVisible(ucCheck[uci])) { hasVisibleUcInDoc = true; break; }
+              }
+            } catch (_) {}
             var isVerifyScoped = root !== docs[d].body ||
+              hasVisibleUcInDoc ||
               String((docs[d].body && docs[d].body.innerText) || '').indexOf('身份验证') !== -1 ||
               String((docs[d].body && docs[d].body.innerText) || '').indexOf('安全验证') !== -1 ||
-              String((docs[d].body && docs[d].body.innerText) || '').indexOf('接收短信') !== -1 ||
-              !!docs[d].querySelector('[class*="uc-ui-verify"], .uc-ui-input_textbox');
+              String((docs[d].body && docs[d].body.innerText) || '').indexOf('接收短信') !== -1;
             if (!isVerifyScoped) continue;
             try {
               var inputs = root.querySelectorAll('input');
               for (var i = 0; i < inputs.length; i++) {
                 var inp = inputs[i];
-                if (!__flameIsVisible(inp) || inp.disabled || inp.readOnly) continue;
+                if (!__flameIsVerifyVisible(inp) || inp.disabled || inp.readOnly) continue;
                 var maxLen = String(inp.getAttribute('maxlength') || '');
                 if (maxLen === '1') {
                   splitCandidates.push(inp);
@@ -1556,7 +1810,9 @@ object DouyinJsScripts {
             if (!root) continue;
             var scopes = [];
             try {
-              var rightBoxes = root.querySelectorAll('.uc-ui-input_right, [class*="input_right"]');
+              var rightBoxes = root.querySelectorAll(
+                '.uc-ui-input_right, [class*="input_right"], [class*="uc_verification_component_button_input"]'
+              );
               for (var r = 0; r < rightBoxes.length; r++) scopes.push(rightBoxes[r]);
             } catch (_) {}
             scopes.push(root);
@@ -1651,6 +1907,7 @@ object DouyinJsScripts {
               var hasCrossOriginVerifyIframe = collected.hasCrossOriginVerifyIframe;
 
               var combinedText = '';
+              var rootCombinedText = '';
               var hasVisibleCaptcha = false;
               var hasVisibleVerifyIframe = false;
               var hasUcVerifyDom = false;
@@ -1695,9 +1952,9 @@ object DouyinJsScripts {
                   }
                 } catch (_) {}
                 try {
-                  var ucNodes = doc.querySelectorAll('.uc-ui-verify_sms-verify_button, .uc-ui-input_textbox, [class*="uc-ui-verify"]');
+                  var ucNodes = doc.querySelectorAll('.uc-ui-verify_sms-verify_button, .uc-ui-input_textbox, [class*="uc-ui-verify"], [class*="uc_verification"]');
                   for (var ui = 0; ui < ucNodes.length; ui++) {
-                    if (__flameIsVisible(ucNodes[ui])) {
+                    if (__flameIsVerifyVisible(ucNodes[ui])) {
                       hasUcVerifyDom = true;
                       break;
                     }
@@ -1706,6 +1963,9 @@ object DouyinJsScripts {
 
                 var root = __flameFindVerifyRoot(doc);
                 if (root) {
+                  if (root !== doc.body) {
+                    try { rootCombinedText += '\n' + String(root.innerText || root.textContent || ''); } catch (_) {}
+                  }
                   var allKnown = smsOptions.concat(nonSmsOptions);
                   var els = root.querySelectorAll('div, p, span, button, a, li');
                   for (var k = 0; k < els.length; k++) {
@@ -1747,13 +2007,18 @@ object DouyinJsScripts {
               var hasCodeInput = codeInfo.inputs.length > 0;
               var sendCtrl = __flameFindSendCodeControl(docs, false);
               var resendCtrl = sendCtrl || __flameFindSendCodeControl(docs, true);
-              var resendAfterSeconds = __flameExtractCountdownSeconds(combinedText);
+              var scopedText = rootCombinedText.trim() ? rootCombinedText : combinedText;
+              var resendAfterSeconds = __flameExtractCountdownSeconds(scopedText) ||
+                __flameExtractCountdownSeconds(combinedText);
               var smsAlreadySent = resendAfterSeconds > 0 ||
+                scopedText.indexOf('短信已发送') !== -1 ||
+                scopedText.indexOf('验证码已发送') !== -1 ||
+                scopedText.indexOf('已发送至') !== -1 ||
                 combinedText.indexOf('短信已发送') !== -1 ||
                 combinedText.indexOf('验证码已发送') !== -1 ||
                 combinedText.indexOf('已发送至') !== -1;
-              var maskedPhone = __flameExtractMaskedPhone(combinedText);
-              var errorMessage = __flameExtractVerifyError(docs, combinedText);
+              var maskedPhone = __flameExtractMaskedPhone(scopedText) || __flameExtractMaskedPhone(combinedText);
+              var errorMessage = __flameExtractVerifyError(docs, scopedText);
 
               var hasSecondaryText = combinedText.indexOf('身份验证') !== -1 ||
                 combinedText.indexOf('安全验证') !== -1 ||
@@ -1888,6 +2153,8 @@ object DouyinJsScripts {
               } catch (_) {}
               function __flameSetReactInputValue(el, val) {
                 try { el.focus(); } catch (_) {}
+                var prevVal = '';
+                try { prevVal = String(el.value || ''); } catch (_) {}
                 try {
                   if (setterDesc && typeof setterDesc.set === 'function') {
                     setterDesc.set.call(el, val);
@@ -1897,6 +2164,12 @@ object DouyinJsScripts {
                 } catch (_) {
                   el.value = val;
                 }
+                try {
+                  var tracker = el._valueTracker;
+                  if (tracker && typeof tracker.setValue === 'function') {
+                    tracker.setValue(prevVal);
+                  }
+                } catch (_) {}
                 try {
                   el.dispatchEvent(new InputEvent('input', { bubbles: true, cancelable: true, data: val, inputType: 'insertText' }));
                 } catch (_) {
@@ -1944,15 +2217,33 @@ object DouyinJsScripts {
             if (txt === '取消' || txt === '返回' || txt === '关闭') return true;
             return false;
           }
+          var primaryBtnSelector = '.uc-ui-verify_sms-verify_button.primary:not(.second), ' +
+            '[class*="uc_verification_component_btn"][class*="primary"]:not([class*="secondary"])';
+          var submitLabels = ['验证', '验证并登录', '确定', '提交', '下一步', '确认'];
+          var candidateRoots = [];
           for (var d = 0; d < docs.length; d++) {
             var doc = docs[d];
+            var verifyRoot = __flameFindVerifyRoot(doc);
+            if (!verifyRoot) continue;
+            var docCodeInfo = __flameFindCodeInputs([doc]);
+            var hasInputsInDoc = docCodeInfo.inputs.length > 0;
+            if (verifyRoot === doc.body && !hasInputsInDoc) continue;
+            candidateRoots.push({ root: verifyRoot, isBody: verifyRoot === doc.body, hasInputs: hasInputsInDoc });
+          }
+          candidateRoots.sort(function (a, b) {
+            if (a.hasInputs !== b.hasInputs) return a.hasInputs ? -1 : 1;
+            if (a.isBody !== b.isBody) return a.isBody ? 1 : -1;
+            return 0;
+          });
+          for (var cr = 0; cr < candidateRoots.length; cr++) {
+            var scopeRoot = candidateRoots[cr].root;
             try {
-              var ucBtns = doc.querySelectorAll('.uc-ui-verify_sms-verify_button.primary:not(.second)');
+              var ucBtns = scopeRoot.querySelectorAll(primaryBtnSelector);
               for (var i = 0; i < ucBtns.length; i++) {
                 var btn = ucBtns[i];
-                if (!__flameIsVisible(btn)) continue;
+                if (!__flameIsVerifyVisible(btn)) continue;
                 var txt = String(btn.innerText || btn.textContent || '').replace(/\s+/g, '').trim();
-                if (__flameIsCancelControl(btn, txt)) continue;
+                if (__flameIsCancelControl(btn, txt) || __flameIsNonSubmitButtonText(txt)) continue;
                 if (__flameIsDisabledControl(btn)) {
                   return { clicked: false, disabled: true, matchedText: txt, reason: 'button_disabled', via: 'uc_primary' };
                 }
@@ -1962,17 +2253,13 @@ object DouyinJsScripts {
                 }
               }
             } catch (_) {}
-          }
-          var submitLabels = ['验证', '验证并登录', '确定', '提交', '下一步', '确认'];
-          for (var l = 0; l < submitLabels.length; l++) {
-            var label = submitLabels[l];
-            for (var d2 = 0; d2 < docs.length; d2++) {
-              var root = __flameFindVerifyRoot(docs[d2]);
-              if (!root) continue;
-              var nodes = root.querySelectorAll('button, [role="button"], div, span, a');
+
+            for (var l = 0; l < submitLabels.length; l++) {
+              var label = submitLabels[l];
+              var nodes = scopeRoot.querySelectorAll('button, [role="button"], div, span, a');
               for (var j = 0; j < nodes.length; j++) {
                 var el = nodes[j];
-                if (!__flameIsVisible(el)) continue;
+                if (!__flameIsVerifyVisible(el)) continue;
                 var elTxt = String(el.innerText || el.textContent || '').replace(/\s+/g, '').trim();
                 if (elTxt !== label || __flameIsCancelControl(el, elTxt)) continue;
                 var hasSameChild = false;
@@ -2209,17 +2496,21 @@ object DouyinJsScripts {
     """
 
     fun buildCollectVisibleGroupIdentitiesJs(bundle: SelectorBundle): String {
+        val listLit = jsStringLiteral(bundle.conversationList)
         val itemLit = jsStringLiteral(bundle.conversationItem)
         val titleLit = jsStringLiteral(bundle.conversationTitle)
         return """
             (function () {
               $DOM_HELPERS_JS
               $DOM_REACT_GROUP_INSPECTOR_JS
-              var rows = document.querySelectorAll($itemLit);
+              var list = __flameUniqueVisible($listLit);
+              if (!list) return { groups: [] };
+              var rows = list.querySelectorAll($itemLit);
               var groups = [];
               var seen = Object.create(null);
               for (var i = 0; i < rows.length; i++) {
                 var row = rows[i];
+                if (!__flameIsEffectivelyVisible(row)) continue;
                 var titleEl = row.querySelector($titleLit);
                 var title = titleEl ? __flameFirstNonEmptyLine(titleEl.innerText || titleEl.textContent || '') : '';
                 var reactMeta = __flameInspectRowReactGroup(row, title);
@@ -2328,16 +2619,17 @@ object DouyinJsScripts {
               $DOM_HELPERS_JS
               $DOM_REACT_GROUP_INSPECTOR_JS
               $CONVERSATION_SCROLLER_HELPER_JS
-              var listEl = document.querySelector($listLit);
+              var listEl = __flameUniqueVisible($listLit);
               if (!listEl) {
                 return { listFound: false, atBottom: true, items: [] };
               }
               var resolvedScroller = __flameResolveConversationScroller(listEl);
               var scroller = resolvedScroller.el || listEl;
-              var rows = document.querySelectorAll($itemLit);
+              var rows = listEl.querySelectorAll($itemLit);
               var items = [];
               for (var i = 0; i < rows.length; i++) {
                 var row = rows[i];
+                if (!__flameIsEffectivelyVisible(row)) continue;
                 var titleEl = row.querySelector($titleLit);
                 if (!titleEl) continue;
                 var title = __flameFirstNonEmptyLine(titleEl.innerText || titleEl.textContent || '');
@@ -2448,8 +2740,9 @@ object DouyinJsScripts {
         val itemLit = jsStringLiteral(bundle.conversationItem)
         return """
             (function () {
+              $VISIBILITY_HELPERS_JS
               $CONVERSATION_SCROLLER_HELPER_JS
-              var listEl = document.querySelector($listLit);
+              var listEl = __flameUniqueVisible($listLit);
               if (!listEl) {
                 return { listFound: false, scrollHeight: 0, clientHeight: 0, visibleRowCount: 0, protoInFlight: 0, protoQuietMs: -1 };
               }
@@ -2462,7 +2755,7 @@ object DouyinJsScripts {
                 listFound: true,
                 scrollHeight: Math.round(scroller.scrollHeight || 0),
                 clientHeight: Math.round(scroller.clientHeight || 0),
-                visibleRowCount: document.querySelectorAll($itemLit).length,
+                visibleRowCount: Array.from(listEl.querySelectorAll($itemLit)).filter(__flameIsEffectivelyVisible).length,
                 protoInFlight: protoInFlight,
                 protoQuietMs: protoQuietMs
               };
@@ -2479,8 +2772,9 @@ object DouyinJsScripts {
         val nudgeExpr = if (nudgeBottom) "true" else "false"
         return """
             (function () {
+              $VISIBILITY_HELPERS_JS
               $CONVERSATION_SCROLLER_HELPER_JS
-              var listEl = document.querySelector($listLit);
+              var listEl = __flameUniqueVisible($listLit);
               if (!listEl) return { listFound: false, atBottom: true };
               var resolvedScroller = __flameResolveConversationScroller(listEl);
               var scroller = resolvedScroller.el || listEl;
@@ -2522,7 +2816,7 @@ object DouyinJsScripts {
 
     private const val TITLE_MATCH_HELPER_JS = """
         function __flameNormalizeMatchTitle(raw) {
-          var s = String(raw || '')
+          var s = String(raw || '').normalize('NFKC')
             .replace(/[\u200B\u200C\u200D\uFEFF]/g, '')
             .replace(/\s+/g, ' ')
             .trim();
@@ -2531,125 +2825,71 @@ object DouyinJsScripts {
         }
     """
 
-    fun buildClearSearchInputIfNonEmptyJs(bundle: SelectorBundle): String {
-        val selectorsLit = jsStringArrayLiteral(searchInputSelectors(bundle))
-        return """
-            (function () {
-              $DOM_HELPERS_JS
-              var hit = __flameFirstVisible($selectorsLit);
-              if (!hit) {
-                var all = $selectorsLit;
-                for (var i = 0; i < all.length; i++) {
-                  var fallback = document.querySelector(all[i]);
-                  if (fallback) { hit = { selector: all[i], el: fallback }; break; }
-                }
-              }
-              if (!hit || !hit.el) return { found: false, cleared: false };
-              var input = hit.el;
-              var curVal = String(input.value || '');
-              var hasSearchRows = false;
-              try { hasSearchRows = document.querySelectorAll('[class*="SearchPanelitem"]').length > 0; } catch (_) {}
-              if (!curVal && !hasSearchRows) {
-                return { found: true, cleared: false };
-              }
-              try {
-                var wrap = input.closest ? (input.closest('.semi-input-wrapper') || input.parentElement) : input.parentElement;
-                if (wrap) {
-                  var clearBtn = wrap.querySelector('.semi-input-clearbtn, [class*="clearBtn"], [aria-label*="清除"], [aria-label*="清空"]');
-                  if (clearBtn && __flameIsVisible(clearBtn)) {
-                    __flameDispatchClick(clearBtn);
-                  }
-                }
-              } catch (_) {}
-              try { input.focus(); } catch (_) {}
-              try {
-                var prev = String(input.value || '');
-                var desc = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value');
-                if (desc && typeof desc.set === 'function') {
-                  desc.set.call(input, '');
-                } else {
-                  input.value = '';
-                }
-                var tracker = input._valueTracker;
-                if (tracker && typeof tracker.setValue === 'function') {
-                  tracker.setValue(prev || ' ');
-                }
-              } catch (_) {
-                input.value = '';
-              }
-              try {
-                input.dispatchEvent(new InputEvent('input', { bubbles: true, cancelable: true, inputType: 'deleteContentBackward', data: null }));
-              } catch (_) {
-                try { input.dispatchEvent(new Event('input', { bubbles: true })); } catch (__) {}
-              }
-              try { input.dispatchEvent(new Event('change', { bubbles: true })); } catch (_) {}
-              try { input.blur(); } catch (_) {}
-              return { found: true, cleared: true };
-            })();
-        """.trimIndent()
-    }
+    private const val SEARCH_INPUT_HELPER_JS = """
+        function __flameSearchInput(selectors) {
+          for (var i = 0; i < selectors.length; i++) {
+            var inputs;
+            try { inputs = document.querySelectorAll(selectors[i]); } catch (_) { continue; }
+            var hit = null;
+            for (var j = 0; j < inputs.length; j++) {
+              var el = inputs[j];
+              if (!__flameIsEffectivelyVisible(el) || el.disabled || el.readOnly || el.type === 'hidden') continue;
+              if (hit) return null;
+              hit = el;
+            }
+            if (hit) return hit;
+          }
+          return null;
+        }
+    """
+
+    fun buildClearSearchInputIfNonEmptyJs(bundle: SelectorBundle): String =
+        buildFillSearchInputJs(bundle, "")
 
     fun buildFillSearchInputJs(bundle: SelectorBundle, query: String): String {
         val selectorsLit = jsStringArrayLiteral(searchInputSelectors(bundle))
         val queryLit = jsStringLiteral(query)
+        val rowsLit = jsStringLiteral(bundle.searchResultItem)
         return """
             (function () {
               $DOM_HELPERS_JS
-              var hit = __flameFirstVisible($selectorsLit);
-              if (!hit) {
-                var all = $selectorsLit;
-                for (var i = 0; i < all.length; i++) {
-                  var fallback = document.querySelector(all[i]);
-                  if (fallback) { hit = { selector: all[i], el: fallback }; break; }
-                }
-              }
-              if (!hit || !hit.el) return { found: false };
-              var input = hit.el;
+              $SEARCH_INPUT_HELPER_JS
+              var input = __flameSearchInput($selectorsLit);
+              if (!input) return { found: false };
               var nextVal = $queryLit;
+              var prev = String(input.value || '');
               if (!nextVal) {
-                try {
-                  var wrap = input.closest ? (input.closest('.semi-input-wrapper') || input.parentElement) : input.parentElement;
-                  if (wrap) {
-                    var clearBtn = wrap.querySelector('.semi-input-clearbtn, [class*="clearBtn"], [aria-label*="清除"], [aria-label*="清空"]');
-                    if (clearBtn && __flameIsVisible(clearBtn)) {
-                      __flameDispatchClick(clearBtn);
-                    }
-                  }
-                } catch (_) {}
+                var panelVisible = Array.from(document.querySelectorAll($rowsLit)).some(__flameIsEffectivelyVisible);
+                if (!prev && !panelVisible) return { found: true, cleared: false };
+                var wrap = input.closest('.semi-input-wrapper');
+                var clearBtn = wrap && wrap.querySelector('.semi-input-clearbtn');
+                if (__flameIsEffectivelyVisible(clearBtn)) __flameDispatchClick(clearBtn);
               } else {
-                try { __flameDispatchClick(input); } catch (_) {}
+                __flameDispatchClick(input);
               }
+              // 点击后 React 可能已替换输入框，重新选取并使用原生 setter 触发受控输入。
+              input = __flameSearchInput($selectorsLit);
+              if (!input) return { found: false };
               try { input.focus(); } catch (_) {}
               try {
-                var prev = String(input.value || '');
                 var desc = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value');
-                if (desc && typeof desc.set === 'function') {
-                  desc.set.call(input, nextVal);
-                } else {
-                  input.value = nextVal;
-                }
+                if (desc && desc.set) desc.set.call(input, nextVal);
+                else input.value = nextVal;
                 var tracker = input._valueTracker;
                 if (tracker && typeof tracker.setValue === 'function') {
                   tracker.setValue(prev === nextVal ? (nextVal ? '' : ' ') : prev);
                 }
-              } catch (_) {
-                input.value = nextVal;
-              }
+              } catch (_) { input.value = nextVal; }
               try {
                 input.dispatchEvent(new InputEvent('input', {
-                  bubbles: true,
-                  cancelable: true,
-                  inputType: nextVal ? 'insertText' : 'deleteContentBackward',
-                  data: nextVal || null
+                  bubbles: true, inputType: nextVal ? 'insertText' : 'deleteContentBackward', data: nextVal || null
                 }));
-              } catch (_) {
-                try { input.dispatchEvent(new Event('input', { bubbles: true })); } catch (__) {}
-              }
-              try { input.dispatchEvent(new Event('change', { bubbles: true })); } catch (_) {}
-              if (!nextVal) {
-                try { input.blur(); } catch (_) {}
-              }
-              return { found: true, selector: hit.selector };
+              } catch (_) { input.dispatchEvent(new Event('input', { bubbles: true })); }
+              input.dispatchEvent(new Event('change', { bubbles: true }));
+              if (!nextVal) input.blur();
+              var live = __flameSearchInput($selectorsLit);
+              var retained = !!live && live.value === nextVal;
+              return { found: true, retained: retained, cleared: !nextVal && retained };
             })();
         """.trimIndent()
     }
@@ -2659,132 +2899,77 @@ object DouyinJsScripts {
         targetName: String,
         candidateIndex: Int = 0,
     ): String {
+        val selectorsLit = jsStringArrayLiteral(searchInputSelectors(bundle))
         val searchResultItemLit = jsStringLiteral(bundle.searchResultItem)
-        val convItemLit = jsStringLiteral(bundle.conversationItem)
-        val exactNameSelectorsLit = jsStringArrayLiteral(bundle.searchNameExactSelectors)
-        val nameSelectorsLit = jsStringArrayLiteral(bundle.searchNameSelectors)
-        val convTitleLit = jsStringLiteral(bundle.conversationTitle)
+        val conversationItemLit = jsStringLiteral(bundle.conversationItem)
+        val nameSelectorsLit = jsStringArrayLiteral(bundle.searchNameSelectors + bundle.conversationTitle)
+        val highlightSelectorsLit = jsStringArrayLiteral(bundle.searchNameExactSelectors)
         val searchChatBtnLit = jsStringLiteral(bundle.searchChatBtn)
         val targetLit = jsStringLiteral(targetName)
         return """
             (function () {
               $DOM_HELPERS_JS
+              $SEARCH_INPUT_HELPER_JS
               $TITLE_MATCH_HELPER_JS
+              $DOM_REACT_GROUP_INSPECTOR_JS
               var targetName = $targetLit;
+              var input = __flameSearchInput($selectorsLit);
+              if (!input || input.value !== targetName || !targetName.trim()) {
+                return { queryMatches: false, clicked: false, totalMatches: 0 };
+              }
               var normTarget = __flameNormalizeMatchTitle(targetName);
-              var wantIdx = $candidateIndex;
-              var exactNameSels = $exactNameSelectorsLit;
               var nameSels = $nameSelectorsLit;
-
               function titleOf(item) {
-                var allSels = exactNameSels.concat(nameSels);
-                for (var i = 0; i < allSels.length; i++) {
-                  try {
-                    var el = item.querySelector(allSels[i]);
-                    if (el) {
-                      var t = __flameFirstNonEmptyLine(el.innerText || el.textContent || '');
-                      if (t) return t;
-                    }
-                  } catch (_) {}
-                }
-                try {
-                  var titleEl = item.querySelector($convTitleLit);
-                  if (titleEl) {
-                    var ct = __flameFirstNonEmptyLine(titleEl.innerText || titleEl.textContent || '');
-                    if (ct) return ct;
-                  }
-                } catch (_) {}
-                return __flameFirstNonEmptyLine(item.innerText || item.textContent || '');
-              }
-
-              function isTitleMatch(rawTitle) {
-                if (!rawTitle) return false;
-                if (rawTitle === targetName) return true;
-                var norm = __flameNormalizeMatchTitle(rawTitle);
-                return !!norm && !!normTarget && norm === normTarget;
-              }
-
-              var matches = [];
-              var visibleRows = 0;
-              var searchPanelRows = 0;
-              var searchRows = [];
-              try { searchRows = Array.from(document.querySelectorAll($searchResultItemLit)); } catch (_) {}
-              for (var s = 0; s < searchRows.length; s++) {
-                var sr = searchRows[s];
-                if (!__flameIsVisible(sr)) continue;
-                visibleRows++;
-                searchPanelRows++;
-                if (isTitleMatch(titleOf(sr))) {
-                  var btn = null;
-                  try { btn = sr.querySelector($searchChatBtnLit); } catch (_) {}
-                  matches.push(btn || sr);
-                }
-              }
-
-              if (!matches.length) {
-                var convRows = [];
-                try { convRows = Array.from(document.querySelectorAll($convItemLit)); } catch (_) {}
-                for (var c = 0; c < convRows.length; c++) {
-                  var cr = convRows[c];
-                  if (!__flameIsVisible(cr)) continue;
-                  visibleRows++;
-                  if (isTitleMatch(titleOf(cr))) {
-                    matches.push(cr);
+                // 搜索高亮可能只是昵称的一部分。只比较整行标题，不能拿高亮片段或聊天正文作候选。
+                for (var i = 0; i < nameSels.length; i++) {
+                  var el = Array.from(item.querySelectorAll(nameSels[i])).find(__flameIsEffectivelyVisible);
+                  if (el) {
+                    var t = __flameFirstNonEmptyLine(el.innerText || el.textContent || '');
+                    if (t) return { row: item, el: el, title: t };
                   }
                 }
-              }
-
-              if (!matches.length) {
-                var divs = document.querySelectorAll('div');
-                for (var d = 0; d < divs.length; d++) {
-                  var el = divs[d];
-                  var txt = String(el.textContent || '').trim();
-                  var firstLine = __flameFirstNonEmptyLine(txt);
-                  if (!isTitleMatch(firstLine) && txt.indexOf(targetName + '\n') !== 0) continue;
-                  if (!__flameIsVisible(el)) continue;
-                  var row = el.closest('[class*="Search"], [class*="search"]') || el;
-                  var sendMsgBtn = Array.from(row.querySelectorAll('*')).find(function (n) {
-                    return String(n.textContent || '').trim() === '发消息';
-                  });
-                  matches.push(sendMsgBtn || row);
-                  break;
+                var first = __flameFirstNonEmptyLine(item.innerText || '');
+                // 旧版搜索面板可能只有高亮和「发消息」按钮。高亮须占满完整标题行。
+                var highlightSelectors = $highlightSelectorsLit;
+                for (var k = 0; k < highlightSelectors.length; k++) {
+                  var mark = item.querySelector(highlightSelectors[k]);
+                  if (!__flameIsEffectivelyVisible(mark)) continue;
+                  var whole = __flameFirstNonEmptyLine(mark.parentElement.innerText || '');
+                  return whole && first === whole ? { row: item, el: mark, title: whole } : null;
                 }
+                return first ? { row: item, el: item, title: first } : null;
               }
-
+              var rows = Array.from(document.querySelectorAll($searchResultItemLit)).filter(__flameIsEffectivelyVisible);
+              var panelSelector = '[class*="SearchPanel"], [class*="searchPanel"], [class*="search-panel"]';
+              if (!rows.length) {
+                rows = Array.from(document.querySelectorAll($conversationItemLit)).filter(function(row) {
+                  return !!row.closest(panelSelector) && __flameIsEffectivelyVisible(row);
+                });
+              }
+              var matches = rows.map(titleOf).filter(function (match) {
+                return match && (match.title === targetName ||
+                  (!!normTarget && __flameNormalizeMatchTitle(match.title) === normTarget));
+              });
               var searchNoResult = false;
-              if (!matches.length && searchPanelRows === 0) {
-                try {
-                  var panels = document.querySelectorAll('[class*="SearchPanel"], [class*="searchPanel"], [class*="search-panel"]');
-                  for (var p = 0; p < panels.length; p++) {
-                    if (!__flameIsVisible(panels[p])) continue;
-                    var pText = String(panels[p].innerText || panels[p].textContent || '');
-                    if (pText.indexOf('无搜索结果') !== -1 || pText.indexOf('暂无相关结果') !== -1 || pText.indexOf('没有找到') !== -1 || pText.indexOf('暂无搜索结果') !== -1) {
-                      searchNoResult = true;
-                      break;
-                    }
-                  }
-                } catch (_) {}
+              if (!rows.length) {
+                var panels = document.querySelectorAll(panelSelector);
+                searchNoResult = Array.from(panels).some(function (panel) {
+                  return __flameIsEffectivelyVisible(panel) && /无搜索结果|暂无相关结果|没有找到|暂无搜索结果/.test(panel.innerText || '');
+                });
               }
-
-              if (wantIdx >= 0 && wantIdx < matches.length) {
-                __flameDispatchClick(matches[wantIdx]);
-                return {
-                  clicked: true,
-                  totalMatches: matches.length,
-                  visibleRows: visibleRows,
-                  searchPanelRows: searchPanelRows,
-                  searchNoResult: searchNoResult,
-                  candidateIndex: wantIdx
-                };
+              var result = { clicked: false, queryMatches: true, totalMatches: matches.length,
+                             searchPanelRows: rows.length, searchNoResult: searchNoResult };
+              if (matches.length === 1 && $candidateIndex === 0) {
+                var match = matches[0];
+                var btn = match.row.querySelector($searchChatBtnLit);
+                if (match.row.matches($conversationItemLit)) {
+                  var meta = __flameInspectRowReactGroup(match.row, match.title);
+                  result.rowType = meta.domConversationType;
+                  result.rowGroupId = meta.domGroupId;
+                }
+                result.clicked = __flameDispatchClick(__flameIsEffectivelyVisible(btn) ? btn : match.el);
               }
-              return {
-                clicked: false,
-                totalMatches: matches.length,
-                visibleRows: visibleRows,
-                searchPanelRows: searchPanelRows,
-                searchNoResult: searchNoResult,
-                candidateIndex: wantIdx
-              };
+              return result;
             })();
         """.trimIndent()
     }
@@ -2793,77 +2978,62 @@ object DouyinJsScripts {
         bundle: SelectorBundle,
         targetName: String,
         candidateIndex: Int = 0,
+        additionalTitles: List<String> = emptyList(),
     ): String {
         val listLit = jsStringLiteral(bundle.conversationList)
         val convItemLit = jsStringLiteral(bundle.conversationItem)
         val convTitleLit = jsStringLiteral(bundle.conversationTitle)
-        val targetLit = jsStringLiteral(targetName)
+        val titlesLit = jsStringArrayLiteral(listOf(targetName) + additionalTitles)
         return """
             (function () {
               $DOM_HELPERS_JS
               $CONVERSATION_SCROLLER_HELPER_JS
               $TITLE_MATCH_HELPER_JS
-              var targetName = $targetLit;
-              var normTarget = __flameNormalizeMatchTitle(targetName);
-              var wantIdx = $candidateIndex;
-              var listEl = document.querySelector($listLit);
-              var resolvedScroller = listEl ? __flameResolveConversationScroller(listEl) : { el: null, source: 'none' };
-              var scroller = resolvedScroller.el || listEl;
-              var sTop = scroller ? Math.round(scroller.scrollTop || 0) : 0;
-              var cHeight = scroller ? Math.round(scroller.clientHeight || 0) : 0;
-              var sHeight = scroller ? Math.round(scroller.scrollHeight || 0) : 0;
-              var atBottom = scroller ? (sTop + cHeight >= sHeight - 5) : true;
-
-              var rows = Array.from(document.querySelectorAll($convItemLit));
+              $DOM_REACT_GROUP_INSPECTOR_JS
+              var titles = $titlesLit;
+              var normalized = titles.map(__flameNormalizeMatchTitle);
+              var listEl = __flameUniqueVisible($listLit);
+              if (!listEl) return { listFound: false, totalMatches: 0 };
+              var scroller = __flameResolveConversationScroller(listEl).el || listEl;
+              var sTop = Math.round(scroller.scrollTop || 0);
+              var cHeight = Math.round(scroller.clientHeight || 0);
+              var sHeight = Math.round(scroller.scrollHeight || 0);
+              var rows = Array.from(listEl.querySelectorAll($convItemLit)).filter(__flameIsEffectivelyVisible);
               var matches = [];
-              var visibleRows = 0;
-              for (var i = 0; i < rows.length; i++) {
-                var row = rows[i];
-                if (!__flameIsVisible(row)) continue;
-                visibleRows++;
-                var titleEl = row.querySelector($convTitleLit);
-                var t = titleEl
-                  ? __flameFirstNonEmptyLine(titleEl.innerText || titleEl.textContent || '')
-                  : __flameFirstNonEmptyLine(row.innerText || row.textContent || '');
-                var norm = __flameNormalizeMatchTitle(t);
-                if (t === targetName || (!!norm && !!normTarget && norm === normTarget)) {
-                  matches.push(row);
-                }
-              }
-              if (wantIdx >= 0 && wantIdx < matches.length) {
-                var targetRow = matches[wantIdx];
-                var clickNode = targetRow.querySelector($convTitleLit) || targetRow;
-                __flameDispatchClick(clickNode);
-                return {
-                  clicked: true,
-                  totalMatches: matches.length,
-                  visibleRows: visibleRows,
-                  listFound: !!listEl,
-                  atBottom: atBottom,
-                  scrollTop: sTop,
-                  clientHeight: cHeight,
-                  scrollHeight: sHeight
-                };
-              }
-              return {
-                clicked: false,
-                totalMatches: matches.length,
-                visibleRows: visibleRows,
-                listFound: !!listEl,
-                atBottom: atBottom,
-                scrollTop: sTop,
-                clientHeight: cHeight,
-                scrollHeight: sHeight
+              rows.forEach(function (row) {
+                var el = Array.from(row.querySelectorAll($convTitleLit)).find(__flameIsEffectivelyVisible);
+                if (!el) return;
+                var title = __flameFirstNonEmptyLine(el.innerText || el.textContent || '');
+                var norm = __flameNormalizeMatchTitle(title);
+                if (!norm) return;
+                var index = normalized.indexOf(norm);
+                if (index >= 0) matches.push({ row: row, el: el, title: title, index: index });
+              });
+              var result = {
+                clicked: false, totalMatches: matches.length, visibleRows: rows.length, listFound: true,
+                atBottom: sTop + cHeight >= sHeight - 5, scrollTop: sTop, clientHeight: cHeight,
+                scrollHeight: sHeight, protoInFlight: Math.max(0, Number(window.__flameProtoInFlight) || 0)
               };
+              if (matches.length === 1 && $candidateIndex === 0) {
+                var match = matches[0];
+                var meta = __flameInspectRowReactGroup(match.row, match.title);
+                result.rowType = meta.domConversationType;
+                result.rowGroupId = meta.domGroupId;
+                result.titleIndex = match.index;
+                result.clicked = __flameDispatchClick(match.el);
+              }
+              return result;
             })();
         """.trimIndent()
     }
+
 
     fun buildReadRightTitleJs(bundle: SelectorBundle): String {
         val rightTitleLit = jsStringLiteral(bundle.rightTitle)
         return """
             (function () {
-              var el = document.querySelector($rightTitleLit);
+              $VISIBILITY_HELPERS_JS
+              var el = __flameUniqueVisible($rightTitleLit);
               if (!el) return { found: false, rawTitle: null };
               var text = String(el.innerText || el.textContent || '').trim();
               return { found: true, rawTitle: text || null };
@@ -2887,6 +3057,27 @@ object DouyinJsScripts {
                 editorVisible: true,
                 empty: stripped.length === 0,
                 strippedLength: stripped.length
+              };
+            })();
+        """.trimIndent()
+    }
+
+    /** 仅当可见编辑器存在且确实包含待发送文本或嵌入式表情节点（img / slate-void）时返回 hasDraft=true。 */
+    fun buildInspectPendingStickerDraftJs(bundle: SelectorBundle): String {
+        val selectorsLit = jsStringArrayLiteral(editorSelectors(bundle))
+        return """
+            (function () {
+              $DOM_HELPERS_JS
+              var hit = __flameFirstVisible($selectorsLit);
+              if (!hit || !hit.el) {
+                return { editorFound: false, hasDraft: false };
+              }
+              var raw = String(hit.el.innerText || hit.el.textContent || '');
+              var stripped = raw.replace(/[\s\u200B\u200C\u200D\uFEFF]+/g, '');
+              var hasEmbedded = !!hit.el.querySelector('img, [data-slate-void="true"], canvas');
+              return {
+                editorFound: true,
+                hasDraft: stripped.length > 0 || hasEmbedded
               };
             })();
         """.trimIndent()
@@ -3382,13 +3573,16 @@ object DouyinJsScripts {
     }
 
     fun buildOpenSampleConversationForProbeJs(bundle: SelectorBundle): String {
+        val listLit = jsStringLiteral(bundle.conversationList)
         val convItemLit = jsStringLiteral(bundle.conversationItem)
         val convTitleLit = jsStringLiteral(bundle.conversationTitle)
         val streakLit = jsStringLiteral(bundle.conversationStreak)
         return """
             (function () {
               $DOM_HELPERS_JS
-              var rows = Array.from(document.querySelectorAll($convItemLit));
+              var list = __flameUniqueVisible($listLit);
+              if (!list) return { clicked: false, totalRows: 0 };
+              var rows = Array.from(list.querySelectorAll($convItemLit)).filter(__flameIsEffectivelyVisible);
               if (!rows.length) return { clicked: false, totalRows: 0 };
               var sparkIdx = rows.findIndex(function (r) {
                 return !!r.querySelector($streakLit);

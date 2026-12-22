@@ -10,8 +10,12 @@ import androidx.sqlite.db.SupportSQLiteOpenHelper
 import io.github.oinzc.flamecontractor.core.storage.StoredTemplateImage
 import io.github.oinzc.flamecontractor.core.storage.TemplateImageStorage
 import io.github.oinzc.flamecontractor.data.db.AccountDao
+import io.github.oinzc.flamecontractor.data.db.AccountCountRow
+import io.github.oinzc.flamecontractor.data.db.AccountDailyHeatmapRow
+import io.github.oinzc.flamecontractor.data.db.AccountEnabledTargetRow
 import io.github.oinzc.flamecontractor.data.db.AccountEntity
 import io.github.oinzc.flamecontractor.data.db.AccountStatus
+import io.github.oinzc.flamecontractor.data.db.AccountTargetDateRow
 import io.github.oinzc.flamecontractor.data.db.ContractTargetEntity
 import io.github.oinzc.flamecontractor.data.db.DEFAULT_ACCOUNT_ID
 import io.github.oinzc.flamecontractor.data.db.DEFAULT_STICKER_SPARK_TEMPLATE_ID
@@ -24,6 +28,7 @@ import io.github.oinzc.flamecontractor.data.db.ScanRunDao
 import io.github.oinzc.flamecontractor.data.db.ScanRunEntity
 import io.github.oinzc.flamecontractor.data.db.ScanRunStatus
 import io.github.oinzc.flamecontractor.data.db.SendAttemptEntity
+import io.github.oinzc.flamecontractor.data.db.HistoryCleanupDao
 import io.github.oinzc.flamecontractor.data.db.SendJobDao
 import io.github.oinzc.flamecontractor.data.db.SendJobEntity
 import io.github.oinzc.flamecontractor.data.db.TargetDao
@@ -37,6 +42,7 @@ import java.util.concurrent.Executor
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -191,6 +197,26 @@ class AccountManagerTest {
         }
         assertNotNull(db.fakeAccountDao.getAccount("acct-2"))
         assertFalse(manager.deleteAccount("missing-id"))
+
+        // 同账号持有 ExecutionMutex Profile 锁时，即使 isAccountBusy 回调返回 false 也必须原子拒绝删号
+        busyAccountId = null
+        val scopeKey = io.github.oinzc.flamecontractor.execution.ExecutionMutex.scopeKeyForAccount(
+            accountId = "acct-2",
+            multiProfileSupported = true,
+        )
+        val token = io.github.oinzc.flamecontractor.execution.ExecutionMutex.tryAcquireSession(
+            owner = "test_run",
+            scopeKey = scopeKey,
+        )
+        assertNotNull(token)
+        try {
+            assertFailsWithMessage("正在执行后台任务") {
+                manager.deleteAccount("acct-2")
+            }
+            assertNotNull(db.fakeAccountDao.getAccount("acct-2"))
+        } finally {
+            io.github.oinzc.flamecontractor.execution.ExecutionMutex.releaseSession(token)
+        }
     }
 
     @Test
@@ -535,6 +561,7 @@ class AccountManagerTest {
         override fun accountDao(): AccountDao = fakeAccountDao
         override fun targetDao(): TargetDao = fakeTargetDao
         override fun templateDao(): TemplateDao = fakeTemplateDao
+        override fun historyCleanupDao(): HistoryCleanupDao = error("Not needed")
         override fun sendJobDao(): SendJobDao = fakeSendJobDao
         override fun scanRunDao(): ScanRunDao = fakeScanRunDao
 
@@ -611,6 +638,8 @@ class AccountManagerTest {
     }
 
     private class InMemoryTargetDao(initial: List<ContractTargetEntity>) : TargetDao {
+        override fun observeEnabledTargetsByAccount(): Flow<List<AccountEnabledTargetRow>> = flowOf(emptyList())
+
         val items = MutableStateFlow(initial)
         override fun observeActiveTargets(accountId: String): Flow<List<ContractTargetEntity>> =
             items.map { list -> list.filter { it.accountId == accountId && it.deletedAt == null }.sortedBy(ContractTargetEntity::createdAt) }
@@ -712,6 +741,19 @@ class AccountManagerTest {
     }
 
     private class InMemorySendJobDao(initialJobs: List<SendJobEntity>) : SendJobDao {
+        override suspend fun listJobsSince(accountId: String, sinceDate: String): List<SendJobEntity> = error("Not needed")
+        override suspend fun countJobsByStatus(accountId: String, status: JobStatus): Int = error("Not needed")
+        override suspend fun countNetworkDefersForDate(accountId: String, businessDate: String): Int = error("Not needed")
+        override suspend fun listRecentAttemptsByAccount(accountId: String, recentJobLimit: Int, limit: Int): List<SendAttemptEntity> = error("Not needed")
+
+        override fun observeUnknownCountsByAccount(): Flow<List<AccountCountRow>> = flowOf(emptyList())
+
+        override fun observeDailyHeatmapAggregatesSince(sinceDate: String): Flow<List<AccountDailyHeatmapRow>> =
+            flowOf(emptyList())
+
+        override fun observeSucceededTargetsSince(sinceDate: String): Flow<List<AccountTargetDateRow>> =
+            flowOf(emptyList())
+
         val jobs = MutableStateFlow(initialJobs)
         val attempts = MutableStateFlow<List<SendAttemptEntity>>(emptyList())
         override fun observeJobsForDate(accountId: String, businessDate: String): Flow<List<SendJobEntity>> =

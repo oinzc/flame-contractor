@@ -3,10 +3,11 @@ import { isTauriDesktop, openDesktopExternalUrl } from '../../lib/desktop.ts'
 import { PROJECT_LINKS } from '../../lib/links.ts'
 import { CloseIcon, ExternalLinkIcon, FeedbackIcon, GithubIcon } from '../ui/Icons.tsx'
 import { StatusPill } from '../ui/StatusPill.tsx'
+import { FeedbackTabs, type FeedbackTab } from './FeedbackTabs.tsx'
 import { FeedbackComposer } from './FeedbackComposer.tsx'
 import { FeedbackThreadsPanel } from './FeedbackThreadsPanel.tsx'
 
-export type FeedbackModalTab = 'compose' | 'threads'
+export type FeedbackModalTab = FeedbackTab
 
 export interface FeedbackModalProps {
   open: boolean
@@ -64,6 +65,7 @@ export function FeedbackModal({
 
     function handleKeyDown(event: KeyboardEvent) {
       if (event.key === 'Escape') {
+        if (dialogRef.current?.querySelector('[data-feedback-lightbox]')) return
         event.preventDefault()
         event.stopPropagation()
         onCloseRef.current()
@@ -166,34 +168,14 @@ export function FeedbackModal({
           </button>
         </header>
 
-        <div className="fc-feedback-tabs-bar" role="tablist" aria-label="反馈功能切换">
-          <button
-            type="button"
-            role="tab"
-            aria-selected={tab === 'compose'}
-            className={`fc-feedback-tab-btn${tab === 'compose' ? ' is-active' : ''}`}
-            onClick={() => setTab('compose')}
-          >
-            提交新反馈
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={tab === 'threads'}
-            className={`fc-feedback-tab-btn${tab === 'threads' ? ' is-active' : ''}`}
-            onClick={() => {
-              setTab('threads')
-              setSelectedIssueNumber(null)
-            }}
-          >
-            <span>我的反馈</span>
-            {unreadFeedbackCount > 0 && (
-              <span className="fc-feedback-tab-badge">
-                {unreadFeedbackCount > 99 ? '99+' : unreadFeedbackCount}
-              </span>
-            )}
-          </button>
-        </div>
+        <FeedbackTabs
+          value={tab}
+          unread={unreadFeedbackCount}
+          onChange={(next) => {
+            setTab(next)
+            if (next === 'threads') setSelectedIssueNumber(null)
+          }}
+        />
 
         <div className="fc-modal-body">
           {modalNotice && (

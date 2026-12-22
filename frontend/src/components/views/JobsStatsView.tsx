@@ -18,6 +18,7 @@ import type {
   SendJob,
   StatsSummary,
 } from '../../types.ts'
+import { GlassCounter } from '../liquid-glass/glass-counter.tsx'
 import { DownloadIcon, TrashIcon } from '../ui/Icons.tsx'
 import { PaginationBar } from '../ui/PaginationBar.tsx'
 import { PillTabs, type PillTabItem } from '../ui/PillTabs.tsx'
@@ -55,10 +56,28 @@ export function JobsStatsView({
 }: JobsStatsViewProps) {
   const [scope, setScope] = useState<ScopeKey>(selectedAccount ? 'current' : 'all')
   const [statusFilter, setStatusFilter] = useState<StatusFilterKey>('')
-  const [page, setPage] = useState(1)
+  const effectiveAccountId =
+    scope === 'current' && selectedAccount ? selectedAccount.id : undefined
+  const [pagination, setPagination] = useState({ accountId: effectiveAccountId, page: 1 })
+  const page = pagination.accountId === effectiveAccountId ? pagination.page : 1
 
-  const [jobsData, setJobsData] = useState<JobsPageData | null>(null)
-  const [stats, setStats] = useState<StatsSummary | null>(null)
+  const [jobsResult, setJobsResult] = useState<{
+    accountId: string | undefined
+    status: StatusFilterKey
+    data: JobsPageData
+  } | null>(null)
+  const accountResult = jobsResult?.accountId === effectiveAccountId ? jobsResult : null
+  const jobsData = accountResult?.status === statusFilter ? accountResult.data : null
+  const [summary, setSummary] = useState<{
+    accountId: string | undefined
+    data: StatsSummary | null
+    error?: string
+  } | null>(null)
+  const [retry, setRetry] = useState(0)
+  const scopedSummary = summary?.accountId === effectiveAccountId ? summary : null
+  const stats = scopedSummary?.data
+  const scopeLabel = effectiveAccountId ? '本号' : '全部账号'
+  const waiting = scopedSummary?.error ? '加载失败' : '统计加载中…'
   const [loading, setLoading] = useState(true)
   const [exporting, setExporting] = useState(false)
   const [deletingJobId, setDeletingJobId] = useState<string | null>(null)
@@ -72,9 +91,6 @@ export function JobsStatsView({
     }
   }, [externalNotice])
 
-  const effectiveAccountId =
-    scope === 'current' && selectedAccount ? selectedAccount.id : undefined
-
   const { cardRef, pageSize, showPagination, measured } = useCardPaginationCapacity(
     jobsData?.total ?? null,
     {
@@ -87,17 +103,23 @@ export function JobsStatsView({
   )
 
   useEffect(() => {
-    setPage(1)
-  }, [effectiveAccountId, statusFilter])
-
-  useEffect(() => {
+    const controller = new AbortController()
     api
-      .statsSummary()
-      .then(setStats)
-      .catch(() => {
-        /* non-fatal */
+      .statsSummary(effectiveAccountId, { signal: controller.signal })
+      .then((data) => {
+        if (!controller.signal.aborted) setSummary({ accountId: effectiveAccountId, data })
       })
-  }, [refreshRevision])
+      .catch((err) => {
+        if (!controller.signal.aborted) {
+          setSummary({
+            accountId: effectiveAccountId,
+            data: null,
+            error: err instanceof ApiError ? err.message : '加载统计失败',
+          })
+        }
+      })
+    return () => controller.abort()
+  }, [effectiveAccountId, refreshRevision, retry])
 
   const totalItems = jobsData?.total ?? 0
   const totalPages = Math.max(1, Math.ceil(totalItems / pageSize))
@@ -105,14 +127,14 @@ export function JobsStatsView({
   const offset = (safePage - 1) * pageSize
 
   useEffect(() => {
-    if (jobsData && page !== safePage) {
-      setPage(safePage)
+    if (pagination.accountId !== effectiveAccountId || (jobsData && page !== safePage)) {
+      setPagination({ accountId: effectiveAccountId, page: safePage })
     }
-  }, [jobsData, page, safePage])
+  }, [effectiveAccountId, jobsData, page, pagination.accountId, safePage])
 
   useEffect(() => {
     if (!measured) return undefined
-    let cancelled = false
+    const controller = new AbortController()
     setLoading(true)
     setError(null)
     api
@@ -121,22 +143,21 @@ export function JobsStatsView({
         offset,
         accountId: effectiveAccountId,
         status: statusFilter || undefined,
-      })
-      .then((pageData) => {
-        if (cancelled) return
-        setJobsData(pageData)
+      }, { signal: controller.signal })
+      .then((data) => {
+        if (!controller.signal.aborted) {
+          setJobsResult({ accountId: effectiveAccountId, status: statusFilter, data })
+        }
       })
       .catch((err) => {
-        if (!cancelled) {
+        if (!controller.signal.aborted) {
           setError(err instanceof ApiError ? err.message : '加载任务记录失败')
         }
       })
       .finally(() => {
-        if (!cancelled) setLoading(false)
+        if (!controller.signal.aborted) setLoading(false)
       })
-    return () => {
-      cancelled = true
-    }
+    return () => controller.abort()
   }, [effectiveAccountId, measured, offset, pageSize, refreshRevision, statusFilter])
 
   const accountsById = useMemo(() => new Map(accounts.map((a) => [a.id, a])), [accounts])
@@ -153,7 +174,7 @@ export function JobsStatsView({
     [selectedAccount?.timezone, refreshRevision],
   )
 
-  const statusCounts = jobsData?.statusCounts ?? {}
+  const statusCounts = accountResult?.data.statusCounts ?? {}
   const failedCount =
     (statusCounts.failed_retryable ?? 0) + (statusCounts.failed_terminal ?? 0)
   const allCount = Object.values(statusCounts).reduce((sum, n) => sum + n, 0)
@@ -174,7 +195,7 @@ export function JobsStatsView({
     setError(null)
     setNotice(null)
     try {
-      await api.downloadStatsCsv()
+      await api.downloadStatsCsv(effectiveAccountId)
     } catch (err) {
       setError(err instanceof ApiError ? err.message : '导出 CSV 失败')
     } finally {
@@ -219,7 +240,7 @@ export function JobsStatsView({
             )}
           </div>
           <p className="fc-page-meta">
-            汇总近期成功率趋势与每次续火投递流水（统计基于当前保留记录），待人工复核项可在此直接闭环。
+            统计和 CSV 跟随账号范围，状态筛选只影响下方记录。
           </p>
         </div>
 
@@ -241,7 +262,7 @@ export function JobsStatsView({
             disabled={exporting}
             onClick={() => void handleExportCsv()}
           >
-            <DownloadIcon /> {exporting ? '导出中…' : '导出全站 CSV'}
+            <DownloadIcon /> {exporting ? '导出中…' : `导出${scopeLabel} CSV`}
           </button>
         </div>
       </header>
@@ -262,7 +283,10 @@ export function JobsStatsView({
           <PillTabs<StatusFilterKey>
             items={statusTabs}
             value={statusFilter}
-            onChange={setStatusFilter}
+            onChange={(next) => {
+              setStatusFilter(next)
+              setPagination({ accountId: effectiveAccountId, page: 1 })
+            }}
             ariaLabel="按任务状态筛选"
           />
         </div>
@@ -272,32 +296,59 @@ export function JobsStatsView({
         {error && <div className="fc-alert is-error">{error}</div>}
         {notice && <div className="fc-alert is-ok">{notice}</div>}
 
-        <div className="fc-stats-grid">
+        {scopedSummary?.error && (
+          <div className="fc-alert is-error" role="alert">
+            {scopedSummary.error}{' '}
+            <button
+              type="button"
+              className="fc-btn fc-btn-secondary"
+              onClick={() => { setSummary(null); setRetry((current) => current + 1) }}
+            >重新加载统计</button>
+          </div>
+        )}
+        <div className="fc-stats-grid" aria-busy={!scopedSummary}>
           <div className="fc-stat-card">
-            <div className="fc-stat-label">全站近 {stats?.windowDays ?? 30} 日成功率</div>
+            <div className="fc-stat-label">{scopeLabel}近 {stats?.windowDays ?? 30} 日成功率</div>
             <div className="fc-stat-value">
               {stats && stats.successRate !== null
                 ? `${(stats.successRate * 100).toFixed(1)}%`
                 : '—'}
             </div>
             <div className="fc-hint">
-              {stats ? `共 ${stats.succeededJobs} / ${stats.totalJobs} 次成功` : '统计加载中…'}
+              {stats ? `成功 ${stats.succeededJobs} / ${stats.totalJobs} 次` : waiting}
             </div>
           </div>
 
           <div className="fc-stat-card">
-            <div className="fc-stat-label">全站连续全成天数</div>
+            <div className="fc-stat-label">{scopeLabel}累计成功续火</div>
             <div className="fc-stat-value">
-              {stats ? `${stats.currentSuccessStreak} 天` : '—'}
+              <span hidden={stats?.cumulativeSuccesses == null}>
+                <GlassCounter value={summary?.data?.cumulativeSuccesses ?? 0} follow /> 次
+              </span>
+              {stats?.cumulativeSuccesses == null && '—'}
+            </div>
+            <div className="fc-hint">{stats ? '按保留的历史记录计算' : waiting}</div>
+          </div>
+
+          <div className="fc-stat-card">
+            <div className="fc-stat-label">{scopeLabel}连续成功天数</div>
+            <div className="fc-stat-value">
+              {stats ? (
+                <>
+                  <GlassCounter value={stats.currentSuccessStreak} /> 天
+                </>
+              ) : (
+                '—'
+              )}
             </div>
             <div className="fc-hint">
-              {stats ? `历史最佳纪录 ${stats.bestSuccessStreak} 天` : '统计加载中…'}
+              {stats ? `近 ${stats.windowDays} 日最佳 ${stats.bestSuccessStreak} 天` : waiting}
             </div>
           </div>
 
           <div className="fc-stat-card">
             <div className="fc-stat-label">
-              {scope === 'current' && selectedAccount ? '本号待人工复核' : '全站待人工复核'}
+              {scopeLabel}待人工复核
             </div>
             <div
               className="fc-stat-value"
@@ -308,16 +359,16 @@ export function JobsStatsView({
                     : 'var(--ink)',
               }}
             >
-              {statusCounts.unknown_requires_review ?? 0}
+              {accountResult ? <GlassCounter value={statusCounts.unknown_requires_review ?? 0} /> : '—'}
             </div>
             <div className="fc-hint">未确认前绝不自动重发</div>
           </div>
 
           <div className="fc-stat-card">
-            <div className="fc-stat-label">全站近期每日投递分布</div>
+            <div className="fc-stat-label">{scopeLabel}每日投递趋势</div>
             {dailySlice.length === 0 ? (
               <div className="fc-mini-bars" style={{ alignItems: 'center' }}>
-                <span className="fc-hint">{stats ? '暂无按日统计数据' : '加载中…'}</span>
+                <span className="fc-hint">{stats ? '暂无按日统计数据' : waiting}</span>
               </div>
             ) : (
               <div className="fc-mini-bars" aria-label="近期每日投递柱状分布">
@@ -473,7 +524,7 @@ export function JobsStatsView({
                   totalItems={jobsData.total}
                   rangeStart={offset + 1}
                   rangeEnd={offset + Math.min(jobsData.items.length, pageSize)}
-                  onPageChange={setPage}
+                  onPageChange={(next) => setPagination({ accountId: effectiveAccountId, page: next })}
                 />
               )}
             </>

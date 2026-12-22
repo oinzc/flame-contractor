@@ -255,16 +255,14 @@ fun FlameBentoCard(
             verticalAlignment = Alignment.Bottom,
             horizontalArrangement = Arrangement.spacedBy(3.dp),
         ) {
-            Text(
+            io.github.oinzc.flamecontractor.ui.theme.liquidglass.LiquidGlassRollingCounter(
                 text = value,
                 style = MaterialTheme.typography.displaySmall.copy(
                     fontSize = 24.sp,
                     lineHeight = 28.sp,
+                    fontFeatureSettings = "tnum",
                 ),
                 color = valueColor,
-                maxLines = 1,
-                softWrap = false,
-                overflow = TextOverflow.Ellipsis,
             )
             if (!valueSuffix.isNullOrBlank()) {
                 Text(

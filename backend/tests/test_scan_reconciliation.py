@@ -563,3 +563,40 @@ def test_reconciliation_rejects_spark_preview_false_positive_and_classifies_all_
         "label": None,
         "scannedAt": None,
     }
+
+
+def test_reconciliation_does_not_guess_among_same_name_candidates():
+    targets = [
+        _target("person-a", "同名", days=2, user_id="uid-a"),
+        _target("person-b", "同名", days=4, user_id="uid-b"),
+        _target("group", "同名", days=7, conversation_type="group"),
+    ]
+    rows = [
+        _entry("同名", days=3),
+        _entry("改名好友", days=5, user_id="uid-b"),
+        _entry("同名", days=9, conversation_id="conv-g", conversation_type="group"),
+    ]
+
+    result = build_reconciliation(targets, rows)
+    assert [item["targetId"] for item in result["entries"]] == [
+        None, "person-b", "group", "person-a",
+    ]
+
+
+def test_reconciliation_indexes_targets_once(monkeypatch):
+    import app.scan_reconciliation as reconciliation
+
+    reads = 0
+    original = reconciliation._target_value
+
+    def count_reads(target, name):
+        nonlocal reads
+        reads += 1
+        return original(target, name)
+
+    monkeypatch.setattr(reconciliation, "_target_value", count_reads)
+    targets = [_target(f"t-{i}", f"好友{i}", days=1, user_id=f"uid-{i}") for i in range(250)]
+    entries = [_entry(f"好友{i}", days=2, user_id=f"uid-{i}") for i in range(250)]
+    result = build_reconciliation(targets, entries)
+    assert result["counts"]["changed"] == 250
+    assert reads < 250 * 20

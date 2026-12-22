@@ -10,6 +10,7 @@ import {
   type FormEvent,
   type MouseEvent,
 } from 'react'
+import { GlassLens } from '../liquid-glass/glass-lens.tsx'
 import { isTauriDesktop, openDesktopExternalUrl } from '../../lib/desktop.ts'
 import {
   FEEDBACK_KIND_OPTIONS,
@@ -553,20 +554,24 @@ export function FeedbackComposer({
         </div>
       )}
 
-      <div className="fc-feedback-kinds" role="group" aria-label="反馈类型">
+      <div className="fc-feedback-kinds" role="radiogroup" aria-label="反馈类型" data-glass-host="">
+        <GlassLens value={kind} disabled={submitting} />
         {FEEDBACK_KIND_OPTIONS.map((opt) => (
           <button
             key={opt.kind}
             type="button"
             className={`fc-feedback-kind-pill${kind === opt.kind ? ' is-active' : ''}`}
-            aria-pressed={kind === opt.kind}
+            role="radio"
+            data-value={opt.kind}
+            aria-checked={kind === opt.kind}
             disabled={submitting}
             onClick={() => {
               setKind(opt.kind)
               if (outcome && !outcome.ok) setOutcome(null)
             }}
           >
-            {opt.label}
+            {kind === opt.kind && <span data-glass-highlight="" className="fc-glass-highlight" />}
+            <span className="fc-glass-tab-label">{opt.label}</span>
           </button>
         ))}
       </div>

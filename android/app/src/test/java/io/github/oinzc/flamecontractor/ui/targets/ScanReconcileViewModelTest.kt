@@ -19,7 +19,14 @@ import io.github.oinzc.flamecontractor.data.db.ScanRunStatus
 import io.github.oinzc.flamecontractor.data.db.SendJobEntity
 import io.github.oinzc.flamecontractor.data.db.TemplateType
 import io.github.oinzc.flamecontractor.domain.SendGuard
+import io.github.oinzc.flamecontractor.execution.AccountExecutionSnapshot
+import io.github.oinzc.flamecontractor.execution.ActiveRunSummary
+import io.github.oinzc.flamecontractor.execution.ExecutionCommandKind
 import io.github.oinzc.flamecontractor.execution.ExecutionLiveState
+import io.github.oinzc.flamecontractor.execution.ExecutionReceipt
+import io.github.oinzc.flamecontractor.execution.ExecutionRequestPhase
+import io.github.oinzc.flamecontractor.execution.ExecutionRuntimeBus
+import io.github.oinzc.flamecontractor.execution.ExecutionSnapshot
 import io.github.oinzc.flamecontractor.execution.ScanReconciliationCodec
 import io.github.oinzc.flamecontractor.execution.ScanReconciliationSnapshot
 import io.github.oinzc.flamecontractor.execution.ScannedChatCandidate
@@ -40,6 +47,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -149,6 +157,13 @@ class ScanReconcileViewModelTest {
             targetsState.value = targetsState.value + target
         }
 
+        override suspend fun setTargetEnabled(target: ContractTargetEntity, enabled: Boolean, nowMs: Long): Boolean {
+            val latest = targetsState.value.firstOrNull { it.id == target.id } ?: return false
+            if (!latest.canChangeEnabledFrom(target)) return false
+            updateTarget(latest.copy(enabled = enabled, updatedAt = nowMs))
+            return true
+        }
+
         override suspend fun updateTarget(target: ContractTargetEntity) {
             targetsState.value = targetsState.value.map {
                 if (it.id == target.id) target else it
@@ -232,7 +247,9 @@ class ScanReconcileViewModelTest {
             scanRunsState.value.filter { it.accountId == accountId }.maxByOrNull { it.startedAt }
     }
 
-    private class FakeExecutionGateway : TargetExecutionGateway {
+    private class FakeExecutionGateway(
+        override val snapshot: StateFlow<ExecutionSnapshot> = ExecutionRuntimeBus.snapshot,
+    ) : TargetExecutionGateway {
         val mutableLiveState = MutableStateFlow(ExecutionLiveState())
         override val liveState: StateFlow<ExecutionLiveState> = mutableLiveState.asStateFlow()
 
@@ -241,6 +258,27 @@ class ScanReconcileViewModelTest {
         var manualScanCount = 0
         val manualScanAccountIds = mutableListOf<String>()
         val identityRepairRequests = mutableListOf<String>()
+        val singleSendForceFlags = mutableListOf<Boolean>()
+        var scanRequestId: String? = null
+
+        override fun submitManualScan(accountId: String, requestId: String, queuedBusinessDate: String?): String? {
+            scanRequestId = requestId
+            return super<TargetExecutionGateway>.submitManualScan(accountId, requestId, queuedBusinessDate)
+        }
+
+        override fun submitSingleSend(
+            targetId: String,
+            overrideText: String?,
+            accountId: String,
+            requestId: String,
+            queuedBusinessDate: String?,
+            forceResend: Boolean,
+        ): String? {
+            singleSendForceFlags += forceResend
+            return super<TargetExecutionGateway>.submitSingleSend(
+                targetId, overrideText, accountId, requestId, queuedBusinessDate, forceResend,
+            )
+        }
 
         override fun enqueueManualScan(accountId: String): Boolean {
             manualScanCount++
@@ -302,6 +340,46 @@ class ScanReconcileViewModelTest {
         preselected = false,
         sparkLitToday = sparkLitToday,
     )
+
+    @Test
+    fun quickSwitchPreservesNewStreakAndRejectsOtherAccountDeletedAndDuplicateClicks() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val repo = FakeTargetsRepository()
+        val scheduler = FakeScheduleGateway()
+        val original = ContractTargetEntity(nicknameSnapshot = "好友甲", streakDays = 5)
+        val latest = original.copy(streakDays = 8, templateId = "new-template")
+        val other = original.copy(id = "other", accountId = "other-account")
+        val deleted = original.copy(id = "deleted", deletedAt = 123L)
+        repo.targetsState.value = listOf(latest, other, deleted)
+        var selected = DEFAULT_ACCOUNT_ID
+        val vm = TargetsViewModel(
+            repository = repo,
+            executionGateway = FakeExecutionGateway(),
+            scheduleGateway = scheduler,
+            ioDispatcher = dispatcher,
+            externalScope = backgroundScope,
+            currentAccountId = { selected },
+        )
+        vm.toggleTargetEnabled(other, false)
+        vm.toggleTargetEnabled(deleted.copy(deletedAt = null), false)
+        vm.toggleTargetEnabled(original, false)
+        vm.toggleTargetEnabled(original, false)
+        runCurrent()
+        val paused = repo.targetsState.value.first()
+        assertEquals(latest.copy(enabled = false, updatedAt = paused.updatedAt), paused)
+        assertEquals(listOf(other, deleted), repo.targetsState.value.drop(1))
+        assertEquals(1, scheduler.rescheduleCount)
+
+        vm.toggleTargetEnabled(paused, true)
+        selected = other.accountId
+        runCurrent()
+        assertFalse(repo.targetsState.value.first().enabled)
+        selected = DEFAULT_ACCOUNT_ID
+        vm.toggleTargetEnabled(paused, true)
+        runCurrent()
+        assertTrue(repo.targetsState.value.first().enabled)
+        assertEquals(2, scheduler.rescheduleCount)
+    }
 
     @Test
     fun sortsOfficialSparksBeforeNonSparksAndPreselectsUnimportedValidOnesOnce() = runTest {
@@ -548,6 +626,7 @@ class ScanReconcileViewModelTest {
                 listOf("t-ok" to "临时测试问候", "t-ready" to null),
                 gateway.singleSendRequests,
             )
+            assertEquals(listOf(true, false), gateway.singleSendForceFlags)
         } finally {
             vmScope.cancel()
         }
@@ -888,6 +967,84 @@ class ScanReconcileViewModelTest {
 
             assertEquals(1, repo.sparkSnapshotUpdateCalls)
             assertTrue(vm.uiState.value.feedbackMessage?.contains("1 位") == true)
+        } finally {
+            vmScope.cancel()
+        }
+    }
+
+    @Test
+    fun typedScanOpensReconciliationOnlyForMatchingLocalRequestAndRun() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val vmScope = CoroutineScope(SupervisorJob() + dispatcher)
+        try {
+            val ownId = DEFAULT_ACCOUNT_ID
+            val siblingId = "acct-2"
+            val sibling = AccountExecutionSnapshot(
+                siblingId, active = ActiveRunSummary("sibling", siblingId, ExecutionCommandKind.MANUAL_SCAN,
+                    scanDiscoveredCount = 9),
+            )
+            val liveScan = ScanReconciliationSnapshot("own-scan", 50_000L, 1, 1,
+                listOf(candidate(name = "当前账号好友", sparkDays = 7, sparkLabel = "7天")))
+            val snapshots = MutableStateFlow(ExecutionSnapshot(mapOf(siblingId to sibling)))
+            val gateway = FakeExecutionGateway(snapshots)
+            val vm = TargetsViewModel(
+                repository = FakeTargetsRepository(),
+                executionGateway = gateway,
+                scheduleGateway = FakeScheduleGateway(),
+                accountId = ownId,
+                ioDispatcher = dispatcher,
+                externalScope = vmScope,
+            )
+            advanceUntilIdle()
+            assertFalse(vm.uiState.value.scanRunning)
+            assertFalse(vm.uiState.value.isBusy)
+            assertEquals(0, vm.uiState.value.scanDiscoveredCount)
+
+            vm.startManualScan()
+            val requestId = checkNotNull(gateway.scanRequestId)
+            val ownRun = AccountExecutionSnapshot(
+                ownId, active = ActiveRunSummary(requestId, ownId, ExecutionCommandKind.MANUAL_SCAN,
+                    scanDiscoveredCount = 3),
+            )
+            val siblingSend = sibling.copy(active = ActiveRunSummary(
+                "sibling-send", siblingId, ExecutionCommandKind.MANUAL_SINGLE_SEND,
+            ))
+            snapshots.value = ExecutionSnapshot(mapOf(ownId to ownRun, siblingId to siblingSend))
+            advanceUntilIdle()
+            assertTrue(vm.uiState.value.scanRunning)
+            assertEquals(3, vm.uiState.value.scanDiscoveredCount)
+            assertFalse(vm.uiState.value.isBusy)
+
+            val done = ExecutionReceipt(
+                requestId, ownId, ExecutionCommandKind.MANUAL_SCAN, ExecutionRequestPhase.COMPLETED,
+                scanRunId = liveScan.scanRunId, finishedAtEpochMs = 51_000L,
+            )
+            snapshots.value = ExecutionSnapshot(mapOf(siblingId to sibling.copy(
+                active = null, latestScanSnapshot = liveScan,
+                lastReceipt = done.copy(accountId = siblingId),
+            )))
+            advanceUntilIdle()
+            assertFalse(vm.uiState.value.isReconcileSheetOpen)
+            assertFalse(vm.uiState.value.hasAvailableSnapshot)
+
+            val own = AccountExecutionSnapshot(ownId, latestScanSnapshot = liveScan,
+                lastReceipt = done.copy(requestId = "another-request"))
+            snapshots.value = ExecutionSnapshot(mapOf(ownId to own, siblingId to sibling))
+            advanceUntilIdle()
+            assertFalse(vm.uiState.value.isReconcileSheetOpen)
+
+            snapshots.value = ExecutionSnapshot(mapOf(ownId to own.copy(
+                lastReceipt = done.copy(scanRunId = "another-scan"),
+            ), siblingId to sibling))
+            advanceUntilIdle()
+            assertFalse(vm.uiState.value.isReconcileSheetOpen)
+
+            snapshots.value = ExecutionSnapshot(mapOf(ownId to own.copy(lastReceipt = done), siblingId to sibling))
+            advanceUntilIdle()
+            assertTrue(vm.uiState.value.isReconcileSheetOpen)
+            assertEquals("own-scan", vm.uiState.value.reconcileState.scanRunId)
+            assertFalse(vm.uiState.value.scanRunning)
+            assertFalse(vm.uiState.value.isBusy)
         } finally {
             vmScope.cancel()
         }
@@ -1640,6 +1797,65 @@ class ScanReconcileViewModelTest {
             assertNull(byId.getValue("t-paused").templateId)
             assertTrue(scheduler.rescheduleCount >= 1)
             assertTrue(vm.uiState.value.feedbackMessage?.contains("已为 2 位好友绑定模板") == true)
+        } finally {
+            vmScope.cancel()
+        }
+    }
+
+    @Test
+    fun targetsViewModelRefreshesTodayJobsAcrossLocalMidnight() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val vmScope = CoroutineScope(SupervisorJob() + dispatcher)
+        try {
+            var currentInstant = Instant.parse("2026-08-27T15:59:30Z") // 2026-08-27 23:59:30 Asia/Shanghai
+            val repo = FakeTargetsRepository().apply {
+                accountState.value = AccountEntity(
+                    id = DEFAULT_ACCOUNT_ID,
+                    displayName = "主号",
+                    timezone = "Asia/Shanghai",
+                    status = AccountStatus.HEALTHY,
+                )
+                targetsState.value = listOf(
+                    ContractTargetEntity(
+                        id = "t-midnight",
+                        accountId = DEFAULT_ACCOUNT_ID,
+                        nicknameSnapshot = "跨日好友",
+                        platformUserId = "sec-mid",
+                        templateId = "tpl-1",
+                        enabled = true,
+                        createdAt = 1L,
+                        updatedAt = 1L,
+                    ),
+                )
+                jobsState.value = listOf(
+                    SendJobEntity(
+                        id = "job-day1",
+                        accountId = DEFAULT_ACCOUNT_ID,
+                        targetId = "t-midnight",
+                        businessDate = "2026-08-27",
+                        messageSlotId = "slot-1",
+                        status = JobStatus.SUCCEEDED,
+                        updatedAt = 100L,
+                    ),
+                )
+            }
+            val vm = TargetsViewModel(
+                repository = repo,
+                executionGateway = FakeExecutionGateway(),
+                scheduleGateway = FakeScheduleGateway(),
+                accountId = DEFAULT_ACCOUNT_ID,
+                nowInstant = { currentInstant },
+                ioDispatcher = dispatcher,
+                externalScope = vmScope,
+            )
+            advanceUntilIdle()
+            assertEquals("今日已发送", vm.uiState.value.items.single().todayStatusLabel)
+
+            // Cross local midnight into 2026-08-28 00:00:30 Asia/Shanghai
+            currentInstant = Instant.parse("2026-08-27T16:00:30Z")
+            vm.refreshBusinessDate()
+            advanceUntilIdle()
+            assertNull(vm.uiState.value.items.single().todayStatusLabel)
         } finally {
             vmScope.cancel()
         }

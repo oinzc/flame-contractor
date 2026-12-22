@@ -1,3 +1,5 @@
+import { stripMarkdownForPreview } from './feedbackMarkdown.ts'
+
 export type FeedbackKind = 'bug' | 'feature' | 'question'
 export type FeedbackAuthorRole = 'user' | 'maintainer' | 'community'
 
@@ -242,12 +244,17 @@ export async function prepareFeedbackImage(file: File): Promise<FeedbackImagePay
     }
     ctx.drawImage(img, 0, 0, width, height)
 
-    const outputMime: 'image/jpeg' | 'image/webp' =
+    let outputMime: 'image/jpeg' | 'image/webp' =
       file.type === 'image/png' || file.type === 'image/webp' ? 'image/webp' : 'image/jpeg'
 
     const qualities = [0.88, 0.76, 0.62, 0.48]
     for (const quality of qualities) {
-      const dataUrl = canvas.toDataURL(outputMime, quality)
+      let dataUrl = canvas.toDataURL(outputMime, quality)
+      if (outputMime === 'image/webp' && !dataUrl.startsWith('data:image/webp;base64,')) {
+        // Older Safari silently returns PNG for an unsupported encoder.
+        outputMime = 'image/jpeg'
+        dataUrl = canvas.toDataURL(outputMime, quality)
+      }
       const decodedBytes = estimateBase64Bytes(dataUrl)
       if (decodedBytes <= FEEDBACK_LIMITS.maxImageBytes && dataUrl.startsWith(`data:${outputMime};base64,`)) {
         const cleanName = file.name.replace(/\.[^.]+$/, '') || 'screenshot'
@@ -471,7 +478,7 @@ export function markThreadDetailSeen(
     latestOtherCommentId: Math.max(existing?.latestOtherCommentId ?? 0, latestOther?.id ?? 0),
     latestOtherCommentRole: latestOther?.authorRole ?? existing?.latestOtherCommentRole ?? null,
     latestOtherCommentPreview: latestOther
-      ? latestOther.bodyText.slice(0, 120) || (latestOther.images.length ? '[附图回复]' : '')
+      ? stripMarkdownForPreview(latestOther.bodyText, 120) || (latestOther.images.length ? '[附图回复]' : '')
       : (existing?.latestOtherCommentPreview ?? null),
     latestOtherCommentAt: latestOther?.createdAt ?? existing?.latestOtherCommentAt ?? null,
   })

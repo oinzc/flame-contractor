@@ -8,7 +8,7 @@ class SendConfirmer:
 
     原则（参考 unmev/douyin-auto-fire 的终态确认设计）：
     - 失败标记出现 → failed_retryable；
-    - 输入框连续多次轮询为空（消息已提交）且无失败标记 → succeeded；
+    - 新增己方消息气泡，且输入框连续多次轮询为空、无失败标记 → succeeded；
     - 超时仍未确定 → unknown_requires_review（绝不判成功）。
     """
 
@@ -34,8 +34,9 @@ class SendConfirmer:
         while True:
             if await self._chat.failure_marker_visible():
                 return "failed_retryable"
+            self._chat.last_bubble_seen = await self._chat.text_bubble_confirmed()
             cleared = await self._chat.editor_is_cleared()
-            if cleared:
+            if cleared and self._chat.last_bubble_seen:
                 clean_polls += 1
                 if clean_polls >= self._stabilize_polls:
                     return "succeeded"
