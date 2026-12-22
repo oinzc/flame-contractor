@@ -5,6 +5,7 @@ import { useDrawerLifetime } from '../../hooks/useDrawerLifetime.ts'
 import { paginateItems } from '../../lib/pagination.ts'
 import { mergeAccountSendPreview, type TargetDaySummary } from '../../lib/workspace.ts'
 import type { Account, ContractTarget, SendPreviewRead } from '../../types.ts'
+import { GlassSlideToConfirm } from '../liquid-glass/glass-slide-to-confirm.tsx'
 import { DrawerShell } from '../ui/DrawerShell.tsx'
 import { PaginationBar } from '../ui/PaginationBar.tsx'
 import { StatusPill } from '../ui/StatusPill.tsx'
@@ -97,7 +98,7 @@ function SendAccountContent({
       subtitle="发送前逐位核对今日命中内容与幂等跳过原因"
       onClose={onClose}
       footer={
-        <>
+        <div className="fc-drawer-footer-stack">
           <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12.5, cursor: 'pointer' }}>
             <input
               type="checkbox"
@@ -106,15 +107,18 @@ function SendAccountContent({
             />
             <span>强制重发（忽略今日已成功记录）</span>
           </label>
-          <button
-            type="button"
-            className="fc-btn fc-btn-primary"
+          <GlassSlideToConfirm
+            key={`${force}-${willSendCount}`}
+            size="sm"
+            fillClassName="bg-ember-fill text-white"
             disabled={!canStart}
-            onClick={() => void handleStartSend()}
+            pendingLabel="正在发起群发任务…"
+            successLabel="已转入后台执行"
+            onConfirm={handleStartSend}
           >
-            确认发送 ({willSendCount})
-          </button>
-        </>
+            {willSendCount > 0 ? `右滑确认发送（${willSendCount} 位好友）` : '当前无待发送好友'}
+          </GlassSlideToConfirm>
+        </div>
       }
     >
       {!account.enabled && (

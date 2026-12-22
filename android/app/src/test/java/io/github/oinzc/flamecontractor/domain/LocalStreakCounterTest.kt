@@ -23,6 +23,7 @@ import io.github.oinzc.flamecontractor.data.db.ScanRunDao
 import io.github.oinzc.flamecontractor.data.db.ScanRunEntity
 import io.github.oinzc.flamecontractor.data.db.ScanRunStatus
 import io.github.oinzc.flamecontractor.data.db.SendAttemptEntity
+import io.github.oinzc.flamecontractor.data.db.HistoryCleanupDao
 import io.github.oinzc.flamecontractor.data.db.SendJobDao
 import io.github.oinzc.flamecontractor.data.db.SendJobEntity
 import io.github.oinzc.flamecontractor.data.db.TargetDao
@@ -294,6 +295,7 @@ class LocalStreakCounterTest {
         override fun accountDao(): AccountDao = accountDaoImpl
         override fun targetDao(): TargetDao = targetDaoImpl
         override fun templateDao(): TemplateDao = EmptyTemplateDao
+        override fun historyCleanupDao(): HistoryCleanupDao = error("Not needed")
         override fun sendJobDao(): SendJobDao = sendJobDaoImpl
         override fun scanRunDao(): ScanRunDao = EmptyScanRunDao
 

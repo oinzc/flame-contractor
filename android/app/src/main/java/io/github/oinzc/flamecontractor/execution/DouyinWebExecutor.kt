@@ -73,6 +73,7 @@ sealed class ScanExecutionResult {
     data class AuthOrGateFailure(
         val outcome: AuthProbeOutcome,
         val detail: String,
+        val skeletonMissingDespiteSession: Boolean = false,
     ) : ScanExecutionResult()
 
     data class Error(
@@ -91,7 +92,16 @@ data class SendExecutionResult(
     val observedPlatformHandle: String? = null,
     val observedPlatformConversationId: String? = null,
     val observedConversationType: String? = null,
-)
+    val lookupError: String? = null,
+) {
+    /** 反馈可能在升级后、隔天才发出。只保存固定分类、执行时的版本号和内核主版本。 */
+    fun attemptErrorCode(webViewVersion: String): String? {
+        val code = lookupError ?: return failureClass?.wireValue
+        val major = webViewVersion.substringBefore('.').toIntOrNull()?.takeIf { it in 1..999 } ?: 0
+        val version = io.github.oinzc.flamecontractor.BuildConfig.VERSION_NAME.substringBefore('-')
+        return "lookup.$code.$version.w$major"
+    }
+}
 
 data class IdentityRepairResult(
     val repaired: Boolean,
@@ -274,12 +284,12 @@ class DouyinWebExecutor(
             )
         }
 
-        fun ingestIdentityJson(rawJson: String) {
+        fun ingestIdentityJson(rawJson: String, fromCache: Boolean = false) {
             val parsed = ExecJson.parseOrNull(rawJson) ?: return
             when (parsed) {
-                is List<*> -> ingestUserList(parsed)
+                is List<*> -> ingestUserList(parsed, fromCache)
                 is Map<*, *> -> {
-                    (parsed["users"] as? List<*>)?.let { ingestUserList(it) }
+                    (parsed["users"] as? List<*>)?.let { ingestUserList(it, fromCache) }
                     (parsed["groups"] as? List<*>)?.let { ingestGroupList(it, fromIndexedDb = true) }
                 }
             }
@@ -303,6 +313,7 @@ class DouyinWebExecutor(
             val cleanTitle = normalizeGroupTitle(rawTitle) ?: return false
             synchronized(lock) {
                 val isNew = !groupsById.containsKey(cleanId)
+                if (!isNew && fromIndexedDb) return true
                 groupsById[cleanId] = ConversationRecord(
                     platformConversationId = cleanId,
                     title = cleanTitle,
@@ -315,7 +326,7 @@ class DouyinWebExecutor(
             return true
         }
 
-        private fun ingestUserList(list: List<*>) {
+        private fun ingestUserList(list: List<*>, fromCache: Boolean) {
             val incoming = ArrayList<IdentityRecord>(list.size)
             for (item in list) {
                 @Suppress("UNCHECKED_CAST")
@@ -358,6 +369,12 @@ class DouyinWebExecutor(
                     val prev = usersById[record.platformUserId]
                     usersById[record.platformUserId] = if (prev == null) {
                         record
+                    } else if (fromCache) {
+                        prev.copy(
+                            nickname = prev.nickname ?: record.nickname,
+                            platformHandle = prev.platformHandle ?: record.platformHandle,
+                            platformHandleSource = prev.platformHandleSource ?: record.platformHandleSource,
+                        )
                     } else {
                         IdentityRecord(
                             platformUserId = record.platformUserId,
@@ -454,6 +471,25 @@ class DouyinWebExecutor(
                 }
             }
             return ids
+        }
+
+        // 别名只用于找候选。来自本账号当前会话，且同名不能同时映射到其他账号或群。
+        fun lookupNames(snapshot: String, userId: String?, conversationId: String?): List<String> = synchronized(lock) {
+            if (userId != null && conversationId != null) return@synchronized emptyList()
+            val user = usersById[userId]
+            val group = groupsById[conversationId]
+            // 原备注也可能已被别人使用。允许尚未观察到的旧名找候选，已知冲突时连点击都跳过。
+            listOfNotNull(user?.remarkName, user?.nickname, group?.title, snapshot)
+                .map(String::trim)
+                .filter(String::isNotBlank)
+                .distinctBy(IdentityDisambiguator::normalizeLabel)
+                .filter { name ->
+                    when {
+                        userId != null -> userIdsForLabel(name).all { it == userId } && groupIdsForLabel(name).isEmpty()
+                        conversationId != null -> groupIdsForLabel(name).all { it == conversationId } && userIdsForLabel(name).isEmpty()
+                        else -> true
+                    }
+                }
         }
 
         private fun normalizeGroupConversationId(raw: String?): String? {
@@ -847,7 +883,7 @@ class DouyinWebExecutor(
                     return@withOffscreenSession SendExecutionResult(
                         jobStatus = JobStatus.FAILED_RETRYABLE,
                         failureClass = authOutcomeToFailureClass(auth.outcome),
-                        coreSkeletonBroken = auth.skeletonMissingDespiteSession,
+                        coreSkeletonBroken = false,
                         summaryDetail = auth.detail ?: "登录态或网络检查未通过",
                     )
                 }
@@ -890,7 +926,7 @@ class DouyinWebExecutor(
                     return@withOffscreenSession SendExecutionResult(
                         jobStatus = JobStatus.FAILED_RETRYABLE,
                         failureClass = authOutcomeToFailureClass(auth.outcome),
-                        coreSkeletonBroken = auth.skeletonMissingDespiteSession,
+                        coreSkeletonBroken = false,
                         summaryDetail = auth.detail ?: "登录态或网络检查未通过",
                     )
                 }
@@ -939,7 +975,7 @@ class DouyinWebExecutor(
                     return@withOffscreenSession SendExecutionResult(
                         jobStatus = JobStatus.FAILED_RETRYABLE,
                         failureClass = authOutcomeToFailureClass(auth.outcome),
-                        coreSkeletonBroken = auth.skeletonMissingDespiteSession,
+                        coreSkeletonBroken = false,
                         summaryDetail = auth.detail ?: "登录态或网络检查未通过",
                     )
                 }
@@ -995,18 +1031,11 @@ class DouyinWebExecutor(
             expectedUserId = target.platformUserId,
             expectedConversationId = target.platformConversationId,
         )
-        if (!opened.opened) {
-            return IdentityRepairResult(
-                repaired = false,
-                detail = "会话列表中未找到该好友，未补采到稳定身份",
-            )
-        }
         if (opened.ambiguous) {
-            return IdentityRepairResult(
-                repaired = false,
-                ambiguous = true,
-                detail = "同名对应多个平台会话或账号，已阻止自动绑定",
-            )
+            return IdentityRepairResult(false, ambiguous = true, detail = "找到多个同名会话，为避免选错，请先修改备注再扫描。")
+        }
+        if (!opened.opened) {
+            return IdentityRepairResult(false, detail = "没有找到这个会话，请确认好友备注或群名后再扫描。")
         }
         if (!opened.exact) {
             return IdentityRepairResult(
@@ -1048,18 +1077,7 @@ class DouyinWebExecutor(
             expectedUserId = target.platformUserId,
             expectedConversationId = target.platformConversationId,
         )
-        if (!opened.opened || !opened.exact) {
-            val detail = when {
-                !opened.opened -> "未能在会话列表中定位目标会话"
-                opened.ambiguous -> "同名存在多个候选账号或群聊，已拒绝发送"
-                else -> "右侧会话标题或稳定身份与目标不一致，已拒绝发送"
-            }
-            return SendExecutionResult(
-                jobStatus = JobStatus.FAILED_TERMINAL,
-                failureClass = FailureClass.TARGET_UNCERTAIN,
-                summaryDetail = detail,
-            )
-        }
+        if (!opened.opened || !opened.exact) return opened.lookupFailure()
 
         onStageSending?.invoke()
 
@@ -1241,18 +1259,7 @@ class DouyinWebExecutor(
             expectedUserId = target.platformUserId,
             expectedConversationId = target.platformConversationId,
         )
-        if (!opened.opened || !opened.exact) {
-            val detail = when {
-                !opened.opened -> "未能在会话列表中定位目标会话"
-                opened.ambiguous -> "同名存在多个候选账号或群聊，已拒绝发送"
-                else -> "右侧会话标题或稳定身份与目标不一致，已拒绝发送"
-            }
-            return SendExecutionResult(
-                jobStatus = JobStatus.FAILED_TERMINAL,
-                failureClass = FailureClass.TARGET_UNCERTAIN,
-                summaryDetail = detail,
-            )
-        }
+        if (!opened.opened || !opened.exact) return opened.lookupFailure()
 
         onStageSending?.invoke()
 
@@ -1595,13 +1602,50 @@ class DouyinWebExecutor(
     private suspend fun checkAuthInSession(
         session: SessionHandle,
         timeoutMs: Long,
+        requireConversations: Boolean = true,
     ): AuthCheckResult {
         val bundle = selectorBundleStore.current()
+        val startedAt = SystemClock.elapsedRealtime()
+        return retryAuthNetworkErrorOnce(
+            timeoutMs = timeoutMs,
+            poll = { windowMs, reloadedNetworkErrorOnce ->
+                pollAuthInSession(session, bundle, windowMs, reloadedNetworkErrorOnce, requireConversations)
+            },
+            onRetry = {
+                DiagnosticLogStore.recordGlobal(
+                    "AUTH", "auth_net_retry", "WARN",
+                    "mainErr=${session.mainFrameError.get()?.first ?: "none"} " +
+                        "httpErr=${session.httpError.get()?.first ?: "none"} " +
+                        "elapsedMs=${SystemClock.elapsedRealtime() - startedAt}",
+                    accountTag = DiagnosticLogStore.safeAccountTag(session.accountId),
+                )
+            },
+            reload = {
+                withContext(Dispatchers.Main) {
+                    session.mainFrameError.set(null)
+                    session.httpError.set(null)
+                    session.pageFinished.set(false)
+                    session.fallbackHookInjected = false
+                    session.webView.loadUrl(bundle.chatUrl)
+                }
+            },
+        )
+    }
+
+    private suspend fun pollAuthInSession(
+        session: SessionHandle,
+        bundle: SelectorBundle,
+        timeoutMs: Long,
+        reloadedNetworkErrorOnce: Boolean,
+        requireConversations: Boolean,
+    ): AuthCheckResult {
         val startMs = SystemClock.elapsedRealtime()
-        val deadline = startMs + timeoutMs
+        var deadline = startMs + timeoutMs
         var reloadedSkeletonOnce = false
         var consecutiveVerificationSignals = 0
         var consecutiveLoginSignals = 0
+        var previousReady = false
+        val authScript = DouyinJsScripts.buildAuthAndSelfIdentityProbeJs(bundle)
 
         val accountTag = DiagnosticLogStore.safeAccountTag(session.accountId)
 
@@ -1613,6 +1657,8 @@ class DouyinWebExecutor(
             elapsedMs: Long,
             mainErr: Pair<Int, String>?,
             httpErr: Pair<Int, String>?,
+            pageFinished: Boolean = session.pageFinished.get(),
+            deviceNetworkUsable: Boolean? = null,
         ) {
             val route = sanitizeRouteFeature(probe?.stringOrNull("originPath"))
             val isChatRoute = probe?.boolOrDefault("isChatRoute", false) ?: false
@@ -1621,6 +1667,10 @@ class DouyinWebExecutor(
             val hasUserInfo = probe?.boolOrDefault("hasLocalStorageUserInfo", false) ?: false
             val convCount = probe?.intOrNull("conversationCount") ?: 0
             val titleLen = probe?.intOrNull("pageTitleLen") ?: 0
+            val readyState = when (probe?.stringOrNull("readyState")?.lowercase()) {
+                "loading", "interactive", "complete" -> probe.stringOrNull("readyState")!!.lowercase()
+                else -> "unknown"
+            }
             val detail = buildString {
                 append("outcome=").append(result.outcome.name)
                 append(" elapsedMs=").append(elapsedMs)
@@ -1631,7 +1681,10 @@ class DouyinWebExecutor(
                 append(" userInfo=").append(hasUserInfo)
                 append(" convs=").append(convCount)
                 append(" titleLen=").append(titleLen)
+                append(" pageFin=").append(pageFinished)
+                append(" ready=").append(readyState)
                 append(" skelMiss=").append(result.skeletonMissingDespiteSession)
+                if (deviceNetworkUsable != null) append(" netOk=").append(deviceNetworkUsable)
                 if (reloadedSkeletonOnce) append(" reloaded=true")
                 if (mainErr != null) append(" mainErr=").append(mainErr.first)
                 if (httpErr != null) append(" httpErr=").append(httpErr.first)
@@ -1646,10 +1699,7 @@ class DouyinWebExecutor(
         }
 
         while (true) {
-            val probe = evalObject(
-                session.webView,
-                DouyinJsScripts.buildAuthAndSelfIdentityProbeJs(bundle),
-            )
+            val probe = evalObject(session.webView, authScript)
             val mainErr = session.mainFrameError.get()
             val httpErr = session.httpError.get()
             val nowMs = SystemClock.elapsedRealtime()
@@ -1676,23 +1726,28 @@ class DouyinWebExecutor(
                 consecutiveLoginSignals = 0
             }
 
-            when (
-                evaluateAuthPollDecision(
-                    probe = probe,
-                    mainErr = mainErr,
-                    pageFinished = session.pageFinished.get(),
-                    elapsedMs = elapsed,
-                    consecutiveVerificationSignals = consecutiveVerificationSignals,
-                    consecutiveLoginSignals = consecutiveLoginSignals,
-                )
-            ) {
+            val decision = evaluateAuthPollDecision(
+                probe = probe,
+                mainErr = mainErr,
+                pageFinished = session.pageFinished.get(),
+                elapsedMs = elapsed,
+                consecutiveVerificationSignals = consecutiveVerificationSignals,
+                consecutiveLoginSignals = consecutiveLoginSignals,
+                reloadedNetworkErrorOnce = reloadedNetworkErrorOnce,
+                requireConversations = requireConversations,
+            )
+            val readyTwice = previousReady && decision == AuthPollDecision.AUTHENTICATED
+            previousReady = decision == AuthPollDecision.AUTHENTICATED
+            when (decision) {
                 AuthPollDecision.NETWORK_ERROR -> {
                     val result = AuthCheckResult(
                         outcome = AuthProbeOutcome.NETWORK_ERROR,
                         webViewVersion = session.webViewVersion,
                         detail = "页面未能正常加载（网络异常）",
                     )
-                    recordAuthOutcome("auth_probe", "WARN", result, probe, elapsed, mainErr, httpErr)
+                    if (reloadedNetworkErrorOnce) {
+                        recordAuthOutcome("auth_probe", "WARN", result, probe, elapsed, mainErr, httpErr)
+                    }
                     return result
                 }
 
@@ -1707,20 +1762,19 @@ class DouyinWebExecutor(
                 }
 
                 AuthPollDecision.AUTHENTICATED -> {
-                    // 真机 M1 实证：CONVERSATION_LIST 首次出现后停 1000ms 让火花徽标与行水合完成
-                    delay(CONVERSATION_LIST_HYDRATION_DELAY_MS)
-                    val refreshed = evalObject(
-                        session.webView,
-                        DouyinJsScripts.buildAuthAndSelfIdentityProbeJs(bundle),
-                    ) ?: probe
+                    // 容器可能一闪即逝。第二次必须完整通过同一套验证，不能沿用上一次的页面信息。
+                    if (!readyTwice) {
+                        delay(CONVERSATION_LIST_HYDRATION_DELAY_MS)
+                        continue
+                    }
                     val result = AuthCheckResult(
                         outcome = AuthProbeOutcome.AUTHENTICATED,
-                        selfUid = refreshed?.stringOrNull("selfUid"),
-                        douyinNickname = refreshed?.stringOrNull("douyinNickname"),
+                        selfUid = probe?.stringOrNull("selfUid"),
+                        douyinNickname = probe?.stringOrNull("douyinNickname"),
                         webViewVersion = session.webViewVersion,
                         detail = "登录态有效",
                     )
-                    recordAuthOutcome("auth_ok", "INFO", result, refreshed, elapsed, mainErr, httpErr)
+                    recordAuthOutcome("auth_ok", "INFO", result, probe, elapsed, mainErr, httpErr)
                     return result
                 }
 
@@ -1737,11 +1791,29 @@ class DouyinWebExecutor(
                 AuthPollDecision.CONTINUE -> {
                     val hasUserInfo = probe?.boolOrDefault("hasLocalStorageUserInfo", false) == true
                     val isChatRoute = probe?.boolOrDefault("isChatRoute", true) == true
-                    if (hasUserInfo && isChatRoute && !reloadedSkeletonOnce && elapsed >= 6_000L) {
+                    val remainingMs = deadline - nowMs
+                    if (
+                        probe?.stringOrNull("readyState") != "loading" &&
+                        consecutiveLoginSignals == 0 && consecutiveVerificationSignals == 0 &&
+                        shouldReloadForMissingSkeleton(
+                            hasUserInfo = hasUserInfo,
+                            isChatRoute = isChatRoute,
+                            pageFinished = session.pageFinished.get(),
+                            elapsedMs = elapsed,
+                            remainingMs = remainingMs,
+                            reloadedSkeletonOnce = reloadedSkeletonOnce,
+                            reloadedNetworkErrorOnce = reloadedNetworkErrorOnce,
+                        )
+                    ) {
                         reloadedSkeletonOnce = true
                         withContext(Dispatchers.Main) {
+                            session.mainFrameError.set(null)
+                            session.httpError.set(null)
+                            session.pageFinished.set(false)
+                            session.fallbackHookInjected = false
                             session.webView.reload()
                         }
+                        deadline = maxOf(deadline, SystemClock.elapsedRealtime() + SKELETON_RELOAD_MIN_REMAINING_MS)
                         delay(2_500L)
                         continue
                     }
@@ -1749,13 +1821,29 @@ class DouyinWebExecutor(
             }
 
             if (SystemClock.elapsedRealtime() >= deadline) {
+                val pageFinishedNow = session.pageFinished.get()
+                val deviceNetworkUsable = DeviceNetworkReadiness.snapshot(appContext).usable
                 val result = classifyAuthTimeout(
                     probe = probe,
                     mainErr = mainErr,
                     httpErr = httpErr,
                     webViewVersion = session.webViewVersion,
+                    pageFinished = pageFinishedNow,
+                    deviceNetworkUsable = deviceNetworkUsable,
                 )
-                recordAuthOutcome("auth_timeout", "WARN", result, probe, elapsed, mainErr, httpErr)
+                if (result.outcome != AuthProbeOutcome.NETWORK_ERROR || reloadedNetworkErrorOnce) {
+                    recordAuthOutcome(
+                        event = "auth_timeout",
+                        level = "WARN",
+                        result = result,
+                        probe = probe,
+                        elapsedMs = elapsed,
+                        mainErr = mainErr,
+                        httpErr = httpErr,
+                        pageFinished = pageFinishedNow,
+                        deviceNetworkUsable = deviceNetworkUsable,
+                    )
+                }
                 return result
             }
             delay(500L)
@@ -1772,11 +1860,12 @@ class DouyinWebExecutor(
         val auth: AuthCheckResult? = if (skipAuthCheck) {
             null
         } else {
-            val checked = checkAuthInSession(session, AUTH_WAIT_TIMEOUT_MS)
+            val checked = checkAuthInSession(session, AUTH_WAIT_TIMEOUT_MS, requireConversations = existingTargets.isNotEmpty())
             if (checked.outcome != AuthProbeOutcome.AUTHENTICATED) {
                 return ScanExecutionResult.AuthOrGateFailure(
                     outcome = checked.outcome,
                     detail = checked.detail ?: "未登录或网络不可用，无法扫描会话",
+                    skeletonMissingDespiteSession = checked.skeletonMissingDespiteSession,
                 )
             }
             checked
@@ -2076,7 +2165,7 @@ class DouyinWebExecutor(
         val checkedAt = System.currentTimeMillis()
         val bundle = selectorBundleStore.current()
         val digest = selectorBundleStore.digest()
-        val auth = checkAuthInSession(session, AUTH_WAIT_TIMEOUT_MS)
+        val auth = checkAuthInSession(session, AUTH_WAIT_TIMEOUT_MS, requireConversations = false)
 
         if (auth.outcome != AuthProbeOutcome.AUTHENTICATED) {
             val baseObj = evalObject(session.webView, DouyinJsScripts.buildStructureProbeJs(bundle))
@@ -2246,7 +2335,29 @@ class DouyinWebExecutor(
         val observedPlatformConversationId: String? = null,
         val observedConversationType: String? = null,
         val reason: String = "",
-    )
+    ) {
+        fun lookupFailure(): SendExecutionResult {
+            val (code, detail) = when {
+                ambiguous -> "ambiguous" to "找到多个同名会话，无法确认收件人，已停止发送。"
+                reason == "input_missing" -> "no_input" to "没有找到可用的好友搜索框，聊天列表里也没找到对方。"
+                reason == "input_reset" -> "reset" to "搜索内容被网页清空，聊天列表里也没找到对方。"
+                reason == "no_panel" -> "no_panel" to "搜索结果没有加载出来，聊天列表里也没找到对方。"
+                reason == "list_unavailable" -> "no_list" to "聊天列表未加载出来，未发送。"
+                reason in setOf("page_pending", "scroll_stuck", "max_scrolls", "list_missing") ->
+                    "incomplete" to "聊天列表未能完整加载，无法确认收件人，未发送。"
+                reason == "not_found" -> "not_found" to "没找到对方，请确认好友备注或群名后重新扫描。"
+                reason == "right_title_empty" || reason == "click_failed" ->
+                    "not_open" to "没能打开对方的聊天窗口，未发送。"
+                else -> "identity" to "聊天窗口和已保存的好友或群聊身份无法核对，未发送。"
+            }
+            return SendExecutionResult(
+                jobStatus = JobStatus.FAILED_TERMINAL,
+                failureClass = FailureClass.TARGET_UNCERTAIN,
+                summaryDetail = detail,
+                lookupError = code,
+            )
+        }
+    }
 
     internal data class EncodedImagePayload(
         val base64: String,
@@ -2319,233 +2430,170 @@ class DouyinWebExecutor(
             delay(350L)
         }
 
-        var sawMismatch = false
-        var sawAmbiguous = false
-        var searchFilled = false
-        var searchHit = false
+        var searchState = "skipped"
         var maxVisibleRows = 0
-        var totalMatchCount = 0
+        var searchRows = 0
         var scrollSteps = 0
-        var lastConfirmReason = "not_found"
+        var matchCount = 0
+        var stopReason = "none"
+        var names = session.identityStore.lookupNames(targetName, expectedUserId, expectedConversationId)
 
-        fun logLookupResult(result: OpenConversationResult, via: String) {
-            val event = if (result.opened && result.exact) "target_lookup_ok" else "target_lookup_miss"
-            val level = if (result.opened && result.exact) "INFO" else "WARN"
-            val reason = result.reason.ifBlank { lastConfirmReason }
+        fun finish(result: OpenConversationResult, via: String): OpenConversationResult {
+            val ok = result.opened && result.exact
             DiagnosticLogStore.recordGlobal(
                 category = "SEND",
-                event = event,
-                level = level,
-                detail = "via=$via nameLen=$nameLen idType=$expectedIdType searchFill=$searchFilled " +
-                    "searchHit=$searchHit visibleRows=$maxVisibleRows scrollSteps=$scrollSteps " +
-                    "matchCount=$totalMatchCount opened=${result.opened} exact=${result.exact} " +
-                    "ambig=${result.ambiguous} reason=$reason",
+                event = if (ok) "target_lookup_ok" else "target_lookup_miss",
+                level = if (ok) "INFO" else "WARN",
+                detail = "via=$via nameLen=$nameLen idType=$expectedIdType aliases=${names.size} " +
+                    "search=$searchState searchRows=$searchRows visibleRows=$maxVisibleRows scrollSteps=$scrollSteps " +
+                    "stop=$stopReason matchCount=$matchCount opened=${result.opened} exact=${result.exact} " +
+                    "ambig=${result.ambiguous} reason=${result.reason}",
                 accountTag = accountTag,
             )
+            return result
         }
 
-        suspend fun probeVisibleListRows(): Pair<Map<String, Any?>?, OpenConversationResult?> {
-            val firstProbe = evalObject(
-                session.webView,
-                DouyinJsScripts.buildClickListItemByTitleJs(bundle, targetName, 0),
-            )
-            val probeRows = firstProbe?.intOrNull("visibleRows") ?: 0
-            if (probeRows > maxVisibleRows) maxVisibleRows = probeRows
-            val totalMatches = firstProbe?.intOrNull("totalMatches") ?: 0
-            if (totalMatches > 0) {
-                totalMatchCount = maxOf(totalMatchCount, totalMatches)
-                val outcome = verifyAndTryRemainingCandidates(
-                    session = session,
-                    bundle = bundle,
-                    targetName = targetName,
-                    expectedUserId = expectedUserId,
-                    expectedConversationId = expectedConversationId,
-                    totalMatches = totalMatches,
-                    firstClicked = firstProbe?.boolOrDefault("clicked", false) == true,
-                ) { nextIdx ->
-                    evalObject(
-                        session.webView,
-                        DouyinJsScripts.buildClickListItemByTitleJs(bundle, targetName, nextIdx),
-                    )?.boolOrDefault("clicked", false) == true
-                }
-                if (outcome.reason.isNotBlank()) lastConfirmReason = outcome.reason
-                if (outcome.opened && outcome.exact) {
-                    return firstProbe to outcome
-                }
-                if (outcome.opened) sawMismatch = true
-                if (outcome.ambiguous) sawAmbiguous = true
+        if (names.isEmpty() && !session.cachedIdentitiesLoaded && (expectedUserId != null || expectedConversationId != null)) {
+            loadIndexedDbIdentitiesOnce(session)
+            names = session.identityStore.lookupNames(targetName, expectedUserId, expectedConversationId)
+        }
+        if (names.isEmpty()) {
+            return finish(OpenConversationResult(false, false, reason = "invalid_target"), "blocked")
+        }
+
+        // 命中候选后只核验这一次。即使同名的另一行看起来更像，也不能在身份冲突后继续尝试。
+        suspend fun confirm(probe: Map<String, Any?>, clickedName: String): OpenConversationResult? {
+            matchCount = probe.intOrNull("totalMatches") ?: 0
+            if (matchCount == 0) return null
+            if (matchCount > 1) return OpenConversationResult(false, false, true, reason = "duplicate_rows")
+            if (!probe.boolOrDefault("clicked", false)) return OpenConversationResult(false, false, reason = "click_failed")
+            val rowType = probe.stringOrNull("rowType")
+            val rowGroupId = probe.stringOrNull("rowGroupId")
+            if ((expectedUserId != null && (rowType == "group" || rowGroupId != null)) ||
+                (expectedConversationId != null && (rowType == "friend" ||
+                    (rowGroupId != null && rowGroupId != expectedConversationId)))
+            ) {
+                return OpenConversationResult(true, false, reason = "row_identity_mismatch")
             }
-            return firstProbe to null
+            return confirmOpenedPanel(session, bundle, clickedName, expectedUserId, expectedConversationId)
         }
 
-        // 1) 秒查当前已渲染的可见列表行（高频续火好友往往就在顶部，免去搜索框延迟与残留）
-        val (_, fastHit) = probeVisibleListRows()
-        if (fastHit != null) {
-            logLookupResult(fastHit, via = "list_fast")
-            return fastHit
+        suspend fun probeList(): Pair<Map<String, Any?>?, OpenConversationResult?> {
+            if (names.isEmpty()) return null to OpenConversationResult(false, false, reason = "invalid_target")
+            val probe = evalObject(
+                session.webView,
+                DouyinJsScripts.buildClickListItemByTitleJs(bundle, names.first(), additionalTitles = names.drop(1)),
+            ) ?: return null to null
+            maxVisibleRows = maxOf(maxVisibleRows, probe.intOrNull("visibleRows") ?: 0)
+            val clickedName = names.getOrNull(probe.intOrNull("titleIndex") ?: 0)
+                ?: return probe to OpenConversationResult(false, false, reason = "invalid_target")
+            return probe to confirm(probe, clickedName)
         }
 
-        // 2) 搜索框精确搜索（支持历史窗口外的老好友，命中明确无结果时提前结束，避免干等 12s）
-        searchFilled = evalObject(
-            session.webView,
-            DouyinJsScripts.buildFillSearchInputJs(bundle, targetName),
-        )?.boolOrDefault("found", false) == true
+        probeList().second?.let { return finish(it, "list_fast") }
+        if (expectedUserId != null || expectedConversationId != null) {
+            // 每个 WebView 只读一次缓存，优先使用本次页面实时观察到的备注和昵称。
+            loadIndexedDbIdentitiesOnce(session)
+            names = session.identityStore.lookupNames(targetName, expectedUserId, expectedConversationId)
+        }
 
-        if (searchFilled) {
-            delay(SEARCH_INITIAL_WAIT_MS)
+        val searchDeadline = SystemClock.elapsedRealtime() + SEARCH_RESULTS_TIMEOUT_MS
+        for (query in names) {
+            if (SystemClock.elapsedRealtime() >= searchDeadline) break
+            val searchJs = DouyinJsScripts.buildSearchAndOpenJs(bundle, query)
+            val fillJs = DouyinJsScripts.buildFillSearchInputJs(bundle, query)
+            var refilled = false
             val searchStart = SystemClock.elapsedRealtime()
-            val searchDeadline = searchStart + SEARCH_RESULTS_TIMEOUT_MS
+            val input = evalObject(session.webView, fillJs)
+            if (input?.boolOrDefault("found", false) != true) {
+                searchState = "input_missing"
+                break
+            }
+            delay(SEARCH_INITIAL_WAIT_MS)
             while (SystemClock.elapsedRealtime() < searchDeadline) {
-                val firstProbe = evalObject(
-                    session.webView,
-                    DouyinJsScripts.buildSearchAndOpenJs(bundle, targetName, 0),
-                )
-                val probeRows = firstProbe?.intOrNull("visibleRows") ?: 0
-                if (probeRows > maxVisibleRows) maxVisibleRows = probeRows
-                val totalMatches = firstProbe?.intOrNull("totalMatches") ?: 0
-                if (totalMatches > 0) {
-                    searchHit = true
-                    totalMatchCount = maxOf(totalMatchCount, totalMatches)
-                    val outcome = verifyAndTryRemainingCandidates(
-                        session = session,
-                        bundle = bundle,
-                        targetName = targetName,
-                        expectedUserId = expectedUserId,
-                        expectedConversationId = expectedConversationId,
-                        totalMatches = totalMatches,
-                        firstClicked = firstProbe?.boolOrDefault("clicked", false) == true,
-                    ) { nextIdx ->
-                        evalObject(
-                            session.webView,
-                            DouyinJsScripts.buildSearchAndOpenJs(bundle, targetName, nextIdx),
-                        )?.boolOrDefault("clicked", false) == true
-                    }
-                    if (outcome.reason.isNotBlank()) lastConfirmReason = outcome.reason
-                    if (outcome.opened && outcome.exact) {
-                        logLookupResult(outcome, via = "search")
-                        return outcome
-                    }
-                    if (outcome.opened) sawMismatch = true
-                    if (outcome.ambiguous) sawAmbiguous = true
-                    break
+                val probe = evalObject(session.webView, searchJs)
+                if (probe?.boolOrDefault("queryMatches", false) != true) {
+                    searchState = "input_reset"
+                    if (refilled) break
+                    refilled = true
+                    evalObject(session.webView, fillJs)
+                    delay(SEARCH_INITIAL_WAIT_MS)
+                    continue
                 }
-                val searchNoResult = firstProbe?.boolOrDefault("searchNoResult", false) == true
-                if (searchNoResult && (SystemClock.elapsedRealtime() - searchStart) >= SEARCH_NO_RESULT_MIN_WAIT_MS) {
-                    break
+                val rows = probe.intOrNull("searchPanelRows") ?: 0
+                searchRows = maxOf(searchRows, rows)
+                searchState = when {
+                    (probe.intOrNull("totalMatches") ?: 0) > 0 -> "matched"
+                    probe.boolOrDefault("searchNoResult", false) -> "empty"
+                    rows > 0 -> "no_match"
+                    else -> "no_panel"
                 }
+                confirm(probe, query)?.let { return finish(it, "search") }
+                if (SystemClock.elapsedRealtime() - searchStart >= SEARCH_NO_RESULT_MIN_WAIT_MS &&
+                    (searchState == "empty" || names.size > 1)
+                ) break
                 delay(SEARCH_POLL_INTERVAL_MS)
             }
-            // 清空搜索框恢复左侧会话列表
-            evalObject(session.webView, DouyinJsScripts.buildFillSearchInputJs(bundle, ""))
-            delay(500L)
+            evalObject(session.webView, DouyinJsScripts.buildClearSearchInputIfNonEmptyJs(bundle))
+            delay(350L)
+            if (searchState == "input_reset") break
         }
 
-        // 3) 动态 60% 重叠步长全量兜底扫描（严格先检测触底屏再退出，彻底消除最后一屏漏检与跳行盲区）
+        // 搜索期间也可能收到新身份，所有名称在一次列表遍历中匹配，避免按名称重复翻页。
+        names = session.identityStore.lookupNames(targetName, expectedUserId, expectedConversationId)
         evalObject(session.webView, DouyinJsScripts.buildScrollConversationListStepJs(bundle, 0))
         delay(250L)
-        var listScrollState = OpenListScrollState()
-        for (scrollRound in 0 until MAX_LIST_SCROLLS) {
-            scrollSteps = scrollRound + 1
-            val (probeObj, hit) = probeVisibleListRows()
-            if (hit != null) {
-                logLookupResult(hit, via = "list")
-                return hit
+        var scrollState = OpenListScrollState()
+        for (round in 0 until MAX_LIST_SCROLLS) {
+            scrollSteps++
+            val (probe, result) = probeList()
+            if (result != null) return finish(result, "list")
+            if (probe?.boolOrDefault("listFound", false) != true) {
+                stopReason = "list_missing"
+                break
             }
-            val listFound = probeObj?.boolOrDefault("listFound", true) != false
-            if (!listFound) break
-            val probedAtBottom = probeObj?.boolOrDefault("atBottom", false) == true
-            val scrollTop = probeObj?.intOrNull("scrollTop") ?: 0
-            val clientHeight = probeObj?.intOrNull("clientHeight") ?: 0
-            val scrollHeight = probeObj?.intOrNull("scrollHeight") ?: 0
-
             val decision = decideNextOpenListScrollStep(
-                state = listScrollState,
-                scrollRound = scrollRound,
-                probedAtBottom = probedAtBottom,
-                scrollTop = scrollTop,
-                clientHeight = clientHeight,
-                scrollHeight = scrollHeight,
-                maxScrolls = MAX_LIST_SCROLLS,
+                state = scrollState,
+                scrollRound = round,
+                probedAtBottom = probe.boolOrDefault("atBottom", false),
+                scrollTop = probe.intOrNull("scrollTop") ?: 0,
+                clientHeight = probe.intOrNull("clientHeight") ?: 0,
+                scrollHeight = probe.intOrNull("scrollHeight") ?: 0,
+                protoInFlight = probe.intOrNull("protoInFlight") ?: 0,
             )
-            listScrollState = decision.nextState
-            if (!decision.shouldContinue) break
-
-            evalObject(
-                session.webView,
-                DouyinJsScripts.buildScrollConversationListStepJs(bundle, decision.stepPx),
-            )
-            delay(OPEN_LIST_SCROLL_STEP_DELAY_MS)
-        }
-
-        // 4) 防实时新消息/回复顶置漏检：仅在纯 not_found（无身份冲突/同名歧义）时回顶补查前两屏
-        if (!sawMismatch && !sawAmbiguous) {
-            evalObject(session.webView, DouyinJsScripts.buildScrollConversationListStepJs(bundle, 0))
-            delay(300L)
-            for (recheckRound in 0 until OPEN_LIST_TOP_RECHECK_STEPS) {
-                scrollSteps += 1
-                val (probeObj, hit) = probeVisibleListRows()
-                if (hit != null) {
-                    logLookupResult(hit, via = "list_recheck")
-                    return hit
-                }
-                if (recheckRound + 1 >= OPEN_LIST_TOP_RECHECK_STEPS) break
-                val probedAtBottom = probeObj?.boolOrDefault("atBottom", false) == true
-                if (probedAtBottom) break
-                val stepPx = computeScanScrollStepPx(probeObj?.intOrNull("clientHeight") ?: 0)
-                evalObject(
-                    session.webView,
-                    DouyinJsScripts.buildScrollConversationListStepJs(bundle, stepPx),
-                )
+            scrollState = decision.nextState
+            if (!decision.shouldContinue) {
+                stopReason = decision.stopReason ?: "stopped"
+                break
+            }
+            if (decision.waitForPage) {
+                delay(SCAN_BOTTOM_SETTLE_DELAY_MS)
+            } else {
+                evalObject(session.webView, DouyinJsScripts.buildScrollConversationListStepJs(bundle, decision.stepPx))
                 delay(OPEN_LIST_SCROLL_STEP_DELAY_MS)
             }
         }
 
-        val missResult = OpenConversationResult(
-            opened = sawMismatch,
-            exact = false,
-            ambiguous = sawAmbiguous,
-            reason = lastConfirmReason,
-        )
-        logLookupResult(missResult, via = "fallback_miss")
-        return missResult
-    }
-
-    private suspend fun verifyAndTryRemainingCandidates(
-        session: SessionHandle,
-        bundle: SelectorBundle,
-        targetName: String,
-        expectedUserId: String?,
-        expectedConversationId: String?,
-        totalMatches: Int,
-        firstClicked: Boolean,
-        clickIndex: suspend (Int) -> Boolean,
-    ): OpenConversationResult {
-        var anyOpened = false
-        var anyAmbiguous = false
-        var lastReason = "click_failed"
-        for (idx in 0 until totalMatches) {
-            val clicked = if (idx == 0) firstClicked else clickIndex(idx)
-            if (!clicked) continue
-            val confirmed = confirmOpenedPanel(
-                session = session,
-                bundle = bundle,
-                targetName = targetName,
-                expectedUserId = expectedUserId,
-                expectedConversationId = expectedConversationId,
-            )
-            if (confirmed.reason.isNotBlank()) lastReason = confirmed.reason
-            if (confirmed.opened && confirmed.exact) {
-                return confirmed
-            }
-            if (confirmed.opened) anyOpened = true
-            if (confirmed.ambiguous) anyAmbiguous = true
+        // 新消息会将会话顶到前面；仅在没有任何候选、没有身份冲突时回顶补查。
+        evalObject(session.webView, DouyinJsScripts.buildScrollConversationListStepJs(bundle, 0))
+        delay(300L)
+        for (round in 0 until OPEN_LIST_TOP_RECHECK_STEPS) {
+            scrollSteps++
+            val (probe, result) = probeList()
+            if (result != null) return finish(result, "list_recheck")
+            if (probe == null || probe.boolOrDefault("atBottom", true) || round + 1 >= OPEN_LIST_TOP_RECHECK_STEPS) break
+            val step = computeScanScrollStepPx(probe.intOrNull("clientHeight") ?: 0)
+            evalObject(session.webView, DouyinJsScripts.buildScrollConversationListStepJs(bundle, step))
+            delay(OPEN_LIST_SCROLL_STEP_DELAY_MS)
         }
-        return OpenConversationResult(
-            opened = anyOpened,
-            exact = false,
-            ambiguous = anyAmbiguous,
-            reason = lastReason,
-        )
+
+        val reason = when {
+            maxVisibleRows == 0 -> "list_unavailable"
+            stopReason != "bottom_probed" -> stopReason
+            searchState in setOf("input_missing", "input_reset", "no_panel") -> searchState
+            else -> "not_found"
+        }
+        return finish(OpenConversationResult(false, false, reason = reason), "fallback_miss")
     }
 
     private suspend fun confirmOpenedPanel(
@@ -2558,25 +2606,38 @@ class DouyinWebExecutor(
         val normalizedTarget = IdentityDisambiguator.normalizeLabel(targetName)
         val deadline = SystemClock.elapsedRealtime() + OPEN_CONFIRM_TIMEOUT_MS
         var lastPrimary: String? = null
+        var matchedLastSample = false
 
         while (true) {
+            session.bridge.awaitPendingJobs(600L)
             val titleObj = evalObject(session.webView, DouyinJsScripts.buildReadRightTitleJs(bundle))
             val rawTitle = titleObj?.stringOrNull("rawTitle")
             val primary = IdentityDisambiguator.stripUnreadSuffix(rawTitle)
             if (primary != null) lastPrimary = primary
             val normalizedPrimary = primary?.let { IdentityDisambiguator.normalizeLabel(it) }
 
-            session.bridge.awaitPendingJobs(600L)
+            // 切换面板时前一个标题会短暂残留。等待重绘后再用新的标题和身份数据核对。
+            if (normalizedPrimary == normalizedTarget && !matchedLastSample) {
+                matchedLastSample = true
+                delay(300L)
+                continue
+            }
+            if (matchedLastSample && normalizedPrimary != normalizedTarget) {
+                return OpenConversationResult(true, false, reason = "title_changed")
+            }
 
             when {
                 expectedUserId != null -> {
-                    val lookupLabel = if (normalizedPrimary == normalizedTarget) targetName else (primary ?: "")
+                    val lookupLabel = primary.orEmpty()
                     var ids = session.identityStore.userIdsForLabel(lookupLabel)
                     if (ids.isEmpty() && !session.cachedIdentitiesLoaded) {
                         loadIndexedDbIdentitiesOnce(session)
                         ids = session.identityStore.userIdsForLabel(lookupLabel)
                     }
-                    if (ids == setOf(expectedUserId)) {
+                    if (normalizedPrimary == normalizedTarget && session.identityStore.groupIdsForLabel(lookupLabel).isNotEmpty()) {
+                        return OpenConversationResult(true, false, true, reason = "type_conflict")
+                    }
+                    if (normalizedPrimary == normalizedTarget && ids == setOf(expectedUserId)) {
                         val match = session.identityStore.matchUser(lookupLabel)
                         return OpenConversationResult(
                             opened = true,
@@ -2590,13 +2651,13 @@ class DouyinWebExecutor(
                     if (ids.size == 1 && normalizedPrimary == normalizedTarget) {
                         return OpenConversationResult(opened = true, exact = false, reason = "uid_mismatch")
                     }
-                    if (ids.size > 1) {
+                    if (normalizedPrimary == normalizedTarget && ids.size > 1) {
                         return OpenConversationResult(opened = true, exact = false, ambiguous = true, reason = "uid_ambig")
                     }
                 }
 
                 expectedConversationId != null -> {
-                    val lookupLabel = if (normalizedPrimary == normalizedTarget) targetName else (primary ?: "")
+                    val lookupLabel = primary.orEmpty()
                     var ids = session.identityStore.groupIdsForLabel(lookupLabel)
                     if (ids.isEmpty() && !session.cachedIdentitiesLoaded) {
                         loadIndexedDbIdentitiesOnce(session)
@@ -2606,7 +2667,10 @@ class DouyinWebExecutor(
                         collectVisibleDomGroupIdentities(session, bundle)
                         ids = session.identityStore.groupIdsForLabel(lookupLabel)
                     }
-                    if (ids == setOf(expectedConversationId)) {
+                    if (normalizedPrimary == normalizedTarget && session.identityStore.userIdsForLabel(lookupLabel).isNotEmpty()) {
+                        return OpenConversationResult(true, false, true, reason = "type_conflict")
+                    }
+                    if (normalizedPrimary == normalizedTarget && ids == setOf(expectedConversationId)) {
                         return OpenConversationResult(
                             opened = true,
                             exact = true,
@@ -2618,7 +2682,7 @@ class DouyinWebExecutor(
                     if (ids.size == 1 && normalizedPrimary == normalizedTarget) {
                         return OpenConversationResult(opened = true, exact = false, reason = "cid_mismatch")
                     }
-                    if (ids.size > 1) {
+                    if (normalizedPrimary == normalizedTarget && ids.size > 1) {
                         return OpenConversationResult(opened = true, exact = false, ambiguous = true, reason = "cid_ambig")
                     }
                 }
@@ -2642,6 +2706,9 @@ class DouyinWebExecutor(
                             (userMatch.status == MatchStatus.BOUND && groupMatch.status == MatchStatus.BOUND)
                         if (isAmbiguous) {
                             return OpenConversationResult(opened = true, exact = false, ambiguous = true, reason = "title_ambig")
+                        }
+                        if (userMatch.status != MatchStatus.BOUND && groupMatch.status != MatchStatus.BOUND) {
+                            return OpenConversationResult(true, false, reason = "identity_not_observed")
                         }
                         return OpenConversationResult(
                             opened = true,
@@ -2780,7 +2847,7 @@ class DouyinWebExecutor(
             evalJsRaw(session.webView, script)
             val json = withTimeoutOrNull(4_500L) { deferred.await() }
             if (!json.isNullOrBlank()) {
-                session.identityStore.ingestIdentityJson(json)
+                session.identityStore.ingestIdentityJson(json, fromCache = true)
             }
         } catch (ce: CancellationException) {
             throw ce
@@ -3017,6 +3084,7 @@ class DouyinWebExecutor(
         val lastScrollTop: Int = -1,
         val maxScrollHeight: Int = 0,
         val stuckRounds: Int = 0,
+        val bottomRounds: Int = 0,
     )
 
     internal data class OpenListScrollDecision(
@@ -3024,6 +3092,7 @@ class DouyinWebExecutor(
         val stepPx: Int = 0,
         val stopReason: String? = null,
         val nextState: OpenListScrollState,
+        val waitForPage: Boolean = false,
     )
 
     internal data class MediaSettleSample(
@@ -3120,7 +3189,10 @@ class DouyinWebExecutor(
                 matchDetail = fallbackDetail,
             )
         }
-        private const val AUTH_WAIT_TIMEOUT_MS = 20_000L
+        internal const val AUTH_WAIT_TIMEOUT_MS = 30_000L
+        internal const val SKELETON_RELOAD_AFTER_PAGE_FINISHED_MS = 12_000L
+        internal const val SKELETON_RELOAD_UNFINISHED_MS = 16_000L
+        internal const val SKELETON_RELOAD_MIN_REMAINING_MS = 12_000L
         private const val CONVERSATION_LIST_HYDRATION_DELAY_MS = 1_000L
         private const val OPEN_INITIAL_SYNC_SETTLE_TIMEOUT_MS = 2_500L
         private const val SEARCH_INITIAL_WAIT_MS = 1_200L
@@ -3159,7 +3231,6 @@ class DouyinWebExecutor(
         internal const val SCAN_BOTTOM_PULLBACK_PX = 160
         internal const val SCAN_BOTTOM_PULLBACK_DELAY_MS = 220L
         internal const val SCAN_DEFAULT_STEP_PX = 450
-        internal const val SCAN_MIN_STEP_PX = 240
         internal const val SCAN_MAX_STEP_PX = 520
         private const val MAX_LOGGED_ICON_VARIANTS = 20
         private val SAFE_UPLOAD_NAME_REGEX = Regex("""^[A-Za-z0-9._-]{1,64}$""")
@@ -3182,20 +3253,24 @@ class DouyinWebExecutor(
             scrollHeight: Int,
             maxScrolls: Int = MAX_LIST_SCROLLS,
             stuckLimit: Int = OPEN_LIST_STUCK_LIMIT,
+            protoInFlight: Int = 0,
         ): OpenListScrollDecision {
             val heightGrew = state.maxScrollHeight > 0 && scrollHeight > state.maxScrollHeight + 5
             val newMaxHeight = maxOf(state.maxScrollHeight, scrollHeight)
             val advanced = state.lastScrollTop >= 0 && scrollTop > state.lastScrollTop + 2
             val nextStuck = if (scrollRound == 0 || advanced || heightGrew) 0 else state.stuckRounds + 1
+            val bottomRounds = if (probedAtBottom && !heightGrew) state.bottomRounds + 1 else 0
             val nextState = OpenListScrollState(
                 lastScrollTop = scrollTop,
                 maxScrollHeight = newMaxHeight,
                 stuckRounds = nextStuck,
+                bottomRounds = bottomRounds,
             )
             val stopReason = when {
                 scrollRound >= maxScrolls - 1 -> "max_scrolls"
-                probedAtBottom && !heightGrew -> "bottom_probed"
-                nextStuck >= stuckLimit -> "scroll_stuck"
+                bottomRounds >= 2 && protoInFlight == 0 -> "bottom_probed"
+                bottomRounds >= 5 -> "page_pending"
+                !probedAtBottom && nextStuck >= stuckLimit -> "scroll_stuck"
                 else -> null
             }
             if (stopReason != null) {
@@ -3208,6 +3283,7 @@ class DouyinWebExecutor(
             return OpenListScrollDecision(
                 shouldContinue = true,
                 stepPx = computeScanScrollStepPx(clientHeight),
+                waitForPage = bottomRounds > 0,
                 nextState = nextState,
             )
         }
@@ -3308,7 +3384,8 @@ class DouyinWebExecutor(
 
         internal fun computeScanScrollStepPx(clientHeight: Int): Int {
             if (clientHeight <= 0) return SCAN_DEFAULT_STEP_PX
-            return (clientHeight * 0.60).toInt().coerceIn(SCAN_MIN_STEP_PX, SCAN_MAX_STEP_PX)
+            // 小窗口也必须保留重叠，固定的 240px 下限会跨过整屏虚拟列表。
+            return (clientHeight * 0.60).toInt().coerceIn(1, SCAN_MAX_STEP_PX)
         }
 
         internal fun isAcceptableImageChooserParams(
@@ -3570,18 +3647,7 @@ class DouyinWebExecutor(
             }
 
             val opened = transport.openTargetConversation(bundle, target)
-            if (!opened.opened || !opened.exact) {
-                val detail = when {
-                    !opened.opened -> "未能在会话列表中定位目标会话"
-                    opened.ambiguous -> "同名存在多个候选账号或群聊，已拒绝发送"
-                    else -> "右侧会话标题或稳定身份与目标不一致，已拒绝发送"
-                }
-                return SendExecutionResult(
-                    jobStatus = JobStatus.FAILED_TERMINAL,
-                    failureClass = FailureClass.TARGET_UNCERTAIN,
-                    summaryDetail = detail,
-                )
-            }
+            if (!opened.opened || !opened.exact) return opened.lookupFailure()
 
             onStageSending?.invoke()
 
@@ -3931,11 +3997,48 @@ class DouyinWebExecutor(
             return if (segments.isEmpty()) "/" else "/" + segments.joinToString("/")
         }
 
+        internal suspend fun retryAuthNetworkErrorOnce(
+            timeoutMs: Long,
+            poll: suspend (timeoutMs: Long, reloadedNetworkErrorOnce: Boolean) -> AuthCheckResult,
+            onRetry: () -> Unit = {},
+            reload: suspend () -> Unit,
+        ): AuthCheckResult {
+            val first = poll(timeoutMs, false)
+            if (first.outcome != AuthProbeOutcome.NETWORK_ERROR) return first
+            onRetry()
+            delay(2_000L)
+            reload()
+            return poll(12_000L, true)
+        }
+
+        internal fun shouldReloadForMissingSkeleton(
+            hasUserInfo: Boolean,
+            isChatRoute: Boolean,
+            pageFinished: Boolean,
+            elapsedMs: Long,
+            remainingMs: Long,
+            reloadedSkeletonOnce: Boolean,
+            reloadedNetworkErrorOnce: Boolean,
+        ): Boolean {
+            if (!hasUserInfo || !isChatRoute || reloadedSkeletonOnce || reloadedNetworkErrorOnce) {
+                return false
+            }
+            if (remainingMs < 10_000L) return false
+            val thresholdMs = if (pageFinished) {
+                SKELETON_RELOAD_AFTER_PAGE_FINISHED_MS
+            } else {
+                SKELETON_RELOAD_UNFINISHED_MS
+            }
+            return elapsedMs >= thresholdMs
+        }
+
         internal fun classifyAuthTimeout(
             probe: Map<String, Any?>?,
             mainErr: Pair<Int, String>?,
             httpErr: Pair<Int, String>?,
             webViewVersion: String,
+            pageFinished: Boolean = true,
+            deviceNetworkUsable: Boolean = true,
         ): AuthCheckResult {
             val isBlank = probe?.boolOrDefault("isBlankPage", false) == true
             if (mainErr != null || (httpErr != null && httpErr.first >= 500) || probe == null ||
@@ -3954,6 +4057,22 @@ class DouyinWebExecutor(
                     detail = "检测到抖音安全验证弹窗，请在页面内完成验证",
                 )
             }
+            val hasLoginSignal = probe.boolOrDefault("hasQrOrLoginSignal", false)
+            if (!deviceNetworkUsable && !hasLoginSignal) {
+                return AuthCheckResult(
+                    outcome = AuthProbeOutcome.NETWORK_ERROR,
+                    webViewVersion = webViewVersion,
+                    detail = "等待抖音聊天页加载期间网络不可用",
+                )
+            }
+            val readyState = probe.stringOrNull("readyState")
+            if (!pageFinished && readyState.equals("loading", ignoreCase = true) && !hasLoginSignal) {
+                return AuthCheckResult(
+                    outcome = AuthProbeOutcome.NETWORK_ERROR,
+                    webViewVersion = webViewVersion,
+                    detail = "抖音聊天页加载超时（页面尚未加载完成）",
+                )
+            }
             val isChatRoute = probe.boolOrDefault("isChatRoute", true)
             if (!isChatRoute) {
                 return AuthCheckResult(
@@ -3963,13 +4082,13 @@ class DouyinWebExecutor(
                     detail = "页面已跳离聊天页，请重新登录或查看网页",
                 )
             }
-            val skeletonBroken = probe.boolOrDefault("hasLocalStorageUserInfo", false) &&
-                !probe.boolOrDefault("hasQrOrLoginSignal", false)
+            // 聊天路由中没加载出来的空页不能证明账号已退出。
+            val pageNotReady = !hasLoginSignal
             return AuthCheckResult(
                 outcome = AuthProbeOutcome.UNAUTHENTICATED,
                 webViewVersion = webViewVersion,
-                skeletonMissingDespiteSession = skeletonBroken,
-                detail = if (skeletonBroken) "已保留会话信息但未渲染会话列表，可能结构已变更" else "未检测到有效登录态",
+                skeletonMissingDespiteSession = pageNotReady,
+                detail = if (pageNotReady) "聊天列表暂时没有加载出来" else "未检测到有效登录态",
             )
         }
 
@@ -3980,6 +4099,8 @@ class DouyinWebExecutor(
             elapsedMs: Long,
             consecutiveVerificationSignals: Int,
             consecutiveLoginSignals: Int,
+            reloadedNetworkErrorOnce: Boolean = false,
+            requireConversations: Boolean = false,
         ): AuthPollDecision {
             if (probe != null) {
                 val isDouyinHost = probe.boolOrDefault("isDouyinHost", false)
@@ -3994,6 +4115,10 @@ class DouyinWebExecutor(
                 val hasLoginSignal = probe.boolOrDefault("hasQrOrLoginSignal", false)
 
                 if (isErrorPage) {
+                    // evaluateJavascript may still see the prior error document just after loadUrl.
+                    if (reloadedNetworkErrorOnce && mainErr == null && !pageFinished && elapsedMs < 1_500L) {
+                        return AuthPollDecision.CONTINUE
+                    }
                     return AuthPollDecision.NETWORK_ERROR
                 }
                 if (isBlankPage && mainErr == null) {
@@ -4002,10 +4127,17 @@ class DouyinWebExecutor(
                 if (mainErr != null && !isDouyinHost && (!isBlankPage || pageFinished || elapsedMs >= 1_500L)) {
                     return AuthPollDecision.NETWORK_ERROR
                 }
-                if (strongCaptchaOverlay && (pageFinished || consecutiveVerificationSignals >= 2)) {
-                    return AuthPollDecision.VERIFICATION_REQUIRED
+                if (strongCaptchaOverlay) {
+                    return if (pageFinished || consecutiveVerificationSignals >= 2) {
+                        AuthPollDecision.VERIFICATION_REQUIRED
+                    } else AuthPollDecision.CONTINUE
                 }
-                if (loggedIn) {
+                if (loggedIn && isDouyinHost && probe.boolOrDefault("isChatRoute", false) &&
+                    !probe.boolOrDefault("loginOverlay", false) && mainErr == null
+                ) {
+                    if (requireConversations && (probe.intOrNull("conversationCount") ?: 0) < 1) {
+                        return AuthPollDecision.CONTINUE
+                    }
                     return AuthPollDecision.AUTHENTICATED
                 }
                 if (verificationRequired && (pageFinished || consecutiveVerificationSignals >= 2)) {

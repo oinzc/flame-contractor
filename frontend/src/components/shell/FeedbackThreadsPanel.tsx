@@ -34,6 +34,8 @@ import {
   revokeFeedbackImagePreviews,
   type PreparedFeedbackImage,
 } from '../../lib/feedbackImages.ts'
+import { stripMarkdownForPreview } from '../../lib/feedbackMarkdown.ts'
+import { FeedbackMarkdownView } from './FeedbackMarkdownView.tsx'
 import {
   CloseIcon,
   ExternalLinkIcon,
@@ -473,8 +475,11 @@ export function FeedbackThreadsPanel({
             {threads.map((thread) => {
               const unread = isFeedbackThreadUnread(thread)
               const open = thread.state === 'open'
-              const preview = thread.latestOtherCommentPreview
-                ? `${thread.latestOtherCommentRole ? feedbackAuthorRoleLabel(thread.latestOtherCommentRole) : '回复'}：${thread.latestOtherCommentPreview}`
+              const cleanPreview = thread.latestOtherCommentPreview
+                ? stripMarkdownForPreview(thread.latestOtherCommentPreview)
+                : ''
+              const preview = cleanPreview
+                ? `${thread.latestOtherCommentRole ? feedbackAuthorRoleLabel(thread.latestOtherCommentRole) : '回复'}：${cleanPreview}`
                 : thread.commentCount > 0
                   ? `共 ${thread.commentCount} 条讨论，点击查看`
                   : '已创建 GitHub Issue，等待作者处理'
@@ -609,7 +614,11 @@ export function FeedbackThreadsPanel({
               </span>
             </div>
             {activeDetail.issue.bodyText && (
-              <p className="fc-thread-body">{activeDetail.issue.bodyText}</p>
+              <FeedbackMarkdownView
+                text={activeDetail.issue.bodyText}
+                isDesktop={isDesktop}
+                onNotice={onNotice}
+              />
             )}
             {activeDetail.issue.images.length > 0 && (
               <div className="fc-thread-image-row">
@@ -658,7 +667,11 @@ export function FeedbackThreadsPanel({
                     <span className="fc-hint">{formatIsoTime(comment.createdAt)}</span>
                   </div>
                   {comment.bodyText && (
-                    <p className="fc-thread-body">{comment.bodyText}</p>
+                    <FeedbackMarkdownView
+                      text={comment.bodyText}
+                      isDesktop={isDesktop}
+                      onNotice={onNotice}
+                    />
                   )}
                   {comment.images.length > 0 && (
                     <div className="fc-thread-image-row">

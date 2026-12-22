@@ -14,9 +14,10 @@ import type {
   JobsCleanupInput,
   JobsCleanupResult,
 } from '../../types.ts'
+import { GlassCounter } from '../liquid-glass/glass-counter.tsx'
+import { GlassSlideToConfirm } from '../liquid-glass/glass-slide-to-confirm.tsx'
 import { DrawerShell } from '../ui/DrawerShell.tsx'
 import { PillTabs, type PillTabItem } from '../ui/PillTabs.tsx'
-import { TrashIcon } from '../ui/Icons.tsx'
 
 export interface JobsCleanupDrawerProps {
   open: boolean
@@ -143,6 +144,7 @@ function JobsCleanupForm({
       if (!signal.aborted) onClose()
     } catch (err) {
       if (!signal.aborted) setError(err instanceof ApiError ? err.message : '批量清理历史记录失败')
+      throw err
     } finally {
       if (!signal.aborted) setExecuting(false)
     }
@@ -162,7 +164,7 @@ function JobsCleanupForm({
     Boolean(preview && preview.matchedCount > 0)
 
   const footer = (
-    <>
+    <div className="fc-drawer-footer-row">
       <button
         type="button"
         className="fc-btn fc-btn-secondary"
@@ -171,20 +173,23 @@ function JobsCleanupForm({
       >
         取消
       </button>
-      <button
-        type="button"
-        className="fc-btn fc-btn-danger"
-        disabled={!canExecute}
-        onClick={() => void handleConfirmCleanup()}
-      >
-        <TrashIcon width={14} height={14} />
-        {executing
-          ? '清理中…'
-          : preview && preview.matchedCount > 0
-            ? `确认清理 ${preview.matchedCount} 条历史`
+      <div style={{ flex: 1, minWidth: 0 }}>
+        <GlassSlideToConfirm
+          key={`${scope}-${preset}-${customDate}-${selectedStatuses.join(',')}-${preview?.matchedCount ?? 0}`}
+          size="sm"
+          fillClassName="bg-danger-fill text-white"
+          disabled={!canExecute}
+          pendingLabel="正在清理终态历史与截图…"
+          successLabel="历史清理完成"
+          errorLabel="清理失败，右滑重试"
+          onConfirm={handleConfirmCleanup}
+        >
+          {preview && preview.matchedCount > 0
+            ? `右滑不可逆清理 ${preview.matchedCount} 条历史`
             : '无可清理记录'}
-      </button>
-    </>
+        </GlassSlideToConfirm>
+      </div>
+    </div>
   )
 
   return (
@@ -198,7 +203,7 @@ function JobsCleanupForm({
       {error && <div className="fc-alert is-error">{error}</div>}
 
       <div className="fc-alert is-warn">
-        清理历史记录不会倒扣好友的本地累计火花天数，但「记录与统计」中的成功率与连续成功天数会基于剩余保留记录重算。
+        清理历史记录不会倒扣好友的本地累计火花天数，但「记录与统计」中的成功率、累计成功次数与连续成功天数会按剩余记录重算。
       </div>
 
       {selectedAccount && (
@@ -312,12 +317,20 @@ function JobsCleanupForm({
                   fontSize: 14,
                 }}
               >
-                {preview.matchedCount} 条
+                <GlassCounter value={preview.matchedCount} /> 条
               </strong>
             </div>
             <div className="fc-kv-row">
+              <span>预计释放关联截图</span>
+              <span className="fc-mono">
+                {preview.estimatedScreenshots == null ? '—' : <><GlassCounter value={preview.estimatedScreenshots} follow /> 张</>}
+              </span>
+            </div>
+            <div className="fc-kv-row">
               <span style={{ color: 'var(--muted)' }}>受保护自动保留（总计）</span>
-              <span className="fc-mono">{protectedTotal} 条</span>
+              <span className="fc-mono">
+                <GlassCounter value={protectedTotal} /> 条
+              </span>
             </div>
             {preview.protectedTodayCount > 0 && (
               <div className="fc-kv-row">

@@ -4,9 +4,11 @@ import android.content.Context
 import android.content.ContextWrapper
 import io.github.oinzc.flamecontractor.execution.ExecutionMutex
 import java.io.File
+import java.net.Proxy
 import java.nio.file.Files
 import java.security.MessageDigest
 import java.util.Locale
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -17,8 +19,11 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.QueueDispatcher
+import okhttp3.mockwebserver.RecordedRequest
 import okio.Buffer
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
@@ -34,9 +39,12 @@ class AppUpdateManagerTest {
 
     private lateinit var tempCacheDir: File
     private lateinit var server: MockWebServer
+    private val directHttpClient: OkHttpClient = OkHttpClient.Builder().proxy(Proxy.NO_PROXY).build()
 
     @Before
     fun setUp() {
+        ExecutionMutex.clearInstallHandoff()
+        ExecutionMutex.attachInstallHandoffStore(AppUpdatePreferencesStore())
         tempCacheDir = Files.createTempDirectory("flame_update_test_").toFile()
         server = MockWebServer()
         server.start()
@@ -44,6 +52,8 @@ class AppUpdateManagerTest {
 
     @After
     fun tearDown() {
+        ExecutionMutex.clearInstallHandoff()
+        ExecutionMutex.attachInstallHandoffStore(AppUpdatePreferencesStore())
         runCatching { server.shutdown() }
         tempCacheDir.deleteRecursively()
     }
@@ -108,6 +118,7 @@ class AppUpdateManagerTest {
         currentVersionCode = currentVersionCode,
         isDebugVariant = isDebugVariant,
         cacheDir = tempCacheDir,
+        okHttpClient = directHttpClient,
         clockMillis = clockMs,
         allowCleartextForTests = allowCleartextForTests,
         maxApkBytes = maxApkBytes,
@@ -759,6 +770,39 @@ class AppUpdateManagerTest {
         assertFalse(File(old.apkFilePath).exists())
     }
 
+    private suspend fun checkDuringDownload(
+        manager: AppUpdateManager,
+        apk: ByteArray,
+        latest: String,
+    ): AppUpdateCheckResult {
+        val apkRequested = CountDownLatch(1)
+        val allowApkResponse = CountDownLatch(1)
+        server.dispatcher = object : QueueDispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val response = super.dispatch(request)
+                if (request.path?.endsWith(".apk") == true) {
+                    // 先取走 APK 响应，让并发的清单请求能继续，再等检查结束才返回 APK。
+                    apkRequested.countDown()
+                    check(allowApkResponse.await(10, TimeUnit.SECONDS)) { "等待更新检查结束超时" }
+                }
+                return response
+            }
+        }
+        server.enqueue(MockResponse().setBody(manifestJson(fileSize = apk.size.toLong(), sha256 = sha256Hex(apk))))
+        server.enqueue(MockResponse().setBody(Buffer().write(apk)))
+        server.enqueue(MockResponse().setBody(latest))
+        manager.checkForUpdates(AppUpdateTrigger.MANUAL)
+        manager.startDownload()
+        try {
+            assertTrue("未收到 APK 下载请求", apkRequested.await(5, TimeUnit.SECONDS))
+            val result = manager.checkForUpdates(AppUpdateTrigger.MANUAL)
+            assertTrue(manager.state.value.status is AppUpdateStatus.Downloading)
+            return result
+        } finally {
+            allowApkResponse.countDown()
+        }
+    }
+
     @Test
     fun `rollback or a changed hash invalidates an apk verified after the check`() = runBlocking {
         val rollback = manifestJson(versionName = "0.6.0", versionCode = 3)
@@ -766,15 +810,7 @@ class AppUpdateManagerTest {
         for (latest in listOf(rollback, changedHash)) {
             val apk = "verified apk".toByteArray()
             val manager = createManager()
-            server.enqueue(MockResponse().setBody(manifestJson(fileSize = apk.size.toLong(), sha256 = sha256Hex(apk))))
-            server.enqueue(MockResponse().setBody(Buffer().write(apk)).setBodyDelay(800, TimeUnit.MILLISECONDS))
-            server.enqueue(MockResponse().setBody(latest))
-            manager.checkForUpdates(AppUpdateTrigger.MANUAL)
-            server.takeRequest()
-            manager.startDownload()
-            assertNotNull(server.takeRequest(5, TimeUnit.SECONDS))
-            val result = manager.checkForUpdates(AppUpdateTrigger.MANUAL)
-            assertTrue(manager.state.value.status is AppUpdateStatus.Downloading)
+            val result = checkDuringDownload(manager, apk, latest)
             val finished = withTimeout(5_000) {
                 manager.state.first { it.status !is AppUpdateStatus.Downloading && it.status !is AppUpdateStatus.Verifying }
             }
@@ -786,7 +822,6 @@ class AppUpdateManagerTest {
                 assertTrue(finished.status is AppUpdateStatus.UpdateAvailable)
             }
             assertTrue(File(tempCacheDir, AppUpdateManager.APK_UPDATES_DIR_NAME).listFiles().orEmpty().isEmpty())
-            server.takeRequest()
         }
     }
 
@@ -795,14 +830,7 @@ class AppUpdateManagerTest {
         val apk = "verified apk".toByteArray()
         val sha = sha256Hex(apk)
         val manager = createManager()
-        server.enqueue(MockResponse().setBody(manifestJson(sha256 = sha, fileSize = apk.size.toLong())))
-        server.enqueue(MockResponse().setBody(Buffer().write(apk)).setBodyDelay(800, TimeUnit.MILLISECONDS))
-        server.enqueue(MockResponse().setBody(manifestJson(sha256 = sha, minVersionCode = 600)))
-        manager.checkForUpdates(AppUpdateTrigger.MANUAL)
-        server.takeRequest()
-        manager.startDownload()
-        assertNotNull(server.takeRequest(5, TimeUnit.SECONDS))
-        manager.checkForUpdates(AppUpdateTrigger.MANUAL)
+        checkDuringDownload(manager, apk, manifestJson(sha256 = sha, minVersionCode = 600))
         val ready = withTimeout(5_000) { manager.state.first { it.status is AppUpdateStatus.ReadyToInstall } }.status
             as AppUpdateStatus.ReadyToInstall
         assertEquals(600L, ready.release.minVersionCode)
@@ -831,5 +859,104 @@ class AppUpdateManagerTest {
         assertTrue(manager.checkForUpdates(AppUpdateTrigger.BACKGROUND_WORKER) is AppUpdateCheckResult.UpdateAvailable)
         assertNull(server.takeRequest().getHeader("If-None-Match"))
         assertEquals("\"new\"", prefsStore.preferences.value.cachedManifestEtag)
+    }
+
+    @Test
+    fun `proactive install permission check updates state without auto launching installer on resume`() = runBlocking {
+        var startedSettingsCount = 0
+        val context = object : ContextWrapper(null) {
+            override fun startActivity(intent: android.content.Intent?) {
+                startedSettingsCount += 1
+            }
+        }
+        val canInstall = AtomicBoolean(false)
+        var launchedCount = 0
+        val apk = "verified apk".toByteArray()
+        val sha = sha256Hex(apk)
+        val manager = AppUpdateManager(
+            preferencesStore = AppUpdatePreferencesStore(),
+            manifestUrlProvider = { server.url("/android/latest.json").toString() },
+            currentVersionName = "0.6.0",
+            currentVersionCode = 3L,
+            isDebugVariant = false,
+            cacheDir = tempCacheDir,
+            okHttpClient = directHttpClient,
+            allowCleartextForTests = true,
+            canRequestPackageInstalls = { canInstall.get() },
+            installerLauncher = { _, _ -> launchedCount += 1 },
+            usePackageInstallerSession = false,
+        )
+
+        server.enqueue(MockResponse().setBody(manifestJson(fileSize = apk.size.toLong(), sha256 = sha)))
+        server.enqueue(MockResponse().setBody(Buffer().write(apk)))
+        manager.checkForUpdates(AppUpdateTrigger.MANUAL)
+        manager.startDownload()
+        withTimeout(5_000) { manager.state.first { it.status is AppUpdateStatus.ReadyToInstall } }
+
+        assertFalse(manager.refreshInstallPermissionState(context))
+        assertEquals(false, manager.state.value.canInstallPackages)
+
+        // 即便之前点过安装导致 pendingInstallAfterPermissionGrant = true，
+        // 只要用户随后从设置页主动点「去授权」，必须立即清零待自动安装标记，返回前台只刷新状态不弹安装器
+        assertEquals(AppUpdateInstallOutcome.NeedsUnknownSourcesPermission, manager.requestSafeInstall(context))
+        assertTrue(manager.state.value.pendingInstallAfterPermissionGrant)
+        assertTrue(manager.openUnknownSourcesPermissionSettings(context))
+        assertEquals(1, startedSettingsCount)
+        assertFalse(manager.state.value.pendingInstallAfterPermissionGrant)
+
+        canInstall.set(true)
+        assertNull(manager.onHostResumed(context))
+        assertEquals(true, manager.state.value.canInstallPackages)
+        assertEquals(0, launchedCount)
+
+        // 若是点击「立即安装」时因缺权限拦截且未重置，授权切回后应自动续接拉起安装
+        canInstall.set(false)
+        assertEquals(AppUpdateInstallOutcome.NeedsUnknownSourcesPermission, manager.requestSafeInstall(context))
+        assertEquals(false, manager.state.value.canInstallPackages)
+        assertTrue(manager.state.value.pendingInstallAfterPermissionGrant)
+
+        canInstall.set(true)
+        assertEquals(AppUpdateInstallOutcome.Launched, manager.onHostResumed(context))
+        assertEquals(true, manager.state.value.canInstallPackages)
+        assertEquals(1, launchedCount)
+    }
+
+    @Test
+    fun `background wifi pre-download notifies ready once per version`() = runBlocking {
+        val apk = "verified predownload apk".toByteArray()
+        val sha = sha256Hex(apk)
+        val prefsStore = AppUpdatePreferencesStore(AppUpdatePreferences(wifiPreDownloadEnabled = true))
+        val readyNotifications = mutableListOf<Pair<String, Long>>()
+        val dispatcher = AppUpdateNotificationDispatcher(
+            preferences = prefsStore,
+            notify = { _, _, _, _ -> true },
+            notifyReady = { name, code, _ ->
+                readyNotifications += name to code
+                true
+            },
+        )
+        val manager = AppUpdateManager(
+            preferencesStore = prefsStore,
+            manifestUrlProvider = { server.url("/android/latest.json").toString() },
+            currentVersionName = "0.11.1",
+            currentVersionCode = 1101L,
+            isDebugVariant = false,
+            cacheDir = tempCacheDir,
+            okHttpClient = directHttpClient,
+            allowCleartextForTests = true,
+            onPreDownloadReady = dispatcher::onPreDownloadReady,
+        )
+
+        server.enqueue(MockResponse().setBody(manifestJson(versionName = "0.11.2", versionCode = 1102L, fileSize = apk.size.toLong(), sha256 = sha)))
+        server.enqueue(MockResponse().setBody(Buffer().write(apk)))
+
+        assertTrue(manager.preDownloadLatestIfEligible())
+        assertEquals(listOf("0.11.2" to 1102L), readyNotifications)
+        assertEquals(1102L, prefsStore.preferences.value.lastNotifiedReadyVersionCode)
+
+        // 重复通知同一版本必须幂等去重
+        val release = (manager.state.value.status as AppUpdateStatus.ReadyToInstall).release
+        dispatcher.onPreDownloadReady(release, isMandatory = false)
+        assertEquals(1, readyNotifications.size)
     }
 }

@@ -17,6 +17,8 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
+internal data class HistoryScreenshot(val name: String, val size: Long, val modifiedAt: Long)
+
 /**
  * 离屏执行失败 / `UNKNOWN_REQUIRES_REVIEW` 现场诊断截图沙盒存储：
  * - 严格存放于应用私域 `filesDir/diagnostic_screenshots/`，不进入系统相册（MediaStore）、
@@ -35,7 +37,26 @@ class DiagnosticScreenshotStore(
         ),
     )
 
-    private val fileLock = Any()
+    internal fun historyFiles(): Set<HistoryScreenshot> = synchronized(fileLock) {
+        val files = screenshotsDir.listFiles() ?: return@synchronized emptySet()
+        files.mapNotNullTo(mutableSetOf()) { historyFile(it.name) }
+    }
+
+    internal fun deleteHistoryFiles(files: Set<HistoryScreenshot>): Int = synchronized(fileLock) {
+        files.count { expected ->
+            historyFile(expected.name) == expected && File(screenshotsDir, expected.name).delete()
+        }
+    }
+
+    private fun historyFile(name: String): HistoryScreenshot? {
+        if (!HISTORY_NAME.matches(name)) return null
+        val parent = screenshotsDir.absoluteFile.parentFile ?: return null
+        val root = screenshotsDir.canonicalFile
+        if (root != File(parent.canonicalFile, screenshotsDir.name)) return null
+        val file = File(root, name)
+        if (!file.isFile || file.canonicalFile != file) return null
+        return HistoryScreenshot(name, file.length(), file.lastModified())
+    }
 
     fun resolveAttemptFile(attemptId: String): File? {
         if (attemptId.isBlank()) return null
@@ -281,6 +302,8 @@ class DiagnosticScreenshotStore(
 
         private const val CAPTURE_TIMEOUT_MS: Long = 3_000L
         private const val STALE_TMP_MS: Long = 60_000L
+        private val fileLock = Any()
+        private val HISTORY_NAME = Regex("""(?:attempt_[A-Za-z0-9_-]+|job_[A-Za-z0-9_-]+_latest)\.png""")
         private const val MAX_ID_LENGTH: Int = 80
         private const val PNG_SUFFIX = ".png"
         private const val TMP_SUFFIX = ".tmp"

@@ -108,6 +108,7 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
@@ -178,6 +179,15 @@ import io.github.oinzc.flamecontractor.ui.shell.SettingsSection
 import io.github.oinzc.flamecontractor.ui.shell.accountStatusStyle
 import io.github.oinzc.flamecontractor.ui.shell.accountStatusTone
 import io.github.oinzc.flamecontractor.ui.theme.FlameThemeTokens
+import io.github.oinzc.flamecontractor.ui.theme.liquidglass.LiquidGlassSlideToConfirm
+import io.github.oinzc.flamecontractor.ui.theme.liquidglass.LiquidGlassDefaults
+import io.github.oinzc.flamecontractor.ui.theme.liquidglass.blur
+import io.github.oinzc.flamecontractor.ui.theme.liquidglass.drawLiquidBackdrop
+import io.github.oinzc.flamecontractor.ui.theme.liquidglass.lens
+import io.github.oinzc.flamecontractor.ui.theme.liquidglass.liquidGlassRimOverlay
+import io.github.oinzc.flamecontractor.ui.theme.liquidglass.rememberAmbientFlameBackdrop
+import io.github.oinzc.flamecontractor.ui.theme.liquidglass.rememberLiquidInteractiveHighlight
+import io.github.oinzc.flamecontractor.ui.theme.liquidglass.vibrancy
 import java.io.File
 import java.time.Instant
 import java.time.LocalDate
@@ -411,6 +421,40 @@ fun TodayRoute(
 }
 
 @Composable
+private fun Modifier.todayToolbarGlass(shape: Shape): Modifier {
+    val dark = FlameThemeTokens.isDark
+    // The persistent toolbar sits outside the scrolling home scene.
+    val backdrop = rememberAmbientFlameBackdrop(
+        isDark = dark,
+        baseColor = FlameThemeTokens.palette.canvas,
+        accentColor = FlameThemeTokens.heatmapColors.accent,
+    )
+    val touch = rememberLiquidInteractiveHighlight(reducedMotion = rememberReducedMotion())
+    return drawLiquidBackdrop(
+        backdrop = backdrop,
+        shape = { shape },
+        effects = {
+            vibrancy()
+            blur(10.dp.toPx())
+            lens(
+                refractionHeight = 9.dp.toPx(),
+                refractionAmount = 14.dp.toPx(),
+                chromaticAberration = true,
+                chromaticStrength = 0.6f,
+            )
+        },
+        highlight = { LiquidGlassDefaults.highlight(dark, intensity = 0.85f) },
+        shadow = { LiquidGlassDefaults.shadow(dark, elevationDp = 6.dp) },
+        layerBlock = touch.createJellyLayerBlock(maxBoostDp = 2.4f),
+        onDrawSurface = { drawRect(LiquidGlassDefaults.surfaceTint(dark)) },
+        onDrawFallbackSurface = { drawRect(LiquidGlassDefaults.fallbackSurfaceTint(dark)) },
+    ).liquidGlassRimOverlay(shape, dark)
+        .then(touch.drawModifier)
+        .then(touch.gestureModifier)
+        .clip(shape)
+}
+
+@Composable
 private fun TodayPersistentTopBar(
     account: AccountEntity?,
     activeAccountId: String,
@@ -536,8 +580,7 @@ private fun TodayPersistentTopBar(
             Box {
                 Box(
                     modifier = Modifier
-                        .flamePressScale(interactionSource = manageInteraction)
-                        .clip(RoundedCornerShape(999.dp))
+                        .todayToolbarGlass(RoundedCornerShape(999.dp))
                         .clickable(
                             interactionSource = manageInteraction,
                             indication = null,
@@ -587,8 +630,7 @@ private fun TodayPersistentTopBar(
             ) {
                 Row(
                     modifier = Modifier
-                        .flamePressScale(interactionSource = switcherInteraction)
-                        .clip(RoundedCornerShape(999.dp))
+                        .todayToolbarGlass(RoundedCornerShape(999.dp))
                         .clickable(
                             interactionSource = switcherInteraction,
                             indication = null,
@@ -599,7 +641,7 @@ private fun TodayPersistentTopBar(
                             },
                         )
                         .heightIn(min = iconButtonSize)
-                        .padding(start = 2.dp, end = 8.dp, top = 6.dp, bottom = 6.dp)
+                        .padding(start = 10.dp, end = 8.dp, top = 6.dp, bottom = 6.dp)
                         .semantics {
                             role = Role.Button
                             contentDescription = "当前账号 $displayName，点击切换或管理"
@@ -644,8 +686,7 @@ private fun TodayPersistentTopBar(
                 val pillInteraction = remember { MutableInteractionSource() }
                 Row(
                     modifier = Modifier
-                        .flamePressScale(interactionSource = pillInteraction)
-                        .clip(RoundedCornerShape(999.dp))
+                        .todayToolbarGlass(RoundedCornerShape(999.dp))
                         .clickable(
                             interactionSource = pillInteraction,
                             indication = null,
@@ -682,15 +723,14 @@ private fun TodayPersistentTopBar(
             }
         }
 
-        // 无框 Ghost 反馈图标
+        // 反馈图标
         val feedbackInteraction = remember { MutableInteractionSource() }
         val normalizedUnread = unreadFeedbackCount.coerceAtLeast(0)
         Box {
             Box(
                 modifier = Modifier
-                    .flamePressScale(interactionSource = feedbackInteraction)
                     .size(iconButtonSize)
-                    .clip(CircleShape)
+                    .todayToolbarGlass(CircleShape)
                     .clickable(
                         interactionSource = feedbackInteraction,
                         indication = null,
@@ -730,14 +770,13 @@ private fun TodayPersistentTopBar(
             }
         }
 
-        // 无框 Ghost 设置图标（有未完成初始化/权限项时附克制小圆点，不再挤占主画布）
+        // 设置图标（有未完成初始化/权限项时附克制小圆点，不再挤占主画布）
         val settingsInteraction = remember { MutableInteractionSource() }
         Box {
             Box(
                 modifier = Modifier
-                    .flamePressScale(interactionSource = settingsInteraction)
                     .size(iconButtonSize)
-                    .clip(CircleShape)
+                    .todayToolbarGlass(CircleShape)
                     .clickable(
                         interactionSource = settingsInteraction,
                         indication = null,
@@ -3504,10 +3543,12 @@ internal fun ForceAllConfirmSheet(
                 }
             }
 
-            FlameSheetActionRow(
-                text = "确认全部续火",
-                primary = true,
-                onClick = onConfirm,
+            LiquidGlassSlideToConfirm(
+                label = "右滑确认全量重发",
+                confirmedLabel = "已确认，正在加入续火队列…",
+                accentColor = FlameThemeTokens.heatmapColors.accent,
+                leadingIcon = Icons.Filled.LocalFireDepartment,
+                onConfirmed = onConfirm,
             )
             FlameSheetActionRow(
                 text = "取消",
@@ -4173,8 +4214,9 @@ private fun formatScheduleSummary(state: TodayUiState): String {
     if (!account.enabled || account.status == AccountStatus.PAUSED) {
         return "每日自动定时已暂停（可在设置页开启）"
     }
-    if (state.authRecheckAtEpochMs != null && account.authFailCount == 1) {
-        return "登录态待复判 · 预计 ${formatWakeTime(state.authRecheckAtEpochMs, account.timezone)} 复检"
+    if (state.authRecheckAtEpochMs != null) {
+        val reason = if (account.pageRecheckAt != null) "聊天页还没加载好" else "登录状态待确认"
+        return "$reason · 预计 ${formatWakeTime(state.authRecheckAtEpochMs, account.timezone)} 复检"
     }
     if (account.status != AccountStatus.HEALTHY) {
         return "自动调度已暂挂（当前：${accountStatusLabel(account.status)}）"

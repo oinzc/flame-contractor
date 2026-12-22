@@ -115,7 +115,9 @@ class AppContainer(context: Context) {
             )
         }
     private val appUpdateNotifications by lazy { AppUpdateNotificationDispatcher(
-        appUpdatePreferencesStore, localNotifier::notifyAppUpdate,
+        appUpdatePreferencesStore,
+        localNotifier::notifyAppUpdate,
+        localNotifier::notifyAppUpdateReadyToInstall,
     ) }
     val appUpdateManager: AppUpdateManager by lazy { AppUpdateManager(
         preferencesStore = appUpdatePreferencesStore,
@@ -125,11 +127,14 @@ class AppContainer(context: Context) {
         isDebugVariant = BuildConfig.DEBUG,
         cacheDir = appContext.cacheDir,
         onReleaseDiscovered = appUpdateNotifications::onReleaseDiscovered,
+        onPreDownloadReady = appUpdateNotifications::onPreDownloadReady,
         onPreDownloadStateChanged = { state -> maintenanceScope.launch { syncAppUpdatePreDownloadWork(state) } },
         cancelAppUpdateNotifications = localNotifier::cancelAppUpdateNotifications,
         nextScheduledWakeAtEpochMs = scheduleCoordinator::nextScheduledWakeAtEpochMs,
         onInstallHandoffCancelled = {
-            maintenanceScope.launch { scheduleCoordinator.rescheduleAll(source = "install_handoff_cancelled") }
+            maintenanceScope.launch {
+                scheduleCoordinator.rescheduleAll(source = ScheduleCoordinator.INSTALL_HANDOFF_CANCELLED_SOURCE)
+            }
         },
         onInstallConfirmationPendingInBackground = { versionName ->
             localNotifier.notifyAppUpdateInstallConfirmationPending(versionName)
@@ -142,6 +147,9 @@ class AppContainer(context: Context) {
                 info.firstInstallTime > 0L && info.lastUpdateTime > info.firstInstallTime
             }.getOrDefault(false)
         },
+        usePackageInstallerSession = AppUpdateManager.shouldPreferPackageInstallerSession(
+            hasMiuiPackageInstaller = AppUpdateManager.hasMiuiPackageInstaller(appContext),
+        ),
     ) }
 
     internal fun syncAppUpdatePreDownloadWork(state: AppUpdateUiState) {

@@ -33,7 +33,7 @@ import {
   validateBarkUrlInput,
 } from '../src/lib/workspace.ts'
 import { formatAttemptStage } from '../src/lib/format.ts'
-import { normalizeStatsSummary } from '../src/api.ts'
+import { normalizeStatsSummary, statsUrl } from '../src/api.ts'
 import {
   computePageSizeFromHeight,
   formatSlotBadge,
@@ -274,6 +274,17 @@ test('normalizeStatsSummary maps snake_case window_days and null successRate saf
   })
   assert.equal(stats.windowDays, 30)
   assert.equal(stats.successRate, null)
+  assert.equal(stats.cumulativeSuccesses, null)
+})
+
+test('summary and CSV use the same account scope and retained successes are separate', () => {
+  for (const endpoint of ['summary', 'export.csv'] as const) {
+    assert.equal(statsUrl(endpoint), `/api/stats/${endpoint}`)
+    assert.equal(statsUrl(endpoint, 'A&B'), `/api/stats/${endpoint}?accountId=A%26B`)
+  }
+  const stats = normalizeStatsSummary({ cumulativeSuccesses: 42, succeededJobs: 5 })
+  assert.equal(stats.cumulativeSuccesses, 42)
+  assert.equal(stats.succeededJobs, 5)
 })
 
 test('parseSchedulerSettingsForm enforces 1..168 scan hours and preserves 0 grace minutes', () => {
@@ -433,6 +444,15 @@ test('shouldReloadOpenJobDetail detects external status or timestamp updates for
     false,
   )
   assert.equal(shouldReloadOpenJobDetail(null, null), false)
+})
+
+test('Bark keeps test delivery available and reports alerts off independently of address', () => {
+  for (const barkConfigured of [true, false]) {
+    const state = describeBarkCardState({ barkConfigured, barkAlertsEnabled: false })
+    assert.match(state.hint, /提醒已关闭/)
+    assert.equal(state.canSendTest, barkConfigured)
+    assert.equal(state.badgeLabel, barkConfigured ? '已配置' : '未配置')
+  }
 })
 
 test('describeBarkCardState reflects configured status, source, masked preview and validates Bark URL input', () => {

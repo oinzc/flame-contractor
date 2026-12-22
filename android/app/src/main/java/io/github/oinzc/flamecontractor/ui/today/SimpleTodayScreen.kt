@@ -4,15 +4,16 @@ import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -37,9 +38,11 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.GenericShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.ArrowForward
 import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
 import androidx.compose.material.icons.filled.LocalFireDepartment
 import androidx.compose.material.icons.outlined.Build
@@ -57,9 +60,9 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -68,9 +71,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Matrix
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
@@ -81,6 +89,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.oinzc.flamecontractor.core.theme.HomeHeatmapStyle
@@ -106,6 +115,17 @@ import io.github.oinzc.flamecontractor.ui.shell.MainTab
 import io.github.oinzc.flamecontractor.ui.shell.SettingsSection
 import io.github.oinzc.flamecontractor.ui.shell.accountStatusStyle
 import io.github.oinzc.flamecontractor.ui.theme.FlameThemeTokens
+import io.github.oinzc.flamecontractor.ui.theme.liquidglass.LiquidGlassDefaults
+import io.github.oinzc.flamecontractor.ui.theme.liquidglass.LocalLiquidGlassBackdrop
+import io.github.oinzc.flamecontractor.ui.theme.liquidglass.blur
+import io.github.oinzc.flamecontractor.ui.theme.liquidglass.drawLiquidBackdrop
+import io.github.oinzc.flamecontractor.ui.theme.liquidglass.lens
+import io.github.oinzc.flamecontractor.ui.theme.liquidglass.liquidBackdropSource
+import io.github.oinzc.flamecontractor.ui.theme.liquidglass.liquidGlassRimOverlay
+import io.github.oinzc.flamecontractor.ui.theme.liquidglass.rememberAmbientFlameBackdrop
+import io.github.oinzc.flamecontractor.ui.theme.liquidglass.rememberLayerLiquidBackdrop
+import io.github.oinzc.flamecontractor.ui.theme.liquidglass.rememberLiquidInteractiveHighlight
+import io.github.oinzc.flamecontractor.ui.theme.liquidglass.vibrancy
 import java.io.File
 import java.time.Instant
 import java.time.LocalDate
@@ -461,9 +481,10 @@ internal fun formatSimpleScheduleLine(
     if (!account.enabled || account.status == AccountStatus.PAUSED) {
         return "自动续火已暂停 · 点此开启"
     }
-    if (state.authRecheckAtEpochMs != null && account.authFailCount == 1) {
+    if (state.authRecheckAtEpochMs != null) {
         val recheckTime = formatSimpleWakeTime(state.authRecheckAtEpochMs, account.timezone, now)
-        return "登录态待复检 · 预计 ${recheckTime}复检"
+        val reason = if (account.pageRecheckAt != null) "聊天页还没加载好" else "登录态待复检"
+        return "$reason · 预计 ${recheckTime}复检"
     }
     return when (account.status) {
         AccountStatus.PENDING_LOGIN,
@@ -709,13 +730,23 @@ fun SimpleTodayScreen(
         }
     }
 
-    Scaffold(
-        modifier = modifier
-            .fillMaxSize()
-            .background(palette.canvas),
-        containerColor = palette.canvas,
-        contentColor = palette.ink,
-        contentWindowInsets = WindowInsets(0, 0, 0, 0),
+    val homeBackdrop = rememberLayerLiquidBackdrop()
+
+    Box(modifier = modifier.fillMaxSize()) {
+        // 保持纯净中性画布（与顶栏零断层，且确保深色模式 12 列空灰热力格均匀高对比）
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .liquidBackdropSource(homeBackdrop)
+                .background(palette.canvas),
+        )
+
+        CompositionLocalProvider(LocalLiquidGlassBackdrop provides homeBackdrop) {
+            Scaffold(
+                modifier = Modifier.fillMaxSize(),
+                containerColor = Color.Transparent,
+                contentColor = palette.ink,
+                contentWindowInsets = WindowInsets(0, 0, 0, 0),
         topBar = {
             if (showTopBar) {
                 SimpleTodayTopBar(
@@ -849,14 +880,8 @@ fun SimpleTodayScreen(
                                             modifier = Modifier.widthIn(min = ctaMinWidth, max = ctaMaxWidth),
                                         )
                                         if (showForceResendLink) {
-                                            Text(
-                                                text = "全量强制重发",
-                                                style = MaterialTheme.typography.labelMedium,
-                                                color = palette.inkTertiary,
-                                                modifier = Modifier
-                                                    .clip(RoundedCornerShape(999.dp))
-                                                    .clickable(role = Role.Button, onClick = onTriggerForceAllBatch)
-                                                    .padding(horizontal = 10.dp, vertical = 2.dp),
+                                            SimpleForceResendGlassPill(
+                                                onClick = onTriggerForceAllBatch,
                                             )
                                         }
                                         SimpleQuietFooterLinks(
@@ -957,14 +982,8 @@ fun SimpleTodayScreen(
                                         modifier = Modifier.widthIn(min = ctaMinWidth, max = ctaMaxWidth),
                                     )
                                     if (showForceResendLink) {
-                                        Text(
-                                            text = "全量强制重发",
-                                            style = MaterialTheme.typography.labelMedium,
-                                            color = palette.inkTertiary,
-                                            modifier = Modifier
-                                                .clip(RoundedCornerShape(999.dp))
-                                                .clickable(role = Role.Button, onClick = onTriggerForceAllBatch)
-                                                .padding(horizontal = 12.dp, vertical = 2.dp),
+                                        SimpleForceResendGlassPill(
+                                            onClick = onTriggerForceAllBatch,
                                         )
                                     }
                                     SimpleQuietFooterLinks(
@@ -1106,14 +1125,8 @@ fun SimpleTodayScreen(
                                 modifier = buttonModifier,
                             )
                             if (showForceResendLink) {
-                                Text(
-                                    text = "全量强制重发",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = palette.inkTertiary,
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(999.dp))
-                                        .clickable(role = Role.Button, onClick = onTriggerForceAllBatch)
-                                        .padding(horizontal = 12.dp, vertical = 4.dp),
+                                SimpleForceResendGlassPill(
+                                    onClick = onTriggerForceAllBatch,
                                 )
                             }
                         }
@@ -1131,6 +1144,8 @@ fun SimpleTodayScreen(
                     }
                 }
             }
+        }
+        }
         }
     }
 
@@ -1252,9 +1267,19 @@ private fun SimpleTodayTopBar(
 ) {
     val palette = FlameThemeTokens.palette
     val semantics = FlameThemeTokens.semanticColors
+    val isDark = FlameThemeTokens.isDark
+    val reducedMotion = rememberReducedMotion()
     val haptics = LocalHapticFeedback.current
+    val backdrop = LocalLiquidGlassBackdrop.current ?: rememberAmbientFlameBackdrop(
+        isDark = isDark,
+        baseColor = palette.canvas,
+        accentColor = FlameThemeTokens.heatmapColors.accent,
+    )
     val accountInteraction = remember { MutableInteractionSource() }
+    val accountHighlight = rememberLiquidInteractiveHighlight(reducedMotion = reducedMotion)
     val settingsInteraction = remember { MutableInteractionSource() }
+    val settingsHighlight = rememberLiquidInteractiveHighlight(reducedMotion = reducedMotion)
+    val pillShape = RoundedCornerShape(999.dp)
     val status = account?.status ?: AccountStatus.PENDING_LOGIN
     val statusStyle = accountStatusStyle(status)
     val displayName = account?.displayName?.takeIf { it.isNotBlank() } ?: "默认抖音号"
@@ -1287,12 +1312,138 @@ private fun SimpleTodayTopBar(
             modifier = Modifier.weight(1f),
             contentAlignment = Alignment.CenterStart,
         ) {
+            Box {
+                Row(
+                    modifier = Modifier
+                        .drawLiquidBackdrop(
+                            backdrop = backdrop,
+                            shape = { pillShape },
+                            effects = {
+                                vibrancy()
+                                blur(10.dp.toPx())
+                                lens(
+                                    refractionHeight = 9.dp.toPx(),
+                                    refractionAmount = 14.dp.toPx(),
+                                    depthEffect = false,
+                                    chromaticAberration = true,
+                                    chromaticStrength = 0.6f,
+                                )
+                            },
+                            highlight = { LiquidGlassDefaults.highlight(isDark, intensity = 0.85f) },
+                            shadow = { LiquidGlassDefaults.shadow(isDark, elevationDp = 8.dp) },
+                            layerBlock = accountHighlight.createJellyLayerBlock(maxBoostDp = 2.4f),
+                            onDrawSurface = {
+                                drawRect(LiquidGlassDefaults.surfaceTint(isDark, strong = false))
+                            },
+                            onDrawFallbackSurface = {
+                                drawRect(LiquidGlassDefaults.fallbackSurfaceTint(isDark, strong = false))
+                            },
+                        )
+                        .liquidGlassRimOverlay(shape = pillShape, isDark = isDark)
+                        .then(accountHighlight.drawModifier)
+                        .then(accountHighlight.gestureModifier)
+                        .clickable(
+                            interactionSource = accountInteraction,
+                            indication = null,
+                            role = Role.Button,
+                            onClick = {
+                                haptics.performFlameLightTick()
+                                onOpenAccountSwitcher()
+                            },
+                        )
+                        .heightIn(min = if (isShortLandscape) 34.dp else 38.dp)
+                        .padding(horizontal = 12.dp, vertical = if (isShortLandscape) 5.dp else 7.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(7.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(8.dp)
+                            .clip(CircleShape)
+                            .background(statusStyle.dotColor),
+                    )
+                    Text(
+                        text = displayName,
+                        style = MaterialTheme.typography.titleMedium.copy(fontSize = 14.5.sp),
+                        fontWeight = FontWeight.SemiBold,
+                        color = palette.ink,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    if (!isCompactPortrait) {
+                        Text(
+                            text = "· ${statusStyle.label}",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = palette.inkTertiary,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    }
+                    Icon(
+                        imageVector = Icons.Outlined.KeyboardArrowDown,
+                        contentDescription = "切换或管理账号",
+                        tint = palette.inkTertiary,
+                        modifier = Modifier.size(16.dp),
+                    )
+                }
+                if (otherAccountAlertBadge) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .offset(x = 2.dp, y = (-2).dp)
+                            .size(8.dp)
+                            .clip(CircleShape)
+                            .background(semantics.danger)
+                            .border(1.5.dp, palette.canvas, CircleShape),
+                    )
+                }
+            }
+        }
+
+        if (!summaryPillText.isNullOrBlank()) {
+            val pillInteraction = remember { MutableInteractionSource() }
+            val pillHighlight = rememberLiquidInteractiveHighlight(reducedMotion = reducedMotion)
             Row(
                 modifier = Modifier
-                    .flamePressScale(interactionSource = accountInteraction)
-                    .clip(RoundedCornerShape(999.dp))
+                    .drawLiquidBackdrop(
+                        backdrop = backdrop,
+                        shape = { pillShape },
+                        effects = {
+                            vibrancy()
+                            blur(10.dp.toPx())
+                            lens(
+                                refractionHeight = 8.dp.toPx(),
+                                refractionAmount = 12.dp.toPx(),
+                                chromaticAberration = true,
+                                chromaticStrength = 0.55f,
+                            )
+                        },
+                        highlight = { LiquidGlassDefaults.highlight(isDark, intensity = 0.85f) },
+                        shadow = { LiquidGlassDefaults.shadow(isDark, elevationDp = 8.dp) },
+                        layerBlock = pillHighlight.createJellyLayerBlock(maxBoostDp = 2.2f),
+                        onDrawSurface = {
+                            drawRect(LiquidGlassDefaults.surfaceTint(isDark, strong = false))
+                            if (hasRunningSummary) {
+                                drawRect(palette.ember.copy(alpha = if (isDark) 0.14f else 0.08f))
+                            }
+                        },
+                        onDrawFallbackSurface = {
+                            drawRect(LiquidGlassDefaults.fallbackSurfaceTint(isDark, strong = false))
+                            if (hasRunningSummary) {
+                                drawRect(palette.ember.copy(alpha = if (isDark) 0.16f else 0.10f))
+                            }
+                        },
+                    )
+                    .liquidGlassRimOverlay(
+                        shape = pillShape,
+                        isDark = isDark,
+                        accentBorder = if (hasRunningSummary) palette.ember.copy(alpha = 0.32f) else null,
+                    )
+                    .then(pillHighlight.drawModifier)
+                    .then(pillHighlight.gestureModifier)
                     .clickable(
-                        interactionSource = accountInteraction,
+                        interactionSource = pillInteraction,
                         indication = null,
                         role = Role.Button,
                         onClick = {
@@ -1300,95 +1451,29 @@ private fun SimpleTodayTopBar(
                             onOpenAccountSwitcher()
                         },
                     )
-                    .heightIn(min = if (isShortLandscape) 36.dp else 42.dp)
-                    .padding(horizontal = 6.dp, vertical = if (isShortLandscape) 5.dp else 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(8.dp)
-                        .clip(CircleShape)
-                        .background(statusStyle.dotColor),
-                )
-                Text(
-                    text = displayName,
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    color = palette.ink,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f, fill = false),
-                )
-                if (!isCompactPortrait) {
-                    Text(
-                        text = "· ${statusStyle.label}",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = palette.inkTertiary,
-                        maxLines = 1,
-                        softWrap = false,
-                    )
-                }
-                Icon(
-                    imageVector = Icons.Outlined.KeyboardArrowDown,
-                    contentDescription = "切换或管理账号",
-                    tint = palette.inkTertiary,
-                    modifier = Modifier.size(16.dp),
-                )
-            }
-            if (otherAccountAlertBadge) {
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .offset(x = (-2).dp, y = 4.dp)
-                        .size(8.dp)
-                        .clip(CircleShape)
-                        .background(semantics.danger)
-                        .border(1.5.dp, palette.canvas, CircleShape),
-                )
-            }
-        }
-
-        if (!summaryPillText.isNullOrBlank()) {
-            val pillInteraction = remember { MutableInteractionSource() }
-            Surface(
-                onClick = {
-                    haptics.performFlameLightTick()
-                    onOpenAccountSwitcher()
-                },
-                interactionSource = pillInteraction,
-                shape = RoundedCornerShape(999.dp),
-                color = palette.surfaceSubtle,
-                contentColor = palette.ink,
-                border = BorderStroke(1.dp, palette.hairline),
-                modifier = Modifier
-                    .flamePressScale(interactionSource = pillInteraction)
-                    .heightIn(min = if (isShortLandscape) 30.dp else 32.dp)
+                    .heightIn(min = if (isShortLandscape) 30.dp else 34.dp)
                     .semantics {
                         role = Role.Button
                         contentDescription = "多账号执行状态：$summaryPillText，点击查看详情"
-                    },
+                    }
+                    .padding(horizontal = 11.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
             ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp),
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(6.dp)
-                            .clip(CircleShape)
-                            .background(if (hasRunningSummary) palette.ember else palette.inkTertiary),
-                    )
-                    Text(
-                        text = summaryPillText,
-                        style = MaterialTheme.typography.labelSmall,
-                        fontWeight = FontWeight.Medium,
-                        color = palette.inkSecondary,
-                        maxLines = 1,
-                        softWrap = false,
-                    )
-                }
+                Box(
+                    modifier = Modifier
+                        .size(6.dp)
+                        .clip(CircleShape)
+                        .background(if (hasRunningSummary) palette.ember else palette.inkTertiary),
+                )
+                Text(
+                    text = summaryPillText,
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.Medium,
+                    color = palette.inkSecondary,
+                    maxLines = 1,
+                    softWrap = false,
+                )
             }
         }
 
@@ -1400,30 +1485,56 @@ private fun SimpleTodayTopBar(
             )
         }
 
-        Surface(
-            onClick = {
-                haptics.performFlameLightTick()
-                onOpenSettings()
-            },
-            interactionSource = settingsInteraction,
+        Box(
             modifier = Modifier
-                .flamePressScale(interactionSource = settingsInteraction)
                 .size(if (isShortLandscape) 38.dp else 40.dp)
+                .drawLiquidBackdrop(
+                    backdrop = backdrop,
+                    shape = { CircleShape },
+                    effects = {
+                        vibrancy()
+                        blur(10.dp.toPx())
+                        lens(
+                            refractionHeight = 9.dp.toPx(),
+                            refractionAmount = 14.dp.toPx(),
+                            chromaticAberration = true,
+                            chromaticStrength = 0.65f,
+                        )
+                    },
+                    highlight = { LiquidGlassDefaults.highlight(isDark, intensity = 0.88f) },
+                    shadow = { LiquidGlassDefaults.shadow(isDark, elevationDp = 8.dp) },
+                    layerBlock = settingsHighlight.createJellyLayerBlock(maxBoostDp = 2.6f),
+                    onDrawSurface = {
+                        drawRect(LiquidGlassDefaults.surfaceTint(isDark, strong = false))
+                    },
+                    onDrawFallbackSurface = {
+                        drawRect(LiquidGlassDefaults.fallbackSurfaceTint(isDark, strong = false))
+                    },
+                )
+                .liquidGlassRimOverlay(shape = CircleShape, isDark = isDark)
+                .then(settingsHighlight.drawModifier)
+                .then(settingsHighlight.gestureModifier)
+                .clickable(
+                    interactionSource = settingsInteraction,
+                    indication = null,
+                    role = Role.Button,
+                    onClick = {
+                        haptics.performFlameLightTick()
+                        onOpenSettings()
+                    },
+                )
                 .semantics {
                     role = Role.Button
                     contentDescription = "设置"
                 },
-            shape = CircleShape,
-            color = palette.surfaceSubtle,
-            contentColor = palette.inkSecondary,
+            contentAlignment = Alignment.Center,
         ) {
-            Box(contentAlignment = Alignment.Center) {
-                Icon(
-                    imageVector = Icons.Outlined.Settings,
-                    contentDescription = null,
-                    modifier = Modifier.size(19.dp),
-                )
-            }
+            Icon(
+                imageVector = Icons.Outlined.Settings,
+                contentDescription = null,
+                tint = palette.inkSecondary,
+                modifier = Modifier.size(19.dp),
+            )
         }
     }
 }
@@ -1633,7 +1744,7 @@ private fun SimpleHeroEditorialSection(
                         verticalAlignment = Alignment.Bottom,
                         horizontalArrangement = if (leftAligned) Arrangement.Start else Arrangement.Center,
                     ) {
-                        Text(
+                        io.github.oinzc.flamecontractor.ui.theme.liquidglass.LiquidGlassRollingCounter(
                             text = numerator.toString(),
                             style = MaterialTheme.typography.displaySmall.copy(
                                 fontSize = heroNumberSize,
@@ -1779,7 +1890,6 @@ private fun SimpleMergedStatusLine(
     val interaction = remember { MutableInteractionSource() }
 
     val authRecheckAt = state.authRecheckAtEpochMs
-        ?.takeIf { state.account?.authFailCount == 1 }
     val isSpinner = actionState is SimpleActionState.Executing || actionState is SimpleActionState.Submitting
     val isHollow = actionState is SimpleActionState.Queued
     val interactive = !isSpinner
@@ -1825,7 +1935,7 @@ private fun SimpleMergedStatusLine(
 
         authRecheckAt != null && state.account != null -> {
             val recheck = formatSimpleWakeTime(authRecheckAt, state.account.timezone, Instant.now()).trim()
-            "登录态待复检 · 预计 $recheck"
+            if (state.account.pageRecheckAt != null) "聊天页还没加载好 · $recheck 再查" else "登录态待复检 · 预计 $recheck"
         }
 
         actionState is SimpleActionState.AllCompletedToday -> buildString {
@@ -2112,7 +2222,117 @@ internal fun resolveSimpleSetupHint(readiness: SetupReadinessSnapshot?): SimpleS
 }
 
 @Composable
-private fun SimpleBottomPrimaryButton(
+private fun SimpleForceResendGlassPill(
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val palette = FlameThemeTokens.palette
+    val isDark = FlameThemeTokens.isDark
+    val reducedMotion = rememberReducedMotion()
+    val haptics = LocalHapticFeedback.current
+    val interaction = remember { MutableInteractionSource() }
+    val pillShape = RoundedCornerShape(999.dp)
+    val backdrop = LocalLiquidGlassBackdrop.current ?: rememberAmbientFlameBackdrop(
+        isDark = isDark,
+        baseColor = palette.canvas,
+        accentColor = FlameThemeTokens.heatmapColors.accent,
+    )
+
+    Row(
+        modifier = modifier
+            .flamePressScale(interactionSource = interaction)
+            .drawLiquidBackdrop(
+                backdrop = backdrop,
+                shape = { pillShape },
+                effects = {
+                    blur(8.dp.toPx())
+                    lens(
+                        refractionHeight = 6.dp.toPx(),
+                        refractionAmount = 10.dp.toPx(),
+                        chromaticAberration = false,
+                    )
+                },
+                highlight = { LiquidGlassDefaults.highlight(isDark, intensity = 0.62f) },
+                onDrawSurface = {
+                    drawRect(
+                        if (isDark) Color.White.copy(alpha = 0.055f) else Color(0x9EFFFFFF),
+                    )
+                },
+                onDrawFallbackSurface = {
+                    drawRect(
+                        if (isDark) Color(0xCC1E222A) else Color(0xE0FFFFFF),
+                    )
+                },
+            )
+            .liquidGlassRimOverlay(shape = pillShape, isDark = isDark)
+            .clickable(
+                interactionSource = interaction,
+                indication = null,
+                role = Role.Button,
+                onClick = {
+                    haptics.performFlameLightTick()
+                    onClick()
+                },
+            )
+            .padding(horizontal = 12.dp, vertical = 5.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(3.dp),
+    ) {
+        Text(
+            text = "全量强制重发",
+            style = MaterialTheme.typography.labelMedium,
+            fontWeight = FontWeight.Medium,
+            color = palette.inkSecondary,
+            maxLines = 1,
+            softWrap = false,
+        )
+        Icon(
+            imageVector = Icons.AutoMirrored.Outlined.KeyboardArrowRight,
+            contentDescription = null,
+            tint = palette.inkTertiary,
+            modifier = Modifier.size(14.dp),
+        )
+    }
+}
+
+// One outline and one click target. Only the neck between the two end caps
+// changes during the press, so the label and the surrounding layout stay put.
+private fun actionDropShape(apart: Float) = GenericShape { size, direction ->
+    val w = size.width
+    val h = size.height
+    val r = h / 2f
+    val dropX = w - r
+    val distance = (1.16f * h * apart).coerceAtMost((w - h).coerceAtLeast(0f))
+    val bodyX = dropX - distance
+    if (distance > h) {
+        addRoundRect(androidx.compose.ui.geometry.RoundRect(Rect(0f, 0f, bodyX + r, h), androidx.compose.ui.geometry.CornerRadius(r)))
+        addOval(Rect(w - h, 0f, w, h))
+    } else {
+        val middle = (bodyX + dropX) / 2f
+        val t = distance / h.coerceAtLeast(1f)
+        val notch = r * t * t * t
+        val handle = distance * 0.29f
+        moveTo(r, 0f)
+        lineTo(bodyX, 0f)
+        cubicTo(bodyX + handle, 0f, middle, notch, middle, notch)
+        cubicTo(middle, notch, dropX - handle, 0f, dropX, 0f)
+        arcTo(Rect(w - h, 0f, w, h), -90f, 180f, false)
+        cubicTo(dropX - handle, h, middle, h - notch, middle, h - notch)
+        cubicTo(middle, h - notch, bodyX + handle, h, bodyX, h)
+        lineTo(r, h)
+        arcTo(Rect(0f, 0f, h, h), 90f, 180f, false)
+        close()
+    }
+    if (direction == LayoutDirection.Rtl) {
+        transform(Matrix().apply {
+            translate(w, 0f)
+            scale(-1f, 1f)
+        })
+    }
+}
+
+@Composable
+internal fun SimpleBottomPrimaryButton(
     actionState: SimpleActionState,
     state: TodayUiState,
     minHeightDp: Int = 50,
@@ -2130,20 +2350,36 @@ private fun SimpleBottomPrimaryButton(
     val enabled = actionState !is SimpleActionState.Executing && actionState !is SimpleActionState.Submitting
     val animDuration = if (reducedMotion) 0 else 180
 
-    val quietBg = if (isDark) Color.White.copy(alpha = 0.06f) else Color(0xFF111318).copy(alpha = 0.055f)
-    val quietFg = if (isDark) Color(0xFFDCE1EA) else Color(0xFF1D212B)
+    val backdrop = LocalLiquidGlassBackdrop.current ?: rememberAmbientFlameBackdrop(
+        isDark = isDark,
+        baseColor = palette.canvas,
+        accentColor = heatmap.accent,
+    )
+    val interactiveHighlight = rememberLiquidInteractiveHighlight(
+        reducedMotion = reducedMotion,
+        glowColor = if (isDark && actionState is SimpleActionState.ReadyToSend) heatmap.accent else Color.White,
+    )
 
-    val targetContainer = when (actionState) {
-        is SimpleActionState.Submitting -> quietBg
-        is SimpleActionState.Queued -> quietBg
-        is SimpleActionState.Executing -> heatmap.softBg
-        is SimpleActionState.NeedsUnknownReview -> Color(0xFFDC2626)
-        is SimpleActionState.AllCompletedToday -> quietBg
-        is SimpleActionState.ReadyToSend -> palette.monoCtaContainer
-        is SimpleActionState.Guided -> when (actionState.action) {
-            SimpleGuidedAction.OPEN_DIAGNOSTICS -> Color(0xFFDC2626)
-            else -> palette.monoCtaContainer
-        }
+    val isSolidPrimary = actionState is SimpleActionState.ReadyToSend ||
+        (actionState is SimpleActionState.Guided && actionState.action != SimpleGuidedAction.OPEN_DIAGNOSTICS)
+    val isDanger = actionState is SimpleActionState.NeedsUnknownReview ||
+        (actionState is SimpleActionState.Guided && actionState.action == SimpleGuidedAction.OPEN_DIAGNOSTICS)
+
+    val quietGlassBg = if (isDark) Color(0x96222731) else Color(0xC9FFFFFF)
+    val quietFallbackBg = if (isDark) Color(0xE0212630) else Color(0xF0FFFFFF)
+    val quietFg = if (isDark) Color(0xFFEDF1F7) else Color(0xFF141820)
+
+    val targetContainer = when {
+        isDanger -> Color(0xDFDC2626)
+        actionState is SimpleActionState.Executing -> heatmap.softBg.copy(alpha = if (isDark) 0.86f else 0.90f)
+        isSolidPrimary -> palette.monoCtaContainer.copy(alpha = if (isDark) 0.90f else 0.88f)
+        else -> quietGlassBg
+    }
+    val targetFallbackContainer = when {
+        isDanger -> Color(0xFFDC2626)
+        actionState is SimpleActionState.Executing -> heatmap.softBg
+        isSolidPrimary -> palette.monoCtaContainer
+        else -> quietFallbackBg
     }
     val targetContent = when (actionState) {
         is SimpleActionState.Submitting -> palette.inkSecondary
@@ -2163,39 +2399,139 @@ private fun SimpleBottomPrimaryButton(
         animationSpec = tween(durationMillis = animDuration, easing = FlameMotionSpec.easeOut),
         label = "simple_cta_bg",
     )
+    val fallbackContainerColor by animateColorAsState(
+        targetValue = targetFallbackContainer,
+        animationSpec = tween(durationMillis = animDuration, easing = FlameMotionSpec.easeOut),
+        label = "simple_cta_fallback_bg",
+    )
     val contentColor by animateColorAsState(
         targetValue = targetContent,
         animationSpec = tween(durationMillis = animDuration, easing = FlameMotionSpec.easeOut),
         label = "simple_cta_fg",
     )
 
+    val accentBorder = when {
+        isDanger -> Color(0x88FCA5A5)
+        actionState is SimpleActionState.Executing -> heatmap.accent.copy(alpha = 0.40f)
+        actionState is SimpleActionState.ReadyToSend -> heatmap.accent.copy(alpha = if (isDark) 0.34f else 0.28f)
+        else -> null
+    }
+
     val label = remember(actionState, state.account?.status, state.enabledTargetCount) {
         resolveSimplePrimaryCtaLabel(actionState = actionState, state = state)
     }
 
-    Surface(
-        onClick = {
-            haptics.performFlameLightTick()
-            onClick()
-        },
-        enabled = enabled,
-        interactionSource = interaction,
+    val pressed by interaction.collectIsPressedAsState()
+    val layoutDirection = LocalLayoutDirection.current
+    val withDrop = isSolidPrimary || actionState is SimpleActionState.AllCompletedToday
+    val apart by animateFloatAsState(
+        targetValue = if (withDrop && !pressed) 1f else 0f,
+        animationSpec = tween(if (reducedMotion) 0 else if (pressed) 115 else 240, easing = FlameMotionSpec.easeOut),
+        label = "simple_cta_drop",
+    )
+    // 箭头和占位移除时，标签会立即居中，裁剪轮廓也必须在同一帧合拢。
+    val capsuleShape = if (withDrop && apart > 0f) {
+        remember(apart) { actionDropShape(apart) }
+    } else {
+        CircleShape
+    }
+    Box(
         modifier = modifier
             .then(if (fillWidth) Modifier.fillMaxWidth() else Modifier)
-            .flamePressScale(
-                interactionSource = interaction,
-                pressedScale = FlameMotionSpec.PRESS_SCALE_DEFAULT,
-                enabled = enabled,
+            .heightIn(min = minHeightDp.dp)
+            .drawLiquidBackdrop(
+                backdrop = backdrop,
+                shape = { capsuleShape },
+                effects = {
+                    vibrancy()
+                    blur(12.dp.toPx())
+                    lens(
+                        refractionHeight = 13.dp.toPx(),
+                        refractionAmount = 22.dp.toPx(),
+                        depthEffect = true,
+                        chromaticAberration = true,
+                        chromaticStrength = 0.85f,
+                    )
+                },
+                highlight = {
+                    LiquidGlassDefaults.highlight(
+                        isDark = isDark || isDanger || (isSolidPrimary && !isDark),
+                        intensity = 0.96f,
+                    )
+                },
+                shadow = {
+                    LiquidGlassDefaults.shadow(
+                        isDark = isDark,
+                        elevationDp = if (isSolidPrimary || isDanger) 18.dp else 12.dp,
+                    )
+                },
+                innerShadow = { LiquidGlassDefaults.innerShadow(isDark) },
+                layerBlock = if (enabled) interactiveHighlight.createJellyLayerBlock(maxBoostDp = 3.8f) else null,
+                onDrawSurface = {
+                    drawRect(containerColor)
+                    // 顶部柔和镜面高光带，提升液态通透感且保持字色锐利
+                    drawRect(
+                        brush = Brush.verticalGradient(
+                            colors = listOf(
+                                Color.White.copy(alpha = if (isSolidPrimary && !isDark) 0.16f else 0.20f),
+                                Color.Transparent,
+                            ),
+                            endY = size.height * 0.52f,
+                        ),
+                    )
+                },
+                onDrawFallbackSurface = {
+                    drawRect(fallbackContainerColor)
+                    drawRect(
+                        brush = Brush.verticalGradient(
+                            colors = listOf(
+                                Color.White.copy(alpha = if (isSolidPrimary && !isDark) 0.12f else 0.18f),
+                                Color.Transparent,
+                            ),
+                            endY = size.height * 0.48f,
+                        ),
+                    )
+                },
             )
-            .heightIn(min = minHeightDp.dp),
-        shape = RoundedCornerShape(999.dp),
-        color = containerColor,
-        contentColor = contentColor,
+            .liquidGlassRimOverlay(
+                shape = capsuleShape,
+                isDark = isDark || (isSolidPrimary && !isDark),
+                accentBorder = accentBorder,
+            )
+            .then(if (enabled) interactiveHighlight.drawModifier else Modifier)
+            .then(if (enabled) interactiveHighlight.gestureModifier else Modifier)
+            .clickable(
+                enabled = enabled,
+                interactionSource = interaction,
+                indication = null,
+                role = Role.Button,
+                onClick = {
+                    haptics.performFlameLightTick()
+                    onClick()
+                },
+            ),
+        contentAlignment = Alignment.Center,
     ) {
+        if (withDrop) {
+            Icon(
+                imageVector = Icons.AutoMirrored.Outlined.ArrowForward,
+                contentDescription = null,
+                tint = contentColor,
+                modifier = Modifier
+                    .align(Alignment.CenterEnd)
+                    .size(minHeightDp.dp)
+                    .padding((minHeightDp * 0.29f).dp)
+                    .graphicsLayer {
+                        alpha = apart
+                        translationX = (if (layoutDirection == LayoutDirection.Ltr) -1 else 1) *
+                            (1f - apart) * 12.dp.toPx()
+                    },
+            )
+        }
         Row(
             modifier = Modifier
-                .then(if (fillWidth) Modifier.fillMaxWidth() else Modifier)
-                .padding(horizontal = if (fillWidth) 20.dp else 22.dp, vertical = if (minHeightDp <= 46) 9.dp else 13.dp),
+                .padding(end = if (withDrop) (minHeightDp * 1.16f).dp else 0.dp)
+                .padding(horizontal = if (fillWidth) 14.dp else 9.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.Center,
         ) {

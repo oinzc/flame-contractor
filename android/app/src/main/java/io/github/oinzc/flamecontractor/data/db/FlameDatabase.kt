@@ -60,7 +60,7 @@ class FlameTypeConverters {
         SendAttemptEntity::class,
         ScanRunEntity::class,
     ],
-    version = 5,
+    version = 6,
     exportSchema = false,
 )
 @TypeConverters(FlameTypeConverters::class)
@@ -73,6 +73,8 @@ abstract class FlameDatabase : RoomDatabase() {
     abstract fun templateDao(): TemplateDao
 
     abstract fun sendJobDao(): SendJobDao
+
+    abstract fun historyCleanupDao(): HistoryCleanupDao
 
     abstract fun scanRunDao(): ScanRunDao
 
@@ -182,13 +184,20 @@ abstract class FlameDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_5_6: Migration = object : Migration(5, 6) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE accounts ADD COLUMN page_load_failures INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE accounts ADD COLUMN page_recheck_at INTEGER")
+            }
+        }
+
         fun create(context: Context): FlameDatabase =
             Room.databaseBuilder(
                 context.applicationContext,
                 FlameDatabase::class.java,
                 DATABASE_NAME,
             )
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
                 .setJournalMode(JournalMode.WRITE_AHEAD_LOGGING)
                 .addCallback(seedCallback())
                 .build()
@@ -198,7 +207,7 @@ abstract class FlameDatabase : RoomDatabase() {
                 context.applicationContext,
                 FlameDatabase::class.java,
             )
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
                 .addCallback(seedCallback())
                 .build()
 

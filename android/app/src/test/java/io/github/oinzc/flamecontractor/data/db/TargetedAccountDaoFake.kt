@@ -82,9 +82,12 @@ abstract class TargetedAccountDaoFake : AccountDao {
         authFailCount: Int,
         lastVerifiedAt: Long?,
         updatedAt: Long,
+        pageLoadFailures: Int,
+        pageRecheckAt: Long?,
     ) {
         val latest = getAccount(accountId) ?: return
-        upsert(latest.copy(status = status, authFailCount = authFailCount, lastVerifiedAt = lastVerifiedAt, updatedAt = updatedAt))
+        upsert(latest.copy(status = status, authFailCount = authFailCount, lastVerifiedAt = lastVerifiedAt,
+            updatedAt = updatedAt, pageLoadFailures = pageLoadFailures, pageRecheckAt = pageRecheckAt))
     }
     override suspend fun updateBatchOutcomeHealth(
         accountId: String,
@@ -118,7 +121,7 @@ abstract class TargetedAccountDaoFake : AccountDao {
         updatedAt: Long,
     ) {
         val latest = getAccount(accountId) ?: return
-        upsert(latest.copy(displayName = displayName, status = status, authFailCount = authFailCount, selfUid = selfUid, douyinNickname = douyinNickname, lastVerifiedAt = lastVerifiedAt, updatedAt = updatedAt))
+        upsert(latest.copy(displayName = displayName, status = status, authFailCount = authFailCount, pageLoadFailures = 0, pageRecheckAt = null, selfUid = selfUid, douyinNickname = douyinNickname, lastVerifiedAt = lastVerifiedAt, updatedAt = updatedAt))
     }
     override suspend fun updateAccountSwitchReset(
         accountId: String,
@@ -132,6 +135,6 @@ abstract class TargetedAccountDaoFake : AccountDao {
         updatedAt: Long,
     ) {
         val latest = getAccount(accountId) ?: return
-        upsert(latest.copy(displayName = displayName, status = status, authFailCount = authFailCount, failureStreak = failureStreak, selfUid = selfUid, douyinNickname = douyinNickname, lastVerifiedAt = lastVerifiedAt, updatedAt = updatedAt))
+        upsert(latest.copy(displayName = displayName, status = status, authFailCount = authFailCount, pageLoadFailures = 0, pageRecheckAt = null, failureStreak = failureStreak, selfUid = selfUid, douyinNickname = douyinNickname, lastVerifiedAt = lastVerifiedAt, updatedAt = updatedAt))
     }
 }

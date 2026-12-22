@@ -1,9 +1,8 @@
 package io.github.oinzc.flamecontractor.ui.settings
 
-import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -18,25 +17,29 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.BrightnessAuto
 import androidx.compose.material.icons.outlined.Check
-import androidx.compose.material.icons.outlined.DarkMode
-import androidx.compose.material.icons.outlined.LightMode
 import androidx.compose.material.icons.outlined.Widgets
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.RadioButton
-import androidx.compose.material3.RadioButtonDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
@@ -60,6 +63,8 @@ import io.github.oinzc.flamecontractor.ui.components.performFlameLightTick
 import io.github.oinzc.flamecontractor.ui.components.rememberReducedMotion
 import io.github.oinzc.flamecontractor.ui.shell.SettingsSection
 import io.github.oinzc.flamecontractor.ui.theme.FlameThemeTokens
+import io.github.oinzc.flamecontractor.ui.theme.liquidglass.LiquidGlassSegmentedRow
+import io.github.oinzc.flamecontractor.ui.theme.liquidglass.LocalLiquidThemeWaveTrigger
 import io.github.oinzc.flamecontractor.ui.theme.resolveFlameHeatmapColors
 import io.github.oinzc.flamecontractor.widget.FlameStatusWidgetUpdater
 
@@ -67,7 +72,6 @@ private data class ThemeModeOption(
     val mode: ThemeMode,
     val title: String,
     val subtitle: String,
-    val icon: ImageVector,
 )
 
 private val THEME_MODE_OPTIONS = listOf(
@@ -75,21 +79,21 @@ private val THEME_MODE_OPTIONS = listOf(
         mode = ThemeMode.SYSTEM,
         title = "跟随系统",
         subtitle = "自动同步系统当前的浅色或深色外观",
-        icon = Icons.Outlined.BrightnessAuto,
     ),
     ThemeModeOption(
         mode = ThemeMode.LIGHT,
         title = "浅色模式",
         subtitle = "冷灰白画布与纯白分组卡片，通透明快",
-        icon = Icons.Outlined.LightMode,
     ),
     ThemeModeOption(
         mode = ThemeMode.DARK,
         title = "深色碳黑",
         subtitle = "中性碳黑低眩光表面，夜间查看更舒适",
-        icon = Icons.Outlined.DarkMode,
     ),
 )
+
+private val THEME_TABS = THEME_MODE_OPTIONS.map { it.mode to it.title }
+private val HEATMAP_TABS = HomeHeatmapStyle.entries.map { it to it.shortLabel }
 
 private val SAMPLE_PREVIEW_LEVELS = listOf(0, 1, 2, 3, 2, 3, 1, 0, 2, 3, 3, 2, 3, 3)
 private val SAMPLE_PREVIEW_LEVELS_SECONDARY = listOf(0, 0, 2, 2, 1, 0, 3, 3, 1, 2, 0, 2, 3, 2)
@@ -117,13 +121,36 @@ internal fun SettingsAppearancePage(
     val semantics = FlameThemeTokens.semanticColors
     val activeHeatmap = FlameThemeTokens.heatmapColors
     val isDark = FlameThemeTokens.isDark
+    val systemDark = isSystemInDarkTheme()
     val reducedMotion = rememberReducedMotion()
     val animMs = if (reducedMotion) 0 else 160
+    val themeWaveTrigger = LocalLiquidThemeWaveTrigger.current
 
+    // Observe only. The controls still own the gesture, including cancelling a
+    // horizontal selection when the user scrolls. Keyboard actions have no origin.
+    var pageOrigin by remember { mutableStateOf(Offset.Zero) }
+    var touchOrigin by remember { mutableStateOf<Offset?>(null) }
+    Box(
+        modifier = modifier
+            .fillMaxSize()
+            .onGloballyPositioned { pageOrigin = it.positionInRoot() }
+            .pointerInput(Unit) {
+                awaitPointerEventScope {
+                    while (true) {
+                        val event = awaitPointerEvent(PointerEventPass.Initial)
+                        val release = event.changes.firstOrNull { it.previousPressed && !it.pressed }
+                        if (release != null) {
+                            touchOrigin = pageOrigin + release.position
+                            awaitPointerEvent(PointerEventPass.Final)
+                            touchOrigin = null
+                        }
+                    }
+                }
+            },
+    ) {
     FlameSubpageScaffold(
         title = SettingsSection.APPEARANCE.title,
         onBack = onBack,
-        modifier = modifier,
         embeddedInSplitPane = embeddedInSplitPane,
     ) { innerPadding ->
         SettingsPageScrollColumn(
@@ -353,8 +380,8 @@ internal fun SettingsAppearancePage(
                     val selected = themePreference.heatmapPalette == option
                     val isLast = index == HeatmapPalette.entries.lastIndex
                     val previewColors = resolveFlameHeatmapColors(option, isDark = isDark)
-                    val rowBg by animateColorAsState(
-                        targetValue = if (selected) palette.surfaceSubtle else Color.Transparent,
+                    val rowHighlight by animateFloatAsState(
+                        targetValue = if (selected) 1f else 0f,
                         animationSpec = tween(animMs, easing = FlameMotionSpec.easeOut),
                         label = "heatmap_palette_row_${option.name}",
                     )
@@ -362,13 +389,16 @@ internal fun SettingsAppearancePage(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .background(rowBg)
-                                .clickable(
+                                .background(palette.surfaceSubtle.copy(alpha = palette.surfaceSubtle.alpha * rowHighlight))
+                                .selectable(
+                                    selected = selected,
                                     role = Role.RadioButton,
                                     onClick = {
                                         if (!selected) {
                                             haptics.performFlameLightTick()
-                                            onSelectHeatmapPalette(option)
+                                            themeWaveTrigger.switchTheme(touchOrigin, animateWave = touchOrigin != null) {
+                                                onSelectHeatmapPalette(option)
+                                            }
                                         }
                                     },
                                 )
@@ -440,143 +470,50 @@ internal fun SettingsAppearancePage(
                 }
             }
 
-            // 3. 首页热力图样式（已统一极简骨架）
+            // 3. 首页热力图样式
             FlameGroupedSection(title = "首页热力图样式") {
-                HomeHeatmapStyle.entries.forEachIndexed { index, option ->
-                    val selected = themePreference.homeHeatmapStyle == option
-                    val isLast = index == HomeHeatmapStyle.entries.lastIndex
-                    val rowBg by animateColorAsState(
-                        targetValue = if (selected) palette.surfaceSubtle else Color.Transparent,
-                        animationSpec = tween(animMs, easing = FlameMotionSpec.easeOut),
-                        label = "heatmap_style_row_${option.name}",
+                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    LiquidGlassSegmentedRow(
+                        options = HEATMAP_TABS,
+                        selected = themePreference.homeHeatmapStyle,
+                        onSelect = onSelectHomeHeatmapStyle,
+                        cornerRadius = 100.dp,
                     )
-                    Column(modifier = Modifier.fillMaxWidth()) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .background(rowBg)
-                                .selectable(
-                                    selected = selected,
-                                    role = Role.RadioButton,
-                                    onClick = {
-                                        if (!selected) {
-                                            haptics.performFlameLightTick()
-                                            onSelectHomeHeatmapStyle(option)
-                                        }
-                                    },
-                                )
-                                .padding(horizontal = 14.dp, vertical = 12.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        ) {
-                            Column(
-                                modifier = Modifier.weight(1f),
-                                verticalArrangement = Arrangement.spacedBy(2.dp),
-                            ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                ) {
-                                    Text(
-                                        text = option.displayName,
-                                        style = MaterialTheme.typography.titleSmall,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = palette.ink,
-                                    )
-                                    if (option == HomeHeatmapStyle.CURRENT_ACCOUNT_GRID) {
-                                        FlameMiniTag(
-                                            text = if (selected) "当前默认" else "默认推荐",
-                                            tone = if (selected) FlameTone.EMBER else FlameTone.NEUTRAL,
-                                        )
-                                    }
-                                }
-                                Text(
-                                    text = option.subtitle,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = palette.inkSecondary,
-                                )
-                            }
-                            RadioButton(
-                                selected = selected,
-                                onClick = null,
-                                colors = RadioButtonDefaults.colors(
-                                    selectedColor = palette.monoCtaContainer,
-                                    unselectedColor = palette.hairlineStrong,
-                                ),
-                            )
-                        }
-                        if (!isLast) {
-                            HorizontalDivider(
-                                modifier = Modifier.padding(horizontal = 14.dp),
-                                thickness = 1.dp,
-                                color = palette.hairline,
-                            )
-                        }
-                    }
+                    Text(
+                        text = themePreference.homeHeatmapStyle.subtitle,
+                        color = palette.inkSecondary,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
                 }
             }
 
-            // 4. App 主题模式 3 选 1
+            // 4. 跟随系统仍是独立偏好。实际明暗相同时只保存选项，不闪动屏幕。
             FlameGroupedSection(title = "应用主题模式") {
-                THEME_MODE_OPTIONS.forEachIndexed { index, option ->
-                    val selected = themePreference.mode == option.mode
-                    val isLast = index == THEME_MODE_OPTIONS.lastIndex
-                    Column(modifier = Modifier.fillMaxWidth()) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .selectable(
-                                    selected = selected,
-                                    onClick = {
-                                        haptics.performFlameLightTick()
-                                        onSelectThemeMode(option.mode)
-                                        FlameStatusWidgetUpdater.requestUpdateAll(context)
-                                    },
-                                    role = Role.RadioButton,
-                                )
-                                .padding(horizontal = 14.dp, vertical = 12.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        ) {
-                            FlameRowAvatar(tone = FlameTone.NEUTRAL) {
-                                Icon(
-                                    imageVector = option.icon,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(18.dp),
-                                )
+                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    LiquidGlassSegmentedRow(
+                        options = THEME_TABS,
+                        selected = themePreference.mode,
+                        cornerRadius = 100.dp,
+                        onSelect = { mode ->
+                            val nextIsDark = when (mode) {
+                                ThemeMode.LIGHT -> false
+                                ThemeMode.DARK -> true
+                                ThemeMode.SYSTEM -> systemDark
                             }
-                            Column(
-                                modifier = Modifier.weight(1f),
-                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                            themeWaveTrigger.switchTheme(
+                                originInRootPx = touchOrigin,
+                                animateWave = touchOrigin != null && nextIsDark != isDark,
                             ) {
-                                Text(
-                                    text = option.title,
-                                    style = MaterialTheme.typography.titleSmall,
-                                    color = palette.ink,
-                                )
-                                Text(
-                                    text = option.subtitle,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = palette.inkSecondary,
-                                )
+                                onSelectThemeMode(mode)
+                                FlameStatusWidgetUpdater.requestUpdateAll(context)
                             }
-                            RadioButton(
-                                selected = selected,
-                                onClick = null,
-                                colors = RadioButtonDefaults.colors(
-                                    selectedColor = palette.monoCtaContainer,
-                                    unselectedColor = palette.hairlineStrong,
-                                ),
-                            )
-                        }
-                        if (!isLast) {
-                            HorizontalDivider(
-                                modifier = Modifier.padding(start = 60.dp, end = 14.dp),
-                                thickness = 1.dp,
-                                color = palette.hairline,
-                            )
-                        }
-                    }
+                        },
+                    )
+                    Text(
+                        text = THEME_MODE_OPTIONS.first { it.mode == themePreference.mode }.subtitle,
+                        color = palette.inkSecondary,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
                 }
             }
 
@@ -598,6 +535,7 @@ internal fun SettingsAppearancePage(
                 )
             }
         }
+    }
     }
 }
 

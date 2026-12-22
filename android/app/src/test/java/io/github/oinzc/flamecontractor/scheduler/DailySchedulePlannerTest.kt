@@ -7,6 +7,8 @@ import io.github.oinzc.flamecontractor.data.db.DEFAULT_ACCOUNT_ID
 import io.github.oinzc.flamecontractor.data.db.FailureClass
 import io.github.oinzc.flamecontractor.data.db.JobStatus
 import io.github.oinzc.flamecontractor.data.db.SendJobEntity
+import io.github.oinzc.flamecontractor.domain.AccountHealthReducer
+import io.github.oinzc.flamecontractor.domain.AuthProbeOutcome
 import io.github.oinzc.flamecontractor.domain.SendGuard
 import java.time.Duration
 import java.time.Instant
@@ -23,6 +25,108 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class DailySchedulePlannerTest {
+
+    private fun offlineProofsFor(
+        businessDate: LocalDate,
+        acc: AccountEntity,
+        allTargets: List<ContractTargetEntity>,
+        proofTargets: List<ContractTargetEntity> = allTargets,
+    ): Map<String, OfflineTargetProof> {
+        val windowCount = allTargets.count { it.sendTimeHhmm.isNullOrBlank() && acc.sendTimeHhmm.isNullOrBlank() }
+        return proofTargets.associate { t ->
+            t.id to OfflineTargetProof.fromSchedule(
+                DailySchedulePlanner.computeTargetDueTime(businessDate, acc, t, zoneId, windowCount),
+            )
+        }
+    }
+
+    @Test fun accountNetworkBackoffCannotBeCoalescedByAnotherDueTarget() {
+        val now = instantAt("2026-11-21T06:05:00")
+        val retryAt = instantAt("2026-11-21T06:09:00")
+        val acc = account()
+        val blocked = target("offline", sendTimeHhmm = "06:00")
+        val ordinary = target("ordinary", sendTimeHhmm = "06:10")
+        val state = AccountNetworkDeferState(
+            nextRetryAtEpochMs = retryAt.toEpochMilli(),
+            offlineProofs = offlineProofsFor(LocalDate.parse("2026-11-21"), acc, listOf(blocked, ordinary), listOf(blocked)),
+        )
+        // The ordinary target has a due retry and a future base slot; it must not pull the offline target with it.
+        val result = DailySchedulePlanner.evaluateNow(
+            now, acc, listOf(blocked, ordinary), listOf(
+                job(targetId = ordinary.id, status = JobStatus.FAILED_RETRYABLE, attemptCount = 1,
+                    updatedAt = now.minusSeconds(300).toEpochMilli()),
+            ), zoneId, accountNetworkDefer = state,
+        )
+        assertEquals(listOf(ordinary.id), result.dueTargets.map { it.target.id })
+        assertEquals(retryAt, result.pendingTargets.single().effectiveDueAt)
+    }
+
+    @Test fun catchupRequiresOfflineProofAndNeverBypassesDailySendGuard() {
+        val now = instantAt("2026-11-21T07:19:00")
+        val account = account(windowStart = "05:00", windowEnd = "07:00")
+        val protected = listOf(JobStatus.UNKNOWN_REQUIRES_REVIEW, JobStatus.SUCCEEDED,
+            JobStatus.FAILED_TERMINAL, JobStatus.OPENING_CHAT, JobStatus.FAILED_RETRYABLE)
+        val blocked = protected.map { target(it.name) }
+        val jobs = protected.map {
+            job(id = "job-$it", targetId = it.name, status = it, attemptCount = 3)
+        }
+        val eligible = target("offline")
+        val missed = target("never-attempted")
+        val lit = target("lit")
+        val allTargets = blocked + eligible + missed + lit
+        val state = AccountNetworkDeferState(
+            offlineProofs = offlineProofsFor(LocalDate.parse("2026-11-21"), account, allTargets, blocked + eligible + lit),
+        )
+        val result = DailySchedulePlanner.evaluateNow(
+            now, account, allTargets, jobs, zoneId,
+            skipOfficialLitTargetIds = setOf(lit.id), accountNetworkDefer = state,
+        )
+        assertTrue(result.dueTargets.single().isOfflineCatchup)
+        assertEquals(eligible.id, result.dueTargets.single().target.id)
+        assertEquals(missed.id, result.expiredTargets.single().target.id)
+    }
+
+    @Test fun liveCatchupRejectsNewFutureScheduleAndCrossingMidnight() {
+        val now = instantAt("2026-11-21T23:59:50")
+        val account = account(windowStart = "05:00", windowEnd = "07:00")
+        val target = target()
+        val original = DailySchedulePlanner.evaluateNow(
+            now, account, listOf(target), emptyList(), zoneId,
+            accountNetworkDefer = AccountNetworkDeferState(
+                offlineProofs = offlineProofsFor(LocalDate.parse("2026-11-21"), account, listOf(target)),
+            ),
+        ).dueTargets.single()
+        fun live(at: Instant, current: AccountEntity = account, configured: ContractTargetEntity = target) =
+            DailySchedulePlanner.verifyLiveScheduledBoundary(
+                at, original.schedule.businessDate, original, current, listOf(configured),
+            )
+        assertTrue(live(now).allowed)
+        assertEquals(LiveScheduledBoundaryFailure.CROSSED_MIDNIGHT, live(now.plusSeconds(11)).failure)
+        val morning = instantAt("2026-11-21T07:19:00")
+        assertEquals(LiveScheduledBoundaryFailure.WINDOW_NOT_STARTED,
+            live(morning, account.copy(sendWindowStart = "08:00", sendWindowEnd = "09:00")).failure)
+        assertEquals(LiveScheduledBoundaryFailure.RESCHEDULED_FUTURE,
+            live(morning, configured = target.copy(sendTimeHhmm = "21:00")).failure)
+    }
+
+    @Test fun backsOffTo2358WhenRetryWouldCrossMidnight() {
+        val now = instantAt("2026-11-21T23:55:00")
+        val acc = account()
+        val target = target(sendTimeHhmm = "23:30")
+        val expected = instantAt("2026-11-21T23:58:00")
+        val state = AccountNetworkDeferStore().recordScheduledNetworkDefer(
+            "2026-11-21",
+            DEFAULT_ACCOUNT_ID,
+            offlineProofsFor(LocalDate.parse("2026-11-21"), acc, listOf(target)),
+            now.toEpochMilli(),
+        )
+        fun evaluate(at: Instant) = DailySchedulePlanner.evaluateNow(
+            at, acc, listOf(target), emptyList(), zoneId, accountNetworkDefer = state,
+        )
+        assertEquals(expected, evaluate(now).nextWakeAt)
+        assertTrue(evaluate(expected).dueTargets.single().isOfflineCatchup)
+        assertTrue(evaluate(expected.plusSeconds(20)).dueTargets.single().isOfflineCatchup)
+    }
 
     private val zoneId: ZoneId = ZoneId.of("Asia/Shanghai")
 
@@ -467,6 +571,68 @@ class DailySchedulePlannerTest {
         assertTrue(afterCutoffRetry.pendingTargets.isEmpty())
         assertEquals(listOf("t-retry"), afterCutoffRetry.expiredTargets.map { it.target.id })
         assertEquals(instantAt(day.plusDays(1), LocalTime.of(20, 0)), afterCutoffRetry.nextWakeAt)
+    }
+
+    @Test
+    fun delayedChatRecheckUsesItsOwnDeadlineAndNeverDispatchesUntilReady() {
+        val at = instantAt("2026-11-21T20:20:00")
+        val pending = account(status = AccountStatus.HEALTHY, updatedAt = at.minusSeconds(60).toEpochMilli())
+            .copy(pageLoadFailures = 2, pageRecheckAt = at.toEpochMilli())
+        fun evaluate(now: Instant, acc: AccountEntity) = DailySchedulePlanner.evaluateNow(
+            now, acc, listOf(target(id = "t", sendTimeHhmm = "20:00")), emptyList(), zoneId,
+        )
+        val before = evaluate(at.minusSeconds(1), pending)
+        assertEquals(at, before.nextWakeAt)
+        assertFalse(before.shouldTriggerAuthRecheck)
+        assertTrue(before.dueTargets.isEmpty())
+        val due = evaluate(at, pending)
+        assertTrue(due.shouldTriggerAuthRecheck)
+        assertTrue(due.dueTargets.isEmpty())
+        assertFalse(evaluate(at, pending.copy(enabled = false)).shouldTriggerAuthRecheck)
+        assertFalse(evaluate(at, pending.copy(status = AccountStatus.PAUSED)).shouldTriggerAuthRecheck)
+    }
+
+    @Test
+    fun networkTimeoutDuringARecheckPreservesTheGateAndSurvivesAlarmRebuild() {
+        val at = instantAt("2026-11-21T20:20:00")
+        val slow = account().copy(pageLoadFailures = 3, pageRecheckAt = at.toEpochMilli())
+        val login = account(authFailCount = 1, updatedAt = at.minusSeconds(600).toEpochMilli())
+        fun defer(acc: AccountEntity) = AccountHealthReducer.onAuthProbeResult(
+            acc, AuthProbeOutcome.NETWORK_ERROR, at.toEpochMilli(), deferNetworkRecheck = true,
+        ).account
+        for (pending in listOf(slow, login)) {
+            val next = defer(pending)
+            assertEquals(pending.authFailCount, next.authFailCount)
+            assertEquals(pending.pageLoadFailures, next.pageLoadFailures)
+            assertEquals(pending.pageRecheckAt == null, next.pageRecheckAt == null)
+            val checkAt = at.plusSeconds(600)
+            val schedule = DailySchedulePlanner.evaluateNow(at, next, listOf(target()), emptyList(), zoneId)
+            assertEquals(checkAt, schedule.nextWakeAt)
+            assertFalse(schedule.shouldTriggerAuthRecheck)
+            assertTrue(schedule.dueTargets.isEmpty())
+            assertTrue(DailySchedulePlanner.evaluateNow(checkAt, next, listOf(target()), emptyList(), zoneId).shouldTriggerAuthRecheck)
+        }
+        assertEquals(account(), defer(account()))
+        val paused = slow.copy(status = AccountStatus.PAUSED)
+        assertEquals(paused, defer(paused))
+    }
+
+    @Test
+    fun chatRecoveryReevaluatesTodayWithoutResendingOrOverrunningTheWindow() {
+        val at = instantAt("2026-11-21T20:20:00")
+        val pending = account(jitterMaxMinutes = 0).copy(pageLoadFailures = 2, pageRecheckAt = at.toEpochMilli())
+        val recovered = AccountHealthReducer.onAuthProbeResult(pending, AuthProbeOutcome.AUTHENTICATED, at.toEpochMilli()).account
+        val targets = listOf("due", "sent", "unknown", "failed").map { target(it, sendTimeHhmm = "20:00") }
+        val jobs = listOf(
+            job("s", "sent", status = JobStatus.SUCCEEDED),
+            job("u", "unknown", status = JobStatus.UNKNOWN_REQUIRES_REVIEW),
+            job("f", "failed", status = JobStatus.FAILED_TERMINAL, failureClass = FailureClass.TARGET_UNCERTAIN),
+        )
+        fun evaluate(now: Instant, acc: AccountEntity) = DailySchedulePlanner.evaluateNow(now, acc, targets, jobs, zoneId)
+        assertTrue(evaluate(at, pending).dueTargets.isEmpty())
+        assertEquals(listOf("due"), evaluate(at, recovered).dueTargets.map { it.target.id })
+        assertTrue(evaluate(instantAt("2026-11-21T23:59:59"), recovered).dueTargets.isEmpty())
+        assertTrue(evaluate(at, recovered.copy(status = AccountStatus.PAUSED)).dueTargets.isEmpty())
     }
 
     @Test

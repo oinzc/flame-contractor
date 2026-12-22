@@ -45,7 +45,7 @@ data class ConversationMatch(
  */
 object IdentityDisambiguator {
     private val WHITESPACE_REGEX = Regex("""[\s\p{Z}\u0085]+""")
-    private val UNREAD_COUNT_SUFFIX_REGEX = Regex("""\([0-9]+\)$""")
+    private val UNREAD_COUNT_SUFFIX_REGEX = Regex("""[(（][0-9０-９]+[+＋]?[)）]$""")
 
     fun normalizeLabel(label: String): String {
         if (label.isEmpty()) return ""

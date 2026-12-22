@@ -282,7 +282,7 @@ fun TemplateEditorScreen(
                             )
                         }
                         Spacer(modifier = Modifier.width(12.dp))
-                        Switch(
+                        io.github.oinzc.flamecontractor.ui.theme.liquidglass.LiquidGlassSwitch(
                             checked = editor.enabled,
                             enabled = !busy,
                             onCheckedChange = onEnabledChanged,
@@ -600,7 +600,7 @@ private fun PoolTemplateEditorSection(
                         tone = FlameTone.NEUTRAL,
                     )
                     Spacer(modifier = Modifier.weight(1f))
-                    Switch(
+                    io.github.oinzc.flamecontractor.ui.theme.liquidglass.LiquidGlassSwitch(
                         checked = draft.enabled,
                         onCheckedChange = { onTogglePoolDraftEnabled(idx, it) },
                     )

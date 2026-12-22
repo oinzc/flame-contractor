@@ -14,7 +14,7 @@ enum class AuthProbeOutcome {
 
 data class AuthTransitionResult(
     val account: AccountEntity,
-    val scheduleRecheckIn10Min: Boolean = false,
+    val recheckDelayMinutes: Long? = null,
     val shouldNotifyUrgent: Boolean = false,
 )
 
@@ -30,51 +30,87 @@ data class BatchTargetOutcome(
  *   VERIFICATION_REQUIRED 跳过容忍立即锁停。
  * - failureStreak 按批次粒度最多 +1（仅全员非网络 FAILED_TERMINAL 且无成功/待复核/鉴权失败），
  *   任意目标 SUCCEEDED 立即清零；>= FAILURE_STREAK_LIMIT (3) 转 COOLDOWN。
- * - 核心页面骨架失效转 DOM_BROKEN；COOLDOWN 与 DOM_BROKEN 均需显式人工恢复。
+ * - 仅已确认的核心控件损坏转 DOM_BROKEN。会话列表加载超时只做只读复查，不允许未通过验证就发送。
  */
 object AccountHealthReducer {
 
     const val AUTH_CHECK_TOLERANCE = 2
+    const val AUTH_RECHECK_DELAY_MINUTES = 10L
     const val FAILURE_STREAK_LIMIT = 3
+
+    private val pageRecheckMinutes = listOf(10L, 20L, 30L, 60L, 180L)
 
     fun onAuthProbeResult(
         account: AccountEntity,
         outcome: AuthProbeOutcome,
         nowEpochMs: Long = System.currentTimeMillis(),
+        skeletonMissingDespiteSession: Boolean = false,
+        deferNetworkRecheck: Boolean = false,
     ): AuthTransitionResult =
         when (outcome) {
-            AuthProbeOutcome.NETWORK_ERROR -> AuthTransitionResult(
-                account = account,
-                scheduleRecheckIn10Min = false,
-                shouldNotifyUrgent = false,
-            )
+            AuthProbeOutcome.NETWORK_ERROR -> {
+                // 系统网络可用但复查请求失败，保留原复查类型和计数。断网时由联网回调立即接手。
+                if (deferNetworkRecheck && account.enabled && account.status == AccountStatus.HEALTHY &&
+                    (account.pageRecheckAt != null || account.authFailCount == 1)
+                ) {
+                    AuthTransitionResult(
+                        account.copy(
+                            pageRecheckAt = account.pageRecheckAt?.let {
+                                maxOf(it, nowEpochMs + AUTH_RECHECK_DELAY_MINUTES * 60_000L)
+                            },
+                            updatedAt = nowEpochMs,
+                        ),
+                        recheckDelayMinutes = AUTH_RECHECK_DELAY_MINUTES,
+                    )
+                } else AuthTransitionResult(account)
+            }
 
             AuthProbeOutcome.VERIFICATION_REQUIRED -> AuthTransitionResult(
                 account = account.copy(
                     status = AccountStatus.VERIFICATION_REQUIRED,
+                    pageLoadFailures = 0,
+                    pageRecheckAt = null,
                     updatedAt = nowEpochMs,
                 ),
-                scheduleRecheckIn10Min = false,
                 shouldNotifyUrgent = true,
             )
 
-            AuthProbeOutcome.UNAUTHENTICATED -> {
-                val nextFailCount = account.authFailCount + 1
-                val reachedThreshold = nextFailCount >= AUTH_CHECK_TOLERANCE
-                val nextStatus = when {
-                    reachedThreshold -> AccountStatus.AUTH_EXPIRED
-                    account.status == AccountStatus.RUNNING -> AccountStatus.HEALTHY
-                    else -> account.status
+            AuthProbeOutcome.UNAUTHENTICATED -> when {
+                account.status != AccountStatus.HEALTHY && account.status != AccountStatus.RUNNING ->
+                    AuthTransitionResult(account)
+
+                skeletonMissingDespiteSession -> {
+                    // 仅重新打开页面，不重试发送。每次复查都有独立的 WebView，会话信息保留在本账号 Profile。
+                    val index = account.pageLoadFailures.coerceIn(0, pageRecheckMinutes.lastIndex)
+                    val delay = pageRecheckMinutes[index]
+                    AuthTransitionResult(
+                        account = account.copy(
+                            status = AccountStatus.HEALTHY,
+                            authFailCount = 0,
+                            pageLoadFailures = index + 1,
+                            pageRecheckAt = nowEpochMs + delay * 60_000L,
+                            updatedAt = nowEpochMs,
+                        ),
+                        recheckDelayMinutes = delay,
+                        shouldNotifyUrgent = index == 2,
+                    )
                 }
-                AuthTransitionResult(
-                    account = account.copy(
-                        status = nextStatus,
-                        authFailCount = nextFailCount,
-                        updatedAt = nowEpochMs,
-                    ),
-                    scheduleRecheckIn10Min = !reachedThreshold,
-                    shouldNotifyUrgent = reachedThreshold,
-                )
+
+                else -> {
+                    val nextFailCount = account.authFailCount + 1
+                    val expired = nextFailCount >= AUTH_CHECK_TOLERANCE
+                    AuthTransitionResult(
+                        account = account.copy(
+                            status = if (expired) AccountStatus.AUTH_EXPIRED else AccountStatus.HEALTHY,
+                            authFailCount = nextFailCount,
+                            pageLoadFailures = 0,
+                            pageRecheckAt = null,
+                            updatedAt = nowEpochMs,
+                        ),
+                        recheckDelayMinutes = if (expired) null else AUTH_RECHECK_DELAY_MINUTES,
+                        shouldNotifyUrgent = expired,
+                    )
+                }
             }
 
             AuthProbeOutcome.AUTHENTICATED -> {
@@ -95,11 +131,11 @@ object AccountHealthReducer {
                     account = account.copy(
                         status = nextStatus,
                         authFailCount = 0,
+                        pageLoadFailures = 0,
+                        pageRecheckAt = null,
                         lastVerifiedAt = nowEpochMs,
                         updatedAt = nowEpochMs,
                     ),
-                    scheduleRecheckIn10Min = false,
-                    shouldNotifyUrgent = false,
                 )
             }
         }

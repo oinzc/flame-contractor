@@ -6,6 +6,7 @@ import io.github.oinzc.flamecontractor.data.db.ContractTargetEntity
 import io.github.oinzc.flamecontractor.data.db.FailureClass
 import io.github.oinzc.flamecontractor.data.db.JobStatus
 import io.github.oinzc.flamecontractor.data.db.SendJobEntity
+import io.github.oinzc.flamecontractor.domain.AccountHealthReducer
 import io.github.oinzc.flamecontractor.domain.SendGuard
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
@@ -49,6 +50,7 @@ data class ScheduledTarget(
     val isRetry: Boolean = false,
     val isNetworkRetry: Boolean = false,
     val attemptCount: Int = 0,
+    val isOfflineCatchup: Boolean = false,
 )
 
 data class ScheduleEvaluation(
@@ -72,10 +74,10 @@ data class ScheduleEvaluation(
  * 2. 窗口目标按账号级确定性取点 + 0..15m 抖动，在 [windowStart, windowEnd - safetyMargin] 内无末端堆积分布
  *    （按同账号启用窗口好友数与冷却上限自动预留 >= 2m 的批处理余量；同账号未单独设固定时刻的好友共享当日窗口时刻一次唤醒连续续火，
  *    且 5 分钟合批绝不把窗口好友提前拉到 windowStart 之前发出）；
- * 3. 固定时刻享有 60 分钟宽限窗（以次日零点为排他上界），过窗即跳过不补发；
+ * 3. 固定时刻享有 60 分钟宽限窗；仅有当日纯断网证据的目标可补发至次日零点前；
  * 4. 仅处理当日 businessDate，跨午夜昨日遗留单据直接失效；
  * 5. FAILED_RETRYABLE 退避 5m / 15m 且严格受 RETRY_MAX_COUNT = 2 与 cutoffAt 限制；
- *    NETWORK 顺延 10m 最多 5 次；authFailCount == 1 暂停普通派发并预约 10 分钟复判。
+ *    旧单据 NETWORK 顺延 10m 最多 5 次；断网、登录失败和聊天页加载超时分开处理。
  */
 object DailySchedulePlanner {
 
@@ -87,7 +89,7 @@ object DailySchedulePlanner {
     val RETRY_BACKOFF_MINUTES: List<Long> = listOf(5L, 15L)
     const val NETWORK_DEFER_INTERVAL_MINUTES = 10L
     const val NETWORK_DEFER_MAX_COUNT = 5
-    const val AUTH_RECHECK_DELAY_MINUTES = 10L
+    const val AUTH_RECHECK_DELAY_MINUTES = AccountHealthReducer.AUTH_RECHECK_DELAY_MINUTES
     const val BATCH_COALESCE_WINDOW_MINUTES = 5L
 
     private const val MAX_JITTER_MINUTES = 15
@@ -235,7 +237,14 @@ object DailySchedulePlanner {
             windowBatchTargetCount = activeWindowTargetCount,
         )
 
-        val effectiveCutoffAt = minOf(original.cutoffAt, liveSchedule.cutoffAt)
+        val preservedOriginalSlot = liveSchedule.dueAt == original.schedule.dueAt &&
+            liveSchedule.cutoffAt == original.schedule.cutoffAt &&
+            liveSchedule.windowStartAt == original.schedule.windowStartAt
+        val effectiveCutoffAt = if (original.isOfflineCatchup && preservedOriginalSlot) {
+            minOf(original.cutoffAt, expectedBusinessDate.plusDays(1).atStartOfDay(liveZoneId).toInstant())
+        } else {
+            minOf(original.cutoffAt, liveSchedule.cutoffAt)
+        }
         val effectiveWindowStartAt = listOfNotNull(original.schedule.windowStartAt, liveSchedule.windowStartAt).maxOrNull()
         if (effectiveWindowStartAt != null && now.isBefore(effectiveWindowStartAt)) {
             return LiveScheduledBoundaryCheck(
@@ -254,9 +263,6 @@ object DailySchedulePlanner {
             )
         }
 
-        val preservedOriginalSlot = liveSchedule.dueAt == original.schedule.dueAt &&
-            liveSchedule.cutoffAt == original.cutoffAt &&
-            liveSchedule.windowStartAt == original.schedule.windowStartAt
         if (liveSchedule.dueAt.isAfter(now) && !preservedOriginalSlot) {
             return LiveScheduledBoundaryCheck(
                 allowed = false,
@@ -273,6 +279,12 @@ object DailySchedulePlanner {
         )
     }
 
+    internal fun authRecheckAt(account: AccountEntity): Instant? =
+        account.pageRecheckAt?.let(Instant::ofEpochMilli)
+            ?: if (account.authFailCount == 1) {
+                Instant.ofEpochMilli(account.updatedAt).plus(Duration.ofMinutes(AUTH_RECHECK_DELAY_MINUTES))
+            } else null
+
     fun evaluateNow(
         now: Instant,
         account: AccountEntity,
@@ -282,6 +294,7 @@ object DailySchedulePlanner {
         networkDeferCountToday: Int = 0,
         skipOfficialLitTargetIds: Set<String> = emptySet(),
         validTemplateIds: Set<String>? = null,
+        accountNetworkDefer: AccountNetworkDeferState? = null,
     ): ScheduleEvaluation {
         val today = ZonedDateTime.ofInstant(now, zoneId).toLocalDate()
         val todayStr = today.toString()
@@ -294,9 +307,8 @@ object DailySchedulePlanner {
             )
         }
 
-        if (account.authFailCount == 1) {
-            val authRecheckAt = Instant.ofEpochMilli(account.updatedAt)
-                .plus(Duration.ofMinutes(AUTH_RECHECK_DELAY_MINUTES))
+        val authRecheckAt = authRecheckAt(account)
+        if (authRecheckAt != null) {
             return if (now.isBefore(authRecheckAt)) {
                 ScheduleEvaluation(
                     businessDate = today,
@@ -335,6 +347,8 @@ object DailySchedulePlanner {
 
         val candidates = mutableListOf<ScheduledTarget>()
         val expiredTargets = mutableListOf<ScheduledTarget>()
+        val accountRetryAt = accountNetworkDefer?.nextRetryAtEpochMs?.let(Instant::ofEpochMilli)
+        val dayLatest = today.plusDays(1).atStartOfDay(zoneId).toInstant()
 
         for (target in activeTargets) {
             val targetJobsToday = jobsByTarget[target.id].orEmpty()
@@ -348,17 +362,47 @@ object DailySchedulePlanner {
             }
 
             val baseSchedule = computeTargetDueTime(today, account, target, zoneId, activeWindowTargetCount)
-            val cutoffAt = baseSchedule.cutoffAt
             val dailyJob = targetJobsToday.firstOrNull { it.messageSlotId == SendGuard.DAILY_SLOT_ID }
 
-            val scheduledEntry = buildCandidateEntry(
+            var scheduledEntry = buildCandidateEntry(
                 target = target,
                 baseSchedule = baseSchedule,
                 dailyJob = dailyJob,
                 networkDeferCountToday = networkDeferCountToday,
             ) ?: continue
 
-            if (!now.isBefore(cutoffAt) || !scheduledEntry.effectiveDueAt.isBefore(cutoffAt)) {
+            val hasOfflineProof = accountNetworkDefer?.matchesSchedule(target.id, baseSchedule) == true
+            if (accountRetryAt != null && (hasOfflineProof || !baseSchedule.dueAt.isAfter(now) ||
+                    baseSchedule.dueAt.isBefore(accountRetryAt))
+            ) {
+                scheduledEntry = scheduledEntry.copy(
+                    effectiveDueAt = maxOf(scheduledEntry.effectiveDueAt, accountRetryAt),
+                    isRetry = true,
+                    isNetworkRetry = true,
+                )
+            }
+            if (hasOfflineProof && (!now.isBefore(baseSchedule.cutoffAt) ||
+                    !scheduledEntry.effectiveDueAt.isBefore(baseSchedule.cutoffAt))
+            ) {
+                var catchupAt = maxOf(scheduledEntry.effectiveDueAt, baseSchedule.dueAt, accountRetryAt ?: baseSchedule.cutoffAt)
+                if (!catchupAt.isBefore(dayLatest)) {
+                    val lastSameDayAttempt = dayLatest.minusSeconds(120)
+                    val deferredAt = accountNetworkDefer?.lastDeferredAtEpochMs?.let(Instant::ofEpochMilli) ?: now
+                    if (lastSameDayAttempt.isAfter(deferredAt) && !baseSchedule.dueAt.isAfter(lastSameDayAttempt)) {
+                        catchupAt = lastSameDayAttempt
+                    }
+                }
+                if (now.isBefore(dayLatest) && catchupAt.isBefore(dayLatest)) {
+                    scheduledEntry = scheduledEntry.copy(
+                        cutoffAt = dayLatest,
+                        effectiveDueAt = catchupAt,
+                        isRetry = true,
+                        isNetworkRetry = true,
+                        isOfflineCatchup = true,
+                    )
+                }
+            }
+            if (!now.isBefore(scheduledEntry.cutoffAt) || !scheduledEntry.effectiveDueAt.isBefore(scheduledEntry.cutoffAt)) {
                 expiredTargets += scheduledEntry
                 continue
             }
@@ -374,23 +418,20 @@ object DailySchedulePlanner {
             ),
         )
 
-        val hasAnyDueNow = sortedCandidates.any { candidate ->
-            !candidate.effectiveDueAt.isAfter(now) &&
-                (candidate.schedule.windowStartAt == null || !now.isBefore(candidate.schedule.windowStartAt))
+        fun isDueOrCoalescable(candidate: ScheduledTarget, at: Instant): Boolean {
+            val winStart = candidate.schedule.windowStartAt
+            if (winStart != null && at.isBefore(winStart)) return false
+            if (!candidate.effectiveDueAt.isAfter(at)) return true
+            if (candidate.isOfflineCatchup || (candidate.isNetworkRetry && accountRetryAt?.isAfter(at) == true)) return false
+            return !candidate.effectiveDueAt.isAfter(at.plusSeconds(BATCH_COALESCE_WINDOW_MINUTES * 60))
         }
+        val hasAnyDueNow = sortedCandidates.any { !it.effectiveDueAt.isAfter(now) && isDueOrCoalescable(it, now) }
         val dueTargets: List<ScheduledTarget>
         val pendingTargets: List<ScheduledTarget>
 
         if (hasAnyDueNow) {
-            val coalesceLimit = now.plus(Duration.ofMinutes(BATCH_COALESCE_WINDOW_MINUTES))
-            fun isDueOrCoalescable(candidate: ScheduledTarget): Boolean {
-                val winStart = candidate.schedule.windowStartAt
-                if (winStart != null && now.isBefore(winStart)) return false
-                if (!candidate.effectiveDueAt.isAfter(now)) return true
-                return !candidate.effectiveDueAt.isAfter(coalesceLimit)
-            }
-            dueTargets = sortedCandidates.filter(::isDueOrCoalescable)
-            pendingTargets = sortedCandidates.filterNot(::isDueOrCoalescable)
+            dueTargets = sortedCandidates.filter { isDueOrCoalescable(it, now) }
+            pendingTargets = sortedCandidates.filterNot { isDueOrCoalescable(it, now) }
         } else {
             dueTargets = emptyList()
             pendingTargets = sortedCandidates
@@ -420,10 +461,7 @@ object DailySchedulePlanner {
             earliestDueCutoffAt = dueTargets.minOfOrNull { it.cutoffAt },
             nextWakeCutoffAt = if (pendingTargets.isNotEmpty()) {
                 val wake = nextWakeAt!!
-                pendingTargets.filter { candidate ->
-                    !candidate.effectiveDueAt.isAfter(wake.plusSeconds(BATCH_COALESCE_WINDOW_MINUTES * 60)) &&
-                        (candidate.schedule.windowStartAt == null || !wake.isBefore(candidate.schedule.windowStartAt))
-                }.minOfOrNull { it.cutoffAt }
+                pendingTargets.filter { isDueOrCoalescable(it, wake) }.minOfOrNull { it.cutoffAt }
             } else if (nextWakeAt != null) {
                 activeTargets.map { computeTargetDueTime(today.plusDays(1), account, it, zoneId, activeWindowTargetCount) }
                     .filter { schedule ->

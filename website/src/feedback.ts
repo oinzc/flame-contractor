@@ -1,3 +1,5 @@
+import { stripMarkdownForPreview } from './feedbackMarkdown.ts'
+
 export type FeedbackKind = 'bug' | 'feature' | 'question'
 export type FeedbackAuthorRole = 'user' | 'maintainer' | 'community'
 
@@ -476,7 +478,7 @@ export function markThreadDetailSeen(
     latestOtherCommentId: Math.max(existing?.latestOtherCommentId ?? 0, latestOther?.id ?? 0),
     latestOtherCommentRole: latestOther?.authorRole ?? existing?.latestOtherCommentRole ?? null,
     latestOtherCommentPreview: latestOther
-      ? latestOther.bodyText.slice(0, 120) || (latestOther.images.length ? '[附图回复]' : '')
+      ? stripMarkdownForPreview(latestOther.bodyText, 120) || (latestOther.images.length ? '[附图回复]' : '')
       : (existing?.latestOtherCommentPreview ?? null),
     latestOtherCommentAt: latestOther?.createdAt ?? existing?.latestOtherCommentAt ?? null,
   })

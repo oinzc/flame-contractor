@@ -5,6 +5,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import androidx.room.withTransaction
+import io.github.oinzc.flamecontractor.app.FlameApplication
 import io.github.oinzc.flamecontractor.core.identity.MatchStatus
 import io.github.oinzc.flamecontractor.core.storage.AndroidTemplateImageStore
 import io.github.oinzc.flamecontractor.core.storage.OfficialSparkLitRecord
@@ -41,6 +42,7 @@ import java.time.Duration
 import java.time.Instant
 import java.time.ZonedDateTime
 import java.util.UUID
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -99,6 +101,7 @@ interface TargetsRepository {
 
     suspend fun insertTarget(target: ContractTargetEntity)
     suspend fun updateTarget(target: ContractTargetEntity)
+    suspend fun setTargetEnabled(target: ContractTargetEntity, enabled: Boolean, nowMs: Long): Boolean
     suspend fun bindTemplateToTargets(
         targetIds: List<String>,
         templateId: String,
@@ -169,6 +172,10 @@ interface TargetScheduleGateway {
     suspend fun rescheduleAll(now: Instant = Instant.now()): Instant?
 }
 
+internal fun ContractTargetEntity.canChangeEnabledFrom(displayed: ContractTargetEntity): Boolean =
+    id == displayed.id && accountId == displayed.accountId && deletedAt == null &&
+        displayed.deletedAt == null && enabled == displayed.enabled
+
 class RoomTargetsRepository(
     private val database: FlameDatabase,
 ) : TargetsRepository {
@@ -231,6 +238,18 @@ class RoomTargetsRepository(
 
     override suspend fun updateTarget(target: ContractTargetEntity) {
         targetDao.update(target)
+    }
+
+    override suspend fun setTargetEnabled(
+        target: ContractTargetEntity,
+        enabled: Boolean,
+        nowMs: Long,
+    ): Boolean = database.withTransaction {
+        // 扫描和发送可能已刷新身份、模板或连续天数，只改当前记录的开关。
+        val current = targetDao.getById(target.id) ?: return@withTransaction false
+        if (!current.canChangeEnabledFrom(target)) return@withTransaction false
+        targetDao.update(current.copy(enabled = enabled, updatedAt = nowMs))
+        true
     }
 
     override suspend fun bindTemplateToTargets(
@@ -385,6 +404,7 @@ data class TargetItemUi(
     val todayStatusLabel: String?,
     val hasBlockingTodayJob: Boolean,
     val hasSucceededTodayJob: Boolean,
+    val savingEnabled: Boolean = false,
 )
 
 data class TargetEditorState(
@@ -491,6 +511,7 @@ private data class LocalUiControls(
     val reconcileDefaultTemplateExplicitlySet: Boolean = false,
     val isReconcileSheetOpen: Boolean = false,
     val importing: Boolean = false,
+    val togglingIds: Set<String> = emptySet(),
     val reconcileErrorMessage: String? = null,
     val editorState: TargetEditorState? = null,
     val deleteConfirmTarget: ContractTargetEntity? = null,
@@ -511,6 +532,7 @@ class TargetsViewModel(
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val externalScope: CoroutineScope? = null,
     private val calculationDispatcher: CoroutineDispatcher = if (externalScope == null) Dispatchers.Default else ioDispatcher,
+    private val currentAccountId: () -> String = { accountId },
 ) : ViewModel() {
 
     private val scope: CoroutineScope
@@ -800,6 +822,7 @@ class TargetsViewModel(
                 todayStatusLabel = resolveTodayStatusLabel(targetJobs, target.enabled, officialSparkLitToday),
                 hasBlockingTodayJob = hasBlocking,
                 hasSucceededTodayJob = hasSucceeded,
+                savingEnabled = target.id in controls.togglingIds,
             )
         }
 
@@ -1634,11 +1657,33 @@ class TargetsViewModel(
     }
 
     fun toggleTargetEnabled(target: ContractTargetEntity, enabled: Boolean) {
+        if (target.accountId != accountId || currentAccountId() != accountId ||
+            target.deletedAt != null || target.enabled == enabled
+        ) return
+        localControls.update {
+            if (target.id in it.togglingIds) return
+            it.copy(togglingIds = it.togglingIds + target.id)
+        }
         scope.launch {
-            withContext(ioDispatcher) {
-                val nowMs = nowInstant().toEpochMilli()
-                repository.updateTarget(target.copy(enabled = enabled, updatedAt = nowMs))
-                scheduleGateway.rescheduleAll(nowInstant())
+            var saved = false
+            try {
+                withContext(ioDispatcher) {
+                    if (currentAccountId() != accountId) return@withContext
+                    val now = nowInstant()
+                    saved = repository.setTargetEnabled(target, enabled, now.toEpochMilli())
+                    if (saved) {
+                        scheduleGateway.rescheduleAll(now)
+                    } else {
+                        localControls.update { it.copy(feedbackMessage = "好友状态已变化，请核对后重试") }
+                    }
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                val message = if (saved) "开关已保存，重新排程失败，请检查排程" else "开关保存失败，请重试"
+                localControls.update { it.copy(feedbackMessage = message) }
+            } finally {
+                localControls.update { it.copy(togglingIds = it.togglingIds - target.id) }
             }
         }
     }
@@ -2018,6 +2063,8 @@ class TargetsViewModel(
             override fun <T : ViewModel> create(modelClass: Class<T>): T {
                 return TargetsViewModel(
                     repository = RoomTargetsRepository(database),
+                    currentAccountId = (context.applicationContext as FlameApplication)
+                        .container.activeAccountStore::currentAccountId,
                     executionGateway = AndroidTargetExecutionGateway(context),
                     scheduleGateway = AndroidTargetScheduleGateway(scheduleCoordinator),
                     accountId = accountId,

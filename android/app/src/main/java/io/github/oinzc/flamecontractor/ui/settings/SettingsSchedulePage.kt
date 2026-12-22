@@ -94,6 +94,8 @@ import io.github.oinzc.flamecontractor.ui.components.performFlameLightTick
 import io.github.oinzc.flamecontractor.ui.components.rememberReducedMotion
 import io.github.oinzc.flamecontractor.ui.shell.SettingsSection
 import io.github.oinzc.flamecontractor.ui.theme.FlameThemeTokens
+import io.github.oinzc.flamecontractor.ui.theme.liquidglass.LiquidGlassSegmentedRow
+import io.github.oinzc.flamecontractor.ui.theme.liquidglass.LiquidGlassSwitch
 
 private val AUTO_SCAN_PRESET_CHIP_HOURS = listOf(6, 12, 24, 48)
 
@@ -249,10 +251,9 @@ internal fun SettingsSchedulePage(
                         }
                     },
                     trailing = {
-                        Switch(
+                        LiquidGlassSwitch(
                             checked = uiState.enabledInput,
                             onCheckedChange = onAccountEnabledChanged,
-                            colors = settingsSwitchColors(),
                         )
                     },
                     showDivider = true,
@@ -274,10 +275,9 @@ internal fun SettingsSchedulePage(
                         }
                     },
                     trailing = {
-                        Switch(
+                        LiquidGlassSwitch(
                             checked = uiState.skipScheduledOfficialLitInput,
                             onCheckedChange = onSkipScheduledOfficialLitChanged,
-                            colors = settingsSwitchColors(),
                         )
                     },
                     showDivider = true,
@@ -690,10 +690,9 @@ internal fun SettingsSchedulePage(
                         }
                     },
                     trailing = {
-                        Switch(
+                        LiquidGlassSwitch(
                             checked = uiState.autoScanEnabledInput,
                             onCheckedChange = onAutoScanEnabledChanged,
-                            colors = settingsSwitchColors(),
                         )
                     },
                     showDivider = true,
@@ -956,76 +955,14 @@ private fun ScheduleTriggerModeSelector(
     mode: ScheduleTriggerMode,
     onSelectMode: (ScheduleTriggerMode) -> Unit,
 ) {
-    val palette = FlameThemeTokens.palette
-    val haptics = LocalHapticFeedback.current
-    val reducedMotion = rememberReducedMotion()
-    val animMs = if (reducedMotion) 0 else 180
-
-    Surface(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(14.dp),
-        color = palette.surfaceSubtle,
-        border = BorderStroke(1.dp, palette.hairline),
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(4.dp),
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
-            listOf(
-                ScheduleTriggerMode.WINDOW to "时间段内自动发 (推荐)",
-                ScheduleTriggerMode.FIXED_TIME to "每天固定时刻发",
-            ).forEach { (option, label) ->
-                val isSelected = mode == option
-                val interaction = remember(option) { MutableInteractionSource() }
-                val bgColor by animateColorAsState(
-                    targetValue = if (isSelected) palette.monoCtaContainer else Color.Transparent,
-                    animationSpec = tween(durationMillis = animMs, easing = FlameMotionSpec.easeOut),
-                    label = "sched_mode_bg_${option.name}",
-                )
-                val fgColor by animateColorAsState(
-                    targetValue = if (isSelected) palette.monoCtaContent else palette.inkSecondary,
-                    animationSpec = tween(durationMillis = animMs, easing = FlameMotionSpec.easeOut),
-                    label = "sched_mode_fg_${option.name}",
-                )
-
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .flamePressScale(interactionSource = interaction)
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(bgColor)
-                        .clickable(
-                            interactionSource = interaction,
-                            indication = null,
-                            role = Role.Tab,
-                            onClick = {
-                                if (!isSelected) {
-                                    haptics.performFlameLightTick()
-                                    onSelectMode(option)
-                                }
-                            },
-                        )
-                        .semantics {
-                            role = Role.Tab
-                            selected = isSelected
-                        }
-                        .padding(horizontal = 8.dp, vertical = 10.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        text = label,
-                        style = MaterialTheme.typography.labelMedium,
-                        fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
-                        color = fgColor,
-                        maxLines = 1,
-                        softWrap = false,
-                    )
-                }
-            }
-        }
-    }
+    LiquidGlassSegmentedRow(
+        options = listOf(
+            ScheduleTriggerMode.WINDOW to "时间段内自动发 (推荐)",
+            ScheduleTriggerMode.FIXED_TIME to "每天固定时刻发",
+        ),
+        selected = mode,
+        onSelect = onSelectMode,
+    )
 }
 
 @Composable

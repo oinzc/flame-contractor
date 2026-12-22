@@ -1,9 +1,31 @@
 package io.github.oinzc.flamecontractor.execution
 
+import io.github.oinzc.flamecontractor.data.db.AccountEntity
+import io.github.oinzc.flamecontractor.domain.AuthProbeOutcome
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class AccountSwitchGuardTest {
+    @Test fun pageRecoveryRequiresComparableAccountIdentity() {
+        val bound = AccountEntity(selfUid = "u1", douyinNickname = "同名")
+        val partial = AuthCheckResult(AuthProbeOutcome.AUTHENTICATED, douyinNickname = "同名")
+        val waiting = AccountSwitchGuard.requireComparableIdentity(bound, partial)
+        assertEquals(AuthProbeOutcome.UNAUTHENTICATED, waiting.outcome)
+        assertTrue(waiting.skeletonMissingDespiteSession)
+        val nickOnly = bound.copy(selfUid = null)
+        assertEquals(partial, AccountSwitchGuard.requireComparableIdentity(nickOnly, partial))
+        assertTrue(AccountSwitchGuard.requireComparableIdentity(nickOnly, partial.copy(douyinNickname = null)).skeletonMissingDespiteSession)
+        for (uid in listOf("u1", "u2")) {
+            val observed = partial.copy(selfUid = uid)
+            assertEquals(observed, AccountSwitchGuard.requireComparableIdentity(bound, observed))
+        }
+        for (outcome in listOf(AuthProbeOutcome.VERIFICATION_REQUIRED, AuthProbeOutcome.NETWORK_ERROR, AuthProbeOutcome.UNAUTHENTICATED)) {
+            val blocked = AuthCheckResult(outcome)
+            assertEquals(blocked, AccountSwitchGuard.requireComparableIdentity(bound, blocked))
+        }
+    }
+
 
     @Test
     fun requiresUserChoiceWhenSelfUidChangesWithExistingTargets() {

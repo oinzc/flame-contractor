@@ -1,6 +1,7 @@
 package io.github.oinzc.flamecontractor.ui.settings
 
 import io.github.oinzc.flamecontractor.core.notify.BarkUrlNormalizer
+import io.github.oinzc.flamecontractor.core.diagnostics.DiagnosticLogStore
 import io.github.oinzc.flamecontractor.core.diagnostics.SystemBackgroundDiagnostics
 import io.github.oinzc.flamecontractor.core.diagnostics.SystemBackgroundDiagnosticsCollector
 import io.github.oinzc.flamecontractor.core.diagnostics.SafetyNetHeartbeatSnapshot
@@ -56,6 +57,31 @@ data class RawDiagnosticsContext(
     val wakeSelfTestSummary: String? = null,
     val autostartDetectionSource: String? = null,
     val backgroundPopupDetectedBySystem: Boolean? = null,
+    val accountOverviews: List<RawAccountOverviewItem> = emptyList(),
+)
+
+data class RawAccountOverviewItem(
+    val accountId: String,
+    val status: AccountStatus,
+    val enabled: Boolean,
+    val sendWindowStart: String,
+    val sendWindowEnd: String,
+    val sendTimeHhmm: String? = null,
+    val enabledTargetCount: Int = 0,
+    val todayJobStatusCounts: Map<String, Int> = emptyMap(),
+    val networkDeferCount: Int = 0,
+    val offlineCatchupPendingCount: Int = 0,
+)
+
+data class SanitizedAccountOverviewItem(
+    val accountTag: String,
+    val status: String,
+    val enabled: Boolean,
+    val scheduleDesc: String,
+    val enabledTargetCount: Int,
+    val todayJobStatusCounts: Map<String, Int>,
+    val networkDeferCount: Int = 0,
+    val offlineCatchupPendingCount: Int = 0,
 )
 
 data class SanitizedSurvivalSummary(
@@ -119,6 +145,8 @@ data class SanitizedDiagnosticsReport(
     val deviceBrand: String = "unknown",
     val deviceModel: String = "unknown",
     val romDisplay: String = "unknown",
+    val selectedAccountTag: String? = null,
+    val accountOverviews: List<SanitizedAccountOverviewItem> = emptyList(),
 )
 
 /**
@@ -145,6 +173,7 @@ object SanitizedDiagnosticsBuilder {
     private val SAFE_DIGEST_REGEX = Regex("""^[0-9a-fA-F]{12}$""")
     private val SAFE_ERROR_CODE_REGEX = Regex("""^[A-Za-z0-9_.:-]{1,36}$""")
     private val SAFE_PROBE_KEY_REGEX = Regex("""^[A-Z0-9_]{1,40}$""")
+    private val SAFE_HHMM_REGEX = Regex("""^(?:[01]\d|2[0-3]):[0-5]\d$""")
 
     private val URL_WITH_PATH_REGEX = Regex("""https?://[^\s"'`<>\\]+""", RegexOption.IGNORE_CASE)
     private val DEVICE_KEY_KV_REGEX =
@@ -224,7 +253,35 @@ object SanitizedDiagnosticsBuilder {
         val totalAccountCount = maxOf(
             if (input.account != null) 1 else 0,
             input.totalAccountCount.coerceAtLeast(0),
+            input.accountOverviews.size,
         )
+        val selectedAccountTag = input.account?.id?.let { DiagnosticLogStore.safeAccountTag(it) }
+        val sanitizedAccountOverviews = input.accountOverviews.take(16).map { item ->
+            val tag = DiagnosticLogStore.safeAccountTag(item.accountId) ?: "acct_unknown"
+            val fixed = item.sendTimeHhmm?.trim()?.takeIf { SAFE_HHMM_REGEX.matches(it) }
+            val winStart = item.sendWindowStart.trim().takeIf { SAFE_HHMM_REGEX.matches(it) }
+            val winEnd = item.sendWindowEnd.trim().takeIf { SAFE_HHMM_REGEX.matches(it) }
+            val scheduleDesc = when {
+                fixed != null -> "fixed($fixed)"
+                winStart != null && winEnd != null -> "window($winStart-$winEnd)"
+                else -> "window(invalid)"
+            }
+            val safeJobCounts = linkedMapOf<String, Int>()
+            for (status in JobStatus.entries) {
+                val count = (item.todayJobStatusCounts[status.wireValue] ?: 0).coerceAtLeast(0)
+                if (count > 0) safeJobCounts[status.wireValue] = count
+            }
+            SanitizedAccountOverviewItem(
+                accountTag = tag,
+                status = item.status.wireValue,
+                enabled = item.enabled,
+                scheduleDesc = scheduleDesc,
+                enabledTargetCount = item.enabledTargetCount.coerceAtLeast(0),
+                todayJobStatusCounts = safeJobCounts,
+                networkDeferCount = item.networkDeferCount.coerceAtLeast(0),
+                offlineCatchupPendingCount = item.offlineCatchupPendingCount.coerceAtLeast(0),
+            )
+        }
         val accountStatus = (input.account?.status ?: AccountStatus.PENDING_LOGIN).wireValue
         val accountEnabled = input.account?.enabled ?: false
         val authFailCount = input.account?.authFailCount ?: 0
@@ -317,6 +374,8 @@ object SanitizedDiagnosticsBuilder {
             selectorDigest = safeSelectorDigest,
             hasSelectorOverrides = input.hasSelectorOverrides,
             totalAccountCount = totalAccountCount,
+            selectedAccountTag = selectedAccountTag,
+            accountOverviews = sanitizedAccountOverviews,
             accountStatus = accountStatus,
             accountEnabled = accountEnabled,
             authFailCount = authFailCount,
@@ -355,6 +414,8 @@ object SanitizedDiagnosticsBuilder {
             selectorDigest = safeSelectorDigest,
             hasSelectorOverrides = input.hasSelectorOverrides,
             totalAccountCount = totalAccountCount,
+            selectedAccountTag = selectedAccountTag,
+            accountOverviews = sanitizedAccountOverviews,
             accountStatus = accountStatus,
             accountEnabled = accountEnabled,
             authFailCount = authFailCount,
@@ -421,6 +482,8 @@ object SanitizedDiagnosticsBuilder {
             deviceBrand = safeDeviceBrand,
             deviceModel = safeDeviceModel,
             romDisplay = safeRomDisplay,
+            selectedAccountTag = selectedAccountTag,
+            accountOverviews = sanitizedAccountOverviews,
         )
     }
 
@@ -774,8 +837,8 @@ object SanitizedDiagnosticsBuilder {
     private fun sanitizeRuntimeLogLines(
         rawLines: List<String>,
         sensitiveTokens: Set<String>,
-        maxLines: Int = 120,
-        maxTotalChars: Int = 10_000,
+        maxLines: Int = DiagnosticLogStore.DEFAULT_REPORT_LIMIT,
+        maxTotalChars: Int = DiagnosticLogStore.DEFAULT_REPORT_MAX_CHARS,
     ): List<String> {
         if (rawLines.isEmpty()) return emptyList()
         val sanitized = rawLines
@@ -787,7 +850,7 @@ object SanitizedDiagnosticsBuilder {
             }
             .filter { it.isNotEmpty() }
             .toList()
-            .takeLast(maxLines)
+            .takeLast(maxOf(maxLines, DiagnosticLogStore.MAX_ENTRIES))
             .map { line ->
                 val redacted = redactSensitiveText(line, sensitiveTokens).trim()
                 if (redacted.length <= 320) redacted else redacted.take(319).trimEnd() + "…"
@@ -795,20 +858,11 @@ object SanitizedDiagnosticsBuilder {
             .filter { it.isNotEmpty() }
 
         if (sanitized.isEmpty()) return emptyList()
-        val keptReversed = ArrayList<String>(sanitized.size)
-        var totalChars = 0
-        for (i in sanitized.lastIndex downTo 0) {
-            val line = sanitized[i]
-            val extra = if (keptReversed.isEmpty()) line.length else line.length + 1
-            if (totalChars + extra > maxTotalChars) break
-            keptReversed.add(line)
-            totalChars += extra
-        }
-        if (keptReversed.isEmpty()) {
-            return listOf(sanitized.last().takeLast(maxTotalChars))
-        }
-        keptReversed.reverse()
-        return keptReversed
+        return DiagnosticLogStore.selectLinesPreservingPinnedHighValue(
+            lines = sanitized,
+            maxChars = maxTotalChars,
+            maxLines = maxLines,
+        )
     }
 
     private fun formatIso(epochMs: Long): String =
@@ -828,6 +882,8 @@ object SanitizedDiagnosticsBuilder {
         selectorDigest: String,
         hasSelectorOverrides: Boolean,
         totalAccountCount: Int,
+        selectedAccountTag: String?,
+        accountOverviews: List<SanitizedAccountOverviewItem>,
         accountStatus: String,
         accountEnabled: Boolean,
         authFailCount: Int,
@@ -863,13 +919,31 @@ object SanitizedDiagnosticsBuilder {
         appendLine("定位器摘要: $selectorDigest (本地覆写: ${if (hasSelectorOverrides) "是" else "否"})")
         appendLine()
         appendLine("[账号状态（已脱敏）]")
-        appendLine("账号总数: $totalAccountCount | 状态: $accountStatus | 总开关: ${if (accountEnabled) "开启" else "关闭"}")
+        appendLine(
+            "账号总数: $totalAccountCount" +
+                (selectedAccountTag?.let { " | 当前诊断账号: [$it]" } ?: "") +
+                " | 状态: $accountStatus | 总开关: ${if (accountEnabled) "开启" else "关闭"}",
+        )
         appendLine("连续鉴权失败次数: $authFailCount | 连续批处理终态失败次数: $failureStreak")
         appendLine("官方火花自动同步: ${if (autoScanEnabled) "开启" else "关闭"} | 周期: ${autoScanIntervalHours}小时")
         appendLine(
             "最近自动扫描: ${latestAutoScanStatus ?: "无"}" +
                 (latestAutoScanAtIso?.let { " | 时间 (UTC): $it" } ?: ""),
         )
+        if (accountOverviews.isNotEmpty()) {
+            appendLine("多账号调度概览:")
+            for (item in accountOverviews) {
+                val extra = buildString {
+                    if (item.networkDeferCount > 0) append(" | netDefer=${item.networkDeferCount}")
+                    if (item.offlineCatchupPendingCount > 0) append(" | offlineCatchup=${item.offlineCatchupPendingCount}")
+                }
+                appendLine(
+                    "  - [${item.accountTag}] status=${item.status} | enabled=${item.enabled} | " +
+                        "schedule=${item.scheduleDesc} | enabledTargets=${item.enabledTargetCount} | " +
+                        "todayJobs=${formatCounts(item.todayJobStatusCounts)}$extra",
+                )
+            }
+        }
         appendLine()
         appendLine("[后台保活体检]")
         appendLine("通知权限: ${survival.notificationsGranted}")
@@ -942,6 +1016,8 @@ object SanitizedDiagnosticsBuilder {
         selectorDigest: String,
         hasSelectorOverrides: Boolean,
         totalAccountCount: Int,
+        selectedAccountTag: String?,
+        accountOverviews: List<SanitizedAccountOverviewItem>,
         accountStatus: String,
         accountEnabled: Boolean,
         authFailCount: Int,
@@ -980,6 +1056,8 @@ object SanitizedDiagnosticsBuilder {
         appendField(sb, 1, "selectorDigest", selectorDigest, comma = true)
         appendBoolField(sb, 1, "hasSelectorOverrides", hasSelectorOverrides, comma = true)
         appendNumberField(sb, 1, "totalAccountCount", totalAccountCount, comma = true)
+        appendNullableStringField(sb, 1, "selectedAccountTag", selectedAccountTag, comma = true)
+        appendAccountOverviewsField(sb, 1, "accountOverviews", accountOverviews, comma = true)
         appendField(sb, 1, "accountStatus", accountStatus, comma = true)
         appendBoolField(sb, 1, "accountEnabled", accountEnabled, comma = true)
         appendNumberField(sb, 1, "authFailCount", authFailCount, comma = true)
@@ -1109,6 +1187,41 @@ object SanitizedDiagnosticsBuilder {
         list.forEachIndexed { idx, item ->
             if (idx > 0) sb.append(", ")
             appendEscapedJsonString(sb, item)
+        }
+        sb.append(']')
+        if (comma) sb.append(',')
+        sb.append('\n')
+    }
+
+    private fun appendAccountOverviewsField(
+        sb: StringBuilder,
+        indent: Int,
+        key: String,
+        items: List<SanitizedAccountOverviewItem>,
+        comma: Boolean,
+    ) {
+        appendIndent(sb, indent)
+        appendEscapedJsonString(sb, key)
+        sb.append(": [")
+        if (items.isNotEmpty()) {
+            sb.append('\n')
+            items.forEachIndexed { idx, item ->
+                appendIndent(sb, indent + 1)
+                sb.append("{\n")
+                appendField(sb, indent + 2, "accountTag", item.accountTag, comma = true)
+                appendField(sb, indent + 2, "status", item.status, comma = true)
+                appendBoolField(sb, indent + 2, "enabled", item.enabled, comma = true)
+                appendField(sb, indent + 2, "scheduleDesc", item.scheduleDesc, comma = true)
+                appendNumberField(sb, indent + 2, "enabledTargetCount", item.enabledTargetCount, comma = true)
+                appendIntMapField(sb, indent + 2, "todayJobCounts", item.todayJobStatusCounts, comma = true)
+                appendNumberField(sb, indent + 2, "netDeferCount", item.networkDeferCount, comma = true)
+                appendNumberField(sb, indent + 2, "offlineCatchupCount", item.offlineCatchupPendingCount, comma = false)
+                appendIndent(sb, indent + 1)
+                sb.append('}')
+                if (idx < items.lastIndex) sb.append(',')
+                sb.append('\n')
+            }
+            appendIndent(sb, indent)
         }
         sb.append(']')
         if (comma) sb.append(',')

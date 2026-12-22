@@ -361,7 +361,7 @@ export function shouldReloadOpenJobDetail(
 
 export interface BarkCardState {
   configured: boolean
-  badgeLabel: '已启用' | '未配置'
+  badgeLabel: '已启用' | '已配置' | '未配置'
   sourceLabel: string | null
   maskedUrl: string | null
   hint: string
@@ -373,6 +373,7 @@ export function describeBarkCardState(
   status:
     | {
         barkConfigured?: boolean
+        barkAlertsEnabled?: boolean
         barkMaskedUrl?: string | null
         barkSource?: 'settings' | 'env' | 'none'
       }
@@ -380,19 +381,19 @@ export function describeBarkCardState(
     | undefined,
 ): BarkCardState {
   const configured = Boolean(status?.barkConfigured)
+  const alertsEnabled = status?.barkAlertsEnabled !== false
   const source = status?.barkSource ?? (configured ? 'env' : 'none')
   const maskedUrl = status?.barkMaskedUrl ?? null
   if (configured) {
     const sourceLabel = source === 'settings' ? '页面配置' : '环境变量 FLAME_BARK_URL'
     return {
       configured: true,
-      badgeLabel: '已启用',
+      badgeLabel: alertsEnabled ? '已启用' : '已配置',
       sourceLabel,
       maskedUrl,
-      hint:
-        source === 'settings'
-          ? '登录失效、待复核与好友火花告急将推送至手机（私密 Key 已脱敏保存，不进入 JSON 备份）'
-          : '登录失效、待复核与好友火花告急将推送至手机（当前读取环境变量 FLAME_BARK_URL，可在下方直接覆盖）',
+      hint: alertsEnabled
+        ? '登录异常、待复核和火花告急会推送到手机。备份中不包含推送密钥。'
+        : '异常与待复核提醒已关闭。仍可发送测试推送，其他通知设置不受影响。',
       canSendTest: true,
       canClearOverride: source === 'settings',
     }
@@ -402,7 +403,9 @@ export function describeBarkCardState(
     badgeLabel: '未配置',
     sourceLabel: null,
     maskedUrl: null,
-    hint: '填写 Bark 推送地址后，登录失效、待复核与好友火花告急将第一时间推送到手机',
+    hint: alertsEnabled
+      ? '填写 Bark 推送地址后，登录异常、待复核和火花告急会推送到手机。'
+      : '异常与待复核提醒已关闭。填写地址后可发送测试推送。',
     canSendTest: false,
     canClearOverride: false,
   }

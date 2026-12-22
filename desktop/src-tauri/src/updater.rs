@@ -1598,22 +1598,24 @@ impl DesktopUpdateCoordinator {
 
     fn https_client() -> Result<&'static Client, &'static reqwest::Error> {
         static CLIENT: OnceLock<Result<Client, reqwest::Error>> = OnceLock::new();
-        CLIENT.get_or_init(|| {
-            // blocking::ClientBuilder 暴露普通超时，底层异步 builder 可设逐次读取的空闲超时。
-            let builder = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(10))
-            .read_timeout(Duration::from_secs(30))
-            .redirect(Policy::custom(|attempt| {
-                if attempt.previous().len() >= 5 {
-                    attempt.error("too many redirects")
-                } else if attempt.url().scheme() != "https" {
-                    attempt.error("insecure redirect blocked")
-                } else {
-                    attempt.follow()
-                }
-            }));
-            reqwest::blocking::ClientBuilder::from(builder).build()
-        }).as_ref()
+        CLIENT
+            .get_or_init(|| {
+                // 自动检查和下载在普通线程读取响应体。异步 read_timeout 会在这里创建 Tokio 定时器。
+                Client::builder()
+                    .connect_timeout(Duration::from_secs(10))
+                    .timeout(Duration::from_secs(30))
+                    .redirect(Policy::custom(|attempt| {
+                        if attempt.previous().len() >= 5 {
+                            attempt.error("too many redirects")
+                        } else if attempt.url().scheme() != "https" {
+                            attempt.error("insecure redirect blocked")
+                        } else {
+                            attempt.follow()
+                        }
+                    }))
+                    .build()
+            })
+            .as_ref()
     }
 
     fn fetch_manifest_http(
@@ -2001,6 +2003,33 @@ pub fn drain_and_shutdown_backend(
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn update_response_body_is_readable_without_a_tokio_runtime() {
+        use std::io::{BufRead, BufReader};
+
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            for line in BufReader::new(&stream).lines() {
+                if line.unwrap().is_empty() {
+                    break;
+                }
+            }
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nupdate")
+                .unwrap();
+        });
+
+        // 和自动检查、下载线程一样，在普通线程上读取非空响应体。
+        let client = DesktopUpdateCoordinator::https_client().unwrap();
+        let mut response = client.get(url).send().unwrap();
+        let mut body = Vec::new();
+        response.read_to_end(&mut body).unwrap();
+        assert_eq!(body, b"update");
+        server.join().unwrap();
+    }
 
     #[test]
     fn health_wait_returns_promptly_when_sidecar_exits() {

@@ -38,7 +38,7 @@ class AccountHealthReducerTest {
         assertEquals(AccountStatus.HEALTHY, authResult.account.status)
         assertEquals(1, authResult.account.authFailCount)
         assertEquals(2, authResult.account.failureStreak)
-        assertFalse(authResult.scheduleRecheckIn10Min)
+        assertEquals(null, authResult.recheckDelayMinutes)
         assertFalse(authResult.shouldNotifyUrgent)
 
         val afterNetworkBatch = AccountHealthReducer.onBatchFinished(
@@ -67,7 +67,7 @@ class AccountHealthReducerTest {
         )
         assertEquals(AccountStatus.HEALTHY, firstFail.account.status)
         assertEquals(1, firstFail.account.authFailCount)
-        assertTrue(firstFail.scheduleRecheckIn10Min)
+        assertEquals(10L, firstFail.recheckDelayMinutes)
         assertFalse(firstFail.shouldNotifyUrgent)
 
         // 若期间探测通过，则清零计数
@@ -88,7 +88,7 @@ class AccountHealthReducerTest {
         )
         assertEquals(AccountStatus.AUTH_EXPIRED, secondFail.account.status)
         assertEquals(2, secondFail.account.authFailCount)
-        assertFalse(secondFail.scheduleRecheckIn10Min)
+        assertEquals(null, secondFail.recheckDelayMinutes)
         assertTrue(secondFail.shouldNotifyUrgent)
 
         // 重新扫码成功后清零 authFailCount 并恢复 HEALTHY
@@ -102,6 +102,48 @@ class AccountHealthReducerTest {
     }
 
     @Test
+    fun slowChatDoesNotExpireLoginOrPermanentlyStopScheduling() {
+        val initial = account(status = AccountStatus.HEALTHY)
+        var current = initial
+        for ((index, minutes) in listOf(10L, 20L, 30L, 60L, 180L, 180L).withIndex()) {
+            val now = current.pageRecheckAt ?: 2_000L
+            val miss = AccountHealthReducer.onAuthProbeResult(
+                current, AuthProbeOutcome.UNAUTHENTICATED, now, skeletonMissingDespiteSession = true,
+            )
+            current = miss.account
+            assertEquals(AccountStatus.HEALTHY, current.status)
+            assertEquals(0, current.authFailCount)
+            assertEquals(now + minutes * 60_000, current.pageRecheckAt)
+            assertEquals(index == 2, miss.shouldNotifyUrgent)
+            assertEquals(minutes, miss.recheckDelayMinutes)
+            val network = AccountHealthReducer.onAuthProbeResult(current, AuthProbeOutcome.NETWORK_ERROR)
+            assertEquals(current, network.account)
+        }
+
+        val recovered = AccountHealthReducer.onAuthProbeResult(current, AuthProbeOutcome.AUTHENTICATED)
+        assertEquals(AccountStatus.HEALTHY, recovered.account.status)
+        assertEquals(0, recovered.account.pageLoadFailures)
+        assertEquals(null, recovered.account.pageRecheckAt)
+        val login = AccountHealthReducer.onAuthProbeResult(current, AuthProbeOutcome.UNAUTHENTICATED)
+        assertEquals(1, login.account.authFailCount)
+        assertEquals(null, login.account.pageRecheckAt)
+        assertEquals(AccountStatus.HEALTHY, login.account.status)
+        val expired = AccountHealthReducer.onAuthProbeResult(login.account, AuthProbeOutcome.UNAUTHENTICATED)
+        assertEquals(AccountStatus.AUTH_EXPIRED, expired.account.status)
+
+        val verify = AccountHealthReducer.onAuthProbeResult(current, AuthProbeOutcome.VERIFICATION_REQUIRED)
+        assertEquals(AccountStatus.VERIFICATION_REQUIRED, verify.account.status)
+        assertEquals(null, verify.account.pageRecheckAt)
+        for (status in listOf(AccountStatus.PAUSED, AccountStatus.DOM_BROKEN, AccountStatus.COOLDOWN)) {
+            val blocked = AccountHealthReducer.onAuthProbeResult(
+                initial.copy(status = status), AuthProbeOutcome.UNAUTHENTICATED, skeletonMissingDespiteSession = true,
+            )
+            assertEquals(status, blocked.account.status)
+            assertEquals(null, blocked.recheckDelayMinutes)
+        }
+    }
+
+    @Test
     fun triggersVerificationRequiredImmediatelyWithoutTolerance() {
         val initial = account(status = AccountStatus.HEALTHY, authFailCount = 0)
 
@@ -111,7 +153,7 @@ class AccountHealthReducerTest {
             nowEpochMs = 2_000L,
         )
         assertEquals(AccountStatus.VERIFICATION_REQUIRED, verifyResult.account.status)
-        assertFalse(verifyResult.scheduleRecheckIn10Min)
+        assertEquals(null, verifyResult.recheckDelayMinutes)
         assertTrue(verifyResult.shouldNotifyUrgent)
 
         // 完成风控验证后自动恢复 HEALTHY 并清零 authFailCount
@@ -255,7 +297,7 @@ class AccountHealthReducerTest {
         )
         assertEquals(AccountStatus.HEALTHY, runningFirstFail.account.status)
         assertEquals(1, runningFirstFail.account.authFailCount)
-        assertTrue(runningFirstFail.scheduleRecheckIn10Min)
+        assertEquals(10L, runningFirstFail.recheckDelayMinutes)
 
         // 显式恢复函数不得误解锁其他异常态
         val authExpired = account(status = AccountStatus.AUTH_EXPIRED, authFailCount = 2, failureStreak = 2)

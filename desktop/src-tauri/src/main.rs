@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod updater;
+mod window_prefs;
 
 use rand::RngCore;
 use serde::Serialize;
@@ -223,6 +224,7 @@ impl Drop for BackendProcess {
 }
 
 struct DesktopState {
+    window_prefs: Mutex<window_prefs::WindowPrefs>,
     bootstrap: RwLock<DesktopBootstrap>,
     data_dir: PathBuf,
     backend: Mutex<BackendProcess>,
@@ -966,6 +968,40 @@ fn get_desktop_bootstrap(state: State<'_, DesktopState>) -> DesktopBootstrap {
 }
 
 #[tauri::command]
+fn get_close_to_tray(state: State<'_, DesktopState>) -> bool {
+    state
+        .window_prefs
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .close_to_tray
+}
+
+#[tauri::command]
+fn set_close_to_tray(state: State<'_, DesktopState>, enabled: bool) -> Result<bool, String> {
+    state
+        .window_prefs
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .set_close_to_tray(&state.data_dir, enabled)
+        .map_err(|e| format!("保存关闭窗口设置失败：{e}"))
+}
+
+fn request_safe_quit(app: &AppHandle, from_tray: bool) {
+    let handle = app.clone();
+    std::thread::spawn(move || {
+        let result = execute_safe_quit(&handle, false);
+        if !result.exiting {
+            focus_main_window(&handle);
+            if from_tray {
+                emit_frontend_event(&handle, "open-update-drawer", &serde_json::json!({}));
+            } else {
+                emit_frontend_event(&handle, "quit-blocked", &result);
+            }
+        }
+    });
+}
+
+#[tauri::command]
 fn get_autostart(app: AppHandle) -> Result<bool, String> {
     app.autolaunch().is_enabled().map_err(|e| e.to_string())
 }
@@ -1128,6 +1164,8 @@ fn main() {
         ))
         .invoke_handler(tauri::generate_handler![
             get_desktop_bootstrap,
+            get_close_to_tray,
+            set_close_to_tray,
             get_autostart,
             set_autostart,
             open_data_dir,
@@ -1197,6 +1235,7 @@ fn main() {
             )?;
 
             app.manage(DesktopState {
+                window_prefs: Mutex::new(window_prefs::WindowPrefs::load(&data_dir)),
                 bootstrap: RwLock::new(bootstrap),
                 data_dir: data_dir.clone(),
                 backend: Mutex::new(backend_proc),
@@ -1221,20 +1260,7 @@ fn main() {
                             open_directory_in_shell(&state.data_dir);
                         }
                     }
-                    "quit" => {
-                        let quit_handle = app.clone();
-                        std::thread::spawn(move || {
-                            let res = execute_safe_quit(&quit_handle, false);
-                            if !res.exiting {
-                                focus_main_window(&quit_handle);
-                                emit_frontend_event(
-                                    &quit_handle,
-                                    "open-update-drawer",
-                                    &serde_json::json!({}),
-                                );
-                            }
-                        });
-                    }
+                    "quit" => request_safe_quit(app, true),
                     _ => {}
                 })
                 .on_tray_icon_event(|tray, event| {
@@ -1278,7 +1304,15 @@ fn main() {
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
-                let _ = window.hide();
+                let close_to_tray = window
+                    .try_state::<DesktopState>()
+                    .map(get_close_to_tray)
+                    .unwrap_or(true);
+                if close_to_tray {
+                    let _ = window.hide();
+                } else {
+                    request_safe_quit(window.app_handle(), false);
+                }
             }
         })
         .build(tauri::generate_context!())

@@ -52,6 +52,7 @@ import io.github.oinzc.flamecontractor.data.db.SendJobEntity
 import io.github.oinzc.flamecontractor.data.db.TemplateType
 import io.github.oinzc.flamecontractor.domain.AccountHealthReducer
 import io.github.oinzc.flamecontractor.domain.AuthProbeOutcome
+import io.github.oinzc.flamecontractor.domain.AuthTransitionResult
 import io.github.oinzc.flamecontractor.domain.BatchTargetOutcome
 import io.github.oinzc.flamecontractor.domain.ManualSendDecision
 import io.github.oinzc.flamecontractor.domain.SendGuard
@@ -59,6 +60,8 @@ import io.github.oinzc.flamecontractor.domain.SparkDeteriorationAlert
 import io.github.oinzc.flamecontractor.domain.SparkDeteriorationDetector
 import io.github.oinzc.flamecontractor.domain.TemplatePoolPicker
 import io.github.oinzc.flamecontractor.execution.webview.CookieFlushCoordinator
+import io.github.oinzc.flamecontractor.scheduler.AccountNetworkDeferStore
+import io.github.oinzc.flamecontractor.scheduler.OfflineTargetProof
 import io.github.oinzc.flamecontractor.scheduler.AutoScanPlanner
 import io.github.oinzc.flamecontractor.scheduler.DailySchedulePlanner
 import io.github.oinzc.flamecontractor.scheduler.ExecutionDispatchContract
@@ -593,7 +596,9 @@ class ExecutionForegroundService : Service() {
                 logServiceFailure("install_handoff_reschedule_error", null) {
                     withContext(Dispatchers.IO) {
                         val scheduler = ScheduleCoordinator(applicationContext, database)
-                        if (!scheduler.deferForInstallHandoff()) scheduler.rescheduleAll(source = "install_handoff_cancelled")
+                        if (!scheduler.deferForInstallHandoff()) {
+                            scheduler.rescheduleAll(source = ScheduleCoordinator.INSTALL_HANDOFF_CANCELLED_SOURCE)
+                        }
                     }
                 }
             } finally {
@@ -612,6 +617,7 @@ class ExecutionForegroundService : Service() {
             officialSparkLitStore = officialSparkLitStore,
             schedulePreferencesStore = SchedulePreferencesStore.resolve(applicationContext),
             templateDao = database.templateDao(),
+            accountNetworkDeferStore = AccountNetworkDeferStore.resolve(this),
         )
         val candidates = aggregation.dispatchPlans.mapNotNull { plan ->
             val account = database.accountDao().getAccount(plan.snapshot.accountId) ?: return@mapNotNull null
@@ -1117,7 +1123,10 @@ class ExecutionForegroundService : Service() {
             }
         }
         val scheduledTargets = if (scheduledOnly) {
-            evaluateSendWindow(account, now, enabledTargets, todayJobs, skipScheduledOfficialLit)
+            evaluateSendWindow(
+                account, now, enabledTargets, todayJobs, skipScheduledOfficialLit,
+                networkRestored = reason == "${ScheduleCoordinator.NETWORK_RESTORED_SOURCE}_scheduled",
+            )
                 .dueTargets.associateBy { it.target.id }
         } else emptyMap()
         val targets = when {
@@ -1161,18 +1170,85 @@ class ExecutionForegroundService : Service() {
         )
         updateProgressState(run, taskLabel, 0, targets.size, ExecutionRunStage.AUTH)
 
+        val networkDeferStore = AccountNetworkDeferStore.resolve(this)
+        val hadOfflineCatchup = scheduledTargets.values.any { it.isOfflineCatchup }
+        fun deferScheduledNetwork(deviceConfirmedOffline: Boolean, observedOfflineAt: Instant = Instant.now()) {
+            val deferredAt = Instant.now()
+            if (!scheduledOnly || deferredAt.atZone(zoneId).toLocalDate().toString() != todayStr) return
+            val offlineProofs = if (deviceConfirmedOffline &&
+                observedOfflineAt.atZone(zoneId).toLocalDate().toString() == todayStr
+            ) {
+                scheduledTargets.values.filter {
+                    // A coalesced future slot or an outage observed after cutoff never earns out-of-window eligibility.
+                    !observedOfflineAt.isBefore(it.schedule.dueAt) &&
+                        observedOfflineAt.isBefore(it.schedule.cutoffAt) &&
+                        !observedOfflineAt.isBefore(it.effectiveDueAt)
+                }.associate { it.target.id to OfflineTargetProof.fromSchedule(it.schedule) }
+            } else {
+                emptyMap()
+            }
+            networkDeferStore.recordScheduledNetworkDefer(
+                businessDate = todayStr,
+                accountId = accountId,
+                dueProofs = offlineProofs,
+                nowEpochMs = deferredAt.toEpochMilli(),
+                waitingForConnectivity = deviceConfirmedOffline,
+            )
+            if (deviceConfirmedOffline && offlineProofs.isNotEmpty()) {
+                ScheduleCoordinator(this, database).enqueueNetworkRestoredCatchupWork()
+            }
+        }
+
+        if (existingSession == null && verifiedAuth == null) {
+            val precheckObservedAt = Instant.now()
+            val network = DeviceNetworkReadiness.awaitUsableNetwork(this)
+            checkRunOpen(run)
+            if (network is NetworkReadinessResult.Offline) {
+                DiagnosticLogStore.recordGlobal(
+                    "AUTH", "auth_offline_precheck", "WARN",
+                    "mode=$mode scheduled=$scheduledOnly wifiDisabled=${network.wifiDisabled} " +
+                        "waitedMs=${network.waitedMs} targets=${targets.size}",
+                    accountTag = accountTag,
+                )
+                deferScheduledNetwork(deviceConfirmedOffline = true, observedOfflineAt = precheckObservedAt)
+                val message = when {
+                    !scheduledOnly -> "当前设备无可用网络，请联网后重试"
+                    network.wifiDisabled -> "当前设备 Wi-Fi 已关闭且无可用网络，已整批顺延并在今日联网后自动补发"
+                    else -> "当前网络不可用，已整批顺延等待网络恢复"
+                }
+                setRunResult(run, message, ExecutionRequestPhase.FAILED, errorSummary = message)
+                return
+            }
+        }
+
         val executeInSession: suspend (DouyinWebExecutor.SessionHandle) -> Unit = execute@{ session ->
-            val auth = verifiedAuth ?: executor.checkAuthAndIdentity(session = session, accountId = accountId)
+            val auth = verifiedAuth ?: checkAccountPage(session, account)
             checkRunOpen(run, session)
             if (verifiedAuth == null) {
-                val transition = applyAuthProbeTransition(accountId, auth.outcome, System.currentTimeMillis())
+                val transition = applyAuthProbeTransition(
+                    accountId = accountId,
+                    outcome = auth.outcome,
+                    nowEpochMs = System.currentTimeMillis(),
+                    skeletonMissingDespiteSession = auth.skeletonMissingDespiteSession,
+                )
                 if (auth.outcome != AuthProbeOutcome.AUTHENTICATED) {
+                    if (auth.outcome == AuthProbeOutcome.NETWORK_ERROR && scheduledOnly) {
+                        val observedAt = Instant.now()
+                        val deviceOfflineNow = !DeviceNetworkReadiness.snapshot(this).usable
+                        deferScheduledNetwork(deviceConfirmedOffline = deviceOfflineNow, observedOfflineAt = observedAt)
+                    }
                     handleAuthFailureTransition(
-                        run, transition.account, auth, targets, todayStr, transition.scheduleRecheckIn10Min, transition.shouldNotifyUrgent,
+                        run = run,
+                        transition = transition,
+                        authResult = auth,
+                        scheduledOnly = scheduledOnly,
                     )
                     return@execute
                 }
-                if (!verifySendIdentity(run, account, auth)) return@execute
+                if (!verifySendIdentity(run, account, auth)) {
+                    networkDeferStore.clearAllForAccountDate(todayStr, accountId)
+                    return@execute
+                }
             }
 
             val runningAccount = run.persistenceLock.withLock {
@@ -1213,6 +1289,7 @@ class ExecutionForegroundService : Service() {
                 val plan = ExecutionServiceStoreOps.filterScheduledTargetsByOfficialLit(targets, jobsByTarget, todayStr, litStore)
                 officialLitSkipped += plan.officialLitSkippedTargets.size
                 repeat(plan.officialLitSkippedTargets.size) { skip(ExecutionServiceStoreOps.SKIP_REASON_OFFICIAL_LIT_TODAY) }
+                networkDeferStore.removeOfflineTargets(todayStr, accountId, plan.officialLitSkippedTargets.map { it.id })
                 plan.targetsToRun
             } else targets
 
@@ -1257,6 +1334,7 @@ class ExecutionForegroundService : Service() {
                     skipIfOfficiallyLitToday = (!scheduledOnly && !forceAll) || skipScheduledOfficialLit,
                     scheduledBoundary = scheduledBoundary,
                 )
+                networkDeferStore.removeOfflineTargets(todayStr, accountId, listOf(target.id))
                 when (outcome.outcomeType) {
                     TargetRunKind.SKIPPED -> skip(ExecutionServiceStoreOps.normalizeSkipReason(outcome.message))
                     TargetRunKind.UNKNOWN -> ExecutionServiceStoreOps.incrementReasonCount(errorReasons, "发送结果待核对")
@@ -1310,7 +1388,9 @@ class ExecutionForegroundService : Service() {
             val failedCount = outcomes.size - succeededCount - unknownCount
             val skipSummary = ExecutionServiceStoreOps.formatSkipSummary(skipReasons)
             val errorSummary = ExecutionServiceStoreOps.formatErrorSummary(errorReasons)
-            val summary = ExecutionServiceStoreOps.formatBatchSummary(succeededCount, run.skippedCount, failedCount, unknownCount, skipSummary)
+            val summary = ExecutionServiceStoreOps.formatBatchSummary(
+                succeededCount, run.skippedCount, failedCount, unknownCount, skipSummary,
+            ) + if (hadOfflineCatchup && succeededCount > 0) "（含断网恢复自动补发）" else ""
             if (run.phase == ExecutionRequestPhase.COMPLETED) {
                 setRunResult(run, summary, skipSummary = skipSummary, errorSummary = errorSummary)
             }
@@ -1333,11 +1413,13 @@ class ExecutionForegroundService : Service() {
         targets: List<ContractTargetEntity>,
         jobs: List<SendJobEntity>,
         skipOfficialLit: Boolean,
+        networkRestored: Boolean = false,
     ): ScheduleEvaluation {
         val zoneId = DailySchedulePlanner.resolveZoneId(account.timezone)
+        val todayStr = now.atZone(zoneId).toLocalDate().toString()
         val litIds = if (skipOfficialLit) {
             (OfficialSparkLitStore.globalOrNull() ?: officialSparkLitStore)
-                .todayLitTargetIds(account.id, now.atZone(zoneId).toLocalDate().toString())
+                .todayLitTargetIds(account.id, todayStr)
         } else emptySet()
         return DailySchedulePlanner.evaluateNow(
             now = now,
@@ -1348,6 +1430,7 @@ class ExecutionForegroundService : Service() {
             networkDeferCountToday = countNetworkDefers(jobs),
             skipOfficialLitTargetIds = litIds,
             validTemplateIds = database.templateDao().listTemplates(account.id).filter { it.enabled }.map { it.id }.toSet(),
+            accountNetworkDefer = AccountNetworkDeferStore.resolve(this).stateForScheduling(todayStr, account.id, networkRestored),
         )
     }
 
@@ -1397,6 +1480,13 @@ class ExecutionForegroundService : Service() {
         )
     }
 
+    private suspend fun checkAccountPage(
+        session: DouyinWebExecutor.SessionHandle,
+        account: AccountEntity,
+    ): AuthCheckResult = AccountSwitchGuard.requireComparableIdentity(
+        account, executor.checkAuthAndIdentity(session = session, accountId = account.id),
+    )
+
     private suspend fun verifySendIdentity(run: ActiveRun, account: AccountEntity, auth: AuthCheckResult): Boolean {
         if (auth.selfUid == null && auth.douyinNickname == null) return true
         val hasTargets = database.targetDao().countActiveTargets(account.id) > 0
@@ -1426,14 +1516,41 @@ class ExecutionForegroundService : Service() {
     }
 
     private suspend fun applyAuthProbeTransition(
-        accountId: String, outcome: AuthProbeOutcome, nowEpochMs: Long,
-    ) = database.withTransaction {
-        val dao = database.accountDao()
-        val latest = checkNotNull(dao.getAccount(accountId)) { "账号不存在" }
-        val transition = AccountHealthReducer.onAuthProbeResult(latest, outcome, nowEpochMs)
-        val next = transition.account
-        dao.updateAuthProbeTransition(accountId, next.status, next.authFailCount, next.lastVerifiedAt, next.updatedAt)
-        transition
+        accountId: String,
+        outcome: AuthProbeOutcome,
+        nowEpochMs: Long,
+        skeletonMissingDespiteSession: Boolean = false,
+        deferNetworkRecheck: Boolean = false,
+    ): AuthTransitionResult {
+        val transition = database.withTransaction {
+            val dao = database.accountDao()
+            val latest = checkNotNull(dao.getAccount(accountId)) { "账号不存在" }
+            val result = AccountHealthReducer.onAuthProbeResult(
+                account = latest,
+                outcome = outcome,
+                nowEpochMs = nowEpochMs,
+                skeletonMissingDespiteSession = skeletonMissingDespiteSession,
+                deferNetworkRecheck = deferNetworkRecheck,
+            )
+            val next = result.account
+            dao.updateAuthProbeTransition(
+                accountId, next.status, next.authFailCount, next.lastVerifiedAt, next.updatedAt,
+                next.pageLoadFailures, next.pageRecheckAt,
+            )
+            result
+        }
+        if (outcome != AuthProbeOutcome.NETWORK_ERROR) {
+            val store = AccountNetworkDeferStore.resolve(this)
+            val zoneId = DailySchedulePlanner.resolveZoneId(transition.account.timezone)
+            val todayStr = Instant.ofEpochMilli(nowEpochMs).atZone(zoneId).toLocalDate().toString()
+            if (outcome == AuthProbeOutcome.AUTHENTICATED) {
+                // Keep offline eligibility available to live checks for each remaining target in the batch.
+                store.clearOnNetworkRecovered(todayStr, accountId)
+            } else if (transition.recheckDelayMinutes == null) {
+                store.clearAllForAccountDate(todayStr, accountId)
+            }
+        }
+        return transition
     }
 
     private suspend fun syncProbeIdentity(
@@ -1446,43 +1563,31 @@ class ExecutionForegroundService : Service() {
 
     private suspend fun handleAuthFailureTransition(
         run: ActiveRun,
-        account: AccountEntity,
+        transition: AuthTransitionResult,
         authResult: AuthCheckResult,
-        targetsToRun: List<ContractTargetEntity>,
-        todayStr: String,
-        scheduleRecheckIn10Min: Boolean,
-        shouldNotifyUrgent: Boolean,
+        scheduledOnly: Boolean,
     ) {
+        val account = transition.account
         val now = Instant.now()
-        val nowMs = now.toEpochMilli()
         val accountTag = DiagnosticLogStore.safeAccountTag(account.id)
         DiagnosticLogStore.recordGlobal(
             category = "AUTH",
             event = "auth_gate",
             level = "WARN",
-            detail = "outcome=${authResult.outcome.name} skelMiss=${authResult.skeletonMissingDespiteSession} fails=${account.authFailCount} recheck=$scheduleRecheckIn10Min",
+            detail = "outcome=${authResult.outcome.name} skelMiss=${authResult.skeletonMissingDespiteSession} " +
+                "fails=${account.authFailCount} pageFails=${account.pageLoadFailures} " +
+                "recheckMin=${transition.recheckDelayMinutes ?: 0} status=${account.status.wireValue}",
             accountTag = accountTag,
         )
 
         when (authResult.outcome) {
             AuthProbeOutcome.NETWORK_ERROR -> {
-                // 记录一条不递增 retry attemptCount 的 NETWORK 尝试，供 DailySchedulePlanner 顺延 10 分钟（最多 5 次）
-                val firstTarget = targetsToRun.firstOrNull()
-                if (firstTarget != null) {
-                    database.withTransaction {
-                        val dao = database.sendJobDao()
-                        val jobs = dao.listJobsForTargetDate(account.id, firstTarget.id, todayStr)
-                        if (SendGuard.canDispatchDaily(jobs)) {
-                            ExecutionServiceStoreOps.recordNetworkDeferAttempt(account.id, firstTarget, todayStr, dao, nowMs)
-                        }
-                    }
-                }
-                val msg = "当前网络异常，本轮不计入鉴权失败并等待 10 分钟顺延"
+                val msg = if (scheduledOnly) "当前网络异常，已整批顺延等待网络恢复" else "当前网络异常，请联网后重试"
                 setRunResult(run, msg, ExecutionRequestPhase.FAILED, errorSummary = msg)
             }
 
             AuthProbeOutcome.VERIFICATION_REQUIRED -> {
-                if (shouldNotifyUrgent) {
+                if (transition.shouldNotifyUrgent) {
                     sendUrgentBoth(
                         accountId = account.id,
                         category = UrgentCategory.VERIFICATION_REQUIRED,
@@ -1496,34 +1601,25 @@ class ExecutionForegroundService : Service() {
             }
 
             AuthProbeOutcome.UNAUTHENTICATED -> {
-                if (authResult.skeletonMissingDespiteSession) {
-                    val broken = database.withTransaction {
-                        val latest = checkNotNull(database.accountDao().getAccount(account.id))
-                        val next = AccountHealthReducer.onBatchFinished(latest,
-                            listOf(BatchTargetOutcome(JobStatus.FAILED_TERMINAL, FailureClass.DOM_CHANGED, true)), nowMs)
-                        database.accountDao().updateAuthProbeTransition(account.id, next.status, 0, latest.lastVerifiedAt, nowMs)
-                        next.copy(authFailCount = 0)
-                    }
-                    sendUrgentBoth(
-                        accountId = account.id,
-                        category = UrgentCategory.DOM_BROKEN,
-                        title = "抖音页面核心结构异常",
-                        body = "已登录状态下未能渲染会话列表骨架，请到设置页运行「网页结构体检」。",
-                        knownAccount = broken,
-                    )
-                    val msg = "检测到页面核心骨架未渲染，已标记结构异常待体检"
-                    setRunResult(run, msg, ExecutionRequestPhase.FAILED, errorSummary = msg)
-                    return
-                }
-
-                if (scheduleRecheckIn10Min) {
+                val delay = transition.recheckDelayMinutes
+                if (delay != null && account.enabled) {
+                    // 主闹钟按全账号最早的复查时间重排。页面复查不能覆盖其他账号的登录复查。
                     val coordinator = ScheduleCoordinator(this@ExecutionForegroundService, database)
                     coordinator.rescheduleAll(now)
-                    coordinator.scheduleAuthRecheckIn10Minutes(now)
-                    val msg = authResult.detail?.takeIf { it.contains("跳离") }
-                        ?: "首次未检出登录态，已预约 10 分钟后自动复判"
+                    if (account.pageRecheckAt == null) coordinator.scheduleAuthRecheckIn10Minutes(now)
+                    val msg = if (account.pageRecheckAt != null) {
+                        "抖音聊天页还没加载好，${delay} 分钟后自动检查"
+                    } else {
+                        "暂时没能确认登录状态，${delay} 分钟后自动检查"
+                    }
+                    if (transition.shouldNotifyUrgent) {
+                        sendUrgentBoth(
+                            account.id, UrgentCategory.CHAT_NOT_READY, "抖音聊天页多次没加载好",
+                            "$msg。也可以打开「设置 → 网页诊断与定位器维护 → 运行网页结构体检」。", account,
+                        )
+                    }
                     setRunResult(run, msg, ExecutionRequestPhase.FAILED, errorSummary = msg)
-                } else if (shouldNotifyUrgent) {
+                } else if (transition.shouldNotifyUrgent) {
                     sendUrgentBoth(
                         accountId = account.id,
                         category = UrgentCategory.AUTH_EXPIRED,
@@ -1532,6 +1628,9 @@ class ExecutionForegroundService : Service() {
                         knownAccount = account,
                     )
                     val msg = "连续 2 次确认登录态失效，请重新扫码"
+                    setRunResult(run, msg, ExecutionRequestPhase.FAILED, errorSummary = msg)
+                } else {
+                    val msg = authResult.detail ?: "未检测到有效登录态"
                     setRunResult(run, msg, ExecutionRequestPhase.FAILED, errorSummary = msg)
                 }
             }
@@ -1544,12 +1643,39 @@ class ExecutionForegroundService : Service() {
         val accountId = run.accountId
         val account = database.accountDao().getAccount(accountId) ?: return
         if (!account.enabled || account.status != AccountStatus.HEALTHY) return
-        updateProgressState(run, "正在复判登录态…", 0, 1, ExecutionRunStage.AUTH)
+        val due = DailySchedulePlanner.authRecheckAt(account) ?: return
+        if (Instant.now().isBefore(due)) return
+        updateProgressState(run, "正在检查抖音聊天页…", 0, 1, ExecutionRunStage.AUTH)
+        val network = DeviceNetworkReadiness.awaitUsableNetwork(this)
+        checkRunOpen(run)
+        if (network is NetworkReadinessResult.Offline) {
+            DiagnosticLogStore.recordGlobal(
+                "AUTH", "auth_offline_precheck", "WARN",
+                "mode=auth_recheck scheduled=true wifiDisabled=${network.wifiDisabled} waitedMs=${network.waitedMs}",
+                accountTag = DiagnosticLogStore.safeAccountTag(accountId),
+            )
+            ScheduleCoordinator(this, database).enqueueNetworkRestoredCatchupWork()
+            val msg = if (network.wifiDisabled) {
+                "当前设备 Wi-Fi 已关闭，待联网后自动继续复判"
+            } else {
+                "当前网络不可用，待联网后自动继续复判"
+            }
+            setRunResult(run, msg, ExecutionRequestPhase.FAILED, errorSummary = msg)
+            return
+        }
         withRunSession(run) { session ->
-            val auth = executor.checkAuthAndIdentity(session = session, accountId = accountId)
+            val auth = checkAccountPage(session, account)
             checkRunOpen(run, session)
             val now = Instant.now()
-            val transition = applyAuthProbeTransition(accountId, auth.outcome, now.toEpochMilli())
+            val deferNetworkRecheck = auth.outcome == AuthProbeOutcome.NETWORK_ERROR &&
+                DeviceNetworkReadiness.snapshot(this).usable
+            val transition = applyAuthProbeTransition(
+                accountId = accountId,
+                outcome = auth.outcome,
+                nowEpochMs = now.toEpochMilli(),
+                skeletonMissingDespiteSession = auth.skeletonMissingDespiteSession,
+                deferNetworkRecheck = deferNetworkRecheck,
+            )
             when (auth.outcome) {
                 AuthProbeOutcome.AUTHENTICATED -> {
                     if (!verifySendIdentity(run, account, auth)) return@withRunSession
@@ -1559,28 +1685,32 @@ class ExecutionForegroundService : Service() {
                         existingSession = session, verifiedAuth = auth,
                     )
                 }
-                AuthProbeOutcome.VERIFICATION_REQUIRED -> {
-                    setRunResult(run, auth.detail ?: "复判期间检测到安全验证弹窗", ExecutionRequestPhase.FAILED)
-                    sendUrgentBoth(
-                        accountId, UrgentCategory.VERIFICATION_REQUIRED, "抖音触发身份验证",
-                        "复判期间检测到安全验证弹窗，请打开 App 完成身份验证。", transition.account,
+                AuthProbeOutcome.VERIFICATION_REQUIRED,
+                AuthProbeOutcome.UNAUTHENTICATED,
+                -> handleAuthFailureTransition(
+                    run = run,
+                    transition = transition,
+                    authResult = auth,
+                    scheduledOnly = true,
+                )
+                AuthProbeOutcome.NETWORK_ERROR -> {
+                    DiagnosticLogStore.recordGlobal(
+                        category = "AUTH",
+                        event = "auth_gate",
+                        level = "WARN",
+                        detail = "outcome=NETWORK_ERROR skelMiss=false fails=${transition.account.authFailCount} " +
+                            "recheckMin=${transition.recheckDelayMinutes ?: 0} status=${transition.account.status.wireValue}",
+                        accountTag = DiagnosticLogStore.safeAccountTag(accountId),
                     )
-                }
-                AuthProbeOutcome.UNAUTHENTICATED -> {
-                    setRunResult(run, auth.detail ?: "延迟复判未检出登录态", ExecutionRequestPhase.FAILED)
-                    if (transition.shouldNotifyUrgent) {
-                        sendUrgentBoth(
-                            accountId, UrgentCategory.AUTH_EXPIRED, "抖音登录态已失效",
-                            "10 分钟延迟复判仍未检出登录态，请重新扫码登录。", transition.account,
-                        )
-                    } else if (transition.scheduleRecheckIn10Min) {
-                        val scheduler = ScheduleCoordinator(applicationContext, database)
+                    val scheduler = ScheduleCoordinator(applicationContext, database)
+                    if (deferNetworkRecheck) {
                         scheduler.rescheduleAll(now)
-                        scheduler.scheduleAuthRecheckIn10Minutes(now)
+                    } else {
+                        scheduler.enqueueNetworkRestoredCatchupWork()
                     }
+                    val msg = auth.detail ?: "网络异常，登录复检未完成"
+                    setRunResult(run, msg, ExecutionRequestPhase.FAILED, errorSummary = msg)
                 }
-                AuthProbeOutcome.NETWORK_ERROR ->
-                    setRunResult(run, auth.detail ?: "网络异常，登录复检未完成", ExecutionRequestPhase.FAILED)
             }
         }
     }
@@ -1617,15 +1747,16 @@ class ExecutionForegroundService : Service() {
         }
         updateProgressState(run, "正在执行单发测试…", 0, 1, ExecutionRunStage.AUTH)
         withRunSession(run) { session ->
-            val auth = executor.checkAuthAndIdentity(session = session, accountId = accountId)
+            val auth = checkAccountPage(session, account)
             checkRunOpen(run, session)
-            val transition = applyAuthProbeTransition(accountId, auth.outcome, System.currentTimeMillis())
+            val transition = applyAuthProbeTransition(
+                accountId = accountId,
+                outcome = auth.outcome,
+                nowEpochMs = System.currentTimeMillis(),
+                skeletonMissingDespiteSession = auth.skeletonMissingDespiteSession,
+            )
             if (auth.outcome != AuthProbeOutcome.AUTHENTICATED) {
-                val message = auth.detail ?: "登录态或网络检查未通过"
-                setRunResult(run, message, ExecutionRequestPhase.FAILED)
-                if (transition.shouldNotifyUrgent) {
-                    sendUrgentBoth(accountId, authUrgentCategory(auth.outcome), "登录校验未通过", message, transition.account)
-                }
+                handleAuthFailureTransition(run, transition, auth, scheduledOnly = false)
                 return@withRunSession
             }
             if (!verifySendIdentity(run, account, auth) || !checkBusinessDate(run, transition.account)) return@withRunSession
@@ -1754,6 +1885,21 @@ class ExecutionForegroundService : Service() {
             val finishedAt = System.currentTimeMillis()
             when (result) {
                 is ScanExecutionResult.Success -> {
+                    val auth = AccountSwitchGuard.requireComparableIdentity(
+                        account, AuthCheckResult(AuthProbeOutcome.AUTHENTICATED, result.selfUid, result.douyinNickname),
+                    )
+                    if (auth.outcome != AuthProbeOutcome.AUTHENTICATED) {
+                        scanDao.update(scan.copy(status = ScanRunStatus.FAILED, finishedAt = finishedAt))
+                        val transition = applyAuthProbeTransition(
+                            accountId, auth.outcome, finishedAt, auth.skeletonMissingDespiteSession,
+                        )
+                        handleAuthFailureTransition(run, transition, auth, scheduledOnly = false)
+                        return@runWithScanRecovery
+                    }
+                    if (!verifySendIdentity(run, account, auth)) {
+                        scanDao.update(scan.copy(status = ScanRunStatus.FAILED, finishedAt = finishedAt))
+                        return@runWithScanRecovery
+                    }
                     val evaluated = SparkDeteriorationDetector.evaluate(targets, result.snapshot.candidates, finishedAt)
                     val encoded = ScanReconciliationCodec.encode(result.snapshot)
                     database.withTransaction {
@@ -1773,9 +1919,6 @@ class ExecutionForegroundService : Service() {
                             ),
                         )
                         applyAuthProbeTransition(accountId, AuthProbeOutcome.AUTHENTICATED, finishedAt)
-                        if (result.selfUid != null || result.douyinNickname != null) {
-                            syncProbeIdentity(accountId, result.selfUid, result.douyinNickname, finishedAt)
-                        }
                     }
                     checkRunOpen(run)
                     syncOfficialSparkLitFromScan(accountId, account.timezone, targets, result.snapshot.candidates, finishedAt)
@@ -1800,11 +1943,21 @@ class ExecutionForegroundService : Service() {
                 }
                 is ScanExecutionResult.AuthOrGateFailure -> {
                     scanDao.update(scan.copy(status = ScanRunStatus.FAILED, finishedAt = finishedAt))
-                    val transition = applyAuthProbeTransition(accountId, result.outcome, finishedAt)
-                    setRunResult(run, result.detail, ExecutionRequestPhase.FAILED)
-                    if (transition.shouldNotifyUrgent) {
-                        sendUrgentBoth(accountId, authUrgentCategory(result.outcome), "扫描前登录校验未通过", result.detail, transition.account)
-                    }
+                    val transition = applyAuthProbeTransition(
+                        accountId = accountId,
+                        outcome = result.outcome,
+                        nowEpochMs = finishedAt,
+                        skeletonMissingDespiteSession = result.skeletonMissingDespiteSession,
+                    )
+                    handleAuthFailureTransition(
+                        run, transition,
+                        AuthCheckResult(
+                            outcome = result.outcome,
+                            detail = result.detail,
+                            skeletonMissingDespiteSession = result.skeletonMissingDespiteSession,
+                        ),
+                        scheduledOnly = false,
+                    )
                 }
                 is ScanExecutionResult.Error -> {
                     scanDao.update(scan.copy(status = ScanRunStatus.FAILED, finishedAt = finishedAt))
@@ -1814,9 +1967,6 @@ class ExecutionForegroundService : Service() {
         }
     }
 
-    private fun authUrgentCategory(outcome: AuthProbeOutcome): UrgentCategory =
-        if (outcome == AuthProbeOutcome.VERIFICATION_REQUIRED) UrgentCategory.VERIFICATION_REQUIRED else UrgentCategory.AUTH_EXPIRED
-
     private suspend fun runSingleIdentityRepairCommand(run: ActiveRun, targetId: String) {
         val accountId = run.accountId
         val target = database.targetDao().getById(targetId)
@@ -1825,13 +1975,15 @@ class ExecutionForegroundService : Service() {
             return
         }
         updateProgressState(run, "正在补采目标身份…", 0, 1, ExecutionRunStage.LOCATING)
+        val account = database.accountDao().getAccount(accountId) ?: return
         withRunSession(run) { session ->
-            val auth = executor.checkAuthAndIdentity(session = session, accountId = accountId)
+            val auth = checkAccountPage(session, account)
             checkRunOpen(run, session)
             if (auth.outcome != AuthProbeOutcome.AUTHENTICATED) {
                 setRunResult(run, auth.detail ?: "当前未登录，无法补采身份", ExecutionRequestPhase.FAILED)
                 return@withRunSession
             }
+            if (!verifySendIdentity(run, account, auth)) return@withRunSession
             val repair = executor.repairTargetIdentityInSession(session, target)
             checkRunOpen(run, session)
             if (repair.repaired) {
@@ -2285,6 +2437,7 @@ class ExecutionForegroundService : Service() {
                         summaryDetail = execResult.summaryDetail,
                         updatedAt = doneMs,
                         inputMethodUsed = execResult.inputMethodUsed,
+                        errorCode = execResult.attemptErrorCode(session.webViewVersion),
                     )
                 }
                 if (won) {

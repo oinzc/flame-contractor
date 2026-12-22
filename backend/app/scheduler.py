@@ -102,6 +102,7 @@ SCHEDULER_ALWAYS_SEND_SETTING_KEY = "scheduler.scheduled_always_send"
 SCHEDULER_SKIP_OFFICIAL_LIT_SETTING_KEY = "scheduler.skip_official_lit_today"
 SCHEDULER_FIXED_GRACE_SETTING_KEY = "scheduler.fixed_time_grace_minutes"
 NOTIFICATIONS_BARK_URL_SETTING_KEY = "notifications.bark_url"
+BARK_ALERTS_SETTING_KEY = "notifications.bark_alerts_enabled"
 
 _RECOVERABLE = (ScheduleStatus.PENDING, ScheduleStatus.FAILED)
 _ACTIVE_SCHEDULES = (ScheduleStatus.LEASED, ScheduleStatus.SENDING)
@@ -199,6 +200,7 @@ class Scheduler:
         self._auto_scan_auth_retry_minutes = max(1, int(auto_scan_auth_retry_minutes))
         self._max_concurrent_auto_scans = max(1, int(max_concurrent_auto_scans))
         self._notifier = notifier or NullNotifier()
+        self._bark_alerts_enabled = True
         raw_env_bark = (
             getattr(settings, "bark_url", None)
             or getattr(self._notifier, "base_url", None)
@@ -312,6 +314,21 @@ class Scheduler:
     def bark_source(self) -> str:
         return self._bark_source
 
+    @property
+    def bark_alerts_enabled(self) -> bool:
+        return self._bark_alerts_enabled
+
+    def _apply_bark_alerts(self, enabled: bool) -> None:
+        self._bark_alerts_enabled = enabled
+        if hasattr(self._notifier, "alerts_enabled"):
+            self._notifier.alerts_enabled = enabled
+
+    def update_bark_alerts(self, enabled: bool) -> None:
+        with Session(self._engine) as session:
+            session.merge(AppSetting(key=BARK_ALERTS_SETTING_KEY, value="1" if enabled else "0"))
+            session.commit()
+        self._apply_bark_alerts(enabled)
+
     def _apply_bark_url(self, effective_url: str | None, source: str) -> None:
         self._effective_bark_url = effective_url
         self._bark_source = source
@@ -354,7 +371,10 @@ class Scheduler:
     async def send_test_notification(self) -> tuple[bool, str]:
         """触发一条连通性测试推送，返回 (ok, 脱敏说明)。"""
         title = "Flame Contractor 连通性测试"
-        content = "Bark 推送通道正常，登录异常、待复核与好友火花告急将推送至此设备。"
+        content = "Bark 推送通道正常。" + (
+            "登录异常、待复核与好友火花告急将推送至此设备。"
+            if self.bark_alerts_enabled else "异常与待复核提醒当前已关闭。"
+        )
         probe = getattr(self._notifier, "probe", None)
         if callable(probe):
             return await probe(title, content, "active")
@@ -417,6 +437,8 @@ class Scheduler:
                     <= FIXED_TIME_GRACE_MINUTES_MAX
                 ):
                     self._fixed_time_grace_minutes = persisted_grace
+            alerts = session.get(AppSetting, BARK_ALERTS_SETTING_KEY)
+            self._apply_bark_alerts(alerts is None or alerts.value != "0")
             bark_setting = session.get(
                 AppSetting,
                 NOTIFICATIONS_BARK_URL_SETTING_KEY,

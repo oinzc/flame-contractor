@@ -168,6 +168,11 @@ function downloadBlob(blob: Blob, filename: string) {
   }
 }
 
+export function statsUrl(endpoint: 'summary' | 'export.csv', accountId?: string) {
+  const path = `/api/stats/${endpoint}`
+  return accountId === undefined ? path : `${path}?${new URLSearchParams({ accountId })}`
+}
+
 export function normalizeStatsSummary(raw: Record<string, unknown>): import('./types').StatsSummary {
   const windowDays =
     typeof raw.windowDays === 'number'
@@ -182,6 +187,7 @@ export function normalizeStatsSummary(raw: Record<string, unknown>): import('./t
     bestSuccessStreak: typeof raw.bestSuccessStreak === 'number' ? raw.bestSuccessStreak : 0,
     totalJobs: typeof raw.totalJobs === 'number' ? raw.totalJobs : 0,
     succeededJobs: typeof raw.succeededJobs === 'number' ? raw.succeededJobs : 0,
+    cumulativeSuccesses: typeof raw.cumulativeSuccesses === 'number' ? raw.cumulativeSuccesses : null,
     successRate: typeof raw.successRate === 'number' ? raw.successRate : null,
   }
 }
@@ -463,10 +469,10 @@ export const api = {
     request<import('./types').NotificationTestResult>('/api/scheduler/test-notification', {
       method: 'POST', timeoutMs: null,
     }),
-  statsSummary: (options?: RequestOptions) =>
-    request<Record<string, unknown>>('/api/stats/summary', options).then(normalizeStatsSummary),
-  downloadStatsCsv: async () => {
-    const blob = await requestResponse('/api/stats/export.csv', (response) => response.blob(),
+  statsSummary: (accountId?: string, options?: RequestOptions) =>
+    request<Record<string, unknown>>(statsUrl('summary', accountId), options).then(normalizeStatsSummary),
+  downloadStatsCsv: async (accountId?: string) => {
+    const blob = await requestResponse(statsUrl('export.csv', accountId), (response) => response.blob(),
       { timeoutMs: null }, '统计 CSV 导出失败')
     downloadBlob(blob, `flame-jobs-${new Date().toISOString().slice(0, 10)}.csv`)
   },

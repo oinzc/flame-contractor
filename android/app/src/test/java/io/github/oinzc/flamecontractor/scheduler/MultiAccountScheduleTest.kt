@@ -49,6 +49,57 @@ import org.junit.Test
 
 class MultiAccountScheduleTest {
 
+    @Test fun networkRestoredDispatchOnlyBypassesBackoffForSameDayAndPhysicallyOfflineAccount() = runTest {
+        val targets = FakeTargetDao()
+        val jobs = FakeSendJobDao()
+        val scans = FakeScanRunDao()
+        val previousDay = "2026-12-10"
+        val physical = account("physical", sendTimeHhmm = "05:00")
+        val web = account("web", sendTimeHhmm = "05:00")
+        val physicalFriend = target("physical-friend", physical.id)
+        val webFriend = target("web-friend", web.id)
+        targets.upsert(physicalFriend)
+        targets.upsert(webFriend)
+        val store = AccountNetworkDeferStore()
+        val reconnect = instantAt("2026-12-10T07:19:00")
+        val physicalProof = OfflineTargetProof.fromSchedule(
+            DailySchedulePlanner.computeTargetDueTime(
+                java.time.LocalDate.parse(previousDay),
+                physical,
+                physicalFriend,
+                DailySchedulePlanner.resolveZoneId(physical.timezone),
+            ),
+        )
+        val webProof = OfflineTargetProof.fromSchedule(
+            DailySchedulePlanner.computeTargetDueTime(
+                java.time.LocalDate.parse(previousDay),
+                web,
+                webFriend,
+                DailySchedulePlanner.resolveZoneId(web.timezone),
+            ),
+        )
+        store.recordScheduledNetworkDefer(
+            previousDay, physical.id, mapOf("physical-friend" to physicalProof), reconnect.minusSeconds(60).toEpochMilli(),
+        )
+        store.recordScheduledNetworkDefer(
+            previousDay, web.id, mapOf("web-friend" to webProof), reconnect.minusSeconds(60).toEpochMilli(),
+            waitingForConnectivity = false,
+        )
+        suspend fun evaluate(account: AccountEntity, now: Instant, restored: Boolean) =
+            MultiAccountSchedulePlanner.evaluateAccount(
+                account, targets, jobs, scans, now,
+                accountNetworkDeferStore = store, networkRestored = restored,
+            ).evaluation
+        assertTrue(evaluate(physical, reconnect, false).dueTargets.isEmpty())
+        assertTrue(evaluate(physical, reconnect, true).dueTargets.single().isOfflineCatchup)
+        assertTrue(evaluate(web, reconnect, true).dueTargets.isEmpty())
+        val tomorrow = evaluate(physical, instantAt("2026-12-11T00:01:00"), true)
+        assertTrue(tomorrow.dueTargets.isEmpty())
+        assertFalse(tomorrow.pendingTargets.single().isOfflineCatchup)
+        assertEquals(instantAt("2026-12-11T05:00:00"), tomorrow.nextWakeAt)
+        assertTrue(jobs.listJobsForDate(physical.id, previousDay).isEmpty())
+    }
+
     @Test fun nextScheduledWakeIsScopedToRequestedHealthyEnabledAccount() = runTest {
         val accounts = FakeAccountDao()
         val targets = FakeTargetDao()
@@ -531,6 +582,15 @@ class MultiAccountScheduleTest {
         accountDao.upsert(account(id = "acct-disabled", enabled = false))
         targetDao.upsert(target(id = "t-dis", accountId = "acct-disabled", sendTimeHhmm = "20:00"))
 
+        // 慢加载账号独立复查，不能吞掉别的账号的发送、登录复查或自动扫描。
+        for (id in listOf("page-now", "page-later")) {
+            val due = if (id == "page-now") now else now.plusSeconds(720)
+            accountDao.upsert(account(id = id, autoScanEnabled = true).copy(
+                pageLoadFailures = 2, pageRecheckAt = due.toEpochMilli(),
+            ))
+            targetDao.upsert(target(id = "t-$id", accountId = id, sendTimeHhmm = "20:00"))
+        }
+
         val aggregation = MultiAccountSchedulePlanner.evaluateAllAccounts(
             accountDao = accountDao,
             targetDao = targetDao,
@@ -542,7 +602,10 @@ class MultiAccountScheduleTest {
         val actionsByAccount = aggregation.dispatchPlans.associate {
             it.snapshot.accountId to it.action
         }
-        assertEquals(4, actionsByAccount.size)
+        assertEquals(5, actionsByAccount.size)
+        assertEquals(ExecutionDispatchContract.ACTION_AUTH_RECHECK, actionsByAccount["page-now"])
+        assertFalse(actionsByAccount.containsKey("page-later"))
+        assertEquals(now.plusSeconds(720), aggregation.earliestNextWakeAt)
         assertEquals(ExecutionDispatchContract.ACTION_RUN_SCHEDULED, actionsByAccount[DEFAULT_ACCOUNT_ID])
         assertEquals(ExecutionDispatchContract.ACTION_RUN_SCHEDULED, actionsByAccount["acct-send"])
         assertEquals(ExecutionDispatchContract.ACTION_AUTH_RECHECK, actionsByAccount["acct-recheck"])

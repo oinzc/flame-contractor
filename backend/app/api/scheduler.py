@@ -72,6 +72,7 @@ def _scheduler_read(
         ),
         fixed_time_grace_minutes=getattr(scheduler, "fixed_time_grace_minutes", 30),
         bark_configured=bool(getattr(scheduler, "notifier_enabled", False)),
+        bark_alerts_enabled=getattr(scheduler, "bark_alerts_enabled", True),
         bark_masked_url=getattr(scheduler, "bark_masked_url", None),
         bark_source=getattr(scheduler, "bark_source", "none"),
         browser_runtime=BrowserRuntimeRead(
@@ -100,16 +101,18 @@ def update_scheduler_settings(
     """按需更新调度与通知设置：只应用请求里显式给出的字段。"""
     scheduler = request.app.state.scheduler
     provided = payload.model_fields_set
+    if {"bark_url", "bark_alerts_enabled"} & provided and not user.is_superuser:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="仅平台管理员可修改全局 Bark 推送设置",
+        )
     if "bark_url" in provided:
-        if not user.is_superuser:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="仅平台管理员可修改全局 Bark 推送地址",
-            )
         try:
             scheduler.update_bark_url(payload.bark_url)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if payload.bark_alerts_enabled is not None:
+        scheduler.update_bark_alerts(payload.bark_alerts_enabled)
     if "auto_scan_interval_hours" in provided:
         scheduler.update_auto_scan_interval(payload.auto_scan_interval_hours)
     if "scheduled_always_send" in provided:

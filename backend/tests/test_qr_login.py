@@ -823,7 +823,11 @@ def test_verification_js_dom_behavior_via_node_harness():
         return text[i:j]
 
     py_helper = _between(py_src, '_VERIFY_ROOT_HELPER_JS = """', '"""')
-    kt_dom_helpers = _between(kt_src, 'private const val DOM_HELPERS_JS = """', '"""')
+    # 直接读取 Kotlin 源码时，需和编译器一样先展开 DOM 脚本引用的可见性函数。
+    kt_visibility_helpers = _between(kt_src, 'private const val VISIBILITY_HELPERS_JS = """', '"""')
+    kt_dom_helpers = _between(kt_src, 'private const val DOM_HELPERS_JS = """', '"""').replace(
+        "$VISIBILITY_HELPERS_JS", kt_visibility_helpers
+    )
     kt_ver_helpers = _between(kt_src, 'private const val VERIFICATION_DOM_HELPERS_JS = """', '"""')
     kt_submit_body = _between(kt_src, 'fun buildClickVerificationSubmitJs(): String = """', '""".trimIndent()')
     kt_submit_js = kt_submit_body.replace("$DOM_HELPERS_JS", kt_dom_helpers).replace(

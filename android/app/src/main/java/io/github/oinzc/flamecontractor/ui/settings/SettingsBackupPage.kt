@@ -50,6 +50,7 @@ import io.github.oinzc.flamecontractor.ui.components.FlameSubpageScaffold
 import io.github.oinzc.flamecontractor.ui.components.FlameTone
 import io.github.oinzc.flamecontractor.ui.shell.SettingsSection
 import io.github.oinzc.flamecontractor.ui.theme.FlameThemeTokens
+import io.github.oinzc.flamecontractor.ui.theme.liquidglass.LiquidGlassSlideToConfirm
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -61,7 +62,7 @@ internal fun SettingsBackupPage(
     onLaunchBackupImport: () -> Unit,
     onSelectBackupAccount: (String) -> Unit,
     onIncludeBackupHistoryChanged: (Boolean) -> Unit,
-    onConfirmImportBackup: () -> Unit,
+    onConfirmImportBackup: (String, Boolean) -> Unit,
     onDismissBackupPreview: () -> Unit,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
@@ -278,7 +279,7 @@ internal fun BackupImportPreviewSheet(
     isImporting: Boolean,
     onSelectAccount: (String) -> Unit,
     onIncludeHistoryChanged: (Boolean) -> Unit,
-    onConfirm: () -> Unit,
+    onConfirm: (String, Boolean) -> Unit,
     onDismiss: () -> Unit,
 ) {
     val palette = FlameThemeTokens.palette
@@ -486,11 +487,20 @@ internal fun BackupImportPreviewSheet(
         Spacer(modifier = Modifier.height(14.dp))
 
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            FlameSheetActionRow(
-                text = if (isImporting) "正在导入…" else "确认导入",
-                primary = true,
+            val confirmKey = Pair(selectedAccountId, includeHistory)
+            val latestIsImporting = androidx.compose.runtime.rememberUpdatedState(isImporting)
+            LiquidGlassSlideToConfirm(
+                label = if (isImporting) "正在导入…" else "右滑确认导入备份",
+                confirmedLabel = "正在合并导入配置…",
                 enabled = !isImporting && selectedAccountId != null,
-                onClick = onConfirm,
+                leadingIcon = Icons.Outlined.Download,
+                resetKey = confirmKey,
+                onConfirmed = {
+                    val boundAccountId = confirmKey.first
+                    if (!latestIsImporting.value && boundAccountId != null) {
+                        onConfirm(boundAccountId, confirmKey.second)
+                    }
+                },
             )
             FlameSheetActionRow(
                 text = "取消",

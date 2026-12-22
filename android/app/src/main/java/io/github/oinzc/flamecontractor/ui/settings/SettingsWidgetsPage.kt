@@ -428,13 +428,12 @@ internal fun SettingsWidgetsPage(
                                 color = palette.inkSecondary,
                             )
                         }
-                        Switch(
+                        io.github.oinzc.flamecontractor.ui.theme.liquidglass.LiquidGlassSwitch(
                             checked = widgetPrefs.hideFriendNames,
                             onCheckedChange = { hide ->
                                 widgetPrefsStore.setHideFriendNames(hide)
                                 FlameStatusWidgetUpdater.requestUpdateAll(context)
                             },
-                            colors = settingsSwitchColors(),
                         )
                     }
                 }

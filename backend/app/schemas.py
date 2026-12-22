@@ -68,6 +68,7 @@ class JobsCleanupRead(APIBase):
     protected_review_count: int
     protected_active_count: int
     cleaned_screenshots: int
+    estimated_screenshots: int = 0
 
 
 # ---------------------------------------------------------------- account
@@ -719,6 +720,7 @@ class SchedulerSettingsPatch(APIBase):
     )
     # 传入非空 URL 或 Bark curl 示例时提取规范化后写入；传入空字符串清空页面配置（有环境变量则回退 env）。
     bark_url: str | None = Field(default=None, max_length=2048)
+    bark_alerts_enabled: bool | None = None
 
 
 class SchedulerStatusRead(APIBase):
@@ -731,6 +733,7 @@ class SchedulerStatusRead(APIBase):
     scheduled_skip_official_lit_today: bool = False
     fixed_time_grace_minutes: int
     bark_configured: bool = False
+    bark_alerts_enabled: bool = True
     bark_masked_url: str | None = None
     bark_source: Literal["settings", "env", "none"] = "none"
     browser_runtime: BrowserRuntimeRead | None = None

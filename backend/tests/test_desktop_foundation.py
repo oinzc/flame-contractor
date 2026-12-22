@@ -206,6 +206,17 @@ def test_bark_url_editable_in_settings_persists_masks_and_excludes_backup(tmp_pa
         )
         assert denied.status_code == 403
 
+        denied_alerts = client.patch(
+            "/api/scheduler/settings", headers=guest_headers, json={"barkAlertsEnabled": False}
+        )
+        assert denied_alerts.status_code == 403
+        initial = client.get("/api/scheduler", headers=admin_headers).json()
+        assert initial["barkAlertsEnabled"] is True
+        disabled = client.patch(
+            "/api/scheduler/settings", headers=admin_headers, json={"barkAlertsEnabled": False}
+        )
+        assert disabled.json()["barkAlertsEnabled"] is False
+
         # 初始未配置
         st0 = client.get("/api/scheduler", headers=admin_headers).json()
         assert st0["barkConfigured"] is False
@@ -269,6 +280,7 @@ def test_bark_url_editable_in_settings_persists_masks_and_excludes_backup(tmp_pa
         headers2 = {"Authorization": f"Bearer {login2.json()['token']}"}
         st_reloaded = client2.get("/api/scheduler", headers=headers2).json()
         assert st_reloaded["barkConfigured"] is True
+        assert st_reloaded["barkAlertsEnabled"] is False
         assert st_reloaded["barkSource"] == "settings"
         assert st_reloaded["barkMaskedUrl"] == "https://api.day.app/****9876"
 

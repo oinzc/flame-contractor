@@ -8,7 +8,7 @@ plugins {
 }
 
 val requestedVersionCode = (project.findProperty("versionCode") as String?)?.toIntOrNull() ?: 1
-val requestedVersionName = (project.findProperty("versionName") as String?)?.takeIf { it.isNotBlank() } ?: "0.11.1-dev"
+val requestedVersionName = (project.findProperty("versionName") as String?)?.takeIf { it.isNotBlank() } ?: "0.12.3-dev"
 
 val localProps = Properties().apply {
     val propsFile = rootProject.file("local.properties")
@@ -56,6 +56,7 @@ android {
         applicationId = "io.github.oinzc.flamecontractor"
         minSdk = 26
         targetSdk = 35
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         versionCode = requestedVersionCode
         versionName = requestedVersionName
         buildConfigField("String", "FEEDBACK_ENDPOINT", "\"$escapedFeedbackEndpoint\"")
@@ -168,6 +169,7 @@ dependencies {
     implementation(libs.androidx.compose.material3)
     implementation(libs.androidx.compose.material.icons.extended)
     debugImplementation(libs.androidx.compose.ui.tooling)
+    debugImplementation(libs.androidx.compose.ui.test.manifest)
 
     implementation(libs.androidx.room.runtime)
     implementation(libs.androidx.room.ktx)
@@ -178,6 +180,10 @@ dependencies {
     implementation(libs.kotlinx.coroutines.android)
 
     testImplementation(libs.junit)
+    androidTestImplementation(libs.androidx.test.runner)
+    androidTestImplementation(platform(libs.androidx.compose.bom))
+    androidTestImplementation(libs.androidx.compose.ui.test.junit4)
+    androidTestImplementation(libs.junit)
     testImplementation(libs.kotlinx.coroutines.test)
     testImplementation(libs.okhttp.mockwebserver)
     testImplementation(libs.androidx.room.testing)

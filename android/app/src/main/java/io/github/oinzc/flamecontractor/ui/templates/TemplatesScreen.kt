@@ -1252,7 +1252,7 @@ private fun TemplateGalleryCard(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
-                        Switch(
+                        io.github.oinzc.flamecontractor.ui.theme.liquidglass.LiquidGlassSwitch(
                             checked = tpl.enabled,
                             onCheckedChange = onToggleEnabled,
                         )
@@ -1650,7 +1650,7 @@ private fun TemplateLivePreviewPanel(
                         )
                     }
 
-                    Switch(
+                    io.github.oinzc.flamecontractor.ui.theme.liquidglass.LiquidGlassSwitch(
                         checked = tpl.enabled,
                         onCheckedChange = { enabled -> onToggleEnabled(tpl, enabled) },
                     )
@@ -1917,7 +1917,7 @@ private fun TemplateListItemRow(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(2.dp),
             ) {
-                Switch(
+                io.github.oinzc.flamecontractor.ui.theme.liquidglass.LiquidGlassSwitch(
                     checked = tpl.enabled,
                     onCheckedChange = onToggleEnabled,
                 )

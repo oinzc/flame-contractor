@@ -47,6 +47,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -154,6 +155,13 @@ class ScanReconcileViewModelTest {
 
         override suspend fun insertTarget(target: ContractTargetEntity) {
             targetsState.value = targetsState.value + target
+        }
+
+        override suspend fun setTargetEnabled(target: ContractTargetEntity, enabled: Boolean, nowMs: Long): Boolean {
+            val latest = targetsState.value.firstOrNull { it.id == target.id } ?: return false
+            if (!latest.canChangeEnabledFrom(target)) return false
+            updateTarget(latest.copy(enabled = enabled, updatedAt = nowMs))
+            return true
         }
 
         override suspend fun updateTarget(target: ContractTargetEntity) {
@@ -332,6 +340,46 @@ class ScanReconcileViewModelTest {
         preselected = false,
         sparkLitToday = sparkLitToday,
     )
+
+    @Test
+    fun quickSwitchPreservesNewStreakAndRejectsOtherAccountDeletedAndDuplicateClicks() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val repo = FakeTargetsRepository()
+        val scheduler = FakeScheduleGateway()
+        val original = ContractTargetEntity(nicknameSnapshot = "好友甲", streakDays = 5)
+        val latest = original.copy(streakDays = 8, templateId = "new-template")
+        val other = original.copy(id = "other", accountId = "other-account")
+        val deleted = original.copy(id = "deleted", deletedAt = 123L)
+        repo.targetsState.value = listOf(latest, other, deleted)
+        var selected = DEFAULT_ACCOUNT_ID
+        val vm = TargetsViewModel(
+            repository = repo,
+            executionGateway = FakeExecutionGateway(),
+            scheduleGateway = scheduler,
+            ioDispatcher = dispatcher,
+            externalScope = backgroundScope,
+            currentAccountId = { selected },
+        )
+        vm.toggleTargetEnabled(other, false)
+        vm.toggleTargetEnabled(deleted.copy(deletedAt = null), false)
+        vm.toggleTargetEnabled(original, false)
+        vm.toggleTargetEnabled(original, false)
+        runCurrent()
+        val paused = repo.targetsState.value.first()
+        assertEquals(latest.copy(enabled = false, updatedAt = paused.updatedAt), paused)
+        assertEquals(listOf(other, deleted), repo.targetsState.value.drop(1))
+        assertEquals(1, scheduler.rescheduleCount)
+
+        vm.toggleTargetEnabled(paused, true)
+        selected = other.accountId
+        runCurrent()
+        assertFalse(repo.targetsState.value.first().enabled)
+        selected = DEFAULT_ACCOUNT_ID
+        vm.toggleTargetEnabled(paused, true)
+        runCurrent()
+        assertTrue(repo.targetsState.value.first().enabled)
+        assertEquals(2, scheduler.rescheduleCount)
+    }
 
     @Test
     fun sortsOfficialSparksBeforeNonSparksAndPreselectsUnimportedValidOnesOnce() = runTest {
