@@ -19,6 +19,7 @@ import kotlinx.coroutines.flow.asStateFlow
  */
 class FeedbackThreadStore(
     private val storage: FeedbackDraftStorage,
+    private val onThreadRemoved: (Int) -> Unit = {},
     private val clockMs: () -> Long = { System.currentTimeMillis() },
 ) {
     private val lock = Any()
@@ -276,6 +277,10 @@ class FeedbackThreadStore(
         storage.edit {
             putString(KEY_THREADS_JSON, encoded)
         }
+        // 主动移除或超出本机保存上限时，同时丢弃该工单的私有追评草稿。
+        val retained = sorted.mapTo(mutableSetOf()) { it.issueNumber }
+        _threads.value.filter { it.issueNumber > 0 && it.issueNumber !in retained }
+            .forEach { onThreadRemoved(it.issueNumber) }
         _threads.value = sorted
         _unreadCount.value = countUnread(sorted)
     }
@@ -295,7 +300,10 @@ class FeedbackThreadStore(
         fun fromContext(context: Context): FeedbackThreadStore {
             val appCtx = context.applicationContext ?: context
             val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            return FeedbackThreadStore(SharedPreferencesFeedbackDraftStorage(prefs))
+            return FeedbackThreadStore(
+                storage = SharedPreferencesFeedbackDraftStorage(prefs),
+                onThreadRemoved = { FeedbackDraftStore.forReply(appCtx, it).clearDraftAsync() },
+            )
         }
 
         private fun countUnread(list: List<LocalFeedbackThread>): Int =

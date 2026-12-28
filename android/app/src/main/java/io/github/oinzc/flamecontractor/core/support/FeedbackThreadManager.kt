@@ -124,7 +124,8 @@ class FeedbackThreadManager(
         val local = store.findThread(issueNumber)
         val token = local?.threadToken?.takeIf { it.isNotBlank() }
             ?: return FeedbackCommentPostResult.Failure("当前工单为只读查看模式，无法在此设备追评", retryable = false)
-        val result = submitter.postComment(
+        // 提交结果直接交给编辑器清理草稿，刷新时间线由页面的 onReplyPosted 触发。
+        return submitter.postComment(
             issueNumber = issueNumber,
             threadToken = token,
             content = content,
@@ -132,11 +133,6 @@ class FeedbackThreadManager(
             images = images,
             client = "android",
         )
-        if (result is FeedbackCommentPostResult.Success) {
-            // 追评发送成功后顺手同步一次详情保持时间线与计数一致
-            fetchDetail(issueNumber = issueNumber, readonlyFallback = false, markAsRead = true)
-        }
-        return result
     }
 
     fun markRead(issueNumber: Int) {
