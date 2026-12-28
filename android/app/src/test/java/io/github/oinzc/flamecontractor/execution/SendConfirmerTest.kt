@@ -7,215 +7,92 @@ import org.junit.Test
 class SendConfirmerTest {
 
     @Test
-    fun returnsRetryableWhenFailureMarkerAppears() {
-        val tracker = TextConfirmTracker()
-
-        assertEquals(
-            ConfirmOutcome.CONFIRMING_PENDING,
-            tracker.evaluateTextPoll(
-                failureMarkerHit = false,
-                outgoingTextMatched = false,
-                editorEmpty = true,
-                timedOut = false,
-            ),
-        )
-        assertEquals(
-            ConfirmOutcome.RETRYABLE_FAILURE,
-            tracker.evaluateTextPoll(
-                failureMarkerHit = true,
-                outgoingTextMatched = true,
-                editorEmpty = true,
-                timedOut = true,
-            ),
-        )
-
-        val before = SendConfirmer.toMultiset(listOf("t1\u001fimgA\u001f"))
-        val after = SendConfirmer.toMultiset(listOf("t1\u001fimgA\u001f", "t2\u001fimgB\u001f"))
-        assertEquals(
-            ConfirmOutcome.RETRYABLE_FAILURE,
-            SendConfirmer.evaluateStickerPoll(
-                failureMarkerHit = true,
-                before = before,
-                after = after,
-                timedOut = false,
-            ),
-        )
+    fun emptyEditorAloneNeverConfirmsEvenWhenClickReturnsOrTimesOut() = runTest {
+        for (click in listOf(mapOf("clicked" to true), null)) {
+            var now = 0L
+            val result = SendConfirmer.confirmTextAfterClick(
+                clickResult = click,
+                clockMs = { now },
+                delayFn = { now += it },
+            ) { TextPollSample(failureMarkerHit = false, outgoingTextMatched = false, editorEmpty = true) }
+            assertEquals(ConfirmOutcome.UNKNOWN_REQUIRES_REVIEW, result)
+            assertEquals(SendConfirmer.DEFAULT_CONFIRM_TIMEOUT_MS, now)
+        }
     }
 
     @Test
-    fun requires3ConsecutiveClearedPollsForSucceeded() {
+    fun stableOutgoingBubbleAndClearedEditorMustCoexist() {
         val tracker = TextConfirmTracker()
+        fun poll(bubble: Boolean = true, empty: Boolean = true) =
+            tracker.evaluateTextPoll(false, bubble, empty, timedOut = false)
 
-        assertEquals(
-            ConfirmOutcome.CONFIRMING_PENDING,
-            tracker.evaluateTextPoll(
-                failureMarkerHit = false,
-                outgoingTextMatched = false,
-                editorEmpty = true,
-                timedOut = false,
-            ),
-        )
-        assertEquals(1, tracker.consecutiveEmptyPolls)
-
-        assertEquals(
-            ConfirmOutcome.CONFIRMING_PENDING,
-            tracker.evaluateTextPoll(
-                failureMarkerHit = false,
-                outgoingTextMatched = false,
-                editorEmpty = true,
-                timedOut = false,
-            ),
-        )
-        assertEquals(2, tracker.consecutiveEmptyPolls)
-
-        // 中途编辑器恢复非空时必须清零计数，重新累计满 3 次才判成功
-        assertEquals(
-            ConfirmOutcome.CONFIRMING_PENDING,
-            tracker.evaluateTextPoll(
-                failureMarkerHit = false,
-                outgoingTextMatched = false,
-                editorEmpty = false,
-                timedOut = false,
-            ),
-        )
-        assertEquals(0, tracker.consecutiveEmptyPolls)
-
-        assertEquals(
-            ConfirmOutcome.CONFIRMING_PENDING,
-            tracker.evaluateTextPoll(
-                failureMarkerHit = false,
-                outgoingTextMatched = false,
-                editorEmpty = true,
-                timedOut = false,
-            ),
-        )
-        assertEquals(
-            ConfirmOutcome.CONFIRMING_PENDING,
-            tracker.evaluateTextPoll(
-                failureMarkerHit = false,
-                outgoingTextMatched = false,
-                editorEmpty = true,
-                timedOut = false,
-            ),
-        )
-        assertEquals(
-            ConfirmOutcome.SUCCEEDED,
-            tracker.evaluateTextPoll(
-                failureMarkerHit = false,
-                outgoingTextMatched = false,
-                editorEmpty = true,
-                timedOut = false,
-            ),
-        )
-        assertEquals(SendConfirmer.REQUIRED_CONSECUTIVE_EMPTY_POLLS, tracker.consecutiveEmptyPolls)
+        repeat(3) { assertEquals(ConfirmOutcome.CONFIRMING_PENDING, poll()) }
+        assertEquals(ConfirmOutcome.CONFIRMING_PENDING, poll(bubble = false))
+        repeat(3) { assertEquals(ConfirmOutcome.CONFIRMING_PENDING, poll()) }
+        assertEquals(ConfirmOutcome.CONFIRMING_PENDING, poll(empty = false))
+        repeat(3) { assertEquals(ConfirmOutcome.CONFIRMING_PENDING, poll()) }
+        assertEquals(ConfirmOutcome.SUCCEEDED, poll())
     }
 
     @Test
-    fun recognizesOutgoingTextBubbleImmediatelyWithoutWaiting3EmptyPolls() {
-        val tracker = TextConfirmTracker()
+    fun delayedFailureAfterOptimisticBubbleNeverTriggersAutomaticResend() = runTest {
+        var polls = 0
+        val result = SendConfirmer.confirmTextAfterClick(
+            clickResult = mapOf("clicked" to true),
+            clockMs = { polls * 500L },
+            delayFn = {},
+        ) {
+            polls++
+            TextPollSample(failureMarkerHit = polls == 4, outgoingTextMatched = true, editorEmpty = true)
+        }
+        assertEquals(ConfirmOutcome.UNKNOWN_REQUIRES_REVIEW, result)
+        assertEquals(4, polls)
+    }
 
-        val outcome = tracker.evaluateTextPoll(
-            failureMarkerHit = false,
-            outgoingTextMatched = true,
-            editorEmpty = false,
-            timedOut = false,
-        )
-
-        assertEquals(ConfirmOutcome.SUCCEEDED, outcome)
+    @Test
+    fun stickerMustStaySettledAndDelayedFailureCannotRetry() = runTest {
+        suspend fun confirm(vararg polls: StickerPollSample): ConfirmOutcome {
+            var index = 0
+            var now = 0L
+            val interval = SendConfirmer.DEFAULT_POLL_INTERVAL_MS
+            val outcome = SendConfirmer.confirmStickerAfterClick(
+                clickResult = mapOf("clicked" to true),
+                beforeMultiset = mapOf("old.png" to 1),
+                timeoutMs = interval * (polls.size - 1),
+                clockMs = { now },
+                delayFn = { now += it },
+            ) { polls[index++] }
+            assertEquals(polls.size, index)
+            return outcome
+        }
+        val shown = StickerPollSample(false, mapOf("heart.png" to 1))
+        val another = StickerPollSample(false, mapOf("wave.png" to 1))
+        val pending = shown.copy(pending = true)
+        val failed = shown.copy(failureMarkerHit = true)
+        val missing = StickerPollSample(false, emptyMap())
+        assertEquals(ConfirmOutcome.UNKNOWN_REQUIRES_REVIEW, confirm(shown, shown, failed))
+        assertEquals(ConfirmOutcome.UNKNOWN_REQUIRES_REVIEW, confirm(shown, shown, shown, missing))
+        assertEquals(ConfirmOutcome.UNKNOWN_REQUIRES_REVIEW, confirm(shown, shown, shown, another))
+        assertEquals(ConfirmOutcome.UNKNOWN_REQUIRES_REVIEW, confirm(shown, shown, pending, shown))
+        assertEquals(ConfirmOutcome.SUCCEEDED, confirm(pending, shown, shown, shown, shown))
     }
 
     @Test
     fun returnsUnknownRequiresReviewOnTimeoutWithoutRetrying() {
         val tracker = TextConfirmTracker()
-
-        assertEquals(
-            ConfirmOutcome.CONFIRMING_PENDING,
-            tracker.evaluateTextPoll(
-                failureMarkerHit = false,
-                outgoingTextMatched = false,
-                editorEmpty = true,
-                timedOut = false,
-            ),
-        )
-        assertEquals(
-            ConfirmOutcome.CONFIRMING_PENDING,
-            tracker.evaluateTextPoll(
-                failureMarkerHit = false,
-                outgoingTextMatched = false,
-                editorEmpty = true,
-                timedOut = false,
-            ),
-        )
-        // 仅两次清空即超时，且没有 outgoing 气泡证据时必须转人工复核
-        assertEquals(
-            ConfirmOutcome.UNKNOWN_REQUIRES_REVIEW,
-            tracker.evaluateTextPoll(
-                failureMarkerHit = false,
-                outgoingTextMatched = false,
-                editorEmpty = false,
-                timedOut = true,
-            ),
-        )
-
-        val before = SendConfirmer.toMultiset(listOf("10:00\u001fsticker:a.png\u001f"))
-        val after = SendConfirmer.toMultiset(listOf("10:00\u001fsticker:a.png\u001f"))
-        assertEquals(
-            ConfirmOutcome.UNKNOWN_REQUIRES_REVIEW,
-            SendConfirmer.evaluateStickerPoll(
-                failureMarkerHit = false,
-                before = before,
-                after = after,
-                timedOut = true,
-            ),
-        )
+        repeat(3) {
+            assertEquals(ConfirmOutcome.CONFIRMING_PENDING, tracker.evaluateTextPoll(false, true, true, false))
+        }
+        assertEquals(ConfirmOutcome.UNKNOWN_REQUIRES_REVIEW, tracker.evaluateTextPoll(false, false, false, true))
     }
 
     @Test
     fun detectsNewStickerMediaBubbleViaMultisetCounterDiffEvenWhenNodeCountConstant() {
-        // 虚拟列表回收了最旧的节点 sig1，同时底部新插入同签名或新时间节点，总节点数仍保持 3
-        val before = SendConfirmer.toMultiset(
-            listOf(
-                "09:50\u001fsticker:old.png\u001f",
-                "10:00\u001fsticker:heart.png\u001f",
-                "10:01\u001fsticker:wave.png\u001f",
-            ),
-        )
-        val after = SendConfirmer.toMultiset(
-            listOf(
-                "10:00\u001fsticker:heart.png\u001f",
-                "10:00\u001fsticker:heart.png\u001f",
-                "10:01\u001fsticker:wave.png\u001f",
-            ),
-        )
-
+        val before = SendConfirmer.toMultiset(listOf("old.png", "heart.png", "wave.png"))
+        val after = SendConfirmer.toMultiset(listOf("heart.png", "heart.png", "wave.png"))
+        val recycledOnly = SendConfirmer.toMultiset(listOf("heart.png", "wave.png"))
         assertEquals(1, SendConfirmer.diffMediaMultiset(before, after))
-        assertEquals(
-            ConfirmOutcome.SUCCEEDED,
-            SendConfirmer.evaluateStickerPoll(
-                failureMarkerHit = false,
-                before = before,
-                after = after,
-                timedOut = false,
-            ),
-        )
-
-        // 仅发生旧节点回收但无新增气泡时，差集必须为 0
-        val recycledOnly = SendConfirmer.toMultiset(
-            listOf(
-                "10:00\u001fsticker:heart.png\u001f",
-                "10:01\u001fsticker:wave.png\u001f",
-            ),
-        )
         assertEquals(0, SendConfirmer.diffMediaMultiset(before, recycledOnly))
-        assertEquals(
-            ConfirmOutcome.CONFIRMING_PENDING,
-            SendConfirmer.evaluateStickerPoll(
-                failureMarkerHit = false,
-                before = before,
-                after = recycledOnly,
-                timedOut = false,
-            ),
-        )
     }
 
     @Test
@@ -266,7 +143,7 @@ class SendConfirmerTest {
         assertEquals(ConfirmOutcome.UNKNOWN_REQUIRES_REVIEW, textTimeoutOutcome)
         assertEquals(4, textPolls)
 
-        // 2) 文本发送：clickResult == null 但轮询证实已发出气泡时直接判 SUCCEEDED
+        // 2) 点击求值超时，后续持续观察到新增气泡且编辑器已清空，才可判成功
         fakeNow = 1_000L
         val textSucceededOutcome = SendConfirmer.confirmTextAfterClick(
             clickResult = null,
@@ -275,7 +152,7 @@ class SendConfirmerTest {
             clockMs = { fakeNow },
             delayFn = { ms -> fakeNow += ms },
         ) {
-            TextPollSample(failureMarkerHit = false, outgoingTextMatched = true, editorEmpty = false)
+            TextPollSample(failureMarkerHit = false, outgoingTextMatched = true, editorEmpty = true)
         }
         assertEquals(ConfirmOutcome.SUCCEEDED, textSucceededOutcome)
 

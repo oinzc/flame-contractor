@@ -181,7 +181,14 @@ internal sealed interface SimpleActionState {
         val succeededCount: Int,
         val totalCount: Int,
         val allSucceeded: Boolean,
-    ) : SimpleActionState
+    ) : SimpleActionState {
+        fun statusLabel(officialLitOnlyCount: Int): String = when {
+            !allSucceeded -> "已处理"
+            totalCount > 0 && officialLitOnlyCount == totalCount -> "抖音已点亮"
+            officialLitOnlyCount > 0 -> "今日已完成"
+            else -> "本机已确认"
+        }
+    }
 }
 
 internal enum class SimpleProgressDotKind {
@@ -1939,7 +1946,7 @@ private fun SimpleMergedStatusLine(
         }
 
         actionState is SimpleActionState.AllCompletedToday -> buildString {
-            append(if (actionState.allSucceeded) "已点亮" else "已处理")
+            append(actionState.statusLabel(state.officialLitOnlyTodayCount))
             if (!compactNextWake.isNullOrBlank()) append(" · $compactNextWake")
         }
 

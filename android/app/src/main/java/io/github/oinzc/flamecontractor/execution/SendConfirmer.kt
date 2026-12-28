@@ -24,24 +24,16 @@ data class TextPollSample(
 data class StickerPollSample(
     val failureMarkerHit: Boolean,
     val afterMultiset: Map<String, Int>,
+    val pending: Boolean = false,
+    val sendObserved: Boolean = false,
 )
 
 /**
- * 文本发送终态确认纯状态机（对齐桌面版 `send_confirmer.py` 与设计规范 §6.4）：
- * - 命中 `SEND_FAILURE_MARKERS` 立即返回 `RETRYABLE_FAILURE`；
- * - 优先级 A：检测到含规范化目标文本的新增 outgoing 气泡 → 立即 `SUCCEEDED`；
- * - 优先级 B：连续 3 次轮询编辑器清空且无失败图标 → `SUCCEEDED`（中途非空清零计数）；
- * - 超时仍未证实 → `UNKNOWN_REQUIRES_REVIEW`（绝不自动重试）。
+ * 输入框清空、单帧乐观气泡都不能独立证明已发送。两项证据必须连续同时出现，
+ * 期间任一项消失即重新计数。点击后的失败提示可能属于历史消息，不能据此自动重发。
  */
-class TextConfirmTracker(
-    private val requiredConsecutiveEmptyPolls: Int = SendConfirmer.REQUIRED_CONSECUTIVE_EMPTY_POLLS,
-) {
-    var consecutiveEmptyPolls: Int = 0
-        private set
-
-    fun reset() {
-        consecutiveEmptyPolls = 0
-    }
+class TextConfirmTracker {
+    private var consecutiveMatches = 0
 
     fun evaluateTextPoll(
         failureMarkerHit: Boolean,
@@ -49,32 +41,36 @@ class TextConfirmTracker(
         editorEmpty: Boolean,
         timedOut: Boolean,
     ): ConfirmOutcome {
-        if (failureMarkerHit) {
-            consecutiveEmptyPolls = 0
-            return ConfirmOutcome.RETRYABLE_FAILURE
+        if (failureMarkerHit) return ConfirmOutcome.UNKNOWN_REQUIRES_REVIEW
+        consecutiveMatches = if (outgoingTextMatched && editorEmpty) consecutiveMatches + 1 else 0
+        return when {
+            consecutiveMatches >= SendConfirmer.REQUIRED_STABLE_POLLS -> ConfirmOutcome.SUCCEEDED
+            timedOut -> ConfirmOutcome.UNKNOWN_REQUIRES_REVIEW
+            else -> ConfirmOutcome.CONFIRMING_PENDING
         }
-        if (outgoingTextMatched) {
-            return ConfirmOutcome.SUCCEEDED
+    }
+}
+
+/** 表情或图片只能由同一个稳定的新增气泡确认，加载、消失或切换候选都重新观察。 */
+internal class MediaConfirmTracker {
+    private var lastCandidate: Map<String, Int>? = null
+    private var stablePolls = 0
+
+    fun confirmed(candidate: Map<String, Int>?): Boolean {
+        stablePolls = when {
+            candidate.isNullOrEmpty() -> 0
+            lastCandidate != candidate -> 1
+            else -> stablePolls + 1
         }
-        if (editorEmpty) {
-            consecutiveEmptyPolls += 1
-            if (consecutiveEmptyPolls >= requiredConsecutiveEmptyPolls) {
-                return ConfirmOutcome.SUCCEEDED
-            }
-        } else {
-            consecutiveEmptyPolls = 0
-        }
-        return if (timedOut) {
-            ConfirmOutcome.UNKNOWN_REQUIRES_REVIEW
-        } else {
-            ConfirmOutcome.CONFIRMING_PENDING
-        }
+        lastCandidate = candidate
+        return stablePolls >= SendConfirmer.REQUIRED_STABLE_POLLS
     }
 }
 
 object SendConfirmer {
 
-    const val REQUIRED_CONSECUTIVE_EMPTY_POLLS = 3
+    // 默认每 500ms 采样一次，含首次采样至少观察 1.5 秒，给延迟失败提示留出时间。
+    const val REQUIRED_STABLE_POLLS = 4
     const val DEFAULT_CONFIRM_TIMEOUT_MS = 15_000L
     const val DEFAULT_POLL_INTERVAL_MS = 500L
 
@@ -138,18 +134,13 @@ object SendConfirmer {
             if (delayFn != null) delayFn(postClickSettleMs) else delay(postClickSettleMs)
         }
         val deadline = clockMs() + timeoutMs
+        val tracker = MediaConfirmTracker()
         while (true) {
-            val timedOut = clockMs() >= deadline
             val sample = pollSample()
-            val outcome = evaluateStickerPoll(
-                failureMarkerHit = sample.failureMarkerHit,
-                before = beforeMultiset,
-                after = sample.afterMultiset,
-                timedOut = timedOut,
-            )
-            if (outcome != ConfirmOutcome.CONFIRMING_PENDING) {
-                return outcome
-            }
+            if (sample.failureMarkerHit) return ConfirmOutcome.UNKNOWN_REQUIRES_REVIEW
+            val matches = !sample.pending && diffMediaMultiset(beforeMultiset, sample.afterMultiset) > 0
+            if (tracker.confirmed(sample.afterMultiset.takeIf { matches })) return ConfirmOutcome.SUCCEEDED
+            if (clockMs() >= deadline) return ConfirmOutcome.UNKNOWN_REQUIRES_REVIEW
             if (delayFn != null) delayFn(pollIntervalMs) else delay(pollIntervalMs)
         }
     }
@@ -162,10 +153,20 @@ object SendConfirmer {
         return counts
     }
 
-    internal fun textOutgoingMultiset(snapshot: Map<String, Any?>?): Map<String, Int>? {
-        val raw = snapshot?.get("outgoingSignatures") as? List<*> ?: return null
-        val signatures = raw.filterIsInstance<String>()
-        return if (signatures.size == raw.size) toMultiset(signatures) else null
+    internal fun hasMediaBaseline(snapshot: Map<String, Any?>?): Boolean {
+        if (snapshot?.get("failureMarkerHit") !is Boolean) return false
+        val values = snapshot["signatures"] ?: snapshot["remoteSignatures"]
+        return values is List<*> && values.all { it is String }
+    }
+
+    internal fun textPollSample(snapshot: Map<String, Any?>?): TextPollSample {
+        // 缺字段、页面切换或 JS 求值超时都要打断连续确认，不能把未知解释为无失败。
+        return TextPollSample(
+            failureMarkerHit = snapshot?.get("failureMarkerHit") == true,
+            outgoingTextMatched = snapshot?.get("failureMarkerHit") == false &&
+                snapshot["outgoingTextMatched"] == true,
+            editorEmpty = snapshot?.get("editorEmpty") == true,
+        )
     }
 
     /**
@@ -182,24 +183,5 @@ object SendConfirmer {
             added += max(0, afterCount - beforeCount)
         }
         return added
-    }
-
-    fun evaluateStickerPoll(
-        failureMarkerHit: Boolean,
-        before: Map<String, Int>,
-        after: Map<String, Int>,
-        timedOut: Boolean,
-    ): ConfirmOutcome {
-        if (failureMarkerHit) {
-            return ConfirmOutcome.RETRYABLE_FAILURE
-        }
-        if (diffMediaMultiset(before, after) > 0) {
-            return ConfirmOutcome.SUCCEEDED
-        }
-        return if (timedOut) {
-            ConfirmOutcome.UNKNOWN_REQUIRES_REVIEW
-        } else {
-            ConfirmOutcome.CONFIRMING_PENDING
-        }
     }
 }

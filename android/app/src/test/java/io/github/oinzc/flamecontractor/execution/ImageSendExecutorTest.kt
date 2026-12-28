@@ -386,7 +386,36 @@ class ImageSendExecutorTest {
     }
 
     @Test
-    fun failureMarkerDuringConfirmPollingReturnsRetryableFailure() = runTest {
+    fun missingMediaBaselineStopsBeforeImageClick() = runTest {
+        val image = createValidPngFile()
+        val transport = ScriptedImageTransport(
+            imagePayload = DouyinWebExecutor.encodeImageFileToPayload(image),
+            chooserSucceedsOnMotionTap = true,
+            onInspectModal = {
+                mapOf(
+                    "modalVisible" to true,
+                    "hasImgPreview" to true,
+                    "sendButtonFound" to true,
+                    "sendButtonEnabled" to true,
+                )
+            },
+            onClickModalSend = { error("Missing baseline must prevent the click") },
+            onSampleMedia = { null },
+        )
+        val result = DouyinWebExecutor.executeImageSend(
+            bundle = bundle,
+            target = sampleTarget,
+            imageFile = image,
+            hasContentUri = true,
+            transport = transport,
+            onStageConfirming = { error("The result should still be safe to retry") },
+        )
+        assertEquals(JobStatus.FAILED_RETRYABLE, result.jobStatus)
+        assertEquals(1, transport.evaluatedKinds.count { it == "dismiss_modal" })
+    }
+
+    @Test
+    fun failureAfterOptimisticImageIsNotSuccessAndDoesNotRetry() = runTest {
         val imgFile = createValidPngFile()
         val transport = ScriptedImageTransport(
             imagePayload = DouyinWebExecutor.encodeImageFileToPayload(imgFile),
@@ -401,11 +430,10 @@ class ImageSendExecutorTest {
             },
             onClickModalSend = { mapOf("clicked" to true) },
             onSampleMedia = { pollIdx ->
-                if (pollIdx == 1) {
-                    mapOf("failureMarkerHit" to false, "signatures" to emptyList<String>())
-                } else {
-                    mapOf("failureMarkerHit" to true, "signatures" to emptyList<String>())
-                }
+                mapOf(
+                    "failureMarkerHit" to (pollIdx == 4),
+                    "signatures" to if (pollIdx == 1) emptyList<String>() else listOf("image.png"),
+                )
             },
         )
 
@@ -417,8 +445,9 @@ class ImageSendExecutorTest {
             transport = transport,
         )
 
-        assertEquals(JobStatus.FAILED_RETRYABLE, result.jobStatus)
-        assertEquals(FailureClass.OTHER, result.failureClass)
+        assertEquals(JobStatus.UNKNOWN_REQUIRES_REVIEW, result.jobStatus)
+        assertEquals(FailureClass.UNKNOWN_OUTCOME, result.failureClass)
+        assertEquals(1, transport.evaluatedKinds.count { it == "click_modal_send" })
     }
 
     @Test
@@ -573,7 +602,7 @@ class ImageSendExecutorTest {
 
         assertEquals(JobStatus.SUCCEEDED, result.jobStatus)
         assertEquals("image_chooser", result.inputMethodUsed)
-        assertEquals(4, pollCount)
+        assertEquals(3 + SendConfirmer.REQUIRED_STABLE_POLLS, pollCount)
         assertTrue(transport.nowMs >= 3_500L)
     }
 
@@ -727,7 +756,7 @@ class ImageSendExecutorTest {
         )
 
         assertEquals(JobStatus.SUCCEEDED, result.jobStatus)
-        assertEquals(3, pollCount)
+        assertEquals(2 + SendConfirmer.REQUIRED_STABLE_POLLS, pollCount)
     }
 
     @Test
@@ -812,7 +841,7 @@ class ImageSendExecutorTest {
 
         assertEquals(JobStatus.SUCCEEDED, result.jobStatus)
         assertEquals("image_chooser", result.inputMethodUsed)
-        assertEquals(4, pollCount)
+        assertEquals(3 + SendConfirmer.REQUIRED_STABLE_POLLS, pollCount)
         assertTrue(result.summaryDetail.orEmpty().contains("服务端发送回执确认"))
     }
 
