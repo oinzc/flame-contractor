@@ -10,7 +10,6 @@ import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -82,9 +81,14 @@ class OffscreenExecutionSafetyTest {
 
     @Test
     fun unavailableTextBaselineCannotConfirmOrRetryAnUncertainClick() = runTest {
-        assertNull(SendConfirmer.textOutgoingMultiset(null))
-        assertNull(SendConfirmer.textOutgoingMultiset(mapOf("outgoingSignatures" to "invalid")))
-        assertEquals(emptyMap<String, Int>(), SendConfirmer.textOutgoingMultiset(mapOf("outgoingSignatures" to emptyList<String>())))
+        val invalid = mapOf("outgoingTextMatched" to true, "editorEmpty" to true)
+        assertFalse(SendConfirmer.textPollSample(null).outgoingTextMatched)
+        assertFalse(SendConfirmer.textPollSample(invalid).outgoingTextMatched)
+        assertFalse(SendConfirmer.textPollSample(invalid + ("failureMarkerHit" to "false")).outgoingTextMatched)
+        assertEquals(
+            TextPollSample(failureMarkerHit = false, outgoingTextMatched = true, editorEmpty = true),
+            SendConfirmer.textPollSample(invalid + ("failureMarkerHit" to false)),
+        )
         assertEquals(
             ConfirmOutcome.UNKNOWN_REQUIRES_REVIEW,
             SendConfirmer.confirmTextAfterClick(clickResult = null, baselineAvailable = false) {

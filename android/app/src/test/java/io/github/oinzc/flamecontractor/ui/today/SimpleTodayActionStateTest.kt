@@ -18,6 +18,15 @@ import org.junit.Test
 class SimpleTodayActionStateTest {
 
     @Test
+    fun onlyOfficialCompletionCanClaimAllTargetsAreLit() {
+        val completed = SimpleActionState.AllCompletedToday(8, 8, true)
+        assertEquals("本机已确认", completed.statusLabel(0))
+        assertEquals("今日已完成", completed.statusLabel(3))
+        assertEquals("抖音已点亮", completed.statusLabel(8))
+        assertEquals("已处理", completed.copy(allSucceeded = false).statusLabel(0))
+    }
+
+    @Test
     fun `resolves Executing state when execution is running or account status is RUNNING`() {
         val runningState = baseHealthyState().copy(
             executionState = ExecutionLiveState(

@@ -6,6 +6,7 @@ import android.webkit.WebViewClient
 import androidx.test.platform.app.InstrumentationRegistry
 import io.github.oinzc.flamecontractor.core.selectors.SelectorBundle
 import io.github.oinzc.flamecontractor.data.db.ContractTargetEntity
+import io.github.oinzc.flamecontractor.data.db.JobStatus
 import io.github.oinzc.flamecontractor.domain.AuthProbeOutcome
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CompletableDeferred
@@ -19,7 +20,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-/** 只读的本地 HTML。禁用所有网络加载，既不登录也不调用发送入口。 */
+/** 仅加载本地 HTML，禁止网络。所有聊天、点击和回执均为离线模拟。 */
 class ChatLookupWebViewTest {
     private val bundle = SelectorBundle.defaults()
     private val context get() = InstrumentationRegistry.getInstrumentation().targetContext
@@ -85,6 +86,251 @@ class ChatLookupWebViewTest {
         }
         </script>
     """
+
+    private val textFixture = """
+        <div id="rows">
+          <div class="messageMessageBoxmessageBox" id="old">
+            <span class="timeLayout" id="stamp"></span><div class="contentBox isFromMe">甲乙</div>
+          </div>
+          <div class="messageMessageBoxmessageBox" hidden id="hiddenRow">
+            <div class="contentBox isFromMe">甲乙</div>
+          </div>
+        </div>
+        <div data-slate-editor="true" contenteditable="true" id="draft" style="min-height:30px">甲乙</div>
+        <button class="e2e-send-msg-bt" onclick="window.clicks++; draft.innerText=''">发送</button>
+        <script>
+          window.clicks=0;
+          function appendRow(text, own=true) {
+            var div=document.createElement('div');
+            div.className='messageMessageBoxmessageBox';
+            div.innerHTML='<div class="contentBox '+(own ? 'isFromMe' : '')+'">'+text+'</div>';
+            rows.appendChild(div);
+          }
+        </script>
+    """
+
+    @Test fun textConfirmationRejectsHistoryPartialMatchesAndHiddenRows() = fixture(header + textFixture) { session ->
+        val view = session.webView
+        val check = DouyinJsScripts.buildSampleTextConfirmJs(bundle, "甲乙")
+        suspend fun sample() = JSONObject(view.eval(check))
+        suspend fun matched() = sample().getBoolean("outgoingTextMatched")
+
+        view.eval("old.dataset.messageId='prior'; old.insertAdjacentHTML('beforeend','<span class=sendFailed>历史提示</span>')")
+        assertTrue(JSONObject(view.eval(DouyinJsScripts.buildSampleTextConfirmJs(bundle, "甲乙", true))).getBoolean("baselineReady"))
+        view.eval("appendRow('甲乙')")
+        assertTrue(JSONObject(view.eval(DouyinJsScripts.buildClickSendButtonJs(bundle, "甲乙"))).getBoolean("clicked"))
+        assertFalse(sample().getBoolean("failureMarkerHit"))
+        assertTrue(sample().getBoolean("editorEmpty"))
+        assertFalse(matched())
+        view.eval("stamp.innerText='10:00'; hiddenRow.hidden=false")
+        assertFalse(matched())
+        view.eval("old.querySelector('.sendFailed').remove(); rows.prepend(old.cloneNode(true))")
+        assertFalse(matched())
+        view.eval("appendRow('甲乙'); rows.lastChild.dataset.messageId='prior'")
+        assertFalse(matched())
+        view.eval("appendRow('甲乙', false); appendRow('前缀甲乙')")
+        assertFalse(matched())
+        view.eval("appendRow('甲乙'); rows.lastChild.style.opacity='0'")
+        assertFalse(matched())
+        view.eval("appendRow('甲 乙&#8203;'); rows.lastChild.setAttribute('aria-busy','true')")
+        assertFalse(matched())
+        view.eval("rows.lastChild.removeAttribute('aria-busy')")
+        assertTrue(matched())
+        view.eval("window.__flameNetEvents=[{t:Date.now(), path:'/v1/message/send', status:0}]")
+        assertFalse(matched())
+        view.eval("window.__flameNetEvents[0].status=200")
+        assertTrue(matched())
+        view.eval("window.__flameNetEvents[0].status=-1")
+        assertTrue(sample().getBoolean("failureMarkerHit"))
+        view.eval("window.__flameNetEvents=[]; rows.lastChild.innerHTML+='<span class=sendFailed>失败</span>'")
+        assertTrue(sample().getBoolean("failureMarkerHit"))
+        view.eval("document.getElementById('header').innerText='切换会话'")
+        assertEquals("null", view.eval(check))
+        assertEquals("1", view.eval("window.clicks"))
+    }
+
+    @Test fun editedDraftBlocksTextClickEvenAfterSuccessfulPreflight() = fixture(header + textFixture) { session ->
+        val view = session.webView
+        val verify = DouyinJsScripts.buildVerifyEditorTextAndSendReadyJs(bundle, "甲乙")
+        assertTrue(JSONObject(view.eval(verify)).getBoolean("textMatched"))
+        assertTrue(JSONObject(view.eval(DouyinJsScripts.buildSampleTextConfirmJs(bundle, "甲乙", true))).getBoolean("baselineReady"))
+        view.eval("draft.innerText='前缀甲乙'")
+        assertFalse(JSONObject(view.eval(verify)).getBoolean("textMatched"))
+        assertFalse(JSONObject(view.eval(DouyinJsScripts.buildClickSendButtonJs(bundle, "甲乙"))).getBoolean("clicked"))
+        view.eval("draft.innerText='甲乙'; document.getElementById('header').innerText='切换会话'")
+        assertFalse(JSONObject(view.eval(DouyinJsScripts.buildClickSendButtonJs(bundle, "甲乙"))).getBoolean("clicked"))
+        assertEquals("0", view.eval("window.clicks"))
+    }
+
+    @Test fun offscreenTextFlowDoesNotPromoteAClearedDraftToSuccess() =
+        runTextFlow(renderBubble = false, expected = JobStatus.UNKNOWN_REQUIRES_REVIEW)
+
+    @Test fun offscreenTextFlowAcceptsAStableNewOutgoingBubble() =
+        runTextFlow(renderBubble = true, expected = JobStatus.SUCCEEDED)
+
+    private fun runTextFlow(renderBubble: Boolean, expected: JobStatus) = fixture(
+        header + """<div class="conversationConversationListwrapper">${row("甲")}</div>""" +
+            textFixture + """
+            <script>
+              draft.innerText='';
+              window.dispatches=0;
+              document.querySelector('button').onclick=function() {
+                window.dispatches++;
+                draft.innerText='';
+                stamp.innerText='刚刚';
+                window.__flameNetEvents=[{t:Date.now(), path:'/v1/message/send', status:200}];
+                if ($renderBubble) appendRow('甲乙');
+              };
+            </script>
+            """,
+    ) { session ->
+        val executor = DouyinWebExecutor(context)
+        val stages = mutableListOf<String>()
+        val result = executor.sendTextInSession(
+            session, target, "甲乙",
+            onStageSending = { stages += "sending" },
+            onStageConfirming = {
+                assertEquals("0", session.webView.eval("window.dispatches"))
+                stages += "confirming"
+            },
+        )
+        assertEquals(result.summaryDetail, expected, result.jobStatus)
+        assertEquals("1", session.webView.eval("window.dispatches"))
+        assertEquals(listOf("sending", "confirming"), stages)
+    }
+
+    @Test fun historyTimeAndHiddenMediaCannotCreateOutgoingEvidence() = fixture(
+        header + """
+        <div id="history">
+          <div class="messageMessageBoxmessageBox">
+            <span id="clock" class="timeLayout"></span>
+            <div class="contentBox isFromMe"><img width="20" height="20" src="old.png"></div>
+          </div>
+        </div>
+        <script>
+          function mediaRow(name) {
+            var row = document.createElement('div');
+            row.className = 'messageMessageBoxmessageBox';
+            row.innerHTML = '<div class="contentBox isFromMe"><img width="20" height="20" src="'+name+'.png"></div>';
+            return row;
+          }
+        </script>
+        """,
+    ) { session ->
+        val view = session.webView
+        val script = DouyinJsScripts.buildSampleOutgoingMediaMultisetJs(bundle, captureBaseline = true)
+        val afterClick = DouyinJsScripts.buildSampleOutgoingMediaMultisetJs(bundle, netSinceEpochMs = 1L)
+        suspend fun signatures(source: String = afterClick): Map<String, Int> {
+            val raw = JSONObject(view.eval(source)).getJSONArray("signatures")
+            return SendConfirmer.toMultiset(List(raw.length()) { raw.getString(it) })
+        }
+        val before = signatures(script)
+        assertEquals(1, before.values.sum())
+        view.eval("document.getElementById('clock').innerText='刚刚'")
+        assertEquals(0, SendConfirmer.diffMediaMultiset(before, signatures()))
+        view.eval("var ghost=mediaRow('hidden'); ghost.style.opacity='0'; document.getElementById('history').append(ghost)")
+        assertEquals(0, SendConfirmer.diffMediaMultiset(before, signatures()))
+        view.eval("document.getElementById('history').prepend(mediaRow('loaded'))")
+        assertEquals(0, SendConfirmer.diffMediaMultiset(before, signatures()))
+        view.eval("document.getElementById('history').append(mediaRow('old'))")
+        assertEquals(1, SendConfirmer.diffMediaMultiset(before, signatures()))
+        view.eval("document.getElementById('history').lastChild.style.visibility='hidden'")
+        assertEquals(0, SendConfirmer.diffMediaMultiset(before, signatures()))
+        view.eval("document.getElementById('header').innerText='切换会话'")
+        assertEquals("null", view.eval(afterClick))
+        assertFalse(JSONObject(view.eval(DouyinJsScripts.buildClickSendButtonJs(bundle))).getBoolean("clicked"))
+        view.eval("delete window.__flameMediaBefore")
+        assertEquals("null", view.eval(afterClick))
+    }
+
+    @Test fun imageModalRespectsChatChangesEvenIfItsBackgroundIsHidden() = fixture(
+        """<section id="chat" aria-hidden="true">""" + header + """
+            <div class="messageMessageBoxmessageBox" id="photo">
+              <div class="contentBox isFromMe"><img width="20" height="20" src="first.png"></div>
+            </div>
+          </section>
+          <div class="semi-modal"><button class="primary" onclick="postPhoto(this)">发送</button></div>
+          <script>
+            function postPhoto(button) {
+              window.clicks++;
+              button.parentElement.remove();
+              chat.removeAttribute('aria-hidden');
+              var copy=photo.cloneNode(true);
+              copy.removeAttribute('id');
+              copy.querySelector('img').src='second.png';
+              chat.append(copy);
+            }
+          </script>
+        """,
+    ) { session ->
+        val view = session.webView
+        val baseline = DouyinJsScripts.buildSampleOutgoingMediaMultisetJs(bundle, captureBaseline = true)
+        val click = DouyinJsScripts.buildClickImageModalSendJs(bundle)
+        val after = DouyinJsScripts.buildSampleOutgoingMediaMultisetJs(bundle, netSinceEpochMs = 1L)
+        assertTrue(JSONObject(view.eval(baseline)).getBoolean("modalVisible"))
+        view.eval("document.getElementById('header').innerText='其他会话'")
+        assertFalse(JSONObject(view.eval(click)).getBoolean("clicked"))
+        assertEquals("0", view.eval("window.clicks"))
+        view.eval("document.getElementById('header').innerText='旧面板'")
+        assertTrue(JSONObject(view.eval(baseline)).getBoolean("modalVisible"))
+        assertTrue(JSONObject(view.eval(click)).getBoolean("clicked"))
+        assertEquals("1", view.eval("window.clicks"))
+        val sample = JSONObject(view.eval(after))
+        assertFalse(sample.getBoolean("modalVisible"))
+        assertEquals(1, sample.getJSONArray("remoteSignatures").length())
+        assertEquals("second.png", sample.getJSONArray("remoteSignatures").getString(0))
+    }
+
+    @Test fun repeatedStickerConfirmsOnlyTheNewBubble() =
+        runStickerFlow("addBubble()", JobStatus.SUCCEEDED, expectedPublishClicks = 0)
+
+    @Test fun stickerWithAnInFlightRequestCannotClickPublishAgain() = runStickerFlow(
+        """
+            draft.innerHTML='<img width="20" height="20" src="draft.png">';
+            window.__flameNetEvents=[{t:Date.now(),path:'/v1/message/send',status:0}];
+            addBubble();
+        """,
+        JobStatus.UNKNOWN_REQUIRES_REVIEW,
+        expectedPublishClicks = 0,
+    )
+
+    @Test fun stickerInsertedOnlyAsADraftCanBePublishedOnce() = runStickerFlow(
+        """draft.innerHTML='<img width="20" height="20" src="draft.png">';""",
+        JobStatus.SUCCEEDED,
+        expectedPublishClicks = 1,
+    )
+
+    private fun runStickerFlow(onPick: String, expected: JobStatus, expectedPublishClicks: Int) = fixture(
+        header + """
+            <div class="conversationConversationListwrapper">${row("甲")}</div>
+            <div class="messageMessageBoxmessageBox" id="oldMedia">
+                <span class="sendFailed">历史失败</span>
+                <div class="contentBox isFromMe"><img width="20" height="20" src="same.png"></div>
+            </div>
+            <div data-slate-editor="true" contenteditable="true" id="draft" style="min-height:30px"></div>
+            <div class="componentsemojiemojiPanel">
+              <button class="emojiEmojiItememojiItem" id="pick">
+                <span class="emojiEmojiItememojiItemDesc">测试表情</span>
+              </button>
+            </div>
+            <button class="e2e-send-msg-bt" onclick="publishClicks++; draft.innerText=''; addBubble()">发送</button>
+            <script>
+              var pickClicks=0, publishClicks=0;
+              function addBubble() {
+                var copy=oldMedia.cloneNode(true);
+                copy.removeAttribute('id');
+                copy.querySelector('.sendFailed').remove();
+                oldMedia.after(copy);
+              }
+              pick.onclick=function() { pickClicks++; $onPick };
+            </script>
+        """,
+    ) { session ->
+        val result = DouyinWebExecutor(context).sendStickerInSession(session, target, "测试表情")
+        assertEquals(result.summaryDetail, expected, result.jobStatus)
+        assertEquals("1", session.webView.eval("pickClicks"))
+        assertEquals(expectedPublishClicks.toString(), session.webView.eval("publishClicks"))
+    }
 
     @Test fun searchRetriesOneResetAndOnlyOpensAnExactFullTitle() = fixture(
         header + """

@@ -66,6 +66,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.key
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -105,12 +106,15 @@ import io.github.oinzc.flamecontractor.core.support.EncodedFeedbackImage
 import io.github.oinzc.flamecontractor.core.support.FeedbackAuthorRole
 import io.github.oinzc.flamecontractor.core.support.FeedbackCommentItem
 import io.github.oinzc.flamecontractor.core.support.FeedbackCommentPostResult
+import io.github.oinzc.flamecontractor.core.support.FeedbackDraftStore
+import io.github.oinzc.flamecontractor.core.support.FeedbackImageAttachment
 import io.github.oinzc.flamecontractor.core.support.FeedbackImageEncoder
 import io.github.oinzc.flamecontractor.core.support.FeedbackInlineNode
 import io.github.oinzc.flamecontractor.core.support.FeedbackKind
 import io.github.oinzc.flamecontractor.core.support.FeedbackMarkdownBlock
 import io.github.oinzc.flamecontractor.core.support.FeedbackSubmitter
 import io.github.oinzc.flamecontractor.core.support.FeedbackSyncResult
+import io.github.oinzc.flamecontractor.core.support.FeedbackTextDraft
 import io.github.oinzc.flamecontractor.core.support.FeedbackThreadDetail
 import io.github.oinzc.flamecontractor.core.support.FeedbackThreadFetchResult
 import io.github.oinzc.flamecontractor.core.support.FeedbackThreadManager
@@ -139,6 +143,11 @@ import okhttp3.Request
 private data class ReplyImageUiItem(
     val encoded: EncodedFeedbackImage,
     val thumbnail: ImageBitmap?,
+)
+
+private fun EncodedFeedbackImage.toReplyImageUiItem() = ReplyImageUiItem(
+    encoded = this,
+    thumbnail = FeedbackImageEncoder.decodePreviewThumbnail(previewBytes, maxEdgePx = 240)?.asImageBitmap(),
 )
 
 private object RemoteFeedbackImageCache {
@@ -815,10 +824,17 @@ internal fun FeedbackThreadsSection(
                     }
                 }
 
-                else -> {
+                else -> key(selectedIssueNumber) {
                     FeedbackReplyComposer(
                         issueNumber = selectedIssueNumber,
-                        manager = manager,
+                        postReply = { text, images ->
+                            manager.postReply(
+                                issueNumber = selectedIssueNumber,
+                                content = text,
+                                version = "v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
+                                images = images,
+                            )
+                        },
                         onReplyPosted = {
                             detailRefreshTick += 1
                             onShowNotice("追评已发送")
@@ -1310,9 +1326,9 @@ private fun AnnotatedString.Builder.appendFeedbackInlineNodes(
 }
 
 @Composable
-private fun FeedbackReplyComposer(
+internal fun FeedbackReplyComposer(
     issueNumber: Int,
-    manager: FeedbackThreadManager,
+    postReply: suspend (String, List<FeedbackImageAttachment>) -> FeedbackCommentPostResult,
     onReplyPosted: () -> Unit,
     onShowNotice: (String) -> Unit,
 ) {
@@ -1322,11 +1338,28 @@ private fun FeedbackReplyComposer(
     val palette = FlameThemeTokens.palette
     val semantics = FlameThemeTokens.semanticColors
 
-    var replyText by remember(issueNumber) { mutableStateOf("") }
-    var attachedImages by remember(issueNumber) { mutableStateOf<List<ReplyImageUiItem>>(emptyList()) }
-    var encodingImages by remember { mutableStateOf(false) }
-    var submitting by remember { mutableStateOf(false) }
-    var errorMsg by remember(issueNumber) { mutableStateOf<String?>(null) }
+    val draft = remember(context, issueNumber) { FeedbackDraftStore.forReply(context, issueNumber) }
+    var replyText by remember(draft) { mutableStateOf(draft.loadTextDraft().content) }
+    var attachedImages by remember(draft) { mutableStateOf<List<ReplyImageUiItem>>(emptyList()) }
+    var restoringImages by remember(draft) { mutableStateOf(true) }
+    var encodingImages by remember(draft) { mutableStateOf(false) }
+    var submitting by remember(draft) { mutableStateOf(false) }
+    var errorMsg by remember(draft) { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(draft) {
+        try {
+            attachedImages = withContext(Dispatchers.IO) {
+                draft.loadImagesAsync().map { it.toReplyImageUiItem() }
+            }
+        } finally {
+            restoringImages = false
+        }
+    }
+
+    fun updateImages(images: List<ReplyImageUiItem>) {
+        attachedImages = images
+        draft.saveImagesAsync(images.map { it.encoded })
+    }
 
     fun handlePickedUris(uris: List<Uri>) {
         if (uris.isEmpty()) return
@@ -1351,11 +1384,7 @@ private fun FeedbackReplyComposer(
                                 uri = uri,
                                 indexHint = startIndex + added.size + 1,
                             )
-                            val thumb = FeedbackImageEncoder.decodePreviewThumbnail(
-                                previewBytes = encoded.previewBytes,
-                                maxEdgePx = 240,
-                            )?.asImageBitmap()
-                            ReplyImageUiItem(encoded = encoded, thumbnail = thumb)
+                            encoded.toReplyImageUiItem()
                         }
                         added += item
                     } catch (ce: CancellationException) {
@@ -1368,7 +1397,7 @@ private fun FeedbackReplyComposer(
                 encodingImages = false
             }
             if (added.isNotEmpty()) {
-                attachedImages = (attachedImages + added).take(FeedbackSubmitter.MAX_IMAGE_COUNT)
+                updateImages((attachedImages + added).take(FeedbackSubmitter.MAX_IMAGE_COUNT))
             }
             if (failures.isNotEmpty()) {
                 errorMsg = failures.joinToString("；")
@@ -1387,7 +1416,7 @@ private fun FeedbackReplyComposer(
     ) { uris -> handlePickedUris(uris) }
 
     fun launchPicker() {
-        if (submitting || encodingImages) return
+        if (submitting || encodingImages || restoringImages) return
         val remaining = FeedbackSubmitter.MAX_IMAGE_COUNT - attachedImages.size
         if (remaining <= 0) {
             errorMsg = "单条追评最多附带 ${FeedbackSubmitter.MAX_IMAGE_COUNT} 张截图"
@@ -1426,9 +1455,11 @@ private fun FeedbackReplyComposer(
         )
         OutlinedTextField(
             value = replyText,
+            enabled = !submitting,
             onValueChange = {
                 if (it.length <= FeedbackSubmitter.MAX_CONTENT_LEN) {
                     replyText = it
+                    draft.saveTextDraft(FeedbackTextDraft(content = it))
                     if (errorMsg != null) errorMsg = null
                 }
             },
@@ -1476,8 +1507,9 @@ private fun FeedbackReplyComposer(
                         }
                         Surface(
                             onClick = {
-                                attachedImages = attachedImages.filterIndexed { i, _ -> i != idx }
+                                updateImages(attachedImages.filterIndexed { i, _ -> i != idx })
                             },
+                            enabled = !submitting && !encodingImages,
                             shape = CircleShape,
                             color = Color.Black.copy(alpha = 0.65f),
                             contentColor = Color.White,
@@ -1514,7 +1546,8 @@ private fun FeedbackReplyComposer(
         ) {
             OutlinedButton(
                 onClick = { launchPicker() },
-                enabled = !submitting && !encodingImages && attachedImages.size < FeedbackSubmitter.MAX_IMAGE_COUNT,
+                enabled = !submitting && !encodingImages && !restoringImages &&
+                    attachedImages.size < FeedbackSubmitter.MAX_IMAGE_COUNT,
                 shape = RoundedCornerShape(10.dp),
                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 7.dp),
             ) {
@@ -1549,16 +1582,11 @@ private fun FeedbackReplyComposer(
                     submitting = true
                     errorMsg = null
                     coroutineScope.launch {
-                        val version = "v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})"
-                        val res = manager.postReply(
-                            issueNumber = issueNumber,
-                            content = trimmed,
-                            version = version,
-                            images = attachedImages.map { it.encoded.attachment },
-                        )
+                        val res = postReply(trimmed, attachedImages.map { it.encoded.attachment })
                         submitting = false
                         when (res) {
                             is FeedbackCommentPostResult.Success -> {
+                                draft.clearDraftAsync()
                                 replyText = ""
                                 attachedImages = emptyList()
                                 onReplyPosted()
@@ -1570,7 +1598,7 @@ private fun FeedbackReplyComposer(
                         }
                     }
                 },
-                enabled = !submitting && !encodingImages,
+                enabled = !submitting && !encodingImages && !restoringImages,
                 shape = RoundedCornerShape(10.dp),
                 colors = ButtonDefaults.buttonColors(
                     containerColor = palette.monoCtaContainer,

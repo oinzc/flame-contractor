@@ -1346,7 +1346,8 @@ class ExecutionForegroundService : Service() {
                 DiagnosticLogStore.recordGlobal(
                     "SEND", targetOutcomeEvent(outcome.outcomeType),
                     if (outcome.outcomeType == TargetRunKind.SUCCEEDED) "INFO" else "WARN",
-                    "mode=$mode status=${outcome.finalJobStatus?.wireValue.orEmpty()} reason=${outcome.skipCode}",
+                    "mode=$mode status=${outcome.finalJobStatus?.wireValue.orEmpty()} reason=${outcome.skipCode}" +
+                        outcome.payloadKind?.let { " kind=$it" }.orEmpty(),
                     accountTag = accountTag,
                 )
                 updateProgressState(run, progress, index + 1, eligibleTargets.size)
@@ -2062,6 +2063,7 @@ class ExecutionForegroundService : Service() {
         val coreSkeletonBroken: Boolean = false,
         val message: String = "",
         val skipCode: String = "",
+        val payloadKind: String? = null,
     )
 
     private class PreClickBoundaryExpiredException(
@@ -2469,22 +2471,33 @@ class ExecutionForegroundService : Service() {
             }
         }
 
+        // 反馈只携带固定分类，区分三条确认路径，不记录模板、聊天内容或对象标识。
+        val payloadKind = when {
+            resolved.image != null -> "image"
+            resolved.sticker != null -> "sticker"
+            else -> "text"
+        }
         return when (finalStatus) {
             JobStatus.SUCCEEDED -> {
                 database.accountDao().updateLastSuccessAt(account.id, doneMs)
-                TargetRunOutcome(TargetRunKind.SUCCEEDED, finalStatus, message = execResult.summaryDetail ?: "发送已确认成功")
+                TargetRunOutcome(
+                    TargetRunKind.SUCCEEDED, finalStatus,
+                    message = execResult.summaryDetail ?: "发送已确认成功",
+                    payloadKind = payloadKind,
+                )
             }
             JobStatus.UNKNOWN_REQUIRES_REVIEW -> {
                 sendUrgentBoth(
                     accountId = account.id,
                     category = UrgentCategory.UNKNOWN_REQUIRES_REVIEW,
                     title = "发送结果未明，待人工核对",
-                    body = "已触发发送动作但页面确认超时，系统已硬禁止自动重发，请打开 App 核对。",
+                    body = "发送后无法确认结果，已阻止自动重发，请到抖音核对后再处理。",
                     knownAccount = account,
                 )
                 TargetRunOutcome(
                     TargetRunKind.UNKNOWN, finalStatus, FailureClass.UNKNOWN_OUTCOME,
                     message = execResult.summaryDetail ?: "发送结果未确认，已阻止重发",
+                    payloadKind = payloadKind,
                 )
             }
             else -> TargetRunOutcome(
@@ -2493,6 +2506,7 @@ class ExecutionForegroundService : Service() {
                 failureClass = execResult.failureClass,
                 coreSkeletonBroken = execResult.coreSkeletonBroken,
                 message = execResult.summaryDetail ?: "发送失败",
+                payloadKind = payloadKind,
             )
         }
     }

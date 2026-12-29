@@ -12,6 +12,23 @@ import org.junit.Test
 
 class FeedbackThreadStoreAndManagerTest {
 
+    @Test
+    fun onlyDroppedThreadsClearTheirOwnDrafts() {
+        val removed = mutableListOf<Int>()
+        val store = FeedbackThreadStore(InMemoryFeedbackStorage(), onThreadRemoved = { removed += it })
+        fun add(number: Int) {
+            store.recordSubmitted(number, null, "测试", FeedbackKind.BUG, null, "same")
+        }
+        for (number in 1..FeedbackThreadStore.MAX_STORED_THREADS) add(number)
+        add(2)
+        assertTrue(removed.isEmpty())
+        add(FeedbackThreadStore.MAX_STORED_THREADS + 1)
+        assertEquals(listOf(1), removed)
+        store.removeThread(2)
+        store.removeThread(2)
+        assertEquals(listOf(1, 2), removed)
+    }
+
     private class InMemoryFeedbackStorage : FeedbackDraftStorage {
         private val strings = LinkedHashMap<String, String>()
         private val booleans = LinkedHashMap<String, Boolean>()

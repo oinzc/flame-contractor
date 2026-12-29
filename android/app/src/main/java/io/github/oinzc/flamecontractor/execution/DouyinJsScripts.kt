@@ -159,19 +159,92 @@ object DouyinJsScripts {
           }
           return null;
         }
-        function __flameIsFailureMarkerHit(selectors) {
-          for (var i = 0; i < selectors.length; i++) {
-            try {
-              var els = document.querySelectorAll(selectors[i]);
-              for (var j = 0; j < els.length; j++) {
-                var st = window.getComputedStyle ? window.getComputedStyle(els[j]) : null;
-                if (!st || (st.display !== 'none' && st.visibility !== 'hidden')) {
-                  return true;
-                }
-              }
-            } catch (_) {}
+    """
+
+    private const val SEND_CONFIRM_HELPERS_JS = """
+        function __flameOwnContent(box, contentSelector) {
+          var contents = box.querySelectorAll(contentSelector);
+          var ownContent = null;
+          for (var c = 0; c < contents.length; c++) {
+            if (String(contents[c].className || '').indexOf('isFromMe') !== -1) {
+              ownContent = contents[c];
+              break;
+            }
           }
-            return false;
+          if (!ownContent && String(box.className || '').indexOf('isFromMe') !== -1) {
+            ownContent = contents.length ? contents[0] : box;
+          }
+          return __flameIsEffectivelyVisible(ownContent) ? ownContent : null;
+        }
+        function __flameIsSending(box) {
+          var busy = '[class*="sending" i],[class*="loading" i],[role="progressbar"],[aria-busy="true"],.semi-spin';
+          return box.matches(busy) || Array.from(box.querySelectorAll(busy)).some(__flameIsEffectivelyVisible);
+        }
+        function __flameFailureMarkers(selectors) {
+          if (!selectors.length) return [];
+          return Array.from(document.querySelectorAll(selectors.join(','))).filter(__flameIsEffectivelyVisible);
+        }
+        // 只在当前页面持有引用。旧消息重绘后仍可按 data-message-id 排除，切换会话即停止确认。
+        function __flameCaptureRows(boxSelector, titleSelector, failures, allowModal) {
+          function header() {
+            var visible = __flameUniqueVisible(titleSelector);
+            if (visible || !allowModal) return visible;
+            // 上传弹窗可能临时隐藏聊天区域，此时也只接受唯一的标题节点。
+            var all = document.querySelectorAll(titleSelector);
+            return all.length === 1 ? all[0] : null;
+          }
+          function titleOf(el) {
+            return el && __flameFirstNonEmptyLine(el.innerText || el.textContent);
+          }
+          function messageId(row) {
+            var msg = row.closest('[data-message-id]') || row.querySelector('[data-message-id]');
+            return msg && msg.getAttribute('data-message-id');
+          }
+          var initial = header();
+          var title = titleOf(initial);
+          if (!title) return null;
+          var headers = new WeakSet([initial]);
+          var nodes = new WeakSet();
+          var ids = new Set();
+          function rememberRows() {
+            document.querySelectorAll(boxSelector).forEach(function (row) {
+              nodes.add(row);
+              var id = messageId(row);
+              if (id) ids.add(id);
+            });
+          }
+          rememberRows();
+          return {
+            failures: new WeakSet(failures),
+            rememberRows: rememberRows,
+            sameChat: function () {
+              var current = header();
+              return headers.has(current) && titleOf(current) === title;
+            },
+            isNew: function (row) { return !nodes.has(row) && !ids.has(messageId(row)); }
+          };
+        }
+        function __flameNewFailure(before, failures) {
+          return failures.some(function (marker) { return !before.failures.has(marker); });
+        }
+        function __flameSendNetwork(since, includeUploads) {
+          var state = { ok: false, pending: false, failed: false };
+          var events = window.__flameNetEvents;
+          if (!since || !Array.isArray(events)) return state;
+          for (var n = 0; n < events.length; n++) {
+            var ev = events[n];
+            if (!ev || typeof ev.t !== 'number' || ev.t < since) continue;
+            var host = String(ev.host || '').toLowerCase();
+            var path = String(ev.path || '').toLowerCase();
+            var send = path.indexOf('/message/send') !== -1;
+            var upload = includeUploads && ev.method !== 'GET' && (path.indexOf('/upload') !== -1 ||
+              host.indexOf('tos-') !== -1 || (host + path).indexOf('imagex') !== -1);
+            if (!send && !upload) continue;
+            if (typeof ev.status !== 'number' || ev.status === 0) state.pending = true;
+            else if (ev.status < 200 || ev.status >= 300) state.failed = true;
+            else if (send) state.ok = true;
+          }
+          return state;
         }
     """
 
@@ -3077,7 +3150,8 @@ object DouyinJsScripts {
               var hasEmbedded = !!hit.el.querySelector('img, [data-slate-void="true"], canvas');
               return {
                 editorFound: true,
-                hasDraft: stripped.length > 0 || hasEmbedded
+                hasDraft: stripped.length > 0 || hasEmbedded,
+                hasEmbedded: hasEmbedded && stripped.length === 0
               };
             })();
         """.trimIndent()
@@ -3158,7 +3232,7 @@ object DouyinJsScripts {
               var actualStripped = String(hit.el.innerText || hit.el.textContent || '')
                 .replace(/[\s\u200B\u200C\u200D\uFEFF]+/g, '');
               var expectedStripped = $normalizedExpectedLit;
-              var textMatched = expectedStripped.length > 0 && actualStripped.indexOf(expectedStripped) !== -1;
+              var textMatched = expectedStripped.length > 0 && actualStripped === expectedStripped;
 
               var sendHit = __flameFirstVisible($sendButtonsLit);
               var sendReady = !!(
@@ -3176,19 +3250,42 @@ object DouyinJsScripts {
         """.trimIndent()
     }
 
-    fun buildClickSendButtonJs(bundle: SelectorBundle): String {
+    private const val MEDIA_CLICK_GUARD_JS = """
+        var mediaBefore = window.__flameMediaBefore;
+        if (!mediaBefore || !mediaBefore.sameChat()) return { clicked: false, reason: 'conversation_changed' };
+        mediaBefore.rememberRows();
+    """
+
+    fun buildClickSendButtonJs(bundle: SelectorBundle, expectedText: String? = null): String {
         val sendButtonsLit = jsStringArrayLiteral(bundle.sendButtons)
+        val clickGuard = if (expectedText == null) MEDIA_CLICK_GUARD_JS else {
+            val editorSelectorsLit = jsStringArrayLiteral(editorSelectors(bundle))
+            val expectedLit = jsStringLiteral(stripBlankAndZeroWidth(expectedText))
+            """
+                var before = window.__flameTextBefore;
+                var editor = __flameFirstVisible($editorSelectorsLit);
+                if (!before || !before.sameChat() || !editor || !before.editor.has(editor.el) ||
+                    !__flameIsEffectivelyVisible(editor.el) ||
+                    String(editor.el.innerText || '').replace(/[\s\u200B\u200C\u200D\uFEFF]+/g, '') !== $expectedLit) {
+                  return { clicked: false, reason: 'text_changed' };
+                }
+                // 落库期间可能补入历史消息，点击前一并标记为已有行。
+                before.rememberRows();
+                before.clickedAt = Date.now();
+            """.trimIndent()
+        }
         return """
             (function () {
               $DOM_HELPERS_JS
               var sendHit = __flameFirstVisible($sendButtonsLit);
-              if (!sendHit || !sendHit.el) {
+              if (!sendHit || !__flameIsEffectivelyVisible(sendHit.el)) {
                 return { clicked: false, reason: 'send_button_not_visible' };
               }
               var btn = sendHit.el;
               if (btn.disabled || btn.getAttribute('aria-disabled') === 'true') {
                 return { clicked: false, reason: 'send_button_disabled' };
               }
+              $clickGuard
               __flameDispatchClick(btn);
               return { clicked: true, selector: sendHit.selector };
             })();
@@ -3198,60 +3295,60 @@ object DouyinJsScripts {
     fun buildSampleTextConfirmJs(
         bundle: SelectorBundle,
         normalizedTargetText: String,
+        captureBaseline: Boolean = false,
     ): String {
         val failureMarkersLit = jsStringArrayLiteral(bundle.sendFailureMarkers)
         val editorSelectorsLit = jsStringArrayLiteral(editorSelectors(bundle))
         val boxesLit = jsStringLiteral(bundle.mediaMessageBoxes)
         val contentLit = jsStringLiteral(bundle.mediaMessageContent)
-        val timeLit = jsStringLiteral(bundle.messageTime)
         val targetLit = jsStringLiteral(stripBlankAndZeroWidth(normalizedTargetText))
         return """
             (function () {
               $DOM_HELPERS_JS
-              var failureMarkerHit = __flameIsFailureMarkerHit($failureMarkersLit);
-
-              var editorHit = __flameFirstVisible($editorSelectorsLit);
-              var editorFound = !!(editorHit && editorHit.el);
-              var editorEmpty = false;
-              if (editorFound) {
-                var strippedEditor = String(editorHit.el.innerText || editorHit.el.textContent || '')
-                  .replace(/[\s\u200B\u200C\u200D\uFEFF]+/g, '');
-                editorEmpty = strippedEditor.length === 0;
-              }
-
+              $SEND_CONFIRM_HELPERS_JS
+              var failures = __flameFailureMarkers($failureMarkersLit);
               var expected = $targetLit;
-              var outgoingSignatures = [];
-              if (expected.length > 0) {
-                var boxes = document.querySelectorAll($boxesLit);
-                for (var i = 0; i < boxes.length; i++) {
-                  var box = boxes[i];
-                  var contents = box.querySelectorAll($contentLit);
-                  var ownContent = null;
-                  for (var c = 0; c < contents.length; c++) {
-                    if (String(contents[c].className || '').indexOf('isFromMe') !== -1) {
-                      ownContent = contents[c];
-                      break;
-                    }
-                  }
-                  if (!ownContent && String(box.className || '').indexOf('isFromMe') !== -1) {
-                    ownContent = contents.length ? contents[0] : box;
-                  }
-                  if (!ownContent) continue;
-                  var normBubble = String(ownContent.innerText || ownContent.textContent || '')
-                    .replace(/[\s\u200B\u200C\u200D\uFEFF]+/g, '');
-                  if (normBubble.indexOf(expected) === -1) continue;
-                  var timeEl = box.querySelector($timeLit);
-                  var timeNorm = String(timeEl ? timeEl.textContent : '')
-                    .replace(/[\s\u200B\u200C\u200D\uFEFF]+/g, '');
-                  outgoingSignatures.push(timeNorm + '\u001F' + normBubble);
-                }
+              var editor = __flameFirstVisible($editorSelectorsLit);
+              if (!expected || !editor || !__flameIsEffectivelyVisible(editor.el)) return null;
+              function normalized(el) {
+                return String(el.innerText || '').replace(/[\s\u200B\u200C\u200D\uFEFF]+/g, '');
+              }
+              var editorText = normalized(editor.el);
+              var boxes = document.querySelectorAll($boxesLit);
+              var matchCount = 0;
+              var tail = null;
+              var tailMatches = false;
+              for (var i = 0; i < boxes.length; i++) {
+                var box = boxes[i];
+                if (!__flameIsEffectivelyVisible(box)) continue;
+                tail = box;
+                tailMatches = false;
+                var ownContent = __flameOwnContent(box, $contentLit);
+                if (!ownContent) continue;
+                if (normalized(ownContent) !== expected) continue;
+                matchCount++;
+                tailMatches = true;
               }
 
+              // 只保存弱引用和计数。历史行补时间、显隐变化、重绘或向上加载历史都不能单独证明新增。
+              if ($captureBaseline) {
+                if (editorText !== expected) return { baselineReady: false };
+                var baseline = __flameCaptureRows($boxesLit, ${jsStringLiteral(bundle.rightTitle)}, failures, false);
+                if (!baseline) return { baselineReady: false };
+                baseline.editor = new WeakSet([editor.el]);
+                baseline.count = matchCount;
+                window.__flameTextBefore = baseline;
+                return { baselineReady: true };
+              }
+              var before = window.__flameTextBefore;
+              if (!before || !before.clickedAt || !before.sameChat() || !before.editor.has(editor.el)) return null;
+              var newTail = tailMatches && before.isNew(tail) && matchCount > before.count;
+              // 请求成功本身不代表发送成功，仍需出现新气泡且输入框清空。
+              var network = __flameSendNetwork(before.clickedAt, false);
               return {
-                failureMarkerHit: failureMarkerHit,
-                editorFound: editorFound,
-                editorEmpty: editorEmpty,
-                outgoingSignatures: outgoingSignatures
+                failureMarkerHit: network.failed || __flameNewFailure(before, failures),
+                editorEmpty: editorText.length === 0,
+                outgoingTextMatched: newTail && !network.pending && !__flameIsSending(tail)
               };
             })();
         """.trimIndent()
@@ -3260,23 +3357,19 @@ object DouyinJsScripts {
     fun buildSampleOutgoingMediaMultisetJs(
         bundle: SelectorBundle,
         netSinceEpochMs: Long = 0L,
+        captureBaseline: Boolean = false,
     ): String {
         val failureMarkersLit = jsStringArrayLiteral(bundle.sendFailureMarkers)
         val boxesLit = jsStringLiteral(bundle.mediaMessageBoxes)
         val contentLit = jsStringLiteral(bundle.mediaMessageContent)
-        val timeLit = jsStringLiteral(bundle.messageTime)
         return """
             (function () {
               $DOM_HELPERS_JS
               $IMAGE_MODAL_DISCOVERY_HELPERS_JS
-              var failureMarkerHit = __flameIsFailureMarkerHit($failureMarkersLit);
+              $SEND_CONFIRM_HELPERS_JS
+              var failures = __flameFailureMarkers($failureMarkersLit);
               var modalState = __flameFindTopVisibleModal();
               var modalVisible = !!(modalState && modalState.topModal);
-              var norm = function (value) {
-                return String(value || '')
-                  .replace(/[\s\u200B\u200C\u200D\uFEFF]+/g, ' ')
-                  .trim();
-              };
               var isLocalPreviewSrc = function (src) {
                 var lower = String(src || '').trim().toLowerCase();
                 return lower.indexOf('blob:') === 0 || lower.indexOf('data:') === 0;
@@ -3302,7 +3395,6 @@ object DouyinJsScripts {
                 }
                 return originTag + (shortCls ? '[' + shortCls + ']' : '');
               };
-              var sendingSelector = '[class*="sending"], [class*="Sending"], [class*="uploading"], [class*="Uploading"], [class*="loading"], [class*="Loading"], [role="progressbar"], .semi-spin';
               var signatures = [];
               var remoteSignatures = [];
               var localPreviewSignatures = [];
@@ -3311,30 +3403,34 @@ object DouyinJsScripts {
               var sanitizedImgSummary = [];
               var pendingImgCount = 0;
               var hasSendingIndicator = false;
+              var netSince = $netSinceEpochMs;
               var boxes = document.querySelectorAll($boxesLit);
-              for (var i = 0; i < boxes.length; i++) {
-                var box = boxes[i];
-                var contents = box.querySelectorAll($contentLit);
-                var ownContent = null;
-                for (var c = 0; c < contents.length; c++) {
-                  if (String(contents[c].className || '').indexOf('isFromMe') !== -1) {
-                    ownContent = contents[c];
-                    break;
-                  }
-                }
-                if (!ownContent && String(box.className || '').indexOf('isFromMe') !== -1) {
-                  ownContent = contents.length ? contents[0] : box;
-                }
+              if ($captureBaseline) {
+                window.__flameMediaBefore = __flameCaptureRows($boxesLit, ${jsStringLiteral(bundle.rightTitle)}, failures, modalVisible);
+                if (!window.__flameMediaBefore) return null;
+              }
+              var before = window.__flameMediaBefore;
+              if (netSince > 0 && (!before || !before.sameChat())) return null;
+              var visible = Array.from(boxes).filter(__flameIsEffectivelyVisible);
+              var tail = visible[visible.length - 1];
+              var candidates = new Map();
+              function record(list, parts, row) {
+                if (!parts.length) return;
+                var signature = parts.join('|');
+                list.push(signature);
+                if (netSince > 0 && row === tail && before.isNew(row)) candidates.set(list, signature);
+              }
+              // 轮询只比较新末行的同类媒体数量，排除历史插入、旧行重载和时间标签变化。
+              function evidence(list) {
+                if (netSince <= 0) return list;
+                var candidate = candidates.get(list);
+                return list.filter(function (signature) { return signature === candidate; });
+              }
+              for (var i = 0; i < visible.length; i++) {
+                var box = visible[i];
+                var ownContent = __flameOwnContent(box, $contentLit);
                 if (!ownContent) continue;
-                try {
-                  var indicators = box.querySelectorAll(sendingSelector);
-                  for (var s = 0; s < indicators.length; s++) {
-                    if (__flameIsVisible(indicators[s])) {
-                      hasSendingIndicator = true;
-                      break;
-                    }
-                  }
-                } catch (_) {}
+                if (box === tail && __flameIsSending(box)) hasSendingIndicator = true;
                 var imgs = ownContent.querySelectorAll('img');
                 var nonAvatar = [];
                 var remoteNonAvatar = [];
@@ -3347,9 +3443,9 @@ object DouyinJsScripts {
                     pendingImgCount++;
                     continue;
                   }
-                  if (rawSrc.toLowerCase().indexOf('avatar') === -1) {
+                  if (rawSrc.toLowerCase().indexOf('avatar') === -1 && __flameIsEffectivelyVisible(imgs[k])) {
                     var clsName = String(imgs[k].className || '');
-                    var entry = clsName + ':' + rawSrc.split(/[?#]/, 1)[0];
+                    var entry = rawSrc.split(/[?#]/, 1)[0];
                     nonAvatar.push(entry);
                     if (isLocalPreviewSrc(rawSrc)) {
                       previewNonAvatar.push(entry);
@@ -3366,67 +3462,27 @@ object DouyinJsScripts {
                     }
                   }
                 }
-                if (!nonAvatar.length) continue;
-                var timeEl = box.querySelector($timeLit);
-                var timeText = timeEl ? timeEl.textContent : '';
-                var normTime = norm(timeText);
-                var normText = norm(ownContent.innerText);
-                signatures.push(normTime + '\u001F' + nonAvatar.join('|') + '\u001F' + normText);
-                if (remoteNonAvatar.length) {
-                  remoteSignatures.push(normTime + '\u001F' + remoteNonAvatar.join('|') + '\u001F' + normText);
-                }
-                if (previewNonAvatar.length) {
-                  localPreviewSignatures.push(normTime + '\u001F' + previewNonAvatar.join('|') + '\u001F' + normText);
-                }
-                if (settledLocalNonAvatar.length) {
-                  settledLocalSignatures.push(normTime + '\u001F' + settledLocalNonAvatar.join('|') + '\u001F' + normText);
-                }
-                if (tempPreviewNonAvatar.length) {
-                  tempPreviewSignatures.push(normTime + '\u001F' + tempPreviewNonAvatar.join('|') + '\u001F' + normText);
-                }
+                record(signatures, nonAvatar, box);
+                record(remoteSignatures, remoteNonAvatar, box);
+                record(localPreviewSignatures, previewNonAvatar, box);
+                record(settledLocalSignatures, settledLocalNonAvatar, box);
+                record(tempPreviewSignatures, tempPreviewNonAvatar, box);
               }
-              var netSince = $netSinceEpochMs;
-              var imSendSucceeded = false;
-              var uploadOrSendInFlight = false;
-              var uploadOrSendFailed = false;
-              if (netSince > 0 && Array.isArray(window.__flameNetEvents)) {
-                var evs = window.__flameNetEvents;
-                for (var n = 0; n < evs.length; n++) {
-                  var ev = evs[n];
-                  if (!ev || typeof ev.t !== 'number' || ev.t < netSince) continue;
-                  var evHost = String(ev.host || '').toLowerCase();
-                  var evPath = String(ev.path || '').toLowerCase();
-                  var evFull = evHost + evPath;
-                  var isSend = evPath.indexOf('/message/send') !== -1;
-                  var isUploadOrSend = isSend ||
-                    evPath.indexOf('/upload') !== -1 ||
-                    evHost.indexOf('tos-') !== -1 ||
-                    evFull.indexOf('imagex') !== -1;
-                  if (!isUploadOrSend) continue;
-                  var st = typeof ev.status === 'number' ? ev.status : 0;
-                  if (st === 0) {
-                    uploadOrSendInFlight = true;
-                  } else if (st < 0 || st >= 400) {
-                    uploadOrSendFailed = true;
-                  } else if (isSend && st >= 200 && st < 300) {
-                    imSendSucceeded = true;
-                  }
-                }
-              }
+              var network = __flameSendNetwork(netSince, true);
               return {
-                failureMarkerHit: failureMarkerHit,
+                failureMarkerHit: netSince > 0 ? __flameNewFailure(before, failures) : failures.length > 0,
                 modalVisible: modalVisible,
                 hasSendingIndicator: hasSendingIndicator,
                 totalBoxes: boxes.length,
                 pendingImgCount: pendingImgCount,
-                signatures: signatures,
-                remoteSignatures: remoteSignatures,
-                localPreviewSignatures: localPreviewSignatures,
-                settledLocalSignatures: settledLocalSignatures,
-                tempPreviewSignatures: tempPreviewSignatures,
-                imSendSucceeded: imSendSucceeded,
-                uploadOrSendInFlight: uploadOrSendInFlight,
-                uploadOrSendFailed: uploadOrSendFailed,
+                signatures: evidence(signatures),
+                remoteSignatures: evidence(remoteSignatures),
+                localPreviewSignatures: evidence(localPreviewSignatures),
+                settledLocalSignatures: evidence(settledLocalSignatures),
+                tempPreviewSignatures: evidence(tempPreviewSignatures),
+                imSendSucceeded: network.ok,
+                uploadOrSendInFlight: network.pending,
+                uploadOrSendFailed: network.failed,
                 sanitizedImgSummary: sanitizedImgSummary
               };
             })();
@@ -3496,6 +3552,7 @@ object DouyinJsScripts {
                 }
               }
 
+              $MEDIA_CLICK_GUARD_JS
               var targetName = $targetLit;
               var items = panel.querySelectorAll($itemLit);
               for (var i = 0; i < items.length; i++) {
@@ -3932,6 +3989,7 @@ object DouyinJsScripts {
               if (!sendHit.enabled) {
                 return { clicked: false, reason: 'send_button_disabled', buttonText: sendHit.text };
               }
+              $MEDIA_CLICK_GUARD_JS
               __flameDispatchClick(sendHit.el);
               return {
                 clicked: true,

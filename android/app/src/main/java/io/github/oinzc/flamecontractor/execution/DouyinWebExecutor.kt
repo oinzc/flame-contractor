@@ -1165,51 +1165,34 @@ class DouyinWebExecutor(
         )
 
         val normalizedKey = DouyinJsScripts.stripBlankAndZeroWidth(text)
-        val beforeConfirmSnapshot = evalObject(
+        val baseline = evalObject(
             session.webView,
-            DouyinJsScripts.buildSampleTextConfirmJs(bundle, normalizedKey),
+            DouyinJsScripts.buildSampleTextConfirmJs(bundle, normalizedKey, captureBaseline = true),
         )
-        val beforeOutgoingMultiset = SendConfirmer.textOutgoingMultiset(beforeConfirmSnapshot)
+        if (baseline?.get("baselineReady") != true) {
+            return SendExecutionResult(
+                jobStatus = JobStatus.FAILED_RETRYABLE,
+                failureClass = FailureClass.OTHER,
+                inputMethodUsed = inputMethod,
+                summaryDetail = "点击前无法核实输入内容或消息列表，尚未触发发送",
+            )
+        }
 
         // 先将状态落为 CONFIRMING 再点击不可逆发送按钮，防止进程强杀后漏判为可重试
         onStageConfirming?.invoke()
-
-        val clickRes = evalObject(session.webView, DouyinJsScripts.buildClickSendButtonJs(bundle))
-        var lastOutgoingMatched = false
+        val clickRes = evalObject(session.webView, DouyinJsScripts.buildClickSendButtonJs(bundle, text))
+        val pollScript = DouyinJsScripts.buildSampleTextConfirmJs(bundle, normalizedKey)
         val outcome = SendConfirmer.confirmTextAfterClick(
             clickResult = clickRes,
-            timeoutMs = SendConfirmer.DEFAULT_CONFIRM_TIMEOUT_MS,
-            pollIntervalMs = SendConfirmer.DEFAULT_POLL_INTERVAL_MS,
             clockMs = { SystemClock.elapsedRealtime() },
-            baselineAvailable = beforeOutgoingMultiset != null,
         ) {
-            val pollObj = evalObject(
-                session.webView,
-                DouyinJsScripts.buildSampleTextConfirmJs(bundle, normalizedKey),
-            )
-            val failureHit = pollObj?.boolOrDefault("failureMarkerHit", false) == true
-            val afterMultiset = SendConfirmer.textOutgoingMultiset(pollObj)
-            val outgoingMatched = beforeOutgoingMultiset != null &&
-                afterMultiset != null &&
-                SendConfirmer.diffMediaMultiset(beforeOutgoingMultiset, afterMultiset) > 0
-            if (outgoingMatched) lastOutgoingMatched = true
-            val editorFound = pollObj?.boolOrDefault("editorFound", false) == true
-            val editorEmpty = editorFound && (pollObj?.boolOrDefault("editorEmpty", false) == true)
-            TextPollSample(
-                failureMarkerHit = failureHit,
-                outgoingTextMatched = outgoingMatched,
-                editorEmpty = editorEmpty,
-            )
+            SendConfirmer.textPollSample(evalObject(session.webView, pollScript))
         }
         return when (outcome) {
             ConfirmOutcome.SUCCEEDED -> SendExecutionResult(
                 jobStatus = JobStatus.SUCCEEDED,
                 inputMethodUsed = inputMethod,
-                summaryDetail = if (lastOutgoingMatched) {
-                    "已确认发送成功（outgoing 气泡已渲染）"
-                } else {
-                    "已确认发送成功（输入框连续 3 次清空且无失败标记）"
-                },
+                summaryDetail = "本机已连续确认新增的本人文本气泡，输入框已清空",
                 observedPlatformUserId = opened.observedPlatformUserId,
                 observedPlatformHandle = opened.observedPlatformHandle,
                 observedPlatformConversationId = opened.observedPlatformConversationId,
@@ -1219,11 +1202,7 @@ class DouyinWebExecutor(
                 jobStatus = JobStatus.FAILED_RETRYABLE,
                 failureClass = FailureClass.OTHER,
                 inputMethodUsed = inputMethod,
-                summaryDetail = if (SendConfirmer.classifyIrreversibleClickResult(clickRes) == ClickDispatchOutcome.ABORT_RETRYABLE) {
-                    "未能触发发送按钮点击"
-                } else {
-                    "页面出现明确发送失败提示，可按退避规则重试"
-                },
+                summaryDetail = "点击前输入内容或按钮状态已变化，未触发发送",
             )
             ConfirmOutcome.UNKNOWN_REQUIRES_REVIEW,
             ConfirmOutcome.CONFIRMING_PENDING,
@@ -1231,7 +1210,7 @@ class DouyinWebExecutor(
                 jobStatus = JobStatus.UNKNOWN_REQUIRES_REVIEW,
                 failureClass = FailureClass.UNKNOWN_OUTCOME,
                 inputMethodUsed = inputMethod,
-                summaryDetail = "已触发发送但确认超时，已阻止自动重发，请人工核对",
+                summaryDetail = "无法确认文本是否发出，已阻止自动重发，请到抖音核对",
                 observedPlatformUserId = opened.observedPlatformUserId,
                 observedPlatformHandle = opened.observedPlatformHandle,
                 observedPlatformConversationId = opened.observedPlatformConversationId,
@@ -1310,13 +1289,17 @@ class DouyinWebExecutor(
             // 必须在表情面板就绪后、点击表情前一刻采样发送前媒体基线与编辑器草稿基线，防止历史气泡或旧草稿误判
             val beforeMediaObj = evalObject(
                 session.webView,
-                DouyinJsScripts.buildSampleOutgoingMediaMultisetJs(bundle),
+                DouyinJsScripts.buildSampleOutgoingMediaMultisetJs(bundle, captureBaseline = true),
             )
-            val beforeMultiset = SendConfirmer.toMultiset(
-                beforeMediaObj?.stringListOrEmpty("signatures").orEmpty(),
-            )
-            val hadFailureMarkerBeforeClick =
-                beforeMediaObj?.boolOrDefault("failureMarkerHit", false) == true
+            if (beforeMediaObj == null || !SendConfirmer.hasMediaBaseline(beforeMediaObj)) {
+                return SendExecutionResult(
+                    jobStatus = JobStatus.FAILED_RETRYABLE,
+                    failureClass = FailureClass.OTHER,
+                    inputMethodUsed = "sticker_click",
+                    summaryDetail = "无法读取表情发送前的消息列表，尚未触发发送",
+                )
+            }
+            val beforeMultiset = SendConfirmer.toMultiset(beforeMediaObj.stringListOrEmpty("signatures"))
             val beforeDraftProbe = evalObject(
                 session.webView,
                 DouyinJsScripts.buildInspectPendingStickerDraftJs(bundle),
@@ -1327,6 +1310,7 @@ class DouyinWebExecutor(
 
             onStageConfirming?.invoke()
 
+            val clickWallMs = System.currentTimeMillis()
             val clickStickerRes = evalObject(
                 session.webView,
                 DouyinJsScripts.buildClickStickerJs(
@@ -1350,6 +1334,7 @@ class DouyinWebExecutor(
             val clickMethod = clickStickerRes?.stringOrNull("method") ?: "unknown"
             val targetTag = clickStickerRes?.stringOrNull("targetTag").orEmpty().ifBlank { "?" }
 
+            var sendObserved = false
             val firstOutcome = SendConfirmer.confirmStickerAfterClick(
                 clickResult = clickStickerRes,
                 beforeMultiset = beforeMultiset,
@@ -1358,7 +1343,13 @@ class DouyinWebExecutor(
                 pollIntervalMs = SendConfirmer.DEFAULT_POLL_INTERVAL_MS,
                 clockMs = { SystemClock.elapsedRealtime() },
             ) {
-                sampleStickerPoll(session, bundle)
+                val sample = sampleStickerPoll(session, bundle, clickWallMs)
+                if (sample.sendObserved || sample.pending || sample.failureMarkerHit ||
+                    SendConfirmer.diffMediaMultiset(beforeMultiset, sample.afterMultiset) > 0
+                ) {
+                    sendObserved = true
+                }
+                sample
             }
             if (firstOutcome == ConfirmOutcome.SUCCEEDED) {
                 return SendExecutionResult(
@@ -1372,37 +1363,16 @@ class DouyinWebExecutor(
                 )
             }
             val firstClickExplicitlyTrue = clickStickerRes?.get("clicked") == true
-            if (firstOutcome == ConfirmOutcome.RETRYABLE_FAILURE) {
-                if (!firstClickExplicitlyTrue || hadFailureMarkerBeforeClick) {
-                    return SendExecutionResult(
-                        jobStatus = JobStatus.UNKNOWN_REQUIRES_REVIEW,
-                        failureClass = FailureClass.UNKNOWN_OUTCOME,
-                        inputMethodUsed = "sticker_click",
-                        summaryDetail = "表情点击结果未明或页面原有发送失败标记，为防误判自动重发已转人工核对",
-                        observedPlatformUserId = opened.observedPlatformUserId,
-                        observedPlatformHandle = opened.observedPlatformHandle,
-                        observedPlatformConversationId = opened.observedPlatformConversationId,
-                        observedConversationType = opened.observedConversationType,
-                    )
-                }
-                return SendExecutionResult(
-                    jobStatus = JobStatus.FAILED_RETRYABLE,
-                    failureClass = FailureClass.OTHER,
-                    inputMethodUsed = "sticker_click",
-                    summaryDetail = "页面出现明确发送失败提示，可按退避规则重试",
-                )
-            }
 
-            // 仅当首击明确返回 clicked == true、点击前编辑器确认为空、点击后观测到新增待发送草稿，
-            // 且尚未跨日/超过定时发送截止时间时，才补点一次发布按钮；否则一律转人工核对。
-            val canAttemptFallback = firstClickExplicitlyTrue && editorWasEmptyBeforeClick
+            // 有请求、气泡、异常或采样缺失时都不能补点。仅在确认首击只插入表情草稿时才可发布。
+            val canAttemptFallback = firstClickExplicitlyTrue && editorWasEmptyBeforeClick && !sendObserved
             val editorHasPendingDraft = if (canAttemptFallback) {
                 val draftProbe = evalObject(
                     session.webView,
                     DouyinJsScripts.buildInspectPendingStickerDraftJs(bundle),
                 )
                 draftProbe?.boolOrDefault("editorFound", false) == true &&
-                    draftProbe.boolOrDefault("hasDraft", false) == true
+                    draftProbe.boolOrDefault("hasEmbedded", false)
             } else {
                 false
             }
@@ -1423,7 +1393,7 @@ class DouyinWebExecutor(
                             pollIntervalMs = SendConfirmer.DEFAULT_POLL_INTERVAL_MS,
                             clockMs = { SystemClock.elapsedRealtime() },
                         ) {
-                            sampleStickerPoll(session, bundle)
+                            sampleStickerPoll(session, bundle, clickWallMs)
                         }
                         if (secondOutcome == ConfirmOutcome.SUCCEEDED) {
                             return SendExecutionResult(
@@ -1434,16 +1404,6 @@ class DouyinWebExecutor(
                                 observedPlatformHandle = opened.observedPlatformHandle,
                                 observedPlatformConversationId = opened.observedPlatformConversationId,
                                 observedConversationType = opened.observedConversationType,
-                            )
-                        }
-                        // 首击已进入不确定态（可能已发出），即使二次补点轮询命中失败标记也绝不降级为可重试，
-                        // 统一保留 UNKNOWN_REQUIRES_REVIEW 交由人工核对。
-                        if (secondOutcome == ConfirmOutcome.RETRYABLE_FAILURE) {
-                            return SendExecutionResult(
-                                jobStatus = JobStatus.UNKNOWN_REQUIRES_REVIEW,
-                                failureClass = FailureClass.UNKNOWN_OUTCOME,
-                                inputMethodUsed = "sticker_click",
-                                summaryDetail = "表情首击结果未明且补点发送出现失败标记，已转人工核对以防重复发送",
                             )
                         }
                     }
@@ -1457,7 +1417,7 @@ class DouyinWebExecutor(
                 summaryDetail = if (skippedFallbackDueToBoundary) {
                     "已点击目标表情（$clickMethod/$targetTag）但未检测到新增媒体气泡，且已超过业务日或定时截止时间，已停止补点并转人工核对"
                 } else {
-                    "已点击目标表情（$clickMethod/$targetTag，发送前媒体数 ${beforeMultiset.values.sum()}）但未检测到新增媒体气泡，已阻止重复点击"
+                    "已点击目标表情（$clickMethod/$targetTag，发送前媒体数 ${beforeMultiset.values.sum()}）但无法确认发送结果，已阻止重复点击"
                 },
                 observedPlatformUserId = opened.observedPlatformUserId,
                 observedPlatformHandle = opened.observedPlatformHandle,
@@ -1584,18 +1544,21 @@ class DouyinWebExecutor(
     private suspend fun sampleStickerPoll(
         session: SessionHandle,
         bundle: SelectorBundle,
+        clickWallMs: Long,
     ): StickerPollSample {
-        val sampleObj = evalObject(
+        val sample = evalObject(
             session.webView,
-            DouyinJsScripts.buildSampleOutgoingMediaMultisetJs(bundle),
+            DouyinJsScripts.buildSampleOutgoingMediaMultisetJs(bundle, netSinceEpochMs = clickWallMs),
         )
-        val failureHit = sampleObj?.boolOrDefault("failureMarkerHit", false) == true
-        val afterMultiset = SendConfirmer.toMultiset(
-            sampleObj?.stringListOrEmpty("signatures").orEmpty(),
-        )
+        if (sample == null || !SendConfirmer.hasMediaBaseline(sample)) {
+            return StickerPollSample(false, emptyMap(), pending = true)
+        }
         return StickerPollSample(
-            failureMarkerHit = failureHit,
-            afterMultiset = afterMultiset,
+            failureMarkerHit = sample.boolOrDefault("failureMarkerHit") || sample.boolOrDefault("uploadOrSendFailed"),
+            afterMultiset = SendConfirmer.toMultiset(sample.stringListOrEmpty("signatures")),
+            pending = sample.boolOrDefault("hasSendingIndicator") || sample.boolOrDefault("uploadOrSendInFlight") ||
+                sample.stringListOrEmpty("tempPreviewSignatures").isNotEmpty(),
+            sendObserved = sample.boolOrDefault("imSendSucceeded"),
         )
     }
 
@@ -3209,7 +3172,6 @@ class DouyinWebExecutor(
         private const val FILE_CHOOSER_FALLBACK_TIMEOUT_MS = 1_000L
         private const val IMAGE_CONFIRM_MODAL_TIMEOUT_MS = 6_000L
         private const val IMAGE_CONFIRM_TIMEOUT_MS = 20_000L
-        private const val IMAGE_POST_CONFIRM_SETTLE_MS = 1_500L
         private const val IMAGE_MODAL_POLL_INTERVAL_MS = 300L
         private const val MESSAGE_LIST_POLL_INTERVAL_MS = 350L
         private const val MESSAGE_LIST_MIN_SETTLE_MS = 700L
@@ -3750,8 +3712,17 @@ class DouyinWebExecutor(
 
             // 必须在确认弹窗就绪后、点击发送前一刻采样发送前媒体基线
             val beforeMediaObj = transport.evalJsObject(
-                DouyinJsScripts.buildSampleOutgoingMediaMultisetJs(bundle),
+                DouyinJsScripts.buildSampleOutgoingMediaMultisetJs(bundle, captureBaseline = true),
             )
+            if (!SendConfirmer.hasMediaBaseline(beforeMediaObj)) {
+                transport.evalJsObject(DouyinJsScripts.buildDismissImageModalJs())
+                return SendExecutionResult(
+                    jobStatus = JobStatus.FAILED_RETRYABLE,
+                    failureClass = FailureClass.OTHER,
+                    inputMethodUsed = uploadMethod,
+                    summaryDetail = "无法读取图片发送前的消息列表，尚未触发发送",
+                )
+            }
             val beforeSample = extractImageConfirmSample(beforeMediaObj)
             val beforeRemoteCount = beforeSample.remoteMultiset.values.sum()
             val beforeSettledLocalCount = beforeSample.settledLocalMultiset.values.sum()
@@ -3793,6 +3764,7 @@ class DouyinWebExecutor(
             var lastImSendSucceeded = false
             var sawPreviewAdded = false
             var sawSettledLocalAdded = false
+            val tracker = MediaConfirmTracker()
 
             while (true) {
                 pollNo += 1
@@ -3842,33 +3814,36 @@ class DouyinWebExecutor(
                     )
                 }
 
-                if (sample.failureMarkerHit) {
+                if (sample.failureMarkerHit || sample.uploadOrSendFailed) {
                     logRecentUploadNetEvents(transport, uploadStartedWallMs, "failure_marker")
                     return SendExecutionResult(
-                        jobStatus = JobStatus.FAILED_RETRYABLE,
-                        failureClass = FailureClass.OTHER,
+                        jobStatus = JobStatus.UNKNOWN_REQUIRES_REVIEW,
+                        failureClass = FailureClass.UNKNOWN_OUTCOME,
                         inputMethodUsed = uploadMethod,
-                        summaryDetail = "页面出现明确发送失败提示，可按退避规则重试",
+                        summaryDetail = "图片发送后出现异常，已阻止自动重发，请到抖音核对",
                     )
                 }
 
-                val cleanSettledState = !sample.modalVisible &&
-                    !sample.hasSendingIndicator &&
-                    !sample.uploadOrSendInFlight &&
-                    !sample.uploadOrSendFailed
+                val cleanSettledState = SendConfirmer.hasMediaBaseline(sampleObj) &&
+                    !sample.modalVisible && !sample.hasSendingIndicator && !sample.uploadOrSendInFlight
                 val confirmedByRemote = cleanSettledState && remoteAdded > 0
                 val confirmedBySettledLocalAndAck = cleanSettledState &&
                     settledLocalAdded > 0 &&
                     sample.imSendSucceeded
 
-                if (confirmedByRemote || confirmedBySettledLocalAndAck) {
+                // 原先命中一次就盲等 1.5 秒后成功，这段时间内的失败或气泡消失也需要重新检查。
+                val candidate = when {
+                    confirmedByRemote -> sample.remoteMultiset
+                    confirmedBySettledLocalAndAck -> sample.settledLocalMultiset
+                    else -> null
+                }
+                if (tracker.confirmed(candidate)) {
                     val confirmKind = if (confirmedByRemote) "remote" else "settled_local_ack"
                     safeLogInfo(
                         "IMG_CONFIRMED kind=$confirmKind elapsed=${elapsedMs}ms " +
                             "remoteAdded=$remoteAdded settledLocalAdded=$settledLocalAdded " +
-                            "imSendOk=${sample.imSendSucceeded} settleMs=$IMAGE_POST_CONFIRM_SETTLE_MS",
+                            "imSendOk=${sample.imSendSucceeded} stablePolls=${SendConfirmer.REQUIRED_STABLE_POLLS}",
                     )
-                    transport.delayMs(IMAGE_POST_CONFIRM_SETTLE_MS)
                     logRecentUploadNetEvents(transport, uploadStartedWallMs, "succeeded")
                     return SendExecutionResult(
                         jobStatus = JobStatus.SUCCEEDED,

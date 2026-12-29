@@ -529,10 +529,18 @@ class FeedbackDraftStore(
         private val serialIoDispatcher = Dispatchers.IO.limitedParallelism(1)
         private val serialIoScope = CoroutineScope(SupervisorJob() + serialIoDispatcher)
 
-        fun fromContext(context: Context): FeedbackDraftStore {
+        fun fromContext(context: Context): FeedbackDraftStore = open(context, suffix = "")
+
+        /** 追评与新建反馈分开存放，文件名只使用工单号，不保存工单凭据。 */
+        fun forReply(context: Context, issueNumber: Int): FeedbackDraftStore {
+            require(issueNumber > 0)
+            return open(context, suffix = "_reply_$issueNumber")
+        }
+
+        private fun open(context: Context, suffix: String): FeedbackDraftStore {
             val appContext = context.applicationContext ?: context
-            val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            val imagesDir = File(appContext.cacheDir, IMAGES_DIR_NAME)
+            val prefs = appContext.getSharedPreferences(PREFS_NAME + suffix, Context.MODE_PRIVATE)
+            val imagesDir = File(appContext.cacheDir, IMAGES_DIR_NAME + suffix)
             return FeedbackDraftStore(
                 storage = SharedPreferencesFeedbackDraftStorage(prefs),
                 imagesDir = imagesDir,
