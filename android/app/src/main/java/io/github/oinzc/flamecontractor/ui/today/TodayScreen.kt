@@ -753,7 +753,7 @@ private fun TodayPersistentTopBar(
                 Icon(
                     imageVector = Icons.Outlined.Feedback,
                     contentDescription = null,
-                    tint = iconTint,
+                    tint = if (normalizedUnread > 0) palette.ember else iconTint,
                     modifier = Modifier.size(18.dp),
                 )
             }
@@ -761,11 +761,11 @@ private fun TodayPersistentTopBar(
                 Box(
                     modifier = Modifier
                         .align(Alignment.TopEnd)
-                        .offset(x = (-6).dp, y = 6.dp)
-                        .size(6.dp)
+                        .offset(x = (-2).dp, y = 2.dp)
+                        .size(7.5.dp)
                         .clip(CircleShape)
-                        .background(heatmap.accent)
-                        .border(1.dp, palette.canvas, CircleShape),
+                        .background(semantics.danger)
+                        .border(1.5.dp, palette.canvas, CircleShape),
                 )
             }
         }

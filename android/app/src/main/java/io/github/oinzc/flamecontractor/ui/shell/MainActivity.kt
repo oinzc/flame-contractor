@@ -219,9 +219,6 @@ class MainActivity : AppCompatActivity(), ApkInstallLauncherHost {
                         survivalSnapshot = RomSurvivalChecker.inspect(applicationContext)
                         survivalRefreshNonce += 1L
                     }
-                    LaunchedEffect(container) {
-                        runCatching { container.feedbackThreadManager.syncIfDue(force = false) }
-                    }
                     val lifecycleOwner = LocalLifecycleOwner.current
                     var resumeCount by remember { mutableIntStateOf(0) }
                     DisposableEffect(lifecycleOwner) {
@@ -229,7 +226,7 @@ class MainActivity : AppCompatActivity(), ApkInstallLauncherHost {
                             if (event == Lifecycle.Event.ON_RESUME) {
                                 resumeCount++
                                 refreshSurvivalSnapshot()
-                                appCoroutineScope.launch {
+                                appCoroutineScope.launch(Dispatchers.IO) {
                                     runCatching { container.feedbackThreadManager.syncIfDue(force = false) }
                                 }
                                 appCoroutineScope.launch(Dispatchers.IO) {

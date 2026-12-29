@@ -228,7 +228,17 @@ internal fun SettingsAboutPage(
     var contentValidationError by rememberSaveable { mutableStateOf<String?>(null) }
     var submitting by remember { mutableStateOf(false) }
     var submitResult by remember { mutableStateOf<FeedbackSubmitResult?>(null) }
-    var activeFeedbackTab by rememberSaveable { mutableStateOf(AboutFeedbackTab.COMPOSE) }
+    var activeFeedbackTab by rememberSaveable {
+        mutableStateOf(
+            if (initialFeedbackIssueNumber != null ||
+                (preFillDraft == null && (feedbackThreadManager?.unreadCount?.value ?: 0) > 0)
+            ) {
+                AboutFeedbackTab.THREADS
+            } else {
+                AboutFeedbackTab.COMPOSE
+            },
+        )
+    }
     var selectedThreadIssueNumber by rememberSaveable { mutableStateOf<Int?>(null) }
     val threads by (feedbackThreadManager?.threads?.collectAsState() ?: remember { mutableStateOf(emptyList()) })
     val unreadFeedbackCount by (feedbackThreadManager?.unreadCount?.collectAsState() ?: remember { mutableStateOf(0) })

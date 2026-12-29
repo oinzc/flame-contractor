@@ -54,6 +54,9 @@ class FlameApplication : Application() {
                 AppUpdateScheduler.syncPeriodicWork(this@FlameApplication, updateState.autoCheckEnabled, updateState.isConfigured)
                 container.syncAppUpdatePreDownloadWork(updateState)
             }
+            runStartupMaintenance("startup_feedback_sync_work") {
+                container.syncFeedbackReplyPeriodicWork()
+            }
         }
     }
 
