@@ -79,6 +79,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
@@ -555,6 +556,43 @@ private fun formatSimpleCompactNextLabel(
 private val SIMPLE_TIME_FORMATTER = DateTimeFormatter.ofPattern("HH:mm")
 private val SIMPLE_DATE_TIME_FORMATTER = DateTimeFormatter.ofPattern("MM-dd HH:mm")
 
+internal const val SIMPLE_SETTINGS_UNREAD_DOT_TAG = "simple_settings_unread_dot"
+internal const val SIMPLE_UNREAD_FEEDBACK_REMINDER_TAG = "simple_unread_feedback_reminder"
+
+@Immutable
+internal data class SimpleUnreadFeedbackIndicatorState(
+    val unreadCount: Int,
+    val showSettingsUnreadDot: Boolean,
+    val showInlineReminder: Boolean,
+    val settingsContentDescription: String,
+    val reminderLabel: String?,
+)
+
+internal fun resolveSimpleUnreadFeedbackIndicator(
+    unreadFeedbackCount: Int,
+    formFactor: FlameFormFactor,
+): SimpleUnreadFeedbackIndicatorState {
+    val normalized = unreadFeedbackCount.coerceAtLeast(0)
+    val hasUnread = normalized > 0
+    val showSettingsDot = formFactor == FlameFormFactor.COMPACT_PORTRAIT && hasUnread
+    val countText = if (normalized > 99) "99+" else normalized.toString()
+    return SimpleUnreadFeedbackIndicatorState(
+        unreadCount = normalized,
+        showSettingsUnreadDot = showSettingsDot,
+        showInlineReminder = hasUnread,
+        settingsContentDescription = if (showSettingsDot) {
+            "设置，有 $normalized 条反馈新回复"
+        } else {
+            "设置"
+        },
+        reminderLabel = if (hasUnread) {
+            "反馈有 $countText 条新回复 · 查看"
+        } else {
+            null
+        },
+    )
+}
+
 @Immutable
 internal data class SimpleLayoutMetrics(
     val isTwoColumn: Boolean,
@@ -868,9 +906,11 @@ fun SimpleTodayScreen(
                                         actionState = actionState,
                                         leftAligned = false,
                                         compact = isShortLandscape,
+                                        unreadFeedbackCount = unreadFeedbackCount,
                                         onOpenHistory = { onOpenTab(MainTab.HISTORY) },
                                         onOpenUnknownReview = onOpenUnknownReview,
                                         onBindDefaultTemplateToUnbound = onBindDefaultTemplateToUnbound,
+                                        onOpenFeedback = onOpenFeedback,
                                         modifier = Modifier.widthIn(max = 280.dp),
                                     )
 
@@ -968,9 +1008,11 @@ fun SimpleTodayScreen(
                                         actionState = actionState,
                                         leftAligned = false,
                                         compact = isShortLandscape,
+                                        unreadFeedbackCount = unreadFeedbackCount,
                                         onOpenHistory = { onOpenTab(MainTab.HISTORY) },
                                         onOpenUnknownReview = onOpenUnknownReview,
                                         onBindDefaultTemplateToUnbound = onBindDefaultTemplateToUnbound,
+                                        onOpenFeedback = onOpenFeedback,
                                         modifier = Modifier.widthIn(max = 320.dp),
                                     )
                                 }
@@ -1095,9 +1137,11 @@ fun SimpleTodayScreen(
                                 actionState = actionState,
                                 leftAligned = false,
                                 compact = false,
+                                unreadFeedbackCount = unreadFeedbackCount,
                                 onOpenHistory = { onOpenTab(MainTab.HISTORY) },
                                 onOpenUnknownReview = onOpenUnknownReview,
                                 onBindDefaultTemplateToUnbound = onBindDefaultTemplateToUnbound,
+                                onOpenFeedback = onOpenFeedback,
                                 modifier = Modifier.padding(horizontal = if (isMultiRowPortrait) 8.dp else 0.dp),
                             )
                         }
@@ -1484,6 +1528,13 @@ private fun SimpleTodayTopBar(
             }
         }
 
+        val unreadIndicator = remember(unreadFeedbackCount, formFactor) {
+            resolveSimpleUnreadFeedbackIndicator(
+                unreadFeedbackCount = unreadFeedbackCount,
+                formFactor = formFactor,
+            )
+        }
+
         if (!isCompactPortrait) {
             FlameFeedbackTopButton(
                 onClick = onOpenFeedback,
@@ -1492,56 +1543,70 @@ private fun SimpleTodayTopBar(
             )
         }
 
-        Box(
-            modifier = Modifier
-                .size(if (isShortLandscape) 38.dp else 40.dp)
-                .drawLiquidBackdrop(
-                    backdrop = backdrop,
-                    shape = { CircleShape },
-                    effects = {
-                        vibrancy()
-                        blur(10.dp.toPx())
-                        lens(
-                            refractionHeight = 9.dp.toPx(),
-                            refractionAmount = 14.dp.toPx(),
-                            chromaticAberration = true,
-                            chromaticStrength = 0.65f,
-                        )
+        Box {
+            Box(
+                modifier = Modifier
+                    .size(if (isShortLandscape) 38.dp else 40.dp)
+                    .drawLiquidBackdrop(
+                        backdrop = backdrop,
+                        shape = { CircleShape },
+                        effects = {
+                            vibrancy()
+                            blur(10.dp.toPx())
+                            lens(
+                                refractionHeight = 9.dp.toPx(),
+                                refractionAmount = 14.dp.toPx(),
+                                chromaticAberration = true,
+                                chromaticStrength = 0.65f,
+                            )
+                        },
+                        highlight = { LiquidGlassDefaults.highlight(isDark, intensity = 0.88f) },
+                        shadow = { LiquidGlassDefaults.shadow(isDark, elevationDp = 8.dp) },
+                        layerBlock = settingsHighlight.createJellyLayerBlock(maxBoostDp = 2.6f),
+                        onDrawSurface = {
+                            drawRect(LiquidGlassDefaults.surfaceTint(isDark, strong = false))
+                        },
+                        onDrawFallbackSurface = {
+                            drawRect(LiquidGlassDefaults.fallbackSurfaceTint(isDark, strong = false))
+                        },
+                    )
+                    .liquidGlassRimOverlay(shape = CircleShape, isDark = isDark)
+                    .then(settingsHighlight.drawModifier)
+                    .then(settingsHighlight.gestureModifier)
+                    .clickable(
+                        interactionSource = settingsInteraction,
+                        indication = null,
+                        role = Role.Button,
+                        onClick = {
+                            haptics.performFlameLightTick()
+                            onOpenSettings()
+                        },
+                    )
+                    .semantics {
+                        role = Role.Button
+                        contentDescription = unreadIndicator.settingsContentDescription
                     },
-                    highlight = { LiquidGlassDefaults.highlight(isDark, intensity = 0.88f) },
-                    shadow = { LiquidGlassDefaults.shadow(isDark, elevationDp = 8.dp) },
-                    layerBlock = settingsHighlight.createJellyLayerBlock(maxBoostDp = 2.6f),
-                    onDrawSurface = {
-                        drawRect(LiquidGlassDefaults.surfaceTint(isDark, strong = false))
-                    },
-                    onDrawFallbackSurface = {
-                        drawRect(LiquidGlassDefaults.fallbackSurfaceTint(isDark, strong = false))
-                    },
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.Settings,
+                    contentDescription = null,
+                    tint = palette.inkSecondary,
+                    modifier = Modifier.size(19.dp),
                 )
-                .liquidGlassRimOverlay(shape = CircleShape, isDark = isDark)
-                .then(settingsHighlight.drawModifier)
-                .then(settingsHighlight.gestureModifier)
-                .clickable(
-                    interactionSource = settingsInteraction,
-                    indication = null,
-                    role = Role.Button,
-                    onClick = {
-                        haptics.performFlameLightTick()
-                        onOpenSettings()
-                    },
+            }
+            if (unreadIndicator.showSettingsUnreadDot) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .offset(x = 2.dp, y = (-2).dp)
+                        .size(8.dp)
+                        .clip(CircleShape)
+                        .background(semantics.danger)
+                        .border(1.5.dp, palette.canvas, CircleShape)
+                        .testTag(SIMPLE_SETTINGS_UNREAD_DOT_TAG),
                 )
-                .semantics {
-                    role = Role.Button
-                    contentDescription = "设置"
-                },
-            contentAlignment = Alignment.Center,
-        ) {
-            Icon(
-                imageVector = Icons.Outlined.Settings,
-                contentDescription = null,
-                tint = palette.inkSecondary,
-                modifier = Modifier.size(19.dp),
-            )
+            }
         }
     }
 }
@@ -1566,9 +1631,11 @@ private fun SimpleSafetyCalloutsBlock(
     actionState: SimpleActionState,
     leftAligned: Boolean,
     compact: Boolean,
+    unreadFeedbackCount: Int,
     onOpenHistory: () -> Unit,
     onOpenUnknownReview: (String?) -> Unit,
     onBindDefaultTemplateToUnbound: () -> Unit,
+    onOpenFeedback: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val inlineAlert = resolveSimpleInlineAlert(actionState = actionState, state = state)
@@ -1578,8 +1645,19 @@ private fun SimpleSafetyCalloutsBlock(
     val showHistoricalUnknown = state.historicalUnknownReviewJobs.isNotEmpty() &&
         actionState !is SimpleActionState.NeedsUnknownReview
     val showUnbound = state.unboundEnabledTargetCount > 0 && state.boundEnabledTargetCount > 0
+    val unreadIndicator = remember(unreadFeedbackCount) {
+        resolveSimpleUnreadFeedbackIndicator(
+            unreadFeedbackCount = unreadFeedbackCount,
+            formFactor = FlameFormFactor.COMPACT_PORTRAIT,
+        )
+    }
 
-    if (inlineAlert == null && liveNote == null && !showHistoricalUnknown && !showUnbound) {
+    if (inlineAlert == null &&
+        liveNote == null &&
+        !showHistoricalUnknown &&
+        !showUnbound &&
+        !unreadIndicator.showInlineReminder
+    ) {
         return
     }
 
@@ -1627,6 +1705,76 @@ private fun SimpleSafetyCalloutsBlock(
                 onClick = onBindDefaultTemplateToUnbound,
             )
         }
+
+        unreadIndicator.reminderLabel?.let { label ->
+            SimpleUnreadFeedbackPill(
+                label = label,
+                unreadCount = unreadIndicator.unreadCount,
+                onClick = onOpenFeedback,
+            )
+        }
+    }
+}
+
+@Composable
+private fun SimpleUnreadFeedbackPill(
+    label: String,
+    unreadCount: Int,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val palette = FlameThemeTokens.palette
+    val semantics = FlameThemeTokens.semanticColors
+    val haptics = LocalHapticFeedback.current
+    val interaction = remember { MutableInteractionSource() }
+    val pillShape = RoundedCornerShape(999.dp)
+
+    Row(
+        modifier = modifier
+            .flamePressScale(interactionSource = interaction)
+            .clip(pillShape)
+            .background(palette.emberContainer)
+            .clickable(
+                interactionSource = interaction,
+                indication = null,
+                role = Role.Button,
+                onClick = {
+                    haptics.performFlameLightTick()
+                    onClick()
+                },
+            )
+            .semantics {
+                role = Role.Button
+                contentDescription = "收到 $unreadCount 条反馈新回复，点击查看"
+            }
+            .testTag(SIMPLE_UNREAD_FEEDBACK_REMINDER_TAG)
+            .padding(horizontal = 12.dp, vertical = 7.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .size(6.5.dp)
+                .clip(CircleShape)
+                .background(semantics.danger),
+        )
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium.copy(
+                fontWeight = FontWeight.Medium,
+                fontFeatureSettings = "tnum",
+            ),
+            color = palette.ember,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f, fill = false),
+        )
+        Icon(
+            imageVector = Icons.AutoMirrored.Outlined.KeyboardArrowRight,
+            contentDescription = null,
+            tint = palette.ember.copy(alpha = 0.85f),
+            modifier = Modifier.size(14.dp),
+        )
     }
 }
 

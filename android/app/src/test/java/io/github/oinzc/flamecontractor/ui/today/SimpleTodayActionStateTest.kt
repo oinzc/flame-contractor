@@ -506,6 +506,43 @@ class SimpleTodayActionStateTest {
         )
     }
 
+    @Test
+    fun `resolveSimpleUnreadFeedbackIndicator shows settings dot in compact portrait and clears on read`() {
+        val compactZero = resolveSimpleUnreadFeedbackIndicator(0, FlameFormFactor.COMPACT_PORTRAIT)
+        assertFalse(compactZero.showSettingsUnreadDot)
+        assertFalse(compactZero.showInlineReminder)
+        assertEquals("设置", compactZero.settingsContentDescription)
+        assertEquals(null, compactZero.reminderLabel)
+
+        val compactNegative = resolveSimpleUnreadFeedbackIndicator(-3, FlameFormFactor.COMPACT_PORTRAIT)
+        assertEquals(0, compactNegative.unreadCount)
+        assertFalse(compactNegative.showSettingsUnreadDot)
+        assertFalse(compactNegative.showInlineReminder)
+
+        val compactUnread = resolveSimpleUnreadFeedbackIndicator(2, FlameFormFactor.COMPACT_PORTRAIT)
+        assertEquals(2, compactUnread.unreadCount)
+        assertTrue(compactUnread.showSettingsUnreadDot)
+        assertTrue(compactUnread.showInlineReminder)
+        assertEquals("设置，有 2 条反馈新回复", compactUnread.settingsContentDescription)
+        assertEquals("反馈有 2 条新回复 · 查看", compactUnread.reminderLabel)
+
+        val compactOverflow = resolveSimpleUnreadFeedbackIndicator(120, FlameFormFactor.COMPACT_PORTRAIT)
+        assertEquals("反馈有 99+ 条新回复 · 查看", compactOverflow.reminderLabel)
+
+        // 横屏与平板顶栏已展示独立反馈按钮，设置按钮不重复挂红点，但页内提醒保持一致
+        for (factor in listOf(
+            FlameFormFactor.TABLET_PORTRAIT,
+            FlameFormFactor.TABLET_LANDSCAPE,
+            FlameFormFactor.COMPACT_HEIGHT_LANDSCAPE,
+        )) {
+            val wideUnread = resolveSimpleUnreadFeedbackIndicator(1, factor)
+            assertFalse(wideUnread.showSettingsUnreadDot)
+            assertTrue(wideUnread.showInlineReminder)
+            assertEquals("设置", wideUnread.settingsContentDescription)
+            assertEquals("反馈有 1 条新回复 · 查看", wideUnread.reminderLabel)
+        }
+    }
+
     private fun baseAccount(
         status: AccountStatus = AccountStatus.HEALTHY,
         enabled: Boolean = true,

@@ -18,6 +18,7 @@ import io.github.oinzc.flamecontractor.core.storage.AndroidTemplateImageStore
 import io.github.oinzc.flamecontractor.core.storage.DiagnosticScreenshotStore
 import io.github.oinzc.flamecontractor.core.storage.OfficialSparkLitStore
 import io.github.oinzc.flamecontractor.core.storage.SchedulePreferencesStore
+import io.github.oinzc.flamecontractor.core.support.FeedbackReplySyncScheduler
 import io.github.oinzc.flamecontractor.core.support.FeedbackSubmitter
 import io.github.oinzc.flamecontractor.core.support.FeedbackThreadManager
 import io.github.oinzc.flamecontractor.core.support.FeedbackThreadStore
@@ -172,7 +173,14 @@ class AppContainer(context: Context) {
                 preview = preview,
             )
         },
+        onBackgroundScheduleChanged = { shouldSchedule ->
+            FeedbackReplySyncScheduler.syncPeriodicWork(appContext, shouldSchedule)
+        },
     ) }
+
+    internal fun syncFeedbackReplyPeriodicWork() {
+        feedbackThreadManager.reconcileBackgroundSchedule(forceNotify = true)
+    }
     val accountManager: AccountManager by lazy { AccountManager(
         database = database,
         activeAccountStore = activeAccountStore,

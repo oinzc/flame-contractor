@@ -90,6 +90,9 @@ data class LocalFeedbackThread(
     val canReply: Boolean
         get() = !threadToken.isNullOrBlank() && state == "open" && !locked
 
+    val isTrackableOpen: Boolean
+        get() = !threadToken.isNullOrBlank() && state.equals("open", ignoreCase = true)
+
     val isReadOnlyFollowed: Boolean
         get() = threadToken.isNullOrBlank()
 }

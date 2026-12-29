@@ -278,6 +278,10 @@ class LocalNotifier(context: Context) {
         if (issueNumber <= 0) return false
         ensureChannels()
         if (!canPostNotifications()) return false
+        val manager = appContext.getSystemService(NotificationManager::class.java)
+        if (manager?.getNotificationChannel(CHANNEL_FEEDBACK_REPLIES)?.importance == NotificationManager.IMPORTANCE_NONE) {
+            return false
+        }
         val safeTitle = title.trim().ifEmpty { "反馈 #$issueNumber" }
         val safePreview = preview.trim().ifEmpty { "收到新的回复，点击查看详情" }
         val notifBody = "$safeTitle：$safePreview"
@@ -307,7 +311,7 @@ class LocalNotifier(context: Context) {
     private fun createFeedbackReplyPendingIntent(issueNumber: Int): PendingIntent? {
         val launchIntent = appContext.packageManager
             ?.getLaunchIntentForPackage(appContext.packageName)
-            ?: return null
+            ?: Intent(appContext, MainActivity::class.java)
         launchIntent.addFlags(
             Intent.FLAG_ACTIVITY_NEW_TASK or
                 Intent.FLAG_ACTIVITY_CLEAR_TOP or
