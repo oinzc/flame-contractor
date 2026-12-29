@@ -53,7 +53,7 @@
             <strong>焰之契约者</strong>
             <span class="brand-sub">Flame Contractor</span>
           </span>
-          <span class="version-pill" id="nav-version">v0.12.3</span>
+          <span class="version-pill" id="nav-version">v0.12.4</span>
         </a>
 
         <nav class="nav-links" aria-label="主导航">
@@ -211,7 +211,7 @@
                   />
                 </svg>
                 <span>查看 GitHub</span>
-                <span class="meta-chip" id="hero-version-tag">v0.12.3</span>
+                <span class="meta-chip" id="hero-version-tag">v0.12.4</span>
                 <span class="meta-chip" id="hero-stars" hidden></span>
               </a>
             </div>
@@ -605,7 +605,7 @@
             <div class="section-eyebrow">下载与获取</div>
             <h2>立即安装 焰之契约者</h2>
             <p class="section-desc">
-              始终指向最新发布版本（当前 <code id="dl-version-text">v0.12.3</code>），支持国内直连流式下载，所有安装包均附带官方 SHA-256 校验清单。
+              始终指向最新发布版本（当前 <code id="dl-version-text">v0.12.4</code>），支持国内直连流式下载，所有安装包均附带官方 SHA-256 校验清单。
             </p>
           </div>
 
@@ -624,7 +624,7 @@
               </div>
 
               <div class="dl-file-row">
-                <p class="dl-file" data-asset-name="android">FlameContractor-0.12.3-android-universal-release.apk</p>
+                <p class="dl-file" data-asset-name="android">FlameContractor-0.12.4-android-universal-release.apk</p>
                 <span class="meta-size" data-asset-size="android" hidden></span>
               </div>
 
@@ -633,7 +633,7 @@
                   <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                     <path d="M10 3v9.5M6.2 9.2 10 13l3.8-3.8M3.5 15.8h13" />
                   </svg>
-                  <span id="dl-android-btn-label">国内直连下载 APK（v0.12.3）</span>
+                  <span id="dl-android-btn-label">国内直连下载 APK（v0.12.4）</span>
                 </button>
                 <a
                   class="btn btn-secondary"
@@ -681,9 +681,9 @@
                 </div>
                 <p class="dl-arch">Windows 10 / 11 x64 · 免 Docker，自动复用本机 Edge / Chrome</p>
                 <p class="dl-file">
-                  <span data-asset-name="windows">Flame.Contractor_0.12.3_x64-setup.exe</span>
+                  <span data-asset-name="windows">Flame.Contractor_0.12.4_x64-setup.exe</span>
                   <span class="meta-size" data-asset-size="windows" hidden></span><br />
-                  <span data-asset-name="windows-portable">FlameContractor-0.12.3-windows-x64-portable.zip</span>
+                  <span data-asset-name="windows-portable">FlameContractor-0.12.4-windows-x64-portable.zip</span>
                   <span class="meta-size" data-asset-size="windows-portable" hidden></span>
                 </p>
               </div>
@@ -827,10 +827,13 @@ docker compose up -d</code></pre>
             </details>
 
             <details class="faq-item">
-              <summary>网络卡顿或页面抖动时，会不会给好友连续乱发好几条消息？</summary>
+              <summary>安卓显示成功却找不到消息，或提示「待核对」，怎么办？</summary>
               <div class="faq-body">
                 <p>
-                  如果已经点了发送，但网页卡住了，应用会把这条消息标为「待复核」，不会自动重发。请先打开抖音，看看当天的聊天记录，再回到应用首页按提示确认结果。
+                  先在抖音打开对应的好友或群聊，查看当天的聊天记录，避免重复发送。如果首页提示「待核对」，请回到应用按提示确认结果。应用不会自动重发这条消息。
+                </p>
+                <p>
+                  旧版可能把短暂出现的消息当作发送成功。从 v0.12.4 起，安卓端会连续检查本次新发的文字、表情或图片是否仍在聊天里。请在「设置 → 应用版本与更新」点「立即检查更新」。
                 </p>
               </div>
             </details>
@@ -868,6 +871,7 @@ docker compose up -d</code></pre>
                   最推荐直接在 Android App 顶栏右上角、桌面端侧边栏，或点下方按钮打开免代理网页反馈窗口——无需注册/登录 GitHub 即可附带最多 3 张自动去 EXIF 截图提交，并可在「我的反馈」里持续查看作者回复、带图追评或按编号关注历史工单。长期想法与使用技巧交流也可以前往
                   <a class="inline-link" href="https://github.com/oinzc/flame-contractor/discussions" target="_blank" rel="noopener noreferrer">GitHub Discussions ↗</a>。
                 </p>
+                <p>安卓 v0.12.4 起，在「我的反馈」里补充说明时，可以切出去找截图。文字和已添加的截图会按每条反馈分别保存在本机。提交失败也能回到原来的反馈继续编辑，提交成功后清空对应草稿。</p>
                 <button class="btn btn-secondary faq-feedback-btn" type="button" data-open-feedback>
                   打开免代理问题反馈与我的反馈 →
                 </button>
