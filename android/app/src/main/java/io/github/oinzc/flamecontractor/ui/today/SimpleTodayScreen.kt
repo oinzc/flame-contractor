@@ -2049,24 +2049,10 @@ private fun SimpleHeroEditorialSection(
             state.enabledTargetCount >= 2 &&
             (homeHeatmapStyle != HomeHeatmapStyle.MINIMAL_TOP_ONLY || state.progressUnknownTodayCount > 0)
         if (showMicroSquares) {
-            val dotModel = remember(
-                state.enabledTargetCount,
-                state.progressLocalSucceededTodayCount,
-                state.progressOfficialLitOnlyTodayCount,
-                state.progressUnknownTodayCount,
-                actionState,
-            ) {
-                buildSimpleProgressDots(
-                    totalCount = state.enabledTargetCount,
-                    succeededCount = state.progressLocalSucceededTodayCount + state.progressOfficialLitOnlyTodayCount,
-                    unknownCount = state.progressUnknownTodayCount,
-                    allCompleted = actionState is SimpleActionState.AllCompletedToday,
-                    officialLitOnlyCount = state.progressOfficialLitOnlyTodayCount,
-                )
-            }
             Spacer(modifier = Modifier.height(if (isShortLandscape) 6.dp else 10.dp))
             SimpleProgressDotStrip(
-                model = dotModel,
+                state = state,
+                allCompleted = actionState is SimpleActionState.AllCompletedToday,
                 isTablet = isTablet,
                 leftAligned = leftAligned,
                 onClick = onOpenTargets,
@@ -2308,8 +2294,9 @@ private fun resolveSimpleInlineAlert(
 }
 
 @Composable
-private fun SimpleProgressDotStrip(
-    model: SimpleProgressDotStripModel,
+internal fun SimpleProgressDotStrip(
+    state: TodayUiState,
+    allCompleted: Boolean,
     isTablet: Boolean,
     leftAligned: Boolean,
     onClick: () -> Unit,
@@ -2319,7 +2306,24 @@ private fun SimpleProgressDotStrip(
     val heatmap = FlameThemeTokens.heatmapColors
     val haptics = LocalHapticFeedback.current
     val interaction = remember { MutableInteractionSource() }
+    val model = remember(
+        state.enabledTargetCount,
+        state.progressLocalSucceededTodayCount,
+        state.progressOfficialLitOnlyTodayCount,
+        state.progressUnknownTodayCount,
+        allCompleted,
+    ) {
+        buildSimpleProgressDots(
+            totalCount = state.enabledTargetCount,
+            succeededCount = state.progressLocalSucceededTodayCount + state.progressOfficialLitOnlyTodayCount,
+            unknownCount = state.progressUnknownTodayCount,
+            allCompleted = allCompleted,
+            officialLitOnlyCount = state.progressOfficialLitOnlyTodayCount,
+        )
+    }
     val rows = remember(model.dots) { layoutSimpleProgressDotRows(model.dots) }
+    val sweep = rememberSimpleDotSweep(state, model.dots.size)
+    val dark = FlameThemeTokens.isDark
     val tileSize = if (isTablet) 8.dp else 7.dp
     val tileGap = if (isTablet) 6.dp else 5.dp
     val tileShape = RoundedCornerShape(2.dp)
@@ -2348,12 +2352,15 @@ private fun SimpleProgressDotStrip(
         horizontalAlignment = horizontalAlign,
         verticalArrangement = Arrangement.spacedBy(tileGap),
     ) {
+        var rowStart = 0
         rows.forEach { rowDots ->
+            val firstIndex = rowStart
+            rowStart += rowDots.size
             Row(
                 horizontalArrangement = Arrangement.spacedBy(tileGap, horizontalAlign),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                rowDots.forEach { kind ->
+                rowDots.forEachIndexed { column, kind ->
                     val dotColor = when (kind) {
                         SimpleProgressDotKind.DONE_EMBER -> heatmap.scale[3]
                         SimpleProgressDotKind.DONE_OFFICIAL -> heatmap.officialDot
@@ -2364,6 +2371,7 @@ private fun SimpleProgressDotStrip(
                     Box(
                         modifier = Modifier
                             .size(tileSize)
+                            .simpleDotHighlight(sweep, firstIndex + column, dotColor, dark)
                             .clip(tileShape)
                             .background(dotColor),
                     )
