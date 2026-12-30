@@ -805,6 +805,7 @@ interface SendJobDao {
         updatedAt: Long,
         inputMethodUsed: String? = null,
         errorCode: String? = failureClass?.wireValue,
+        stickerObservation: StickerObservation? = null,
     ): Boolean {
         require(status == JobStatus.FAILED_RETRYABLE || status == JobStatus.FAILED_TERMINAL ||
             status == JobStatus.UNKNOWN_REQUIRES_REVIEW || status == JobStatus.CANCELLED)
@@ -812,6 +813,7 @@ interface SendJobDao {
         return finalizeMatchedAttempt(
             accountId, attempt, expectedStatuses, status, failureClass, summaryDetail,
             confirmedAt = null, updatedAt = updatedAt, inputMethodUsed = inputMethodUsed, errorCode = errorCode,
+            stickerObservation = stickerObservation,
         )
     }
 
@@ -901,16 +903,22 @@ interface SendJobDao {
         updatedAt: Long,
         inputMethodUsed: String?,
         errorCode: String?,
+        stickerObservation: StickerObservation? = null,
     ): Boolean {
         if (updateJobOutcomeIfStatus(
                 accountId, attempt.jobId, expectedStatuses, status, failureClass, summaryDetail, confirmedAt, updatedAt,
             ) != 1
         ) return false
+        val method = inputMethodUsed ?: attempt.inputMethodUsed
         updateAttempt(attempt.copy(
             status = if (status == JobStatus.SUCCEEDED) AttemptStatus.SUCCEEDED else AttemptStatus.FAILED,
             failureClass = failureClass,
-            inputMethodUsed = inputMethodUsed ?: attempt.inputMethodUsed,
+            inputMethodUsed = method,
             errorCode = errorCode,
+            stickerObservation = stickerObservation?.takeIf {
+                status == JobStatus.UNKNOWN_REQUIRES_REVIEW &&
+                    failureClass == FailureClass.UNKNOWN_OUTCOME && method == "sticker_click"
+            },
             finishedAt = updatedAt,
         ))
         return true

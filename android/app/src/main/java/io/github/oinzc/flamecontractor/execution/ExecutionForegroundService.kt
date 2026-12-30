@@ -49,6 +49,7 @@ import io.github.oinzc.flamecontractor.data.db.ScanRunStatus
 import io.github.oinzc.flamecontractor.data.db.SendAttemptEntity
 import io.github.oinzc.flamecontractor.data.db.SendJobDao
 import io.github.oinzc.flamecontractor.data.db.SendJobEntity
+import io.github.oinzc.flamecontractor.data.db.StickerObservation
 import io.github.oinzc.flamecontractor.data.db.TemplateType
 import io.github.oinzc.flamecontractor.domain.AccountHealthReducer
 import io.github.oinzc.flamecontractor.domain.AuthProbeOutcome
@@ -1347,7 +1348,7 @@ class ExecutionForegroundService : Service() {
                     "SEND", targetOutcomeEvent(outcome.outcomeType),
                     if (outcome.outcomeType == TargetRunKind.SUCCEEDED) "INFO" else "WARN",
                     "mode=$mode status=${outcome.finalJobStatus?.wireValue.orEmpty()} reason=${outcome.skipCode}" +
-                        outcome.payloadKind?.let { " kind=$it" }.orEmpty(),
+                        outcome.payloadKind?.let { " kind=$it" }.orEmpty() + outcome.stickerDetail,
                     accountTag = accountTag,
                 )
                 updateProgressState(run, progress, index + 1, eligibleTargets.size)
@@ -1400,7 +1401,8 @@ class ExecutionForegroundService : Service() {
             }
             DiagnosticLogStore.recordGlobal(
                 "BATCH", "batch_done", if (failedCount + unknownCount + run.skippedCount > 0) "WARN" else "INFO",
-                "mode=$mode ok=$succeededCount skip=${run.skippedCount} fail=$failedCount unk=$unknownCount",
+                "mode=$mode ok=$succeededCount skip=${run.skippedCount} fail=$failedCount unk=$unknownCount" +
+                    ExecutionServiceStoreOps.batchStickerDetail(outcomes),
                 accountTag = accountTag,
             )
             Log.i(TAG, "Batch finished reason=$reason mode=$mode ok=$succeededCount")
@@ -1815,7 +1817,8 @@ class ExecutionForegroundService : Service() {
             updateProgressState(run, message, 1, 1, ExecutionRunStage.FINISHING)
             DiagnosticLogStore.recordGlobal(
                 "SEND", "single_send_done", if (outcome.outcomeType == TargetRunKind.SUCCEEDED) "INFO" else "WARN",
-                "kind=${outcome.outcomeType.name} class=${outcome.failureClass?.wireValue ?: "none"} skip=${outcome.skipCode}",
+                "kind=${outcome.outcomeType.name} class=${outcome.failureClass?.wireValue ?: "none"} skip=${outcome.skipCode}" +
+                    outcome.stickerDetail,
                 accountTag = DiagnosticLogStore.safeAccountTag(accountId),
             )
         }
@@ -2064,7 +2067,10 @@ class ExecutionForegroundService : Service() {
         val message: String = "",
         val skipCode: String = "",
         val payloadKind: String? = null,
-    )
+        val stickerObservation: StickerObservation? = null,
+    ) {
+        val stickerDetail: String get() = stickerObservation?.let { " stickerObs=${it.wireValue}" }.orEmpty()
+    }
 
     private class PreClickBoundaryExpiredException(
         val userMessage: String,
@@ -2409,6 +2415,10 @@ class ExecutionForegroundService : Service() {
             JobStatus.FAILED_RETRYABLE -> SendGuard.classifyRetryableFailure(allocated.nextRetryAttemptCount)
             else -> execResult.jobStatus
         }
+        val stickerObservation = execResult.stickerObservation?.takeIf {
+            resolved.sticker != null && finalStatus == JobStatus.UNKNOWN_REQUIRES_REVIEW &&
+                execResult.failureClass == FailureClass.UNKNOWN_OUTCOME && execResult.inputMethodUsed == "sticker_click"
+        }
         val committed = run.persistenceLock.withLock {
             checkRunOpen(run, session)
             // Commit and update the in-memory ownership together, even if cancellation lands just after commit.
@@ -2440,10 +2450,13 @@ class ExecutionForegroundService : Service() {
                         updatedAt = doneMs,
                         inputMethodUsed = execResult.inputMethodUsed,
                         errorCode = execResult.attemptErrorCode(session.webViewVersion),
+                        stickerObservation = stickerObservation,
                     )
                 }
                 if (won) {
-                    run.batchOutcomes.add(BatchTargetOutcome(finalStatus, execResult.failureClass, execResult.coreSkeletonBroken))
+                    run.batchOutcomes.add(
+                        BatchTargetOutcome(finalStatus, execResult.failureClass, execResult.coreSkeletonBroken, stickerObservation),
+                    )
                     run.currentJobId = null
                     run.currentAttemptNo = null
                     run.inFlightConfirming.set(false)
@@ -2498,6 +2511,7 @@ class ExecutionForegroundService : Service() {
                     TargetRunKind.UNKNOWN, finalStatus, FailureClass.UNKNOWN_OUTCOME,
                     message = execResult.summaryDetail ?: "发送结果未确认，已阻止重发",
                     payloadKind = payloadKind,
+                    stickerObservation = stickerObservation,
                 )
             }
             else -> TargetRunOutcome(
@@ -3707,6 +3721,15 @@ internal object ExecutionServiceStoreOps {
             trimmed.isEmpty() -> "状态不满足发送条件"
             else -> trimmed.take(48)
         }
+    }
+
+    fun batchStickerDetail(outcomes: List<BatchTargetOutcome>): String {
+        val counts = outcomes.asSequence()
+            .filter { it.status == JobStatus.UNKNOWN_REQUIRES_REVIEW && it.failureClass == FailureClass.UNKNOWN_OUTCOME }
+            .mapNotNull { it.stickerObservation }
+            .groupingBy { it }.eachCount()
+        if (counts.isEmpty()) return ""
+        return counts.entries.joinToString(",", prefix = " stickerObs=") { (signal, n) -> "${signal.wireValue}:$n" }
     }
 
     fun incrementReasonCount(counts: MutableMap<String, Int>, reason: String) {

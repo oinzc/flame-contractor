@@ -4,8 +4,11 @@ import io.github.oinzc.flamecontractor.core.identity.MatchStatus
 import io.github.oinzc.flamecontractor.core.storage.OfficialSparkLitStore
 import io.github.oinzc.flamecontractor.data.db.ContractTargetEntity
 import io.github.oinzc.flamecontractor.data.db.DEFAULT_ACCOUNT_ID
+import io.github.oinzc.flamecontractor.data.db.FailureClass
 import io.github.oinzc.flamecontractor.data.db.JobStatus
 import io.github.oinzc.flamecontractor.data.db.SendJobEntity
+import io.github.oinzc.flamecontractor.data.db.StickerObservation
+import io.github.oinzc.flamecontractor.domain.BatchTargetOutcome
 import io.github.oinzc.flamecontractor.domain.SendGuard
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.flow.take
@@ -20,6 +23,30 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ExecutionModelsTest {
+
+    @Test
+    fun stickerObservationsOnlySupplementTheAttemptAndBatchCodes() {
+        val result = SendExecutionResult(
+            jobStatus = JobStatus.UNKNOWN_REQUIRES_REVIEW,
+            failureClass = FailureClass.UNKNOWN_OUTCOME,
+            inputMethodUsed = "sticker_click",
+            stickerObservation = StickerObservation.NO_GROWTH,
+        )
+        assertEquals("unknown_outcome", result.attemptErrorCode("130.0"))
+        val unrelated = listOf(
+            BatchTargetOutcome(JobStatus.SUCCEEDED, stickerObservation = StickerObservation.SAMPLE_MISSING),
+            BatchTargetOutcome(JobStatus.UNKNOWN_REQUIRES_REVIEW, FailureClass.UNKNOWN_OUTCOME),
+            BatchTargetOutcome(JobStatus.FAILED_TERMINAL, FailureClass.OTHER),
+        )
+        assertEquals("", ExecutionServiceStoreOps.batchStickerDetail(unrelated))
+        val reviewed = BatchTargetOutcome(result.jobStatus, result.failureClass, stickerObservation = result.stickerObservation)
+        assertEquals(
+            " stickerObs=no_growth:2,pending:1",
+            ExecutionServiceStoreOps.batchStickerDetail(
+                unrelated + reviewed + reviewed.copy(stickerObservation = StickerObservation.PENDING) + reviewed,
+            ),
+        )
+    }
 
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     @Test

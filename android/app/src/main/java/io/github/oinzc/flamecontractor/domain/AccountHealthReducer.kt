@@ -4,6 +4,7 @@ import io.github.oinzc.flamecontractor.data.db.AccountEntity
 import io.github.oinzc.flamecontractor.data.db.AccountStatus
 import io.github.oinzc.flamecontractor.data.db.FailureClass
 import io.github.oinzc.flamecontractor.data.db.JobStatus
+import io.github.oinzc.flamecontractor.data.db.StickerObservation
 
 enum class AuthProbeOutcome {
     AUTHENTICATED,
@@ -22,6 +23,7 @@ data class BatchTargetOutcome(
     val status: JobStatus,
     val failureClass: FailureClass? = null,
     val coreSkeletonBroken: Boolean = false,
+    val stickerObservation: StickerObservation? = null,
 )
 
 /**

@@ -15,6 +15,7 @@ import io.github.oinzc.flamecontractor.data.db.JobStatus
 import io.github.oinzc.flamecontractor.data.db.ScanRunEntity
 import io.github.oinzc.flamecontractor.data.db.SendAttemptEntity
 import io.github.oinzc.flamecontractor.data.db.SendJobEntity
+import io.github.oinzc.flamecontractor.data.db.StickerObservation
 import io.github.oinzc.flamecontractor.execution.StructureProbeReport
 import io.github.oinzc.flamecontractor.execution.ExecJson
 import java.time.Instant
@@ -147,6 +148,7 @@ data class SanitizedDiagnosticsReport(
     val romDisplay: String = "unknown",
     val selectedAccountTag: String? = null,
     val accountOverviews: List<SanitizedAccountOverviewItem> = emptyList(),
+    val stickerReviewCounts: Map<String, Int> = emptyMap(),
 )
 
 /**
@@ -298,7 +300,13 @@ object SanitizedDiagnosticsBuilder {
         val enabledTargetCount = activeTargets.count { it.enabled }
         val unboundTemplateTargetCount = input.unboundTemplateTargetCount.coerceAtLeast(0)
         val sanitizedSkipSummary = sanitizeRecentSkipSummary(input.recentSkipSummary, sensitiveTokens)
-        val sanitizedRuntimeLogLines = sanitizeRuntimeLogLines(input.runtimeLogLines, sensitiveTokens)
+        // 运行轨迹跨账号共享，短标签只用于展示。表情观察计数只从当前账号的尝试记录汇总。
+        val logAccountTag = selectedAccountTag?.takeUnless { tag ->
+            input.accountOverviews.any {
+                it.accountId != input.account?.id && DiagnosticLogStore.safeAccountTag(it.accountId) == tag
+            }
+        }
+        val sanitizedRuntimeLogLines = sanitizeRuntimeLogLines(input.runtimeLogLines, sensitiveTokens, logAccountTag)
 
         val todayJobStatusCounts = linkedMapOf<String, Int>()
         for (status in JobStatus.entries) {
@@ -330,6 +338,14 @@ object SanitizedDiagnosticsBuilder {
             val safeCode = sanitizeErrorCode(rawCode, sensitiveTokens)
             errorCodeCounts[safeCode] = (errorCodeCounts[safeCode] ?: 0) + 1
         }
+
+        val stickerReviewCounts = input.recentAttempts.asSequence()
+            .filter {
+                input.account != null && it.status == AttemptStatus.FAILED &&
+                    it.failureClass == FailureClass.UNKNOWN_OUTCOME && it.inputMethodUsed == "sticker_click"
+            }
+            .mapNotNull { it.stickerObservation?.wireValue }
+            .groupingBy { it }.eachCount()
 
         val barkSummary = sanitizeBarkStatus(input.rawBarkUrl, sensitiveTokens)
 
@@ -396,6 +412,7 @@ object SanitizedDiagnosticsBuilder {
             attemptStatusCounts = attemptStatusCounts,
             failureClassCounts = failureClassCounts,
             errorCodeCounts = errorCodeCounts,
+            stickerReviewCounts = stickerReviewCounts,
             probeSummary = probeSummary,
             runtimeLogLines = sanitizedRuntimeLogLines,
         )
@@ -436,6 +453,7 @@ object SanitizedDiagnosticsBuilder {
             attemptStatusCounts = attemptStatusCounts,
             failureClassCounts = failureClassCounts,
             errorCodeCounts = errorCodeCounts,
+            stickerReviewCounts = stickerReviewCounts,
             probeSummary = probeSummary,
             runtimeLogLines = sanitizedRuntimeLogLines,
         )
@@ -472,6 +490,7 @@ object SanitizedDiagnosticsBuilder {
             recentAttemptStatusCounts = attemptStatusCounts,
             recentAttemptFailureClassCounts = failureClassCounts,
             recentAttemptErrorCodeCounts = errorCodeCounts,
+            stickerReviewCounts = stickerReviewCounts,
             latestProbe = probeSummary,
             textReport = finalSafeText,
             jsonReport = finalSafeJson,
@@ -834,9 +853,32 @@ object SanitizedDiagnosticsBuilder {
         return redacted.take(240).ifEmpty { null }
     }
 
+    /** 跨账号轨迹只保留当前账号对应事件末尾的固定码，其他原有字段照常脱敏。 */
+    private fun scopeStickerDetail(line: String, accountTag: String?): String {
+        val prefix = line.substringBefore(" stickerObs=")
+        if (prefix == line) return line
+        // formatSanitizedLine 的前五项依次为时间、级别、分类、账号短标签和事件。
+        val fields = prefix.split(' ', limit = 6)
+        if (accountTag == null || fields.getOrNull(3) != "[$accountTag]") return prefix
+        val detail = line.substringAfter(" stickerObs=")
+        val valid = when (fields.getOrNull(4)) {
+            "single_send_done", "target_unknown" -> fields[2] == "[SEND]" &&
+                StickerObservation.entries.any { it.wireValue == detail }
+            "batch_done" -> fields[2] == "[BATCH]" && detail.split(',').all { item ->
+                val code = item.substringBefore(':')
+                val count = item.substringAfter(':', "").toIntOrNull()
+                count != null && count > 0 && item == "$code:$count" &&
+                    StickerObservation.entries.any { it.wireValue == code }
+            }
+            else -> false
+        }
+        return if (valid) line else prefix
+    }
+
     private fun sanitizeRuntimeLogLines(
         rawLines: List<String>,
         sensitiveTokens: Set<String>,
+        selectedAccountTag: String?,
         maxLines: Int = DiagnosticLogStore.DEFAULT_REPORT_LIMIT,
         maxTotalChars: Int = DiagnosticLogStore.DEFAULT_REPORT_MAX_CHARS,
     ): List<String> {
@@ -852,7 +894,8 @@ object SanitizedDiagnosticsBuilder {
             .toList()
             .takeLast(maxOf(maxLines, DiagnosticLogStore.MAX_ENTRIES))
             .map { line ->
-                val redacted = redactSensitiveText(line, sensitiveTokens).trim()
+                val scoped = scopeStickerDetail(line, selectedAccountTag)
+                val redacted = redactSensitiveText(scoped, sensitiveTokens).trim()
                 if (redacted.length <= 320) redacted else redacted.take(319).trimEnd() + "…"
             }
             .filter { it.isNotEmpty() }
@@ -904,6 +947,7 @@ object SanitizedDiagnosticsBuilder {
         attemptStatusCounts: Map<String, Int>,
         failureClassCounts: Map<String, Int>,
         errorCodeCounts: Map<String, Int>,
+        stickerReviewCounts: Map<String, Int>,
         probeSummary: SanitizedProbeSummary?,
         runtimeLogLines: List<String>,
     ): String = buildString {
@@ -972,6 +1016,9 @@ object SanitizedDiagnosticsBuilder {
         appendLine("近期尝试状态分布: ${formatCounts(attemptStatusCounts)}")
         appendLine("近期失败分类分布: ${formatCounts(failureClassCounts)}")
         appendLine("近期错误码计数: ${formatCounts(errorCodeCounts)}")
+        if (stickerReviewCounts.isNotEmpty()) {
+            appendLine("近期表情待核对观察计数: ${formatCounts(stickerReviewCounts)}")
+        }
         if (probeSummary != null) {
             appendLine()
             appendLine("[最近只读结构体检]")
@@ -1038,6 +1085,7 @@ object SanitizedDiagnosticsBuilder {
         attemptStatusCounts: Map<String, Int>,
         failureClassCounts: Map<String, Int>,
         errorCodeCounts: Map<String, Int>,
+        stickerReviewCounts: Map<String, Int>,
         probeSummary: SanitizedProbeSummary?,
         runtimeLogLines: List<String>,
     ): String {
@@ -1102,6 +1150,9 @@ object SanitizedDiagnosticsBuilder {
         appendIntMapField(sb, 1, "recentAttemptStatusCounts", attemptStatusCounts, comma = true)
         appendIntMapField(sb, 1, "recentAttemptFailureClassCounts", failureClassCounts, comma = true)
         appendIntMapField(sb, 1, "recentAttemptErrorCodeCounts", errorCodeCounts, comma = true)
+        if (stickerReviewCounts.isNotEmpty()) {
+            appendIntMapField(sb, 1, "stickerReviewCounts", stickerReviewCounts, comma = true)
+        }
 
         sb.append("  \"latestProbe\": ")
         if (probeSummary == null) {
