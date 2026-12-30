@@ -53,7 +53,7 @@
             <strong>焰之契约者</strong>
             <span class="brand-sub">Flame Contractor</span>
           </span>
-          <span class="version-pill" id="nav-version">v0.12.5</span>
+          <span class="version-pill" id="nav-version">v0.12.6</span>
         </a>
 
         <nav class="nav-links" aria-label="主导航">
@@ -211,7 +211,7 @@
                   />
                 </svg>
                 <span>查看 GitHub</span>
-                <span class="meta-chip" id="hero-version-tag">v0.12.5</span>
+                <span class="meta-chip" id="hero-version-tag">v0.12.6</span>
                 <span class="meta-chip" id="hero-stars" hidden></span>
               </a>
             </div>
@@ -605,7 +605,7 @@
             <div class="section-eyebrow">下载与获取</div>
             <h2>立即安装 焰之契约者</h2>
             <p class="section-desc">
-              始终指向最新发布版本（当前 <code id="dl-version-text">v0.12.5</code>），支持国内直连流式下载，所有安装包均附带官方 SHA-256 校验清单。
+              始终指向最新发布版本（当前 <code id="dl-version-text">v0.12.6</code>），支持国内直连流式下载，所有安装包均附带官方 SHA-256 校验清单。
             </p>
           </div>
 
@@ -624,7 +624,7 @@
               </div>
 
               <div class="dl-file-row">
-                <p class="dl-file" data-asset-name="android">FlameContractor-0.12.5-android-universal-release.apk</p>
+                <p class="dl-file" data-asset-name="android">FlameContractor-0.12.6-android-universal-release.apk</p>
                 <span class="meta-size" data-asset-size="android" hidden></span>
               </div>
 
@@ -633,7 +633,7 @@
                   <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                     <path d="M10 3v9.5M6.2 9.2 10 13l3.8-3.8M3.5 15.8h13" />
                   </svg>
-                  <span id="dl-android-btn-label">国内直连下载 APK（v0.12.5）</span>
+                  <span id="dl-android-btn-label">国内直连下载 APK（v0.12.6）</span>
                 </button>
                 <a
                   class="btn btn-secondary"
@@ -681,9 +681,9 @@
                 </div>
                 <p class="dl-arch">Windows 10 / 11 x64 · 免 Docker，自动复用本机 Edge / Chrome</p>
                 <p class="dl-file">
-                  <span data-asset-name="windows">Flame.Contractor_0.12.5_x64-setup.exe</span>
+                  <span data-asset-name="windows">Flame.Contractor_0.12.6_x64-setup.exe</span>
                   <span class="meta-size" data-asset-size="windows" hidden></span><br />
-                  <span data-asset-name="windows-portable">FlameContractor-0.12.5-windows-x64-portable.zip</span>
+                  <span data-asset-name="windows-portable">FlameContractor-0.12.6-windows-x64-portable.zip</span>
                   <span class="meta-size" data-asset-size="windows-portable" hidden></span>
                 </p>
               </div>
@@ -835,6 +835,12 @@ docker compose up -d</code></pre>
                 <p>
                   旧版可能把短暂出现的消息当作发送成功。从 v0.12.4 起，安卓端会连续检查本次新发的文字、表情或图片是否仍在聊天里。请在「设置 → 应用版本与更新」点「立即检查更新」。
                 </p>
+                <p>
+                  从 v0.12.6 起，发表情后如果提示「待核对」，应用会按账号汇总 7 类脱敏线索，例如表情只出现了一会儿，或页面一直显示「发送中」。旧记录不会补写。需要排查时，可在「设置 → 问题反馈与建议」中附带近期脱敏诊断日志。
+                </p>
+                <p>
+                  这些线索不能证明对方已收到表情，误判仍可能发生。发送和防重发规则不变，请逐条核对，本次没有新增批量确认。
+                </p>
               </div>
             </details>
 
@@ -843,6 +849,7 @@ docker compose up -d</code></pre>
               <div class="faq-body">
                 <p>请用手机或平板的浏览器<a href="/download/android">下载最新版安卓安装包</a>，下载完成后点开文件，选择「更新」或「安装」。<strong>直接覆盖安装，别先卸载或清除数据。</strong></p>
                 <p>部分设备会中断旧版应用发起的安装。新版已调整安装方式，以后可以在「设置 → 应用版本与更新」里检查更新。</p>
+                <p>升级到 v0.12.6 时，应用会自动升级本地数据库。请勿用旧版应用直接打开升级后的数据库。</p>
               </div>
             </details>
 
