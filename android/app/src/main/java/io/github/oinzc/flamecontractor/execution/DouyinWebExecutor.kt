@@ -29,6 +29,7 @@ import io.github.oinzc.flamecontractor.data.db.ContractTargetEntity
 import io.github.oinzc.flamecontractor.data.db.DEFAULT_ACCOUNT_ID
 import io.github.oinzc.flamecontractor.data.db.FailureClass
 import io.github.oinzc.flamecontractor.data.db.JobStatus
+import io.github.oinzc.flamecontractor.data.db.StickerObservation
 import io.github.oinzc.flamecontractor.domain.AuthProbeOutcome
 import io.github.oinzc.flamecontractor.execution.webview.CookieFlushCoordinator
 import io.github.oinzc.flamecontractor.execution.webview.DesktopWebViewFactory
@@ -93,6 +94,7 @@ data class SendExecutionResult(
     val observedPlatformConversationId: String? = null,
     val observedConversationType: String? = null,
     val lookupError: String? = null,
+    val stickerObservation: StickerObservation? = null,
 ) {
     /** 反馈可能在升级后、隔天才发出。只保存固定分类、执行时的版本号和内核主版本。 */
     fun attemptErrorCode(webViewVersion: String): String? {
@@ -1335,7 +1337,7 @@ class DouyinWebExecutor(
             val targetTag = clickStickerRes?.stringOrNull("targetTag").orEmpty().ifBlank { "?" }
 
             var sendObserved = false
-            val firstOutcome = SendConfirmer.confirmStickerAfterClick(
+            var confirmation = SendConfirmer.confirmStickerAfterClick(
                 clickResult = clickStickerRes,
                 beforeMultiset = beforeMultiset,
                 postClickSettleMs = STICKER_POST_CLICK_SETTLE_MS,
@@ -1351,7 +1353,7 @@ class DouyinWebExecutor(
                 }
                 sample
             }
-            if (firstOutcome == ConfirmOutcome.SUCCEEDED) {
+            if (confirmation.outcome == ConfirmOutcome.SUCCEEDED) {
                 return SendExecutionResult(
                     jobStatus = JobStatus.SUCCEEDED,
                     inputMethodUsed = "sticker_click",
@@ -1385,7 +1387,7 @@ class DouyinWebExecutor(
                     if (SendConfirmer.classifyIrreversibleClickResult(sendBtnRes) ==
                         ClickDispatchOutcome.PROCEED_TO_CONFIRM
                     ) {
-                        val secondOutcome = SendConfirmer.confirmStickerAfterClick(
+                        confirmation = SendConfirmer.confirmStickerAfterClick(
                             clickResult = sendBtnRes,
                             beforeMultiset = beforeMultiset,
                             postClickSettleMs = 0L,
@@ -1395,7 +1397,7 @@ class DouyinWebExecutor(
                         ) {
                             sampleStickerPoll(session, bundle, clickWallMs)
                         }
-                        if (secondOutcome == ConfirmOutcome.SUCCEEDED) {
+                        if (confirmation.outcome == ConfirmOutcome.SUCCEEDED) {
                             return SendExecutionResult(
                                 jobStatus = JobStatus.SUCCEEDED,
                                 inputMethodUsed = "sticker_click",
@@ -1414,6 +1416,7 @@ class DouyinWebExecutor(
                 jobStatus = JobStatus.UNKNOWN_REQUIRES_REVIEW,
                 failureClass = FailureClass.UNKNOWN_OUTCOME,
                 inputMethodUsed = "sticker_click",
+                stickerObservation = confirmation.observation,
                 summaryDetail = if (skippedFallbackDueToBoundary) {
                     "已点击目标表情（$clickMethod/$targetTag）但未检测到新增媒体气泡，且已超过业务日或定时截止时间，已停止补点并转人工核对"
                 } else {
@@ -1550,16 +1553,7 @@ class DouyinWebExecutor(
             session.webView,
             DouyinJsScripts.buildSampleOutgoingMediaMultisetJs(bundle, netSinceEpochMs = clickWallMs),
         )
-        if (sample == null || !SendConfirmer.hasMediaBaseline(sample)) {
-            return StickerPollSample(false, emptyMap(), pending = true)
-        }
-        return StickerPollSample(
-            failureMarkerHit = sample.boolOrDefault("failureMarkerHit") || sample.boolOrDefault("uploadOrSendFailed"),
-            afterMultiset = SendConfirmer.toMultiset(sample.stringListOrEmpty("signatures")),
-            pending = sample.boolOrDefault("hasSendingIndicator") || sample.boolOrDefault("uploadOrSendInFlight") ||
-                sample.stringListOrEmpty("tempPreviewSignatures").isNotEmpty(),
-            sendObserved = sample.boolOrDefault("imSendSucceeded"),
-        )
+        return SendConfirmer.stickerPollSample(sample)
     }
 
     private suspend fun checkAuthInSession(

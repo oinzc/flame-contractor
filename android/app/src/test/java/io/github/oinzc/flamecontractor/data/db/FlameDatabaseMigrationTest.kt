@@ -25,6 +25,24 @@ import org.junit.Test
 class FlameDatabaseMigrationTest {
 
     @Test
+    fun everyUpgradePathEndsWithANullableStickerObservationAndNoBackfill() {
+        assertEquals((1..6).map { it to it + 1 }, FlameDatabase.MIGRATIONS.map { it.startVersion to it.endVersion })
+        val recorder = RecordingSqliteDb()
+        FlameDatabase.MIGRATION_6_7.migrate(recorder.db)
+        assertEquals("ALTER TABLE send_attempts ADD COLUMN sticker_observation TEXT", recorder.calls.single().sql)
+        assertNull(SendAttemptEntity(jobId = "job", attemptNo = 1, stage = "confirming").stickerObservation)
+
+        val converters = FlameTypeConverters()
+        StickerObservation.entries.forEach { observation ->
+            assertEquals(observation, converters.toStickerObservation(converters.fromStickerObservation(observation)))
+        }
+        assertNull(converters.fromStickerObservation(null))
+        for (unknown in listOf(null, "NO_GROWTH", " no_growth", "private-fixture.png", "unknown")) {
+            assertNull(converters.toStickerObservation(unknown))
+        }
+    }
+
+    @Test
     fun entityDefaultsMatchVersion3Schema() {
         val account = AccountEntity()
         assertTrue(account.autoScanEnabled)

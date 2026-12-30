@@ -326,6 +326,8 @@ data class SendAttemptEntity(
     val startedAt: Long = System.currentTimeMillis(),
     @ColumnInfo(name = "finished_at")
     val finishedAt: Long? = null,
+    @ColumnInfo(name = "sticker_observation")
+    val stickerObservation: StickerObservation? = null,
 )
 
 @Entity(

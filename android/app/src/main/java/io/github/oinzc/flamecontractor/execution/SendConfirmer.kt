@@ -1,5 +1,6 @@
 package io.github.oinzc.flamecontractor.execution
 
+import io.github.oinzc.flamecontractor.data.db.StickerObservation
 import kotlin.math.max
 import kotlinx.coroutines.delay
 
@@ -26,6 +27,12 @@ data class StickerPollSample(
     val afterMultiset: Map<String, Int>,
     val pending: Boolean = false,
     val sendObserved: Boolean = false,
+    val sampleMissing: Boolean = false,
+)
+
+data class StickerConfirmation(
+    val outcome: ConfirmOutcome,
+    val observation: StickerObservation? = null,
 )
 
 /**
@@ -126,21 +133,43 @@ object SendConfirmer {
         clockMs: () -> Long = { System.currentTimeMillis() },
         delayFn: (suspend (Long) -> Unit)? = null,
         pollSample: suspend () -> StickerPollSample,
-    ): ConfirmOutcome {
+    ): StickerConfirmation {
         if (classifyIrreversibleClickResult(clickResult) == ClickDispatchOutcome.ABORT_RETRYABLE) {
-            return ConfirmOutcome.RETRYABLE_FAILURE
+            return StickerConfirmation(ConfirmOutcome.RETRYABLE_FAILURE)
         }
         if (postClickSettleMs > 0L) {
             if (delayFn != null) delayFn(postClickSettleMs) else delay(postClickSettleMs)
         }
         val deadline = clockMs() + timeoutMs
         val tracker = MediaConfirmTracker()
+        var sawMissingSample = false
+        var sawGrowth = false
+        var sawSendResponse = false
         while (true) {
             val sample = pollSample()
-            if (sample.failureMarkerHit) return ConfirmOutcome.UNKNOWN_REQUIRES_REVIEW
+            if (sample.failureMarkerHit) {
+                return StickerConfirmation(ConfirmOutcome.UNKNOWN_REQUIRES_REVIEW, StickerObservation.FAILURE_SIGNAL)
+            }
             val matches = !sample.pending && diffMediaMultiset(beforeMultiset, sample.afterMultiset) > 0
-            if (tracker.confirmed(sample.afterMultiset.takeIf { matches })) return ConfirmOutcome.SUCCEEDED
-            if (clockMs() >= deadline) return ConfirmOutcome.UNKNOWN_REQUIRES_REVIEW
+            if (tracker.confirmed(sample.afterMultiset.takeIf { matches })) {
+                return StickerConfirmation(ConfirmOutcome.SUCCEEDED)
+            }
+            val timedOut = clockMs() >= deadline
+            // 只复用本轮采样。会话校验中断与求值缺失不可区分，回执也不能替代连续气泡证据。
+            sawMissingSample = sawMissingSample || sample.sampleMissing
+            sawGrowth = sawGrowth || matches
+            sawSendResponse = sawSendResponse || sample.sendObserved
+            if (timedOut) {
+                val observation = when {
+                    sawMissingSample -> StickerObservation.SAMPLE_MISSING
+                    sample.pending -> StickerObservation.PENDING
+                    sawGrowth -> StickerObservation.UNSTABLE
+                    sawSendResponse -> StickerObservation.SEND_HTTP_2XX
+                    sample.afterMultiset.isNotEmpty() -> StickerObservation.NO_GROWTH
+                    else -> StickerObservation.NO_CANDIDATE
+                }
+                return StickerConfirmation(ConfirmOutcome.UNKNOWN_REQUIRES_REVIEW, observation)
+            }
             if (delayFn != null) delayFn(pollIntervalMs) else delay(pollIntervalMs)
         }
     }
@@ -157,6 +186,19 @@ object SendConfirmer {
         if (snapshot?.get("failureMarkerHit") !is Boolean) return false
         val values = snapshot["signatures"] ?: snapshot["remoteSignatures"]
         return values is List<*> && values.all { it is String }
+    }
+
+    internal fun stickerPollSample(sample: Map<String, Any?>?): StickerPollSample {
+        if (sample == null || !hasMediaBaseline(sample)) {
+            return StickerPollSample(false, emptyMap(), pending = true, sampleMissing = true)
+        }
+        return StickerPollSample(
+            failureMarkerHit = sample.boolOrDefault("failureMarkerHit") || sample.boolOrDefault("uploadOrSendFailed"),
+            afterMultiset = toMultiset(sample.stringListOrEmpty("signatures")),
+            pending = sample.boolOrDefault("hasSendingIndicator") || sample.boolOrDefault("uploadOrSendInFlight") ||
+                sample.stringListOrEmpty("tempPreviewSignatures").isNotEmpty(),
+            sendObserved = sample.boolOrDefault("imSendSucceeded"),
+        )
     }
 
     internal fun textPollSample(snapshot: Map<String, Any?>?): TextPollSample {

@@ -1,10 +1,67 @@
 package io.github.oinzc.flamecontractor.execution
 
+import io.github.oinzc.flamecontractor.data.db.StickerObservation
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class SendConfirmerTest {
+
+    @Test
+    fun stickerReviewDistinguishesNoGrowthFromPending() = runTest {
+        val before = mapOf("same.png" to 1)
+        suspend fun confirm(pending: Boolean) = SendConfirmer.confirmStickerAfterClick(
+            clickResult = mapOf("clicked" to true),
+            beforeMultiset = before,
+            timeoutMs = 0L,
+            clockMs = { 0L },
+        ) { StickerPollSample(false, before, pending = pending) }
+
+        assertEquals(review(StickerObservation.NO_GROWTH), confirm(false))
+        assertEquals(review(StickerObservation.PENDING), confirm(true))
+    }
+
+    private fun review(observation: StickerObservation) =
+        StickerConfirmation(ConfirmOutcome.UNKNOWN_REQUIRES_REVIEW, observation)
+
+    @Test
+    fun stickerSampleDecodingKeepsMissingDistinctFromPendingAndNeverExportsInput() = runTest {
+        val sample = mapOf("failureMarkerHit" to false, "signatures" to listOf("private-fixture.png"))
+        suspend fun confirm(snapshot: Map<String, Any?>?) = SendConfirmer.confirmStickerAfterClick(
+            clickResult = null,
+            beforeMultiset = emptyMap(),
+            timeoutMs = 0L,
+            clockMs = { 0L },
+        ) { SendConfirmer.stickerPollSample(snapshot) }
+
+        for (missing in listOf(null, emptyMap(), sample + ("signatures" to listOf(9)))) {
+            assertEquals(
+                StickerPollSample(false, emptyMap(), pending = true, sampleMissing = true),
+                SendConfirmer.stickerPollSample(missing),
+            )
+            assertEquals(review(StickerObservation.SAMPLE_MISSING), confirm(missing))
+        }
+        for (flag in listOf("hasSendingIndicator", "uploadOrSendInFlight")) {
+            assertEquals(review(StickerObservation.PENDING), confirm(sample + (flag to true)))
+        }
+        assertEquals(review(StickerObservation.PENDING), confirm(sample + ("tempPreviewSignatures" to listOf("temp"))))
+        assertEquals(review(StickerObservation.FAILURE_SIGNAL), confirm(sample + ("uploadOrSendFailed" to true)))
+        val empty = sample + ("signatures" to emptyList<String>())
+        assertEquals(review(StickerObservation.NO_CANDIDATE), confirm(empty))
+        assertEquals(review(StickerObservation.SEND_HTTP_2XX), confirm(empty + ("imSendSucceeded" to true)))
+        assertEquals(review(StickerObservation.UNSTABLE), confirm(sample))
+    }
+
+    @Test
+    fun explicitlyMissedStickerClickDoesNotPollOrRecordAReview() = runTest {
+        val result = SendConfirmer.confirmStickerAfterClick(
+            clickResult = mapOf("clicked" to false),
+            beforeMultiset = emptyMap(),
+            postClickSettleMs = 800L,
+            delayFn = { error("unexpected wait") },
+        ) { error("unexpected poll") }
+        assertEquals(StickerConfirmation(ConfirmOutcome.RETRYABLE_FAILURE), result)
+    }
 
     @Test
     fun emptyEditorAloneNeverConfirmsEvenWhenClickReturnsOrTimesOut() = runTest {
@@ -51,7 +108,7 @@ class SendConfirmerTest {
 
     @Test
     fun stickerMustStaySettledAndDelayedFailureCannotRetry() = runTest {
-        suspend fun confirm(vararg polls: StickerPollSample): ConfirmOutcome {
+        suspend fun confirm(vararg polls: StickerPollSample): StickerConfirmation {
             var index = 0
             var now = 0L
             val interval = SendConfirmer.DEFAULT_POLL_INTERVAL_MS
@@ -65,16 +122,21 @@ class SendConfirmerTest {
             assertEquals(polls.size, index)
             return outcome
         }
-        val shown = StickerPollSample(false, mapOf("heart.png" to 1))
+        val shown = StickerPollSample(false, mapOf("old.png" to 2))
         val another = StickerPollSample(false, mapOf("wave.png" to 1))
         val pending = shown.copy(pending = true)
         val failed = shown.copy(failureMarkerHit = true)
         val missing = StickerPollSample(false, emptyMap())
-        assertEquals(ConfirmOutcome.UNKNOWN_REQUIRES_REVIEW, confirm(shown, shown, failed))
-        assertEquals(ConfirmOutcome.UNKNOWN_REQUIRES_REVIEW, confirm(shown, shown, shown, missing))
-        assertEquals(ConfirmOutcome.UNKNOWN_REQUIRES_REVIEW, confirm(shown, shown, shown, another))
-        assertEquals(ConfirmOutcome.UNKNOWN_REQUIRES_REVIEW, confirm(shown, shown, pending, shown))
-        assertEquals(ConfirmOutcome.SUCCEEDED, confirm(pending, shown, shown, shown, shown))
+        val gap = SendConfirmer.stickerPollSample(null)
+        assertEquals(review(StickerObservation.FAILURE_SIGNAL), confirm(shown, shown, failed))
+        assertEquals(review(StickerObservation.FAILURE_SIGNAL), confirm(gap, shown, failed))
+        assertEquals(review(StickerObservation.UNSTABLE), confirm(shown, shown, shown, missing))
+        assertEquals(review(StickerObservation.UNSTABLE), confirm(shown, shown, shown, another))
+        assertEquals(review(StickerObservation.UNSTABLE), confirm(shown, shown, pending, shown))
+        assertEquals(review(StickerObservation.SAMPLE_MISSING), confirm(shown, shown, gap, shown))
+        val success = StickerConfirmation(ConfirmOutcome.SUCCEEDED)
+        assertEquals(success, confirm(pending, shown, shown, shown, shown))
+        assertEquals(success, confirm(shown, shown, gap, shown, shown, shown, shown))
     }
 
     @Test
@@ -183,6 +245,7 @@ class SendConfirmerTest {
         ) {
             StickerPollSample(failureMarkerHit = false, afterMultiset = beforeMedia)
         }
-        assertEquals(ConfirmOutcome.UNKNOWN_REQUIRES_REVIEW, stickerTimeoutOutcome)
+        assertEquals(review(StickerObservation.NO_GROWTH), stickerTimeoutOutcome)
+        assertEquals(3_800L, fakeNow)
     }
 }

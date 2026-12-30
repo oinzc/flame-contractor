@@ -11,6 +11,7 @@ import io.github.oinzc.flamecontractor.data.db.JobStatus
 import io.github.oinzc.flamecontractor.data.db.MessageTemplateEntity
 import io.github.oinzc.flamecontractor.data.db.SendAttemptEntity
 import io.github.oinzc.flamecontractor.data.db.SendJobEntity
+import io.github.oinzc.flamecontractor.data.db.StickerObservation
 import io.github.oinzc.flamecontractor.data.db.TemplatePoolItemEntity
 import io.github.oinzc.flamecontractor.data.db.TemplateType
 import io.github.oinzc.flamecontractor.domain.SendGuard
@@ -1253,6 +1254,34 @@ class BackupManagerTest {
         assertEquals(2, secondReport.targetsUpdated)
         assertEquals(0, secondReport.jobsInserted)
         assertEquals(2, secondReport.jobsUpdated)
+    }
+
+    @Test
+    fun localStickerObservationDoesNotTravelWithBackupsOrTransferToAReplacementAttempt() = runTest {
+        val target = ContractTargetEntity(id = "fixture-target", nicknameSnapshot = "合成", platformUserId = "fixture")
+        // 人工确认后任务已成功，但原尝试仍保留当时的待核对证据。
+        val job = SendJobEntity(
+            id = "fixture-job", targetId = target.id, businessDate = "2026-01-01",
+            messageSlotId = SendGuard.DAILY_SLOT_ID, status = JobStatus.SUCCEEDED, attemptCount = 1,
+        )
+        val local = SendAttemptEntity(
+            id = "fixture-attempt", jobId = job.id, attemptNo = 1, stage = "confirming",
+            status = AttemptStatus.FAILED, failureClass = FailureClass.UNKNOWN_OUTCOME,
+            inputMethodUsed = "sticker_click", errorCode = "unknown_outcome", startedAt = 1_000L, finishedAt = 2_000L,
+            stickerObservation = StickerObservation.NO_GROWTH,
+        )
+        val store = FakeBackupStore(
+            account = AccountEntity(), targets = listOf(target), jobs = listOf(job), attempts = listOf(local),
+        )
+        val manager = BackupManager(store = store, clockMillis = { 10_000L })
+        val exported = manager.exportJson(DEFAULT_ACCOUNT_ID)
+        assertFalse(exported.contains("no_growth"))
+        manager.importBackup(manager.inspectJson(exported).parsed, DEFAULT_ACCOUNT_ID)
+        assertEquals(local, store.listAllAttemptsForAccount(DEFAULT_ACCOUNT_ID).single())
+
+        val replacement = exported.replace(local.id, "other-attempt")
+        manager.importBackup(manager.inspectJson(replacement).parsed, DEFAULT_ACCOUNT_ID)
+        assertEquals(local.copy(stickerObservation = null), store.listAllAttemptsForAccount(DEFAULT_ACCOUNT_ID).single())
     }
 
     @Test

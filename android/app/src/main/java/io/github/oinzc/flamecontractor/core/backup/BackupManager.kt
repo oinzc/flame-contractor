@@ -1111,7 +1111,7 @@ class BackupManager(
                 ?: byId[attempt.sourceId]?.takeIf { it.jobId == remappedJobId }
 
             if (existing != null) {
-                val next = existing.copy(
+                val merged = existing.copy(
                     stage = attempt.stage,
                     status = normalizedStatus,
                     failureClass = attempt.failureClass,
@@ -1120,6 +1120,12 @@ class BackupManager(
                     startedAt = attempt.startedAtEpochMs.takeIf { it > 0L } ?: existing.startedAt,
                     finishedAt = attempt.finishedAtEpochMs ?: existing.finishedAt,
                 )
+                // 观察值只属于本地这一次点击，不能随相同任务和序号转给导入的另一条尝试。
+                val next = if (merged == existing && attempt.sourceId == existing.id && attempt.jobId == existing.jobId) {
+                    existing
+                } else {
+                    merged.copy(stickerObservation = null)
+                }
                 store.upsertAttempt(next)
                 byId[next.id] = next
                 byJobNo[jobNoKey] = next

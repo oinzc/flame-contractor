@@ -1,5 +1,6 @@
 package io.github.oinzc.flamecontractor.ui.settings
 
+import io.github.oinzc.flamecontractor.core.diagnostics.DiagnosticLogStore
 import io.github.oinzc.flamecontractor.data.db.AccountEntity
 import io.github.oinzc.flamecontractor.data.db.AccountStatus
 import io.github.oinzc.flamecontractor.data.db.AttemptStatus
@@ -11,6 +12,7 @@ import io.github.oinzc.flamecontractor.data.db.ScanRunEntity
 import io.github.oinzc.flamecontractor.data.db.ScanRunStatus
 import io.github.oinzc.flamecontractor.data.db.SendAttemptEntity
 import io.github.oinzc.flamecontractor.data.db.SendJobEntity
+import io.github.oinzc.flamecontractor.data.db.StickerObservation
 import io.github.oinzc.flamecontractor.execution.ExecJson
 import io.github.oinzc.flamecontractor.execution.StructureProbeItem
 import io.github.oinzc.flamecontractor.execution.StructureProbeReport
@@ -20,6 +22,66 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class SanitizedDiagnosticsBuilderTest {
+
+    @Test
+    fun stickerCountsUseOnlyReviewedAttemptsNotSharedLogLinesOrIdentifiers() {
+        val account = AccountEntity(id = "fixture-account-A")
+        val attempt = SendAttemptEntity(
+            id = "fixture-attempt", jobId = "fixture-job", attemptNo = 1, stage = "confirming",
+            status = AttemptStatus.FAILED, failureClass = FailureClass.UNKNOWN_OUTCOME,
+            inputMethodUsed = "sticker_click", errorCode = "unknown_outcome",
+            stickerObservation = StickerObservation.NO_GROWTH,
+        )
+        val tag = DiagnosticLogStore.safeAccountTag(account.id)
+        fun batch(accountId: String, detail: String) = DiagnosticLogStore.formatSanitizedLine(
+            1_700_000_000_000L, "WARN", "BATCH", "batch_done", detail, DiagnosticLogStore.safeAccountTag(accountId),
+        )
+        val input = RawDiagnosticsContext(
+            appVersionName = "0.12.5", appVersionCode = 1205, androidSdkInt = 35, androidRelease = "15",
+            selectorDigest = "abcdef123456", hasSelectorOverrides = false, account = account,
+            recentAttempts = listOf(
+                attempt,
+                attempt.copy(id = "other", stickerObservation = StickerObservation.SAMPLE_MISSING),
+                attempt.copy(status = AttemptStatus.SUCCEEDED),
+                attempt.copy(inputMethodUsed = "text"),
+                attempt.copy(failureClass = FailureClass.NETWORK),
+                attempt.copy(stickerObservation = null),
+            ),
+            runtimeLogLines = listOf(
+                batch(account.id, "unk=2 stickerObs=no_growth:1,sample_missing:1"),
+                batch("fixture-account-B", "unk=1 stickerObs=failure_signal:1"),
+                batch("fixture-account-B", "[$tag] stickerObs=unstable:1"),
+                batch(account.id, "unk=1 stickerObs=fixture-private.png:1"),
+                DiagnosticLogStore.formatSanitizedLine(
+                    1_700_000_000_000L, "WARN", "SEND", "target_unknown", "reason= kind=sticker stickerObs=pending", tag,
+                ),
+            ),
+        )
+        val report = SanitizedDiagnosticsBuilder.build(input)
+        assertEquals(mapOf("no_growth" to 1, "sample_missing" to 1), report.stickerReviewCounts)
+        assertEquals(6, report.recentAttemptErrorCodeCounts["unknown_outcome"])
+        val counts = ExecJson.parseObject(report.jsonReport)["stickerReviewCounts"] as Map<*, *>
+        assertEquals(report.stickerReviewCounts.keys, counts.keys)
+        assertEquals(1, (counts["no_growth"] as Number).toInt())
+        assertTrue(report.textReport.contains("近期表情待核对观察计数"))
+        for (export in listOf(report.textReport, report.jsonReport)) {
+            assertTrue(export.contains("sample_missing"))
+            assertTrue(export.contains("stickerObs=no_growth:1,sample_missing:1"))
+            assertTrue(export.contains("reason= kind=sticker stickerObs=pending"))
+            assertFalse(export.contains("failure_signal"))
+            assertFalse(export.contains("unstable"))
+            assertFalse(export.contains("fixture-"))
+        }
+        val unscoped = SanitizedDiagnosticsBuilder.build(input.copy(account = null))
+        assertTrue(unscoped.stickerReviewCounts.isEmpty())
+        assertFalse(unscoped.jsonReport.contains("stickerReviewCounts"))
+        assertFalse(unscoped.textReport.contains("stickerObs="))
+        val legacy = SanitizedDiagnosticsBuilder.build(input.copy(
+            recentAttempts = listOf(attempt.copy(stickerObservation = null)), runtimeLogLines = emptyList(),
+        ))
+        assertFalse(legacy.jsonReport.contains("stickerReviewCounts"))
+        assertFalse(legacy.textReport.contains("近期表情待核对观察计数"))
+    }
 
     @Test
     fun preservesStandardExceptionTypesInTextAndRuntimeReports() {

@@ -92,6 +92,17 @@ enum class FailureClass(val wireValue: String) {
     }
 }
 
+/** 表情点击后未能确认时的采样信号。只用于诊断，不参与成功判定或重试。 */
+enum class StickerObservation(val wireValue: String) {
+    FAILURE_SIGNAL("failure_signal"),
+    SAMPLE_MISSING("sample_missing"),
+    PENDING("pending"),
+    UNSTABLE("unstable"),
+    SEND_HTTP_2XX("send_http_2xx"),
+    NO_GROWTH("no_growth"),
+    NO_CANDIDATE("no_candidate"),
+}
+
 enum class ScanRunStatus(val wireValue: String) {
     RUNNING("running"),
     COMPLETED("completed"),

@@ -44,6 +44,13 @@ class FlameTypeConverters {
     fun toFailureClass(value: String): FailureClass = FailureClass.fromWireValue(value)
 
     @TypeConverter
+    fun fromStickerObservation(value: StickerObservation?): String? = value?.wireValue
+
+    @TypeConverter
+    fun toStickerObservation(value: String?): StickerObservation? =
+        StickerObservation.entries.firstOrNull { it.wireValue == value }
+
+    @TypeConverter
     fun fromScanRunStatus(value: ScanRunStatus): String = value.wireValue
 
     @TypeConverter
@@ -60,7 +67,7 @@ class FlameTypeConverters {
         SendAttemptEntity::class,
         ScanRunEntity::class,
     ],
-    version = 6,
+    version = 7,
     exportSchema = false,
 )
 @TypeConverters(FlameTypeConverters::class)
@@ -191,13 +198,23 @@ abstract class FlameDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_6_7: Migration = object : Migration(6, 7) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE send_attempts ADD COLUMN sticker_observation TEXT")
+            }
+        }
+
+        internal val MIGRATIONS = arrayOf(
+            MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7,
+        )
+
         fun create(context: Context): FlameDatabase =
             Room.databaseBuilder(
                 context.applicationContext,
                 FlameDatabase::class.java,
                 DATABASE_NAME,
             )
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
+                .addMigrations(*MIGRATIONS)
                 .setJournalMode(JournalMode.WRITE_AHEAD_LOGGING)
                 .addCallback(seedCallback())
                 .build()
@@ -207,7 +224,7 @@ abstract class FlameDatabase : RoomDatabase() {
                 context.applicationContext,
                 FlameDatabase::class.java,
             )
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
+                .addMigrations(*MIGRATIONS)
                 .addCallback(seedCallback())
                 .build()
 

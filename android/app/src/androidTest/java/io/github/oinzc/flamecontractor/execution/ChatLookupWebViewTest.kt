@@ -7,6 +7,7 @@ import androidx.test.platform.app.InstrumentationRegistry
 import io.github.oinzc.flamecontractor.core.selectors.SelectorBundle
 import io.github.oinzc.flamecontractor.data.db.ContractTargetEntity
 import io.github.oinzc.flamecontractor.data.db.JobStatus
+import io.github.oinzc.flamecontractor.data.db.StickerObservation
 import io.github.oinzc.flamecontractor.domain.AuthProbeOutcome
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CompletableDeferred
@@ -17,6 +18,7 @@ import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -195,6 +197,7 @@ class ChatLookupWebViewTest {
             },
         )
         assertEquals(result.summaryDetail, expected, result.jobStatus)
+        assertNull(result.stickerObservation)
         assertEquals("1", session.webView.eval("window.dispatches"))
         assertEquals(listOf("sending", "confirming"), stages)
     }
@@ -284,6 +287,49 @@ class ChatLookupWebViewTest {
     @Test fun repeatedStickerConfirmsOnlyTheNewBubble() =
         runStickerFlow("addBubble()", JobStatus.SUCCEEDED, expectedPublishClicks = 0)
 
+    @Test fun recycledIdenticalStickerRowHasNoNetGrowth() = runStickerFlow(
+        "addBubble(); oldMedia.remove();",
+        JobStatus.UNKNOWN_REQUIRES_REVIEW,
+        expectedPublishClicks = 0,
+        expectedObservation = StickerObservation.NO_GROWTH,
+    )
+
+    @Test fun immediateIncomingRowLeavesNoOutgoingTailCandidate() = runStickerFlow(
+        """
+            addBubble();
+            var incoming = document.createElement('div');
+            incoming.className = 'messageMessageBoxmessageBox';
+            incoming.textContent = '入站';
+            oldMedia.nextElementSibling.after(incoming);
+        """,
+        JobStatus.UNKNOWN_REQUIRES_REVIEW,
+        expectedPublishClicks = 0,
+        expectedObservation = StickerObservation.NO_CANDIDATE,
+    )
+
+    @Test fun rebuiltHeaderInterruptsSamplingAndBlocksDraftPublish() = runStickerFlow(
+        """
+            draft.innerHTML='<img width="20" height="20" src="draft.png">';
+            var title = document.getElementById('header');
+            title.replaceWith(title.cloneNode(true));
+        """,
+        JobStatus.UNKNOWN_REQUIRES_REVIEW,
+        expectedPublishClicks = 0,
+        expectedObservation = StickerObservation.SAMPLE_MISSING,
+    )
+
+    @Test fun delayedFailureAfterStickerBubbleRemainsUnknown() = runStickerFlow(
+        """
+            addBubble();
+            setTimeout(function () {
+                window.__flameNetEvents=[{t:Date.now(),path:'/v1/message/send',status:503}];
+            }, 1200);
+        """,
+        JobStatus.UNKNOWN_REQUIRES_REVIEW,
+        expectedPublishClicks = 0,
+        expectedObservation = StickerObservation.FAILURE_SIGNAL,
+    )
+
     @Test fun stickerWithAnInFlightRequestCannotClickPublishAgain() = runStickerFlow(
         """
             draft.innerHTML='<img width="20" height="20" src="draft.png">';
@@ -292,6 +338,17 @@ class ChatLookupWebViewTest {
         """,
         JobStatus.UNKNOWN_REQUIRES_REVIEW,
         expectedPublishClicks = 0,
+        expectedObservation = StickerObservation.PENDING,
+    )
+
+    @Test fun successfulHttpResponseAloneCannotConfirmOrPublishAgain() = runStickerFlow(
+        """
+            draft.innerHTML='<img width="20" height="20" src="draft.png">';
+            window.__flameNetEvents=[{t:Date.now(),path:'/v1/message/send',status:200}];
+        """,
+        JobStatus.UNKNOWN_REQUIRES_REVIEW,
+        expectedPublishClicks = 0,
+        expectedObservation = StickerObservation.SEND_HTTP_2XX,
     )
 
     @Test fun stickerInsertedOnlyAsADraftCanBePublishedOnce() = runStickerFlow(
@@ -300,7 +357,21 @@ class ChatLookupWebViewTest {
         expectedPublishClicks = 1,
     )
 
-    private fun runStickerFlow(onPick: String, expected: JobStatus, expectedPublishClicks: Int) = fixture(
+    @Test fun failedDraftPublishReportsOnlyTheSecondConfirmation() = runStickerFlow(
+        """draft.innerHTML='<img width="20" height="20" src="draft.png">';""",
+        JobStatus.UNKNOWN_REQUIRES_REVIEW,
+        expectedPublishClicks = 1,
+        expectedObservation = StickerObservation.FAILURE_SIGNAL,
+        onPublish = """window.__flameNetEvents=[{t:Date.now(),path:'/v1/message/send',status:503}];""",
+    )
+
+    private fun runStickerFlow(
+        onPick: String,
+        expected: JobStatus,
+        expectedPublishClicks: Int,
+        expectedObservation: StickerObservation? = null,
+        onPublish: String = "addBubble()",
+    ) = fixture(
         header + """
             <div class="conversationConversationListwrapper">${row("甲")}</div>
             <div class="messageMessageBoxmessageBox" id="oldMedia">
@@ -313,7 +384,7 @@ class ChatLookupWebViewTest {
                 <span class="emojiEmojiItememojiItemDesc">测试表情</span>
               </button>
             </div>
-            <button class="e2e-send-msg-bt" onclick="publishClicks++; draft.innerText=''; addBubble()">发送</button>
+            <button class="e2e-send-msg-bt" onclick="publishClicks++; draft.innerText=''; $onPublish">发送</button>
             <script>
               var pickClicks=0, publishClicks=0;
               function addBubble() {
@@ -328,6 +399,8 @@ class ChatLookupWebViewTest {
     ) { session ->
         val result = DouyinWebExecutor(context).sendStickerInSession(session, target, "测试表情")
         assertEquals(result.summaryDetail, expected, result.jobStatus)
+        assertEquals(expectedObservation, result.stickerObservation)
+        assertEquals(if (expected == JobStatus.SUCCEEDED) null else "unknown_outcome", result.attemptErrorCode("130"))
         assertEquals("1", session.webView.eval("pickClicks"))
         assertEquals(expectedPublishClicks.toString(), session.webView.eval("publishClicks"))
     }
