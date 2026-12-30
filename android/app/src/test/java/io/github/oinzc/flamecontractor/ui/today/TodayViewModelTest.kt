@@ -1310,7 +1310,7 @@ class TodayViewModelTest {
             assertEquals(nextDate, vm.uiState.value.businessDate)
             assertEquals(1, vm.uiState.value.pendingTargetCount)
             assertNull(vm.uiState.value.manualBatchFeedback)
-            assertTrue(feedback.contains(TodayUiEffect.ShowSnackbar("已跨入新的一天，正在刷新今日进度，请再点一次")))
+            assertTrue(feedback.contains(TodayUiEffect.ShowSnackbar("日期已变更，等今日进度刷新后请重新操作")))
         } finally {
             ExecutionRuntimeBus.resetForTest()
         }

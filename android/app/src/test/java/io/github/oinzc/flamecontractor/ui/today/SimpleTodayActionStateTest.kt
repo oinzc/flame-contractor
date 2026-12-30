@@ -318,14 +318,20 @@ class SimpleTodayActionStateTest {
     fun `resolveSimplePrimaryCtaLabel matches every state clearly without jargon`() {
         val readyState = baseHealthyState().copy(enabledTargetCount = 15, boundEnabledTargetCount = 15, succeededTodayCount = 12, pendingTargetCount = 3)
         assertEquals(
-            "立即续火（还差 3 位）",
+            "滑动续火 · 还差 3 位",
             resolveSimplePrimaryCtaLabel(resolveSimpleActionState(readyState), readyState),
         )
 
         val doneState = baseHealthyState().copy(enabledTargetCount = 15, boundEnabledTargetCount = 15, succeededTodayCount = 15, pendingTargetCount = 0)
         assertEquals(
-            "今日已续完 · 点此重发",
+            "今日已续完 · 滑动重发",
             resolveSimplePrimaryCtaLabel(resolveSimpleActionState(doneState), doneState),
+        )
+
+        val processedState = doneState.copy(succeededTodayCount = 14)
+        assertEquals(
+            "今日已处理 · 滑动重发",
+            resolveSimplePrimaryCtaLabel(resolveSimpleActionState(processedState), processedState),
         )
 
         val expiredState = baseHealthyState(AccountStatus.AUTH_EXPIRED)
@@ -347,6 +353,7 @@ class SimpleTodayActionStateTest {
         assertFalse(phonePortrait.isTwoColumn)
         assertEquals(460, phonePortrait.containerMaxWidthDp)
         assertEquals(68, phonePortrait.heroNumberSp)
+        assertEquals(64, phonePortrait.primaryButtonMinHeightDp)
         assertEquals(null, phonePortrait.primaryButtonMaxWidthDp)
 
         val tabletPortrait = resolveSimpleLayoutMetrics(FlameFormFactor.TABLET_PORTRAIT, fontScale = 1f)
@@ -355,20 +362,20 @@ class SimpleTodayActionStateTest {
         assertEquals(84, tabletPortrait.heroNumberSp)
         assertEquals(11, tabletPortrait.singleRowDotSizeDp)
         assertEquals(400, tabletPortrait.primaryButtonMaxWidthDp)
-        assertEquals(58, tabletPortrait.primaryButtonMinHeightDp)
+        assertEquals(72, tabletPortrait.primaryButtonMinHeightDp)
 
         val tabletLandscape = resolveSimpleLayoutMetrics(FlameFormFactor.TABLET_LANDSCAPE, fontScale = 1f)
         assertTrue(tabletLandscape.isTwoColumn)
         assertEquals(960, tabletLandscape.containerMaxWidthDp)
         assertEquals(92, tabletLandscape.heroNumberSp)
         assertEquals(12, tabletLandscape.singleRowDotSizeDp)
-        assertEquals(58, tabletLandscape.primaryButtonMinHeightDp)
+        assertEquals(56, tabletLandscape.primaryButtonMinHeightDp)
 
         val phoneLandscape = resolveSimpleLayoutMetrics(FlameFormFactor.COMPACT_HEIGHT_LANDSCAPE, fontScale = 1f)
         assertTrue(phoneLandscape.isTwoColumn)
         assertEquals(780, phoneLandscape.containerMaxWidthDp)
         assertEquals(56, phoneLandscape.heroNumberSp)
-        assertEquals(50, phoneLandscape.primaryButtonMinHeightDp)
+        assertEquals(48, phoneLandscape.primaryButtonMinHeightDp)
 
         val largeFontLandscape = resolveSimpleLayoutMetrics(FlameFormFactor.TABLET_LANDSCAPE, fontScale = 1.4f)
         assertEquals(70, largeFontLandscape.heroNumberSp)
