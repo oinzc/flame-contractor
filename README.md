@@ -312,6 +312,8 @@ Docker 部署写在同目录 `.env` 中（只留本机，已被 git 忽略）：
 <details>
 <summary><b>本地开发、测试命令与仓库目录结构</b></summary>
 
+准备正式版与核对三端产物可参考[发布流程](docs/releasing.md)，包括本地预检、并行跟踪构建、官网同步和只读验收。
+
 ```bash
 # 后端开发与全量测试（无需真实浏览器）
 cd backend

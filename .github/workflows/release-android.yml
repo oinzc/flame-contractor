@@ -16,6 +16,10 @@ concurrency:
 jobs:
   build-android:
     name: 构建独立 Android APK (Universal)
+    permissions:
+      contents: write
+      actions: read
+      checks: read
     runs-on: ubuntu-latest
     timeout-minutes: 30
     outputs:
@@ -91,9 +95,17 @@ jobs:
           echo "update_base_url=${UPDATE_BASE_URL}" >> "${GITHUB_OUTPUT}"
           echo "update_manifest_url=${UPDATE_MANIFEST_URL}" >> "${GITHUB_OUTPUT}"
 
+      - name: 核对同一提交的主分支 Android CI
+        id: prior
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/release_ci.py ci-android.yml
+
       - name: 发布前契约、单测与 Lint 门禁
+        if: steps.prior.outputs.verified != 'true'
         working-directory: android
-        run: ./gradlew verifySelectorBundleSync :app:testDebugUnitTest :app:lintDebug --no-daemon --console=plain
+        run: ./gradlew verifySelectorBundleSync :app:testDebugUnitTest :app:lintDebug --build-cache --parallel --no-daemon --console=plain
 
       - name: 构建 Android APK（支持可选正式签名密钥）
         id: build_apk
@@ -179,8 +191,6 @@ jobs:
             fi
           fi
 
-          gh release upload "${TAG}" "${APK_PATH}" --clobber
-
           python3 scripts/android_release_manifest.py \
             --extract-changelog CHANGELOG.md \
             --version-name "${VERSION}" \
@@ -236,14 +246,16 @@ jobs:
             --min-version-code "${MIN_VERSION_CODE}" \
             --output "${MANIFEST_PATH}"
 
+          # 先上传可下载的包与校验文件，再发布引用它们的清单。
+          gh release upload "${TAG}" "${APK_PATH}" "android/build-dist/SHA256SUMS-android.txt" --clobber
           gh release upload "${TAG}" "${MANIFEST_PATH}" --clobber
-          gh release upload "${TAG}" "android/build-dist/SHA256SUMS-android.txt" --clobber
 
       - name: 上传 Android APK 构建产物
         uses: actions/upload-artifact@v7
         with:
           name: flame-contractor-android-apk
           path: android/build-dist/
+          compression-level: 0
           retention-days: 30
           if-no-files-found: error
 

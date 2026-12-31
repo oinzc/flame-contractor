@@ -4,6 +4,8 @@ name: Publish GHCR Image
   push:
     branches: [main]
     tags: ["v*"]
+    # 官网和说明文件不进入镜像。GitHub 推送标签时不应用路径过滤。
+    paths-ignore: ["website/**", "docs/**", "*.md"]
   workflow_dispatch:
 
 permissions:
@@ -17,6 +19,10 @@ jobs:
   verify:
     name: 发布前单测与构建门禁
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+      checks: read
     timeout-minutes: 20
     outputs:
       r2_ready: ${{ steps.distribution.outputs.r2_ready }}
@@ -59,17 +65,26 @@ jobs:
           echo "r2_ready=${R2_READY}" >> "${GITHUB_OUTPUT}"
           echo "deploy_flavor=${DEPLOY_FLAVOR}" >> "${GITHUB_OUTPUT}"
           echo "update_manifest_url=${UPDATE_MANIFEST_URL}" >> "${GITHUB_OUTPUT}"
+      - name: 核对同一提交的主分支 CI
+        id: prior
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/release_ci.py ci.yml
       - name: 后端依赖与单测
+        if: steps.prior.outputs.verified != 'true'
         working-directory: backend
         run: |
           pip install -r requirements-dev.txt
-          python -m pytest -q
+          python -m pytest -q -n 4 --dist=worksteal
       - uses: actions/setup-node@v7
+        if: steps.prior.outputs.verified != 'true'
         with:
           node-version: "22"
           cache: npm
           cache-dependency-path: frontend/package-lock.json
       - name: 前端领域单测与构建
+        if: steps.prior.outputs.verified != 'true'
         working-directory: frontend
         run: |
           npm ci

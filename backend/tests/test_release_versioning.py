@@ -149,9 +149,13 @@ def _create_fixture_repo(root: Path, version: str = "0.3.0") -> dict[str, bytes]
     files.update({
         "website/package.json": (files["frontend/package.json"][0], "\n"),
         "website/package-lock.json": (files["frontend/package-lock.json"][0], "\r\n"),
-        "website/worker/release.ts": (f"export const BASELINE_TAG = 'v{version}'\n", "\n"),
+        "website/worker/release.ts": (
+            f"export const BASELINE_TAG = 'v{version}'\n"
+            "export const BASELINE_PUBLISHED_AT = '2025-01-01T00:00:00Z'\n", "\n",
+        ),
         "website/src/release.ts": (
             "export const DEFAULT_RELEASE: ReleaseData = {\n"
+            "  publishedAt: '2025-01-01T00:00:00Z',\n"
             f"  tag: 'v{version}',\n  version: '{version}',\n  releaseUrl: '{release_url}',\n"
             "  assets: {\n" + "\n".join(asset_lines) + "\n  },\n}\n"
             f"const historical = 'v{version}'\n",
@@ -348,6 +352,28 @@ def test_bump_is_atomic_when_target_file_is_missing_or_malformed(tmp_path: Path)
             assert (r2 / rel).read_bytes() == expected_bytes
 
 
+def test_website_dates_are_synchronized_and_same_version_is_idempotent(tmp_path: Path):
+    mod = _load_bump_version_module()
+    _create_fixture_repo(tmp_path)
+    worker = tmp_path / "website/worker/release.ts"
+    client = tmp_path / "website/src/release.ts"
+    assert mod.bump_repo_versions(tmp_path, "0.3.0") == []
+    mod.bump_repo_versions(tmp_path, "0.3.1")
+    date = worker.read_text().split("BASELINE_PUBLISHED_AT = '")[1].split("'")[0]
+    assert date != "2025-01-01T00:00:00Z"
+    assert f"publishedAt: '{date}'" in client.read_text()
+    assert mod.bump_repo_versions(tmp_path, "0.3.1") == []
+    client.write_text(client.read_text().replace(date, "2025-01-02T00:00:00Z"))
+    with pytest.raises(ValueError, match="发布时间"):
+        mod.check_repo_versions(tmp_path)
+    assert mod.bump_repo_versions(tmp_path, "0.3.1") == [client]
+    before = worker.read_bytes()
+    client.write_text(client.read_text().replace("publishedAt:", "removed:"))
+    with pytest.raises(ValueError, match="发布时间"):
+        mod.bump_repo_versions(tmp_path, "0.3.2")
+    assert worker.read_bytes() == before
+
+
 def test_cli_check_and_set_subprocesses(tmp_path: Path):
     _create_fixture_repo(tmp_path, version="0.3.0")
     script = str(REPO_ROOT / "scripts" / "bump_version.py")
@@ -513,3 +539,53 @@ def _workflow_jobs(filename):
 
 def _runs(*jobs):
     return "\n".join(step.get("run", "") for job in jobs for step in job["steps"])
+
+
+@pytest.mark.parametrize(("filename", "job_name", "source", "checks"), [
+    ("release-android", "build-android", "ci-android.yml", [":app:testDebugUnitTest", ":app:lintDebug"]),
+    ("publish-ghcr", "verify", "ci.yml", ["pytest -q -n 4", "npm test", "npm run build"]),
+])
+def test_release_reuse_keeps_full_fallback_and_signing(filename, job_name, source, checks):
+    job = _workflow_jobs(filename)[job_name]
+    assert job["permissions"]["actions"] == "read"
+    steps = job["steps"]
+    gate = next(step for step in steps if step.get("id") == "prior")
+    assert gate["if"] == "github.event_name == 'push'"
+    assert gate["run"] == f"python3 scripts/release_ci.py {source}"
+    assert gate["env"] == {"GH_TOKEN": "${{ github.token }}"}
+    for command in checks:
+        step = next(step for step in steps if command in step.get("run", ""))
+        assert steps.index(step) > steps.index(gate)
+        assert step["if"] == "steps.prior.outputs.verified != 'true'"
+    if filename == "release-android":
+        build = next(step for step in steps if step.get("id") == "build_apk")
+        assert "if" not in build and ":app:assembleRelease" in build["run"]
+        publish = next(step for step in steps if "gh release upload" in step.get("run", ""))
+        assert "steps.build_apk.outputs.signed == 'true'" in publish["if"]
+        assert publish["run"].index("SHA256SUMS-android.txt") < publish["run"].rindex("gh release upload")
+
+
+def test_windows_preheat_only_builds_dependencies_and_never_publishes_from_main():
+    workflow = yaml.safe_load((REPO_ROOT / ".github/workflows/release-desktop.yml").read_text("utf-8"))
+    events = workflow.get("on", workflow.get(True))  # PyYAML 将未加引号的 on 解析为布尔值
+    assert events["push"]["tags"] == ["v*"] and events["push"]["branches"] == ["main"]
+    assert "desktop/src-tauri/Cargo.lock" in events["push"]["paths"]
+    assert workflow["permissions"] == {"contents": "read"}
+    warm, build = (workflow["jobs"][k] for k in ("warm-rust", "build-windows"))
+    assert warm["if"] == "github.event_name == 'push' && github.ref == 'refs/heads/main'"
+    assert "permissions" not in warm and "secrets." not in str(warm)
+    assert "gh release" not in _runs(warm)
+    assert "--release --locked --features tauri/custom-protocol" in _runs(warm)
+    assert "cargo clean" in _runs(warm)
+    assert build["if"] == "github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')"
+    warm_cache, release_cache = (
+        next(s["with"] for s in job["steps"] if s.get("uses", "").startswith("swatinem/rust-cache@"))
+        for job in (warm, build)
+    )
+    assert warm_cache["shared-key"] == release_cache["shared-key"]
+    assert warm_cache["workspaces"] == release_cache["workspaces"]
+    assert release_cache["save-if"] == "false"
+    publish = _runs(workflow["jobs"]["promote-windows-stable"])
+    assert "--extract-changelog CHANGELOG.md" in publish
+    assert publish.index("--notes-file") < publish.index("gh release create")
+    assert publish.index("gh release upload") < publish.rindex("gh release upload") < publish.index("--check-promotion")
