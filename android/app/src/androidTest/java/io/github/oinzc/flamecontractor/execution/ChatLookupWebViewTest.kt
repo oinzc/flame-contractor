@@ -40,7 +40,7 @@ class ChatLookupWebViewTest {
                 layout(0, 0, 1080, 1600)
                 webViewClient = object : WebViewClient() {
                     override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
-                        if (request.url.path != "/same.png") return null
+                        if (request.url.path !in setOf("/same.png", "/other.png", "/draft.png")) return null
                         val image = """<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><circle r="8" cx="10" cy="10"/></svg>"""
                         return WebResourceResponse("image/svg+xml", "UTF-8", image.byteInputStream())
                     }
@@ -317,7 +317,6 @@ class ChatLookupWebViewTest {
         const panelTitle = document.getElementById('header');
         panelTitle['__reactProps' + String.fromCharCode(36) + 'fixture'] = {conversation:chat};
         oldMedia.dataset.messageId = 'earlier';
-        pick.insertAdjacentHTML('afterbegin', '<img width="20" height="20" src="same.png">');
         function createLocal() {
           chat.lastMessage = {
             clientId:'current', serverId:'0', conversationId:chat.id, conversationType:chat.type,
@@ -539,13 +538,13 @@ class ChatLookupWebViewTest {
     )
 
     @Test fun stickerInsertedOnlyAsADraftCanBePublishedOnce() = runStickerFlow(
-        """draft.innerHTML='<img width="20" height="20" src="draft.png">';""",
+        """draft.innerHTML='<img width="20" height="20" src="same.png">';""",
         JobStatus.SUCCEEDED,
         expectedPublishClicks = 1,
     )
 
     @Test fun failedDraftPublishReportsOnlyTheSecondConfirmation() = runStickerFlow(
-        """draft.innerHTML='<img width="20" height="20" src="draft.png">';""",
+        """draft.innerHTML='<img width="20" height="20" src="same.png">';""",
         JobStatus.UNKNOWN_REQUIRES_REVIEW,
         expectedPublishClicks = 1,
         expectedObservation = StickerObservation.FAILURE_SIGNAL,
@@ -553,12 +552,136 @@ class ChatLookupWebViewTest {
     )
 
     @Test fun expiredConfirmationWindowPreventsDraftPublish() = runStickerFlow(
-        """draft.innerHTML='<img width="20" height="20" src="draft.png">';""",
+        """draft.innerHTML='<img width="20" height="20" src="same.png">';""",
         JobStatus.UNKNOWN_REQUIRES_REVIEW,
         expectedPublishClicks = 0,
         expectedObservation = StickerObservation.NO_CANDIDATE,
         canDispatchFallbackClick = { false },
     )
+
+    @Test fun preexistingDraftWrongDraftImageAndCanvasNeverPublish() {
+        // 首击前已有草稿立即停止点击并转终态，零点击
+        fixture(stickerPage("addBubble()", identified = false)) { session ->
+            session.webView.eval("draft.innerText='未发出的草稿'")
+            val res = DouyinWebExecutor(context).sendStickerInSession(session, target, "测试表情")
+            assertEquals(JobStatus.FAILED_TERMINAL, res.jobStatus)
+            assertEquals("0", session.webView.eval("pickClicks + publishClicks"))
+        }
+        // 首击放入无关图片或 canvas 时，补点发布必须拒绝
+        runStickerFlow(
+            """draft.innerHTML='<img width="20" height="20" src="other.png">';""",
+            JobStatus.UNKNOWN_REQUIRES_REVIEW,
+            expectedPublishClicks = 0,
+            expectedObservation = StickerObservation.NO_CANDIDATE,
+        )
+        runStickerFlow(
+            """draft.innerHTML='<canvas width="20" height="20"></canvas>';""",
+            JobStatus.UNKNOWN_REQUIRES_REVIEW,
+            expectedPublishClicks = 0,
+            expectedObservation = StickerObservation.NO_CANDIDATE,
+        )
+    }
+
+    @Test fun serverIdSwitchBackReferenceAndModelFailureAlwaysVetoConfirmation() {
+        // P1-3: 同一 clientId 从正 serverId 502 变为另一正 serverId 503，即使后续稳定也整次锁死
+        checkStickerEvidence(
+            onPick = "createLocal(); showLocal(false)",
+            after = "acceptLocal()",
+        ) { assertTrue(it.verifiedReplacement) }
+
+        fixture(stickerPage("createLocal(); showLocal(false)")) { session ->
+            val view = session.webView
+            val baseline = view.eval(DouyinJsScripts.buildStickerBaselineJs(bundle, "fixture-self", "202", null, true))
+            assertEquals("m1", JSONObject(baseline).getJSONArray("signatures").getString(0))
+            val stamp = System.currentTimeMillis()
+            assertTrue(JSONObject(view.eval(DouyinJsScripts.buildClickStickerJs(bundle, "测试表情", clickWallMs = stamp))).getBoolean("clicked"))
+            view.eval("acceptLocal()")
+            val frame1 = SendConfirmer.stickerPollSample(ExecJson.parseObjectOrNull(view.eval(DouyinJsScripts.buildStickerPollJs(bundle, stamp))))
+            assertTrue(frame1.verifiedReplacement)
+            assertFalse(frame1.identityConflict)
+            // 切换为另一互斥正 serverId 503
+            view.eval("chat.lastMessage.serverId='503'; document.querySelector('[data-message-id]').dataset.messageId='503'")
+            val frame2 = SendConfirmer.stickerPollSample(ExecJson.parseObjectOrNull(view.eval(DouyinJsScripts.buildStickerPollJs(bundle, stamp))))
+            assertFalse(frame2.verifiedReplacement)
+            assertTrue(frame2.identityConflict)
+            assertTrue(frame2.afterMultiset.isEmpty())
+            // 即使再恢复到 502 也保持整次锁定
+            view.eval("chat.lastMessage.serverId='502'; document.querySelector('[data-message-id]').dataset.messageId='502'")
+            val frame3 = SendConfirmer.stickerPollSample(ExecJson.parseObjectOrNull(view.eval(DouyinJsScripts.buildStickerPollJs(bundle, stamp))))
+            assertFalse(frame3.verifiedReplacement)
+            assertTrue(frame3.identityConflict)
+        }
+
+        // P1-2: exact=false 时模型 serverStatus=1 仍必须一票否决
+        checkStickerEvidence(
+            selfUid = null,
+            onPick = "createLocal(); addBubble(); oldMedia.nextElementSibling.dataset.messageId='current';",
+            after = "acceptLocal(); chat.lastMessage.serverStatus=1;",
+        ) {
+            assertTrue(it.failureMarkerHit)
+            assertFalse(it.verifiedReplacement)
+            assertTrue(it.afterMultiset.isEmpty())
+        }
+    }
+
+    @Test fun stickerCategoryNeverClicksStickerItemsAndBlocksRetryAfterTabClick() =
+        fixture(stickerPage("addBubble()", identified = false)) { session ->
+            val executor = DouyinWebExecutor(context)
+            // 分类名与表情项同名但无真实分类标签控件时，只点一次表情，不双点
+            val sameNameRes = executor.sendStickerInSession(
+                session, target, stickerName = "测试表情", stickerCategory = "测试表情",
+            )
+            assertEquals(JobStatus.SUCCEEDED, sameNameRes.jobStatus)
+            assertEquals("1", session.webView.eval("pickClicks"))
+
+            // 存在真实分类 tab，但目标表情缺失时，因已点击面板控件，绝不返回 FAILED_RETRYABLE
+            session.webView.eval("""
+                pickClicks = 0;
+                document.querySelector('.componentsemojiemojiPanel').insertAdjacentHTML(
+                  'afterbegin',
+                  '<div role="tablist"><button role="tab" id="catTab" onclick="window.tabClicks=(window.tabClicks||0)+1">收藏</button></div>'
+                );
+            """)
+            val missAfterTab = executor.sendStickerInSession(
+                session, target, stickerName = "不存在的表情", stickerCategory = "收藏",
+            )
+            assertEquals(JobStatus.UNKNOWN_REQUIRES_REVIEW, missAfterTab.jobStatus)
+            assertEquals("1", session.webView.eval("window.tabClicks"))
+            assertEquals("0", session.webView.eval("pickClicks"))
+        }
+
+    @Test fun multiRowRecyclingPureDraftReplacementAndQueryParamUrlsSucceedSafely() {
+        // P1-6: 纯草稿首击 -> 补点发布绑定本地消息 -> 同款旧行回收确认成功
+        runStickerFlow(
+            onPick = """draft.innerHTML='<img width="20" height="20" src="same.png">';""",
+            expected = JobStatus.SUCCEEDED,
+            expectedPublishClicks = 1,
+            onPublish = "createLocal(); showLocal();",
+            identified = true,
+        )
+
+        // P2: 仅 CDN 查询参数不同时仍可规范化比对成功
+        checkStickerEvidence(
+            onPick = "createLocal(); showLocal(false); document.querySelector('[data-message-id] img').src='same.png?sig=v2';",
+            after = "acceptLocal()",
+        ) { assertTrue(it.verifiedReplacement) }
+
+        // P2-8: 引用回复子树中的 isFromMe 与 data-message-id 不得误认为本人消息
+        checkStickerEvidence(
+            onPick = """
+                createLocal();
+                var inbound = document.createElement('div');
+                inbound.className = 'messageMessageBoxmessageBox';
+                inbound.dataset.messageId = 'inbound-row';
+                inbound.innerHTML = '<div class="contentBox"><div class="quoteReply" data-message-id="current"><div class="contentBox isFromMe"><img width="20" height="20" src="same.png"></div></div><span>入站回复</span></div>';
+                oldMedia.after(inbound);
+            """,
+            after = "acceptLocal()",
+        ) {
+            assertFalse(it.verifiedReplacement)
+            assertTrue(it.afterMultiset.isEmpty())
+        }
+    }
 
     private fun stickerPage(
         onPick: String,
@@ -573,6 +696,7 @@ class ChatLookupWebViewTest {
             <div data-slate-editor="true" contenteditable="true" id="draft" style="min-height:30px"></div>
             <div class="componentsemojiemojiPanel">
               <button class="emojiEmojiItememojiItem" id="pick">
+                <img width="20" height="20" src="same.png">
                 <span class="emojiEmojiItememojiItemDesc">测试表情</span>
               </button>
             </div>

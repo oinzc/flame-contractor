@@ -12,10 +12,15 @@ import io.github.oinzc.flamecontractor.domain.BatchTargetOutcome
 import io.github.oinzc.flamecontractor.domain.SendGuard
 import java.time.LocalDate
 import java.time.ZoneId
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -49,17 +54,138 @@ class ExecutionModelsTest {
     fun stickerPeerMustHaveAnUnambiguousLiveUid() {
         val store = DouyinWebExecutor.IdentityStore()
         assertEquals("202", store.stickerPeerUid("202"))
+        assertEquals(
+            DouyinWebExecutor.IdentityStore.StickerPeerUidStatus.Resolved("202"),
+            store.resolveStickerPeerUid("202"),
+        )
         assertNull(store.stickerPeerUid("peer"))
+        assertEquals(
+            DouyinWebExecutor.IdentityStore.StickerPeerUidStatus.Missing,
+            store.resolveStickerPeerUid("peer"),
+        )
         val pair = """[{"sec_uid":"peer","uid":"202"}]"""
         store.ingestIdentityJson(pair, fromCache = true)
         assertNull(store.stickerPeerUid("peer"))
+        assertEquals(
+            DouyinWebExecutor.IdentityStore.StickerPeerUidStatus.Missing,
+            store.resolveStickerPeerUid("peer"),
+        )
         store.ingestIdentityJson(pair)
         assertEquals("202", store.stickerPeerUid("peer"))
+        assertEquals(
+            DouyinWebExecutor.IdentityStore.StickerPeerUidStatus.Resolved("202"),
+            store.resolveStickerPeerUid("peer"),
+        )
         store.ingestIdentityJson("""[{"sec_uid":"peer","uid":"303"}]""")
         store.ingestIdentityJson(pair)
         assertNull(store.stickerPeerUid("peer"))
+        assertEquals(
+            DouyinWebExecutor.IdentityStore.StickerPeerUidStatus.Conflict,
+            store.resolveStickerPeerUid("peer"),
+        )
         store.clear()
         assertNull(store.stickerPeerUid("peer"))
+        assertEquals(
+            DouyinWebExecutor.IdentityStore.StickerPeerUidStatus.Missing,
+            store.resolveStickerPeerUid("peer"),
+        )
+    }
+
+    @Test
+    fun cachedIdentityChannelNeverPollutesLivePeerUidsAndDetectsUidConflictsRegardlessOfCallbackOrder() = runBlocking {
+        val cachedPayload = """{"users":[{"sec_uid":"peerA","uid":"202","remark_name":"甲"}],"groups":[]}"""
+        val usersOnlyJson = """[{"sec_uid":"peerA","uid":"202","remark_name":"甲"}]"""
+        val conflictingUsersJson = """[
+            {"sec_uid":"peerConflict","uid":"202","remark_name":"乙","nickname":"乙"},
+            {"sec_uid":"peerConflict","uid":"303","remark_name":"乙","nickname":"乙"}
+        ]"""
+
+        // 回调顺序 1：onCachedIdentityRecords 先完成，再 onAsyncResult
+        val store1 = DouyinWebExecutor.IdentityStore()
+        val scope1 = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val bridge1 = DouyinWebExecutor.FlameBridge(store1, scope1)
+            val call1 = bridge1.registerAsyncCall("c1")
+            bridge1.onCachedIdentityRecords(usersOnlyJson)
+            bridge1.awaitPendingJobs(2_000L)
+            bridge1.onAsyncResult("c1", cachedPayload)
+            store1.ingestIdentityJson(call1.await(), fromCache = true)
+            assertEquals(
+                DouyinWebExecutor.IdentityStore.StickerPeerUidStatus.Missing,
+                store1.resolveStickerPeerUid("peerA"),
+            )
+            assertNull(store1.stickerPeerUid("peerA"))
+        } finally {
+            scope1.cancel()
+        }
+
+        // 回调顺序 2：onAsyncResult 先完成，再 onCachedIdentityRecords
+        val store2 = DouyinWebExecutor.IdentityStore()
+        val scope2 = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val bridge2 = DouyinWebExecutor.FlameBridge(store2, scope2)
+            val call2 = bridge2.registerAsyncCall("c2")
+            bridge2.onAsyncResult("c2", cachedPayload)
+            store2.ingestIdentityJson(call2.await(), fromCache = true)
+            bridge2.onCachedIdentityRecords(usersOnlyJson)
+            bridge2.awaitPendingJobs(2_000L)
+            assertEquals(
+                DouyinWebExecutor.IdentityStore.StickerPeerUidStatus.Missing,
+                store2.resolveStickerPeerUid("peerA"),
+            )
+            // 同键不同 UID 在缓存中保留冲突，区分 Conflict 与 Missing
+            bridge2.onCachedIdentityRecords(conflictingUsersJson)
+            bridge2.awaitPendingJobs(2_000L)
+            assertEquals(
+                DouyinWebExecutor.IdentityStore.StickerPeerUidStatus.Conflict,
+                store2.resolveStickerPeerUid("peerConflict"),
+            )
+            // 两个不同 sec_uid 指向同一实时数字 UID 也必须判定冲突
+            store2.ingestIdentityJson("""[{"sec_uid":"s1","uid":"909"}]""")
+            store2.ingestIdentityJson("""[{"sec_uid":"s2","uid":"909"}]""")
+            assertEquals(
+                DouyinWebExecutor.IdentityStore.StickerPeerUidStatus.Conflict,
+                store2.resolveStickerPeerUid("s1"),
+            )
+            assertEquals(
+                DouyinWebExecutor.IdentityStore.StickerPeerUidStatus.Conflict,
+                store2.resolveStickerPeerUid("s2"),
+            )
+            assertEquals(
+                DouyinWebExecutor.IdentityStore.StickerPeerUidStatus.Conflict,
+                store2.resolveStickerPeerUid("909"),
+            )
+        } finally {
+            scope2.cancel()
+        }
+    }
+
+    @Test
+    fun flameBridgeAwaitPendingJobsNeverThrowsNoSuchElementUnderConcurrentCompletion() = runBlocking {
+        val store = DouyinWebExecutor.IdentityStore()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val bridge = DouyinWebExecutor.FlameBridge(store, scope)
+            val payload = """[{"sec_uid":"stress_peer","uid":"555","nickname":"压测"}]"""
+            val producer = launch(Dispatchers.Default) {
+                repeat(4_000) {
+                    bridge.onIdentityRecords(payload)
+                    if (it % 16 == 0) Thread.yield()
+                }
+            }
+            val waiter = launch(Dispatchers.Default) {
+                repeat(4_000) {
+                    bridge.awaitPendingJobs(600L)
+                    if (it % 16 == 0) Thread.yield()
+                }
+            }
+            producer.join()
+            waiter.join()
+            bridge.awaitPendingJobs(2_000L)
+            assertEquals("555", store.stickerPeerUid("stress_peer"))
+        } finally {
+            scope.cancel()
+        }
     }
 
     @Test

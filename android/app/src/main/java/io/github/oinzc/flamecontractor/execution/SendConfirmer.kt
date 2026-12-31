@@ -32,9 +32,11 @@ data class StickerPollSample(
     val generation: Int = 0,
     val verifiedReplacement: Boolean = false,
     val messageActivity: Boolean = false,
+    val identityConflict: Boolean = false,
 ) {
     val blocksDraftPublish: Boolean
-        get() = sendObserved || pending || failureMarkerHit || sampleMissing || messageActivity || afterMultiset.isNotEmpty()
+        get() = sendObserved || pending || failureMarkerHit || sampleMissing || messageActivity ||
+            identityConflict || afterMultiset.isNotEmpty()
 }
 
 data class StickerConfirmation(
@@ -96,7 +98,10 @@ object SendConfirmer {
      * - 若求值超时或异常返回 `null`（点击结果未知），绝不退回可重试，必须进入确认轮询并在未证实时落 `UNKNOWN_REQUIRES_REVIEW`。
      */
     fun classifyIrreversibleClickResult(clickResult: Map<String, Any?>?): ClickDispatchOutcome {
-        if (clickResult != null && clickResult["clicked"] == false) {
+        if (clickResult != null &&
+            clickResult["clicked"] == false &&
+            clickResult["dispatchedAnyClick"] != true
+        ) {
             return ClickDispatchOutcome.ABORT_RETRYABLE
         }
         return ClickDispatchOutcome.PROCEED_TO_CONFIRM
@@ -159,10 +164,15 @@ object SendConfirmer {
             if (sample.failureMarkerHit) {
                 return StickerConfirmation(ConfirmOutcome.UNKNOWN_REQUIRES_REVIEW, StickerObservation.FAILURE_SIGNAL)
             }
-            // 同款旧行恰好移出时，须由页面将本次点击的本地消息和已确认的末行绑定。
+            if (sample.identityConflict) {
+                return StickerConfirmation(ConfirmOutcome.UNKNOWN_REQUIRES_REVIEW, StickerObservation.UNSTABLE)
+            }
+            // 同款旧行回收时（1->1、2->2、2->1 等），须由页面将本次点击的本地消息和已确认的唯一末行绑定。
             val after = sample.afterMultiset
             val replaced = sample.verifiedReplacement && sample.generation > 0 && clickResult?.get("clicked") == true &&
-                after.size == 1 && after.all { (signature, count) -> count == 1 && beforeMultiset[signature] == 1 }
+                after.size == 1 && after.entries.single().let { (signature, count) ->
+                    count >= 1 && (beforeMultiset[signature] ?: 0) >= 1
+                }
             val matches = !sample.pending && !sample.sampleMissing && (replaced || diffMediaMultiset(beforeMultiset, after) > 0)
             val now = clockMs()
             if (tracker.confirmed(after.takeIf { matches }, sample.generation) && now <= deadline) {
@@ -213,13 +223,15 @@ object SendConfirmer {
         val previews = sample?.get("tempPreviewSignatures") as? List<*>
         val rawGeneration = sample?.get("stickerGeneration") as? Number
         val generation = rawGeneration?.toInt()?.takeIf { it.toDouble() == rawGeneration.toDouble() }
+        val rawIdentityConflict = sample?.get("identityConflict")
         if (sample == null || signatures == null || signatures.any { it !is String || it.isBlank() } ||
             generation == null || generation < 0 || (baseline && generation != 0) ||
             (!baseline && signatures.isNotEmpty() && generation == 0) ||
             previews == null || sample["failureMarkerHit"] !is Boolean || sample["hasSendingIndicator"] !is Boolean ||
             sample["uploadOrSendInFlight"] !is Boolean || sample["uploadOrSendFailed"] !is Boolean ||
             sample["imSendSucceeded"] !is Boolean || sample["verifiedReplacement"] !is Boolean ||
-            sample["messageActivity"] !is Boolean
+            sample["messageActivity"] !is Boolean ||
+            (rawIdentityConflict != null && rawIdentityConflict !is Boolean)
         ) {
             return StickerPollSample(failed, emptyMap(), pending = true, sampleMissing = true)
         }
@@ -232,6 +244,7 @@ object SendConfirmer {
             generation = generation,
             verifiedReplacement = sample.boolOrDefault("verifiedReplacement"),
             messageActivity = sample.boolOrDefault("messageActivity"),
+            identityConflict = rawIdentityConflict == true,
         )
     }
 

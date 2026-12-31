@@ -82,6 +82,73 @@ class SendConfirmerTest {
     }
 
     @Test
+    fun verifiedReplacementSupportsMultiRowRecyclingWhileRejectingUnverifiedRedraws() = runTest {
+        suspend fun replayWithBefore(
+            before: Map<String, Int>,
+            vararg frames: StickerPollSample,
+        ): StickerConfirmation {
+            var now = 0L
+            var index = 0
+            return SendConfirmer.confirmStickerAfterClick(
+                clickResult = mapOf("clicked" to true),
+                beforeMultiset = before,
+                timeoutMs = (frames.size - 1) * 500L,
+                clockMs = { now },
+                delayFn = { now += it },
+            ) { frames[index++] }
+        }
+
+        val success = StickerConfirmation(ConfirmOutcome.SUCCEEDED)
+        // 2 -> 2 回收一条旧行并新增一条绑定新行
+        val boundTwo = stickerFrame(1, count = 2, replacement = true)
+        assertEquals(success, replayWithBefore(mapOf("m1" to 2), boundTwo, boundTwo, boundTwo, boundTwo))
+        // 2 -> 1 回收两条旧行仅保留一条绑定新行
+        val boundOne = stickerFrame(1, count = 1, replacement = true)
+        assertEquals(success, replayWithBefore(mapOf("m1" to 2), boundOne, boundOne, boundOne, boundOne))
+        // 2 -> 2 无绑定历史重绘仍必须待核对
+        val unboundTwo = stickerFrame(1, count = 2, replacement = false)
+        assertEquals(
+            review(StickerObservation.SEND_HTTP_2XX),
+            replayWithBefore(mapOf("m1" to 2), unboundTwo, unboundTwo, unboundTwo, unboundTwo),
+        )
+    }
+
+    @Test
+    fun identityConflictImmediatelyLocksAttemptToReviewAndBlocksDraftPublish() = runTest {
+        val conflicting = SendConfirmer.stickerPollSample(
+            ready + mapOf(
+                "signatures" to emptyList<String>(),
+                "stickerGeneration" to 2,
+                "verifiedReplacement" to false,
+                "identityConflict" to true,
+            ),
+        )
+        assertEquals(true, conflicting.identityConflict)
+        assertEquals(true, conflicting.blocksDraftPublish)
+        val bound = stickerFrame(1, replacement = true)
+        assertEquals(
+            review(StickerObservation.UNSTABLE),
+            replay(bound, conflicting, bound, bound, bound, bound),
+        )
+    }
+
+    @Test
+    fun dispatchedAnyClickNeverFallsBackToRetryableEvenWhenClickedIsFalse() = runTest {
+        assertEquals(
+            ClickDispatchOutcome.PROCEED_TO_CONFIRM,
+            SendConfirmer.classifyIrreversibleClickResult(
+                mapOf("clicked" to false, "dispatchedAnyClick" to true, "reason" to "sticker_not_found"),
+            ),
+        )
+        assertEquals(
+            ClickDispatchOutcome.ABORT_RETRYABLE,
+            SendConfirmer.classifyIrreversibleClickResult(
+                mapOf("clicked" to false, "dispatchedAnyClick" to false, "reason" to "sticker_not_found"),
+            ),
+        )
+    }
+
+    @Test
     fun rotatingStickerIdentitiesCannotPoolStablePollsEvenWithNetGrowth() = runTest {
         for (count in 2 downTo 1) {
             val frames = (1..6).map { stickerFrame(it, count, replacement = count == 1) }
