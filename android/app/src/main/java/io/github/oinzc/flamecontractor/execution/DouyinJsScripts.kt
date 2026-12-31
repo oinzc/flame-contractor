@@ -947,7 +947,7 @@ object DouyinJsScripts {
                         this.addEventListener('load', function () {
                           try {
                             if (idMatch) {
-                              if (typeof this.responseText === 'string' && this.responseText) {
+                              if ((!this.responseType || this.responseType === 'text') && typeof this.responseText === 'string' && this.responseText) {
                                 emitIdentityPayload(parseJsonPreservingLargeIds(this.responseText));
                               } else if (this.responseType === 'json' && this.response) {
                                 emitIdentityPayload(this.response);
@@ -3520,6 +3520,8 @@ object DouyinJsScripts {
             else -> null
         },
         peerConflict: Boolean = false,
+        cachedPeerUid: String? = null,
+        foreignPeerUids: Collection<String> = emptyList(),
     ): String = buildMediaSampleJs(
         bundle, 0L, captureBaseline = true,
         stickerSetup = stickerEvidenceJs(
@@ -3530,6 +3532,8 @@ object DouyinJsScripts {
             historySettled = historySettled,
             targetType = targetType,
             peerConflict = peerConflict,
+            cachedPeerUid = cachedPeerUid,
+            foreignPeerUids = foreignPeerUids,
         ),
     )
 

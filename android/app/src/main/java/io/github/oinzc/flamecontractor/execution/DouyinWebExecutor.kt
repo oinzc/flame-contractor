@@ -273,8 +273,9 @@ class DouyinWebExecutor(
         // 仅用于核对当前页面的单聊成员。不同 UID 指向同一个 secUid（或反向冲突）时，本次会话不再采信该映射。
         private val peerUids = mutableMapOf<String, String?>()
         private val liveSecByUid = mutableMapOf<String, String?>()
-        // 缓存记录仅用于检测同键 UID 冲突，绝不用于建立实时 peerUid 映射。
+        // 缓存记录仅用于检测同键 UID 冲突与错友拦截，绝不用于建立实时 peerUid 映射。
         private val cachedPeerUids = mutableMapOf<String, String?>()
+        private val cachedSecsByUid = mutableMapOf<String, MutableSet<String>>()
         private val groupsById = LinkedHashMap<String, ConversationRecord>()
         private var version = 0L
         private var protoHitsCount = 0
@@ -286,6 +287,7 @@ class DouyinWebExecutor(
             peerUids.clear()
             liveSecByUid.clear()
             cachedPeerUids.clear()
+            cachedSecsByUid.clear()
             groupsById.clear()
             version += 1L
             protoHitsCount = 0
@@ -395,6 +397,7 @@ class DouyinWebExecutor(
                 if (fromCache) {
                     for ((secUid, uid) in peers) {
                         cachedPeerUids[secUid] = if (secUid in cachedPeerUids && cachedPeerUids[secUid] != uid) null else uid
+                        cachedSecsByUid.getOrPut(uid) { LinkedHashSet() }.add(secUid)
                     }
                 } else {
                     for ((secUid, uid) in peers) {
@@ -445,8 +448,12 @@ class DouyinWebExecutor(
                     StickerPeerUidStatus.Missing
                 }
             }
-            if (userId in cachedPeerUids && cachedPeerUids[userId] == null) {
-                return@synchronized StickerPeerUidStatus.Conflict
+            if (userId in cachedPeerUids) {
+                val cached = cachedPeerUids[userId] ?: return@synchronized StickerPeerUidStatus.Conflict
+                val secsForCached = cachedSecsByUid[cached]
+                if (secsForCached != null && secsForCached.any { it != userId }) {
+                    return@synchronized StickerPeerUidStatus.Conflict
+                }
             }
             if (isPositiveNumericUid(userId)) {
                 if (userId in liveSecByUid && liveSecByUid[userId] == null) {
@@ -455,6 +462,40 @@ class DouyinWebExecutor(
                 return@synchronized StickerPeerUidStatus.Resolved(userId)
             }
             StickerPeerUidStatus.Missing
+        }
+
+        fun cachedStickerPeerUidHint(userId: String?): String? = synchronized(lock) {
+            if (userId.isNullOrBlank() || userId in peerUids) return@synchronized null
+            cachedPeerUids[userId]?.takeIf { isPositiveNumericUid(it) }
+        }
+
+        fun foreignPeerUids(targetUserId: String?, selfUid: String?): Set<String> = synchronized(lock) {
+            if (targetUserId.isNullOrBlank()) return@synchronized emptySet()
+            val selfNumericUids = LinkedHashSet<String>()
+            if (!selfUid.isNullOrBlank()) {
+                if (isPositiveNumericUid(selfUid)) selfNumericUids.add(selfUid)
+                peerUids[selfUid]?.takeIf { isPositiveNumericUid(it) }?.let { selfNumericUids.add(it) }
+                cachedPeerUids[selfUid]?.takeIf { isPositiveNumericUid(it) }?.let { selfNumericUids.add(it) }
+            }
+            val foreign = LinkedHashSet<String>()
+            for ((uid, sec) in liveSecByUid) {
+                if (uid in selfNumericUids) continue
+                if (sec == null || (sec != targetUserId && uid != targetUserId)) {
+                    if (isPositiveNumericUid(uid)) foreign.add(uid)
+                }
+            }
+            for ((uid, secs) in cachedSecsByUid) {
+                if (uid in selfNumericUids) continue
+                if (secs.any { it != targetUserId } && uid != targetUserId) {
+                    if (isPositiveNumericUid(uid)) foreign.add(uid)
+                }
+            }
+            for (key in usersById.keys) {
+                if (key != targetUserId && key !in selfNumericUids && isPositiveNumericUid(key)) {
+                    foreign.add(key)
+                }
+            }
+            foreign
         }
 
         fun stickerPeerUid(userId: String?): String? =
@@ -1315,9 +1356,10 @@ class DouyinWebExecutor(
 
     private data class StickerIdentityGuardContext(
         val peerUid: String?,
+        val cachedPeerUid: String?,
+        val foreignPeerUids: Set<String>,
         val groupId: String?,
         val targetType: String?,
-        val identityVersion: Long,
     )
 
     internal suspend fun sendStickerInSession(
@@ -1349,7 +1391,16 @@ class DouyinWebExecutor(
             val peerStatus = session.identityStore.resolveStickerPeerUid(opened.observedPlatformUserId)
             if (peerStatus is IdentityStore.StickerPeerUidStatus.Conflict) return null
             val resolvedPeerUid = (peerStatus as? IdentityStore.StickerPeerUidStatus.Resolved)?.uid
-            if (baselineContext != null && baselineContext.peerUid != resolvedPeerUid) return null
+            val resolvedCachedPeerUid = if (resolvedPeerUid == null) {
+                session.identityStore.cachedStickerPeerUidHint(opened.observedPlatformUserId)
+            } else {
+                null
+            }
+            if (baselineContext != null &&
+                (baselineContext.peerUid != resolvedPeerUid || baselineContext.cachedPeerUid != resolvedCachedPeerUid)
+            ) {
+                return null
+            }
             val rightTitle = opened.observedRightTitle
             if (rightTitle != null) {
                 if (opened.observedPlatformUserId != null) {
@@ -1371,13 +1422,17 @@ class DouyinWebExecutor(
             }
             return StickerIdentityGuardContext(
                 peerUid = resolvedPeerUid,
+                cachedPeerUid = resolvedCachedPeerUid,
+                foreignPeerUids = session.identityStore.foreignPeerUids(
+                    targetUserId = opened.observedPlatformUserId,
+                    selfUid = session.authenticatedSelfUid,
+                ),
                 groupId = opened.observedPlatformConversationId,
                 targetType = opened.observedConversationType ?: when {
                     opened.observedPlatformConversationId != null -> "group"
                     opened.observedPlatformUserId != null -> "friend"
                     else -> null
                 },
-                identityVersion = session.identityStore.identityVersion(),
             )
         }
 
@@ -1478,6 +1533,8 @@ class DouyinWebExecutor(
                         historySettled = historySettled,
                         targetType = ctx.targetType,
                         peerConflict = false,
+                        cachedPeerUid = ctx.cachedPeerUid,
+                        foreignPeerUids = ctx.foreignPeerUids,
                     ),
                 )
                 if (beforeMediaObj?.get("identityMismatch") == true) {
@@ -1612,6 +1669,8 @@ class DouyinWebExecutor(
             suspend fun verifyFinalBeforeSuccess(
                 activeClickWallMs: Long,
                 clickResult: Map<String, Any?>?,
+                expectedGeneration: Int,
+                expectedMultiset: Map<String, Int>,
             ): StickerConfirmation {
                 if (resolveIdentityContext(identityCtx) == null) {
                     return StickerConfirmation(ConfirmOutcome.UNKNOWN_REQUIRES_REVIEW, StickerObservation.UNSTABLE)
@@ -1629,13 +1688,10 @@ class DouyinWebExecutor(
                 if (finalSample.identityConflict) {
                     return StickerConfirmation(ConfirmOutcome.UNKNOWN_REQUIRES_REVIEW, StickerObservation.UNSTABLE)
                 }
-                val after = finalSample.afterMultiset
-                val replaced = finalSample.verifiedReplacement && finalSample.generation > 0 &&
-                    clickResult?.get("clicked") == true &&
-                    after.size == 1 && after.entries.single().let { (signature, count) ->
-                        count >= 1 && (beforeMultiset[signature] ?: 0) >= 1
-                    }
-                val confirmed = replaced || SendConfirmer.diffMediaMultiset(beforeMultiset, after) > 0
+                val sameCandidate = finalSample.generation == expectedGeneration &&
+                    finalSample.afterMultiset == expectedMultiset
+                val confirmed = sameCandidate &&
+                    SendConfirmer.isStickerSampleConfirmed(finalSample, beforeMultiset, clickResult)
                 return if (confirmed) {
                     StickerConfirmation(ConfirmOutcome.SUCCEEDED)
                 } else {
@@ -1644,6 +1700,8 @@ class DouyinWebExecutor(
             }
 
             var blocksDraftPublish = false
+            var confirmedGeneration = 0
+            var confirmedMultiset: Map<String, Int> = emptyMap()
             var confirmation = SendConfirmer.confirmStickerAfterClick(
                 clickResult = clickStickerRes,
                 beforeMultiset = beforeMultiset,
@@ -1651,13 +1709,22 @@ class DouyinWebExecutor(
                 timeoutMs = SendConfirmer.DEFAULT_CONFIRM_TIMEOUT_MS,
                 pollIntervalMs = SendConfirmer.DEFAULT_POLL_INTERVAL_MS,
                 clockMs = { SystemClock.elapsedRealtime() },
+                onConfirmedCandidate = { gen, multiset ->
+                    confirmedGeneration = gen
+                    confirmedMultiset = multiset
+                },
             ) {
                 val sample = sampleStickerPoll(session, bundle, clickWallMs)
                 if (sample.blocksDraftPublish) blocksDraftPublish = true
                 sample
             }
             if (confirmation.outcome == ConfirmOutcome.SUCCEEDED) {
-                confirmation = verifyFinalBeforeSuccess(clickWallMs, clickStickerRes)
+                confirmation = verifyFinalBeforeSuccess(
+                    clickWallMs,
+                    clickStickerRes,
+                    confirmedGeneration,
+                    confirmedMultiset,
+                )
                 if (confirmation.outcome == ConfirmOutcome.SUCCEEDED) {
                     return SendExecutionResult(
                         jobStatus = JobStatus.SUCCEEDED,
@@ -1705,6 +1772,8 @@ class DouyinWebExecutor(
                         ClickDispatchOutcome.PROCEED_TO_CONFIRM
                     ) {
                         val activePollWallMs = if (sendBtnRes?.get("clicked") == true) publishWallMs else clickWallMs
+                        confirmedGeneration = 0
+                        confirmedMultiset = emptyMap()
                         confirmation = SendConfirmer.confirmStickerAfterClick(
                             clickResult = sendBtnRes,
                             beforeMultiset = beforeMultiset,
@@ -1712,11 +1781,20 @@ class DouyinWebExecutor(
                             timeoutMs = SendConfirmer.DEFAULT_CONFIRM_TIMEOUT_MS,
                             pollIntervalMs = SendConfirmer.DEFAULT_POLL_INTERVAL_MS,
                             clockMs = { SystemClock.elapsedRealtime() },
+                            onConfirmedCandidate = { gen, multiset ->
+                                confirmedGeneration = gen
+                                confirmedMultiset = multiset
+                            },
                         ) {
                             sampleStickerPoll(session, bundle, activePollWallMs)
                         }
                         if (confirmation.outcome == ConfirmOutcome.SUCCEEDED) {
-                            confirmation = verifyFinalBeforeSuccess(activePollWallMs, sendBtnRes)
+                            confirmation = verifyFinalBeforeSuccess(
+                                activePollWallMs,
+                                sendBtnRes,
+                                confirmedGeneration,
+                                confirmedMultiset,
+                            )
                             if (confirmation.outcome == ConfirmOutcome.SUCCEEDED) {
                                 return SendExecutionResult(
                                     jobStatus = JobStatus.SUCCEEDED,

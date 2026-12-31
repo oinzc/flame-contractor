@@ -87,6 +87,10 @@ class DouyinJsScriptsTest {
         assertTrue(docStartJs.contains("parseJsonPreservingLargeIds"))
         assertTrue(docStartJs.contains("Number.isSafeInteger"))
         assertTrue(docStartJs.contains("sticker.onNetEvent"))
+        assertTrue(
+            docStartJs.contains("(!this.responseType || this.responseType === 'text') && typeof this.responseText === 'string' && this.responseText"),
+        )
+        assertTrue(docStartJs.contains("else if (this.responseType === 'json' && this.response)"))
 
         val switchJs = DouyinJsScripts.buildSwitchStickerCategoryJs(bundle, "收藏")
         assertTrue(switchJs.contains("__flameFindStickerCategoryControl"))
@@ -112,12 +116,18 @@ class DouyinJsScriptsTest {
             historySettled = true,
             targetType = "friend",
             peerConflict = false,
+            cachedPeerUid = "202",
+            foreignPeerUids = listOf("999"),
         )
         assertTrue(baselineJs.contains("isCurrentFiber"))
         assertTrue(baselineJs.contains("normalizeImageUrl"))
         assertTrue(baselineJs.contains("lockedServerId"))
         assertTrue(baselineJs.contains("beginPublish"))
         assertTrue(baselineJs.contains("__flameIsInQuoteSubtree"))
+        assertTrue(baselineJs.contains("verifiedModelGrowth"))
+        assertTrue(baselineJs.contains("modelPresent"))
+        assertTrue(baselineJs.contains("Number.isNaN"))
+        assertTrue(baselineJs.contains("foreignPeerSet"))
 
         val publishJs = DouyinJsScripts.buildClickSendButtonJs(
             bundle = bundle,

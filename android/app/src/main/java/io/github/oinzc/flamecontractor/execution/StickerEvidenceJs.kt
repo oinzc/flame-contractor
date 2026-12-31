@@ -20,20 +20,24 @@ internal fun stickerEvidenceJs(
         else -> null
     },
     peerConflict: Boolean = false,
+    cachedPeerUid: String? = null,
+    foreignPeerUids: Collection<String> = emptyList(),
 ): String {
     fun literal(value: String?) = value?.let(DouyinJsScripts::jsStringLiteral) ?: "null"
     val editorSelectorsLit = DouyinJsScripts.jsStringArrayLiteral(
         (listOf(bundle.chatEditor) + bundle.chatEditorSelectors).distinct(),
     )
     val failureSelectorsLit = DouyinJsScripts.jsStringArrayLiteral(bundle.sendFailureMarkers)
+    val foreignPeersLit = DouyinJsScripts.jsStringArrayLiteral(foreignPeerUids.toList())
     return """
-        before.sticker = (function (self, peer, group, expectedType, peerConflict) {
+        before.sticker = (function (self, peer, group, expectedType, peerConflict, cachedPeer, foreignPeers) {
           var header = __flameUniqueVisible(${DouyinJsScripts.jsStringLiteral(bundle.rightTitle)});
           var boxSelector = ${DouyinJsScripts.jsStringLiteral(bundle.mediaMessageBoxes)};
           var contentSelector = ${DouyinJsScripts.jsStringLiteral(bundle.mediaMessageContent)};
           var editorSelectors = $editorSelectorsLit;
           var failureSelectors = $failureSelectorsLit;
           var failureQuery = failureSelectors.join(',');
+          var foreignPeerSet = new Set(Array.isArray(foreignPeers) ? foreignPeers : []);
 
           function parseJsonPreservingLargeIds(txt) {
             if (typeof txt !== 'string' || !txt) return null;
@@ -238,7 +242,7 @@ internal fun stickerEvidenceJs(
             var curLogin = readPageSelf();
             var mismatch = !!peerConflict;
             if (conv && conv.__conflict) {
-              return { conv: null, cid: null, type: null, uid: null, sec: null, panel: curPanel, exact: false, mismatch: true, peerMatches: false, groupMatches: false };
+              return { conv: null, cid: null, type: null, uid: null, sec: null, panel: curPanel, exact: false, mismatch: true, unverified: true, peerMatches: false, groupMatches: false };
             }
             if (loginMismatch(conv, curLogin)) mismatch = true;
 
@@ -257,6 +261,15 @@ internal fun stickerEvidenceJs(
                   ? curLogin.uid
                   : ((self && /^[1-9]\d*$/.test(self)) ? self : null));
 
+            function exposedDirectPeer(parsed) {
+              if (!parsed || parsed.type !== 1 || parsed.a === parsed.b) return null;
+              if (selfNum) {
+                if (parsed.a === selfNum) return parsed.b;
+                if (parsed.b === selfNum) return parsed.a;
+              }
+              return null;
+            }
+
             if (curPanel && cid && curPanel !== cid) mismatch = true;
 
             if (parsedPanel) {
@@ -274,10 +287,34 @@ internal fun stickerEvidenceJs(
               }
             }
 
+            // 缓存 UID 仅用于检测不一致冲突，绝不用于建立实时 peerMatches / exact。
+            if (cachedPeer && (expectedType === 'friend' || !group)) {
+              if (toPeer && toPeer !== cachedPeer) mismatch = true;
+              if (parsedCid && parsedCid.type === 1 && parsedCid.a !== cachedPeer && parsedCid.b !== cachedPeer) mismatch = true;
+              if (parsedPanel && parsedPanel.type === 1 && parsedPanel.a !== cachedPeer && parsedPanel.b !== cachedPeer) mismatch = true;
+            }
+
+            // 面板暴露的对方 UID 若在 IdentityStore（实时或缓存）中已归属其他好友，立即判定冲突。
+            if (foreignPeerSet.size > 0 && (expectedType === 'friend' || !group)) {
+              var exposedPeers = [];
+              if (toPeer && (type === 1 || expectedType === 'friend')) exposedPeers.push(toPeer);
+              var cidPeer = exposedDirectPeer(parsedCid);
+              if (cidPeer) exposedPeers.push(cidPeer);
+              var panelPeer = exposedDirectPeer(parsedPanel);
+              if (panelPeer) exposedPeers.push(panelPeer);
+              for (var ep = 0; ep < exposedPeers.length; ep++) {
+                if (foreignPeerSet.has(exposedPeers[ep])) {
+                  mismatch = true;
+                  break;
+                }
+              }
+            }
+
             var selfMatches = !!self && !!uid && /^[1-9]\d*$/.test(uid) && (self === uid || self === sec) && !loginMismatch(conv, curLogin);
             var directOk = !!(parsedCid && parsedCid.type === 1 && uid && peer && uid !== peer &&
               ((parsedCid.a === uid && parsedCid.b === peer) || (parsedCid.a === peer && parsedCid.b === uid)));
-            var peerMatches = !!peer && !group && expectedType !== 'group' && type === 1 && directOk && toPeer === peer;
+            // 缺少 toParticipantUserId 时，只要 chat.id 已与实时 selfUid/peerUid 完整匹配且无冲突，即允许建立 exact。
+            var peerMatches = !!peer && !group && expectedType !== 'group' && type === 1 && directOk && (!toPeer || toPeer === peer);
             var groupMatches = !!group && !peer && expectedType !== 'friend' && type === 2 &&
               (cid === group || (parsedCid && parsedCid.type === 2 && parsedCid.groupShortId === group)) &&
               (!shortId || shortId === group);
@@ -290,7 +327,7 @@ internal fun stickerEvidenceJs(
                 if (toPeer && toPeer !== peer) mismatch = true;
                 if (uid && uid === peer) mismatch = true;
                 if (parsedCid && parsedCid.type === 1 && parsedCid.a !== peer && parsedCid.b !== peer) mismatch = true;
-                if (parsedCid && parsedCid.type === 1 && uid && toPeer && !peerMatches) mismatch = true;
+                if (parsedCid && parsedCid.type === 1 && uid && !peerMatches) mismatch = true;
               }
               if (selfNum && parsedCid && parsedCid.type === 1 && parsedCid.a !== selfNum && parsedCid.b !== selfNum) {
                 mismatch = true;
@@ -299,6 +336,15 @@ internal fun stickerEvidenceJs(
             }
 
             var exact = !mismatch && !!conv && selfMatches && (peerMatches || groupMatches) && (!curPanel || curPanel === cid);
+            var panelPeerVerified = !!peer && !group && expectedType !== 'group' && !!self && !!selfNum &&
+              !!parsedPanel && parsedPanel.type === 1 && parsedPanel.a !== parsedPanel.b &&
+              ((parsedPanel.a === selfNum && parsedPanel.b === peer) || (parsedPanel.a === peer && parsedPanel.b === selfNum));
+            var panelGroupVerified = !!group && !peer && expectedType !== 'friend' &&
+              !!parsedPanel && parsedPanel.type === 2 &&
+              (parsedPanel.raw === group || parsedPanel.groupShortId === group);
+            var panelVerified = !mismatch && !!curPanel && (panelPeerVerified || panelGroupVerified);
+            // 页面暴露了会话模型或 DOM 会话标识但无法核实归属时，直接拦截点击，避免“先错点再必待核对”。
+            var unverified = !mismatch && ((!!conv && !exact) || (!conv && !!curPanel && !panelVerified));
             return {
               conv: conv,
               cid: cid,
@@ -308,6 +354,7 @@ internal fun stickerEvidenceJs(
               panel: curPanel,
               exact: exact,
               mismatch: mismatch,
+              unverified: unverified,
               peerMatches: peerMatches,
               groupMatches: groupMatches
             };
@@ -323,6 +370,7 @@ internal fun stickerEvidenceJs(
           var panel = initialCtx.panel;
           var exact = initialCtx.exact;
           var mismatch = initialCtx.mismatch;
+          var unverified = initialCtx.unverified;
           var peerMatches = initialCtx.peerMatches;
           var groupMatches = initialCtx.groupMatches;
           var baselineEditor = currentEditor();
@@ -337,10 +385,11 @@ internal fun stickerEvidenceJs(
             var curCtx = evaluateContext(current, curPanel);
             var user = current && !current.__conflict && current.userInfo;
             var same = sameHeader();
-            if (curCtx.mismatch || curPanel !== panel ||
+            var curToPeer = current && !current.__conflict ? idStr(current.toParticipantUserId) : null;
+            if (curCtx.mismatch || curCtx.unverified || curPanel !== panel ||
                 (cid && (!current || current.__conflict || idStr(current.id) !== cid || current.type !== type)) ||
                 (uid && (!user || idStr(user.userId) !== uid || idStr(user.secUid) !== sec)) ||
-                (peerMatches && (!current || idStr(current.toParticipantUserId) !== peer)) ||
+                (peerMatches && (!current || (curToPeer && curToPeer !== peer))) ||
                 (groupMatches && current && idStr(current.shortId) && idStr(current.shortId) !== group) ||
                 (hadConversationModel && !current) ||
                 (exact && !same)) {
@@ -423,6 +472,7 @@ internal fun stickerEvidenceJs(
           var target = null;
           var targetImageLoaded = false;
           var bound = null;
+          var asyncBound = null;
           var lockedServerId = null;
           var activity = false;
           var sendNetObserved = false;
@@ -587,7 +637,7 @@ internal fun stickerEvidenceJs(
             if (firstClick) return { ok: false, reason: 'already_clicked' };
             if (!before.sameChat()) return { ok: false, reason: 'conversation_changed' };
             var ctx = evaluateContext(conversation(), panelId());
-            if (ctx.mismatch) return { ok: false, reason: 'conversation_changed' };
+            if (ctx.mismatch || ctx.unverified) return { ok: false, reason: 'conversation_changed' };
             var ed = currentEditor();
             if (baselineEditor) {
               if (!ed || ed !== baselineEditor || !isEditorCleanEmpty(ed)) {
@@ -602,6 +652,9 @@ internal fun stickerEvidenceJs(
           function begin(item, wallMs) {
             firstClick = wallMs;
             activeClick = wallMs;
+            bound = null;
+            asyncBound = null;
+            lockedServerId = null;
             var image = stickerImage(item, false);
             target = imageUrl(image);
             targetImageLoaded = !!(target && image && image.complete && image.naturalWidth > 0);
@@ -612,9 +665,14 @@ internal fun stickerEvidenceJs(
             started = Date.now();
           }
 
+          function hasValidLocalCreatedAt(msg) {
+            if (!msg || !(msg.createdAt instanceof Date)) return false;
+            var ts = msg.createdAt.getTime();
+            return !Number.isNaN(ts) && ts >= started && ts <= Date.now();
+          }
+
           function locallyCreated(msg) {
-            return !!msg && msg.source === 5 && msg.createdAt instanceof Date &&
-              msg.createdAt.getTime() >= started && msg.createdAt.getTime() <= Date.now();
+            return !!msg && msg.source === 5 && hasValidLocalCreatedAt(msg);
           }
 
           function checkMessageCollectionAnomalies(chat) {
@@ -627,13 +685,13 @@ internal fun stickerEvidenceJs(
               if (!m || typeof m !== 'object') continue;
               var cId = idStr(m.clientId);
               if (!cId || !fresh(cId)) continue;
-              var isRecent = m.createdAt instanceof Date && m.createdAt.getTime() >= started;
-              if (isRecent || (bound && cId === bound)) {
+              var isRecent = m.createdAt instanceof Date && !Number.isNaN(m.createdAt.getTime()) && m.createdAt.getTime() >= started;
+              if (isRecent || (bound && cId === bound) || (asyncBound && cId === asyncBound)) {
                 if (isMessageFailed(m)) {
                   failedLatched = true;
                   attemptPoisoned = true;
                 }
-                if (m.source === 5 || (bound && cId === bound)) {
+                if (m.source === 5 || (bound && cId === bound) || (asyncBound && cId === asyncBound)) {
                   freshLocalIds.add(cId);
                 }
               }
@@ -715,7 +773,7 @@ internal fun stickerEvidenceJs(
             if (!firstClick || publishAttempted) return false;
             if (!before.sameChat()) return false;
             var ctx = evaluateContext(conversation(), panelId());
-            if (ctx.mismatch) return false;
+            if (ctx.mismatch || ctx.unverified) return false;
             if (observerActive) {
               inspectMutationRecords(observer.takeRecords());
             }
@@ -749,6 +807,7 @@ internal fun stickerEvidenceJs(
             priorClient = prior ? idStr(prior.clientId) : null;
             priorServer = prior ? idStr(prior.serverId) : null;
             bound = null;
+            asyncBound = null;
             lockedServerId = null;
             observedAddedOutgoingBoxes = new Set();
             ensureObserving();
@@ -766,7 +825,7 @@ internal fun stickerEvidenceJs(
           var generation = 0, previousRow = null, previousClient = null, previousServer = null;
           function sample(frame, row, since) {
             if (!since) {
-              if (mismatch) return { identityMismatch: true };
+              if (mismatch || unverified) return { identityMismatch: true };
               if (editorNotEmptyAtBaseline) return { editorNotEmpty: true };
               return {
                 signatures: frame.signatures.map(token),
@@ -778,6 +837,8 @@ internal fun stickerEvidenceJs(
                 uploadOrSendFailed: frame.uploadOrSendFailed,
                 stickerGeneration: 0,
                 verifiedReplacement: false,
+                verifiedModelGrowth: false,
+                modelPresent: !!initial,
                 messageActivity: false,
                 identityConflict: false
               };
@@ -817,25 +878,67 @@ internal fun stickerEvidenceJs(
               attemptPoisoned = true;
             }
 
-            // 锁定首个有效正服务端 ID；出现 A->B 冲突、回指基线历史 ID、来源或时间矛盾时整次锁死。
-            if (linked) {
-              if (!outgoing(msg, ctx) || (msg.source !== 1 && msg.source !== 5) ||
-                  (msg.createdAt instanceof Date && msg.createdAt.getTime() < started)) {
-                attemptPoisoned = true;
+            if (ctx.unverified) {
+              if (failedLatched) {
+                return {
+                  signatures: [],
+                  failureMarkerHit: true,
+                  hasSendingIndicator: false,
+                  tempPreviewSignatures: frame.tempPreviewSignatures.map(token),
+                  imSendSucceeded: frame.imSendSucceeded || sendNetOk,
+                  uploadOrSendInFlight: frame.uploadOrSendInFlight,
+                  uploadOrSendFailed: frame.uploadOrSendFailed || sendNetFailed,
+                  stickerGeneration: generation,
+                  verifiedReplacement: false,
+                  verifiedModelGrowth: false,
+                  modelPresent: !!chat,
+                  messageActivity: activity || sendNetObserved,
+                  identityConflict: true
+                };
               }
-              if (msgServer && msgServer !== '0') {
-                if (!serverId(msgServer) || msgServer === msgClient || !fresh(msgServer)) {
+              return null;
+            }
+
+            function lockOrVerifyServerId(cId, sId) {
+              if (sId && sId !== '0') {
+                if (!serverId(sId) || sId === cId || !fresh(sId)) {
                   attemptPoisoned = true;
-                } else if (lockedServerId && msgServer !== lockedServerId) {
+                } else if (lockedServerId && sId !== lockedServerId) {
                   attemptPoisoned = true;
                 } else if (!lockedServerId) {
-                  lockedServerId = msgServer;
+                  lockedServerId = sId;
                 }
               } else if (lockedServerId) {
                 attemptPoisoned = true;
               }
             }
 
+            // 锁定首个有效正服务端 ID；出现 A->B 冲突、回指基线历史 ID、来源或时间矛盾时整次锁死。
+            if (linked) {
+              if (!outgoing(msg, ctx) || (msg.source !== 1 && msg.source !== 5) || !hasValidLocalCreatedAt(msg)) {
+                attemptPoisoned = true;
+              }
+              lockOrVerifyServerId(msgClient, msgServer);
+            } else if (bound && msg && msgChanged && msgClient && msgClient !== bound &&
+                fresh(msgClient) && msg.source === 5) {
+              attemptPoisoned = true;
+            } else if (!bound && chat && ctx.exact && msg && msgChanged && msgClient) {
+              if (asyncBound) {
+                if (msgClient === asyncBound) {
+                  if (!outgoing(msg, ctx) || msg.source !== 5 || !hasValidLocalCreatedAt(msg)) {
+                    attemptPoisoned = true;
+                  }
+                  lockOrVerifyServerId(msgClient, msgServer);
+                } else if (fresh(msgClient) && msg.source === 5) {
+                  attemptPoisoned = true;
+                }
+              } else if (outgoing(msg, ctx) && fresh(msgClient) && msg.source === 5 && hasValidLocalCreatedAt(msg)) {
+                asyncBound = msgClient;
+                lockOrVerifyServerId(msgClient, msgServer);
+              }
+            }
+
+            var asyncLinked = !!(!bound && asyncBound && msg && msgClient === asyncBound);
             var hasRowSignature = frame.signatures.length > 0;
             var candidate = hasRowSignature && !failedLatched && !attemptPoisoned && !multiCandidateConflict;
             var own = row ? __flameOwnContent(row, contentSelector) : null;
@@ -852,29 +955,35 @@ internal fun stickerEvidenceJs(
               previousServer = serverTok;
             }
 
+            var modelConfirmed = false;
             if (candidate) {
               // 必须存在非空目标图片资源且与加载完成的气泡图规范化路径一致。
               if (!target || !targetImageLoaded || !image || !imgNorm || imgNorm !== target ||
                   !image.complete || image.naturalWidth <= 0) {
                 candidate = false;
               } else if (chat) {
-                // 页面暴露会话模型时，替换与净增共用严格归因：本人、目标、本次点击绑定、锁定正服务端 ID 与肯定完成态。
-                if (!ctx.exact || !linked || !rowMatchesMsg || !outgoing(msg, ctx) ||
-                    !fresh(msgClient) || !lockedServerId || msgServer !== lockedServerId ||
-                    !serverId(lockedServerId) || !fresh(lockedServerId) ||
-                    ![3, 4].includes(msg.flightStatus) || msg.serverStatus !== 0 ||
-                    msg.visible !== true || msg.isRecalled !== false ||
-                    (msg.statusCode != null && msg.statusCode !== 0)) {
+                // 同步绑定允许 source 1/5（支持旧行回收与净增）；异步微任务创建严格限 source=5（仅支持净增）。
+                var sourceOk = linked ? (msg.source === 1 || msg.source === 5) : (asyncLinked && msg.source === 5);
+                modelConfirmed = ctx.exact && (linked || asyncLinked) && sourceOk && rowMatchesMsg &&
+                  outgoing(msg, ctx) && fresh(msgClient) && hasValidLocalCreatedAt(msg) &&
+                  !!lockedServerId && msgServer === lockedServerId &&
+                  serverId(lockedServerId) && fresh(lockedServerId) &&
+                  [3, 4].includes(msg.flightStatus) && msg.serverStatus === 0 &&
+                  msg.visible === true && msg.isRecalled === false &&
+                  (msg.statusCode == null || msg.statusCode === 0);
+                if (!modelConfirmed) {
                   candidate = false;
                 }
               }
             }
 
-            var pendingModel = !!(msg && (linked || (rowMatchesMsg && msgChanged)) &&
-              ([0, 1, 2].includes(msg.flightStatus) || (linked && (!msgServer || msgServer === '0'))));
+            var trackedMsg = linked || asyncLinked;
+            var pendingModel = !!(msg && (trackedMsg || (rowMatchesMsg && msgChanged)) &&
+              ([0, 1, 2].includes(msg.flightStatus) || (trackedMsg && (!msgServer || msgServer === '0'))));
             var pending = frame.hasSendingIndicator || pendingModel;
-            var verified = candidate && !!chat && ctx.exact && linked && completeReplacement &&
-              !failedLatched && !attemptPoisoned && !pending && !frame.pendingImgCount && !frame.modalVisible;
+            var settledNoModal = !failedLatched && !attemptPoisoned && !pending && !frame.pendingImgCount && !frame.modalVisible;
+            var verifiedReplacement = candidate && !!chat && modelConfirmed && linked && completeReplacement && settledNoModal;
+            var verifiedModelGrowth = candidate && !!chat && modelConfirmed && settledNoModal;
 
             return {
               signatures: candidate ? frame.signatures.map(token) : [],
@@ -885,7 +994,9 @@ internal fun stickerEvidenceJs(
               uploadOrSendInFlight: frame.uploadOrSendInFlight,
               uploadOrSendFailed: frame.uploadOrSendFailed || sendNetFailed,
               stickerGeneration: generation,
-              verifiedReplacement: !!verified,
+              verifiedReplacement: !!verifiedReplacement,
+              verifiedModelGrowth: !!verifiedModelGrowth,
+              modelPresent: !!chat,
               messageActivity: activity || sendNetObserved,
               identityConflict: !!attemptPoisoned
             };
@@ -908,6 +1019,6 @@ internal fun stickerEvidenceJs(
             matchesClick: function (since) { return activeClick > 0 && activeClick === since; },
             matchesFirstClick: function (since) { return firstClick > 0 && firstClick === since; }
           };
-        })(${literal(selfUid)}, ${literal(peerUid)}, ${literal(groupId)}, ${literal(targetType)}, $peerConflict);
+        })(${literal(selfUid)}, ${literal(peerUid)}, ${literal(groupId)}, ${literal(targetType)}, $peerConflict, ${literal(cachedPeerUid)}, $foreignPeersLit);
     """.trimIndent()
 }

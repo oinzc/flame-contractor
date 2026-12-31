@@ -405,7 +405,15 @@ class ChatLookupWebViewTest {
 
     @Test fun historyRedrawsUnboundAndMismatchedMessagesNeverSupplyReplacementEvidence() {
         checkStickerEvidence(historySettled = false) { assertFalse(it.verifiedReplacement) }
-        checkStickerEvidence(selfUid = null) { assertFalse(it.verifiedReplacement) }
+        // chat 存在但 selfUid 缺失时，基线与点击护栏必须在点击前拦截（零点击）
+        fixture(stickerPage("createLocal(); showLocal(false)")) { session ->
+            val view = session.webView
+            val baseline = JSONObject(view.eval(DouyinJsScripts.buildStickerBaselineJs(bundle, null, "202", null, true)))
+            assertTrue(baseline.getBoolean("identityMismatch"))
+            val click = JSONObject(view.eval(DouyinJsScripts.buildClickStickerJs(bundle, "测试表情", clickWallMs = System.currentTimeMillis())))
+            assertFalse(click.getBoolean("clicked"))
+            assertEquals("0", view.eval("pickClicks"))
+        }
         checkStickerEvidence(before = "oldMedia.removeAttribute('data-message-id')") { assertFalse(it.verifiedReplacement) }
         checkStickerEvidence(onPick = "createLocal(); oldMedia.dataset.messageId='current'") {
             assertFalse(it.verifiedReplacement)
@@ -612,9 +620,66 @@ class ChatLookupWebViewTest {
             assertTrue(frame3.identityConflict)
         }
 
-        // P1-2: exact=false 时模型 serverStatus=1 仍必须一票否决
+        // 新 P1-2: chat 存在但缺少实时 peerUid（如仅缓存识别）时，无论错友或正友均在点击前拦截（零点击）
+        fixture(stickerPage("createLocal(); addBubble();", identified = true)) { session ->
+            val executor = DouyinWebExecutor(context)
+            session.identityStore.ingestIdentityJson(
+                """[{"sec_uid":"u1","uid":"202","remark_name":"甲"}]""",
+                fromCache = true,
+            )
+            assertEquals("fixture-self", executor.checkAuthAndIdentity(session, timeoutMs = 4_000L).selfUid)
+            // 1) 同名错友 999：零点击，终态
+            session.webView.eval("chat.id='0:1:101:999'; chat.toParticipantUserId='999';")
+            val wrongPeerRes = executor.sendStickerInSession(session, target, "测试表情")
+            assertEquals(JobStatus.FAILED_TERMINAL, wrongPeerRes.jobStatus)
+            assertEquals("0", session.webView.eval("pickClicks + publishClicks"))
+            // 2) 正确好友 202 但无实时 peerUid：同样在点击前拦截，不出现“先点击后必待核对”
+            session.webView.eval("chat.id='0:1:101:202'; chat.toParticipantUserId='202';")
+            val missingLiveRes = executor.sendStickerInSession(session, target, "测试表情")
+            assertEquals(JobStatus.FAILED_TERMINAL, missingLiveRes.jobStatus)
+            assertEquals("0", session.webView.eval("pickClicks + publishClicks"))
+        }
+
+        // 新 P1-2: 缺少 toParticipantUserId 但 chat.id 完整匹配实时身份时允许 exact 确认；
+        // 微任务异步创建 lastMessage：1->2 净增成功，1->1 替换保持待核对，source=1 跨端同步与 Date(NaN) 均拒绝
+        runStickerFlow(
+            onPick = """
+                Promise.resolve().then(function () {
+                  createLocal();
+                  addBubble();
+                  oldMedia.nextElementSibling.dataset.messageId = 'current';
+                  setTimeout(acceptLocal, 80);
+                });
+            """,
+            expected = JobStatus.SUCCEEDED,
+            expectedPublishClicks = 0,
+            identified = true,
+        )
+        runStickerFlow(
+            onPick = """
+                Promise.resolve().then(function () {
+                  createLocal();
+                  showLocal(true);
+                });
+            """,
+            expected = JobStatus.UNKNOWN_REQUIRES_REVIEW,
+            expectedPublishClicks = 0,
+            expectedObservation = StickerObservation.NO_GROWTH,
+            identified = true,
+        )
         checkStickerEvidence(
-            selfUid = null,
+            before = "delete chat.toParticipantUserId;",
+            onPick = "createLocal(); showLocal(false);",
+            after = "acceptLocal();",
+        ) { assertTrue(it.verifiedReplacement) }
+        checkStickerEvidence(
+            onPick = "createLocal(); addBubble(); oldMedia.nextElementSibling.dataset.messageId='current';",
+            after = "acceptLocal(); chat.lastMessage.createdAt = new Date(NaN);",
+        ) {
+            assertTrue(it.identityConflict)
+            assertTrue(it.afterMultiset.isEmpty())
+        }
+        checkStickerEvidence(
             onPick = "createLocal(); addBubble(); oldMedia.nextElementSibling.dataset.messageId='current';",
             after = "acceptLocal(); chat.lastMessage.serverStatus=1;",
         ) {

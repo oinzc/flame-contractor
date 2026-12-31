@@ -161,6 +161,57 @@ class ExecutionModelsTest {
     }
 
     @Test
+    fun cachedHintsAndForeignPeerUidsDetectCrossFriendConflictsWithoutExcludingSelf() {
+        val store = DouyinWebExecutor.IdentityStore()
+        store.ingestIdentityJson(
+            """[
+                {"sec_uid":"self_sec","uid":"101","nickname":"本人"},
+                {"sec_uid":"target_sec","uid":"202","remark_name":"甲"},
+                {"sec_uid":"other_sec","uid":"999","remark_name":"甲"},
+                {"uid":"888","nickname":"纯数字好友"}
+            ]""",
+            fromCache = true,
+        )
+        // 缓存不建立实时 peerUid，但提供只读冲突比对提示与异友 UID 集合（排除本人 101）
+        assertEquals(
+            DouyinWebExecutor.IdentityStore.StickerPeerUidStatus.Missing,
+            store.resolveStickerPeerUid("target_sec"),
+        )
+        assertEquals("202", store.cachedStickerPeerUidHint("target_sec"))
+        val foreign = store.foreignPeerUids(targetUserId = "target_sec", selfUid = "self_sec")
+        assertTrue("999" in foreign)
+        assertTrue("888" in foreign)
+        assertFalse("202" in foreign)
+        assertFalse("101" in foreign)
+
+        // 实时映射到达后不再使用缓存提示
+        store.ingestIdentityJson("""[{"sec_uid":"target_sec","uid":"202","remark_name":"甲"}]""")
+        assertEquals(
+            DouyinWebExecutor.IdentityStore.StickerPeerUidStatus.Resolved("202"),
+            store.resolveStickerPeerUid("target_sec"),
+        )
+        assertNull(store.cachedStickerPeerUidHint("target_sec"))
+
+        // 缓存中两个不同 sec_uid 共享同一 UID 时判定冲突
+        val conflictStore = DouyinWebExecutor.IdentityStore()
+        conflictStore.ingestIdentityJson(
+            """[
+                {"sec_uid":"dup_a","uid":"777"},
+                {"sec_uid":"dup_b","uid":"777"}
+            ]""",
+            fromCache = true,
+        )
+        assertEquals(
+            DouyinWebExecutor.IdentityStore.StickerPeerUidStatus.Conflict,
+            conflictStore.resolveStickerPeerUid("dup_a"),
+        )
+        assertEquals(
+            DouyinWebExecutor.IdentityStore.StickerPeerUidStatus.Conflict,
+            conflictStore.resolveStickerPeerUid("dup_b"),
+        )
+    }
+
+    @Test
     fun flameBridgeAwaitPendingJobsNeverThrowsNoSuchElementUnderConcurrentCompletion() = runBlocking {
         val store = DouyinWebExecutor.IdentityStore()
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)

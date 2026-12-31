@@ -133,6 +133,77 @@ class SendConfirmerTest {
     }
 
     @Test
+    fun modelPresentRequiresVerifiedModelGrowthForNetGrowthAndVerifiedReplacementForRecycling() = runTest {
+        val asyncGrowthFrame = SendConfirmer.stickerPollSample(
+            ready + mapOf(
+                "signatures" to listOf("m1", "m1"),
+                "stickerGeneration" to 2,
+                "verifiedReplacement" to false,
+                "verifiedModelGrowth" to true,
+                "modelPresent" to true,
+            ),
+        )
+        val unverifiedModelGrowth = SendConfirmer.stickerPollSample(
+            ready + mapOf(
+                "signatures" to listOf("m1", "m1"),
+                "stickerGeneration" to 2,
+                "verifiedReplacement" to false,
+                "verifiedModelGrowth" to false,
+                "modelPresent" to true,
+            ),
+        )
+        val asyncRecycledFrame = SendConfirmer.stickerPollSample(
+            ready + mapOf(
+                "signatures" to listOf("m1"),
+                "stickerGeneration" to 2,
+                "verifiedReplacement" to false,
+                "verifiedModelGrowth" to true,
+                "modelPresent" to true,
+            ),
+        )
+
+        var capturedGen = -1
+        var capturedMultiset: Map<String, Int> = emptyMap()
+        var now = 0L
+        var idx = 0
+        val frames = listOf(asyncGrowthFrame, asyncGrowthFrame, asyncGrowthFrame, asyncGrowthFrame)
+        val res = SendConfirmer.confirmStickerAfterClick(
+            clickResult = mapOf("clicked" to true),
+            beforeMultiset = mapOf("m1" to 1),
+            timeoutMs = 2_000L,
+            clockMs = { now },
+            delayFn = { now += it },
+            onConfirmedCandidate = { gen, multiset ->
+                capturedGen = gen
+                capturedMultiset = multiset
+            },
+        ) { frames[idx++] }
+        assertEquals(StickerConfirmation(ConfirmOutcome.SUCCEEDED), res)
+        assertEquals(2, capturedGen)
+        assertEquals(mapOf("m1" to 2), capturedMultiset)
+
+        // 有会话模型但未通过模型净增校验（例如异步跨端同步）不得确认
+        assertEquals(
+            review(StickerObservation.NO_GROWTH),
+            replay(unverifiedModelGrowth, unverifiedModelGrowth, unverifiedModelGrowth, unverifiedModelGrowth),
+        )
+        // 有会话模型且未同步绑定（verifiedReplacement=false），1 -> 1 替换即使 verifiedModelGrowth=true 也不得确认
+        assertEquals(
+            review(StickerObservation.NO_GROWTH),
+            replay(asyncRecycledFrame, asyncRecycledFrame, asyncRecycledFrame, asyncRecycledFrame),
+        )
+        // 非布尔 modelPresent / verifiedModelGrowth 按样本缺失处理
+        assertEquals(
+            StickerPollSample(false, emptyMap(), pending = true, sampleMissing = true),
+            SendConfirmer.stickerPollSample(ready + ("modelPresent" to "true")),
+        )
+        assertEquals(
+            StickerPollSample(false, emptyMap(), pending = true, sampleMissing = true),
+            SendConfirmer.stickerPollSample(ready + ("verifiedModelGrowth" to 1)),
+        )
+    }
+
+    @Test
     fun dispatchedAnyClickNeverFallsBackToRetryableEvenWhenClickedIsFalse() = runTest {
         assertEquals(
             ClickDispatchOutcome.PROCEED_TO_CONFIRM,
