@@ -149,6 +149,7 @@ class DouyinWebExecutor(
         internal var warmedUp: Boolean = false
         internal var cachedIdentitiesLoaded: Boolean = false
         internal var fallbackHookInjected: Boolean = false
+        internal var authenticatedSelfUid: String? = null
         val isRenderProcessGone: Boolean get() = renderProcessGone.get()
     }
 
@@ -261,20 +262,40 @@ class DouyinWebExecutor(
     )
 
     internal class IdentityStore {
+        internal sealed class StickerPeerUidStatus {
+            data class Resolved(val uid: String) : StickerPeerUidStatus()
+            data object Missing : StickerPeerUidStatus()
+            data object Conflict : StickerPeerUidStatus()
+        }
+
         private val lock = Any()
         private val usersById = LinkedHashMap<String, IdentityRecord>()
+        // 仅用于核对当前页面的单聊成员。不同 UID 指向同一个 secUid（或反向冲突）时，本次会话不再采信该映射。
+        private val peerUids = mutableMapOf<String, String?>()
+        private val liveSecByUid = mutableMapOf<String, String?>()
+        // 缓存记录仅用于检测同键 UID 冲突与错友拦截，绝不用于建立实时 peerUid 映射。
+        private val cachedPeerUids = mutableMapOf<String, String?>()
+        private val cachedSecsByUid = mutableMapOf<String, MutableSet<String>>()
         private val groupsById = LinkedHashMap<String, ConversationRecord>()
+        private var version = 0L
         private var protoHitsCount = 0
         private var idbGroupsCount = 0
         private var domGroupsCount = 0
 
         fun clear() = synchronized(lock) {
             usersById.clear()
+            peerUids.clear()
+            liveSecByUid.clear()
+            cachedPeerUids.clear()
+            cachedSecsByUid.clear()
             groupsById.clear()
+            version += 1L
             protoHitsCount = 0
             idbGroupsCount = 0
             domGroupsCount = 0
         }
+
+        fun identityVersion(): Long = synchronized(lock) { version }
 
         fun stats(): IdentityCaptureStats = synchronized(lock) {
             IdentityCaptureStats(
@@ -324,12 +345,17 @@ class DouyinWebExecutor(
                     if (fromIndexedDb) idbGroupsCount += 1
                     if (fromDom) domGroupsCount += 1
                 }
+                version += 1L
             }
             return true
         }
 
+        private fun isPositiveNumericUid(raw: String?): Boolean =
+            !raw.isNullOrEmpty() && raw.first() != '0' && raw.all { ch -> ch in '0'..'9' }
+
         private fun ingestUserList(list: List<*>, fromCache: Boolean) {
             val incoming = ArrayList<IdentityRecord>(list.size)
+            val peers = mutableListOf<Pair<String, String>>()
             for (item in list) {
                 @Suppress("UNCHECKED_CAST")
                 val obj = item as? Map<String, Any?> ?: continue
@@ -345,6 +371,7 @@ class DouyinWebExecutor(
                     obj.stringOrNull("userId"),
                 )
                 val platformUserId = secUid ?: uid ?: continue
+                if (secUid != null && isPositiveNumericUid(uid)) peers.add(secUid to uid!!)
                 val uniqueId = obj.stringOrNull("unique_id") ?: obj.stringOrNull("uniqueId")
                 val shortId = obj.stringOrNull("short_id") ?: obj.stringOrNull("shortId")
                 val handle = uniqueId ?: shortId
@@ -367,6 +394,23 @@ class DouyinWebExecutor(
             }
             if (incoming.isEmpty()) return
             synchronized(lock) {
+                if (fromCache) {
+                    for ((secUid, uid) in peers) {
+                        cachedPeerUids[secUid] = if (secUid in cachedPeerUids && cachedPeerUids[secUid] != uid) null else uid
+                        cachedSecsByUid.getOrPut(uid) { LinkedHashSet() }.add(secUid)
+                    }
+                } else {
+                    for ((secUid, uid) in peers) {
+                        peerUids[secUid] = if (secUid in peerUids && peerUids[secUid] != uid) null else uid
+                        if (uid in liveSecByUid && liveSecByUid[uid] != secUid) {
+                            liveSecByUid[uid]?.let { prevSec -> peerUids[prevSec] = null }
+                            peerUids[secUid] = null
+                            liveSecByUid[uid] = null
+                        } else if (uid !in liveSecByUid) {
+                            liveSecByUid[uid] = secUid
+                        }
+                    }
+                }
                 for (record in incoming) {
                     val prev = usersById[record.platformUserId]
                     usersById[record.platformUserId] = if (prev == null) {
@@ -387,8 +431,75 @@ class DouyinWebExecutor(
                         )
                     }
                 }
+                version += 1L
             }
         }
+
+        fun resolveStickerPeerUid(userId: String?): StickerPeerUidStatus = synchronized(lock) {
+            if (userId.isNullOrBlank()) return@synchronized StickerPeerUidStatus.Missing
+            if (userId in peerUids) {
+                val live = peerUids[userId] ?: return@synchronized StickerPeerUidStatus.Conflict
+                if (live in liveSecByUid && liveSecByUid[live] == null) {
+                    return@synchronized StickerPeerUidStatus.Conflict
+                }
+                return@synchronized if (isPositiveNumericUid(live)) {
+                    StickerPeerUidStatus.Resolved(live)
+                } else {
+                    StickerPeerUidStatus.Missing
+                }
+            }
+            if (userId in cachedPeerUids) {
+                val cached = cachedPeerUids[userId] ?: return@synchronized StickerPeerUidStatus.Conflict
+                val secsForCached = cachedSecsByUid[cached]
+                if (secsForCached != null && secsForCached.any { it != userId }) {
+                    return@synchronized StickerPeerUidStatus.Conflict
+                }
+            }
+            if (isPositiveNumericUid(userId)) {
+                if (userId in liveSecByUid && liveSecByUid[userId] == null) {
+                    return@synchronized StickerPeerUidStatus.Conflict
+                }
+                return@synchronized StickerPeerUidStatus.Resolved(userId)
+            }
+            StickerPeerUidStatus.Missing
+        }
+
+        fun cachedStickerPeerUidHint(userId: String?): String? = synchronized(lock) {
+            if (userId.isNullOrBlank() || userId in peerUids) return@synchronized null
+            cachedPeerUids[userId]?.takeIf { isPositiveNumericUid(it) }
+        }
+
+        fun foreignPeerUids(targetUserId: String?, selfUid: String?): Set<String> = synchronized(lock) {
+            if (targetUserId.isNullOrBlank()) return@synchronized emptySet()
+            val selfNumericUids = LinkedHashSet<String>()
+            if (!selfUid.isNullOrBlank()) {
+                if (isPositiveNumericUid(selfUid)) selfNumericUids.add(selfUid)
+                peerUids[selfUid]?.takeIf { isPositiveNumericUid(it) }?.let { selfNumericUids.add(it) }
+                cachedPeerUids[selfUid]?.takeIf { isPositiveNumericUid(it) }?.let { selfNumericUids.add(it) }
+            }
+            val foreign = LinkedHashSet<String>()
+            for ((uid, sec) in liveSecByUid) {
+                if (uid in selfNumericUids) continue
+                if (sec == null || (sec != targetUserId && uid != targetUserId)) {
+                    if (isPositiveNumericUid(uid)) foreign.add(uid)
+                }
+            }
+            for ((uid, secs) in cachedSecsByUid) {
+                if (uid in selfNumericUids) continue
+                if (secs.any { it != targetUserId } && uid != targetUserId) {
+                    if (isPositiveNumericUid(uid)) foreign.add(uid)
+                }
+            }
+            for (key in usersById.keys) {
+                if (key != targetUserId && key !in selfNumericUids && isPositiveNumericUid(key)) {
+                    foreign.add(key)
+                }
+            }
+            foreign
+        }
+
+        fun stickerPeerUid(userId: String?): String? =
+            (resolveStickerPeerUid(userId) as? StickerPeerUidStatus.Resolved)?.uid
 
         private fun ingestGroupList(list: List<*>, fromIndexedDb: Boolean) {
             for (item in list) {
@@ -435,6 +546,7 @@ class DouyinWebExecutor(
                 for (conv in parsed) {
                     groupsById[conv.platformConversationId] = conv
                 }
+                version += 1L
             }
         }
 
@@ -533,7 +645,8 @@ class DouyinWebExecutor(
         }
 
         private val pendingAsyncCalls = ConcurrentHashMap<String, CompletableDeferred<String>>()
-        private val pendingJobs = ConcurrentHashMap.newKeySet<Job>()
+        private val jobsLock = Any()
+        private val pendingJobs = LinkedHashSet<Job>()
         private val protoLock = Any()
         private val protoTransfers = LinkedHashMap<String, ProtoTransferBuffer>()
 
@@ -542,6 +655,17 @@ class DouyinWebExecutor(
             val job = scope.launch(Dispatchers.Default) {
                 try {
                     identityStore.ingestIdentityJson(json)
+                } catch (_: Throwable) {
+                }
+            }
+            trackJob(job)
+        }
+
+        @JavascriptInterface
+        fun onCachedIdentityRecords(json: String) {
+            val job = scope.launch(Dispatchers.Default) {
+                try {
+                    identityStore.ingestIdentityJson(json, fromCache = true)
                 } catch (_: Throwable) {
                 }
             }
@@ -627,7 +751,9 @@ class DouyinWebExecutor(
         }
 
         suspend fun awaitPendingJobs(timeoutMs: Long = 2_000L) {
-            val snapshot = pendingJobs.toList()
+            val snapshot = synchronized(jobsLock) {
+                if (pendingJobs.isEmpty()) emptyList() else ArrayList(pendingJobs)
+            }
             if (snapshot.isEmpty()) return
             withTimeoutOrNull(timeoutMs) {
                 for (job in snapshot) {
@@ -647,8 +773,15 @@ class DouyinWebExecutor(
         }
 
         private fun trackJob(job: Job) {
-            pendingJobs.add(job)
-            job.invokeOnCompletion { pendingJobs.remove(job) }
+            synchronized(jobsLock) {
+                if (job.isCompleted) return
+                pendingJobs.add(job)
+            }
+            job.invokeOnCompletion {
+                synchronized(jobsLock) {
+                    pendingJobs.remove(job)
+                }
+            }
         }
 
         companion object {
@@ -1221,6 +1354,14 @@ class DouyinWebExecutor(
         }
     }
 
+    private data class StickerIdentityGuardContext(
+        val peerUid: String?,
+        val cachedPeerUid: String?,
+        val foreignPeerUids: Set<String>,
+        val groupId: String?,
+        val targetType: String?,
+    )
+
     internal suspend fun sendStickerInSession(
         session: SessionHandle,
         target: ContractTargetEntity,
@@ -1232,6 +1373,7 @@ class DouyinWebExecutor(
         onStageConfirming: (suspend () -> Unit)? = null,
         canDispatchFallbackClick: (() -> Boolean)? = null,
     ): SendExecutionResult {
+        if (session.accountId != target.accountId) return OpenConversationResult(false, false).lookupFailure()
         val bundle = selectorBundleStore.current()
         val opened = openConversation(
             session = session,
@@ -1241,6 +1383,73 @@ class DouyinWebExecutor(
             expectedConversationId = target.platformConversationId,
         )
         if (!opened.opened || !opened.exact) return opened.lookupFailure()
+
+        suspend fun resolveIdentityContext(
+            baselineContext: StickerIdentityGuardContext? = null,
+        ): StickerIdentityGuardContext? {
+            session.bridge.awaitPendingJobs(300L)
+            val peerStatus = session.identityStore.resolveStickerPeerUid(opened.observedPlatformUserId)
+            if (peerStatus is IdentityStore.StickerPeerUidStatus.Conflict) return null
+            val resolvedPeerUid = (peerStatus as? IdentityStore.StickerPeerUidStatus.Resolved)?.uid
+            val resolvedCachedPeerUid = if (resolvedPeerUid == null) {
+                session.identityStore.cachedStickerPeerUidHint(opened.observedPlatformUserId)
+            } else {
+                null
+            }
+            if (baselineContext != null &&
+                (baselineContext.peerUid != resolvedPeerUid || baselineContext.cachedPeerUid != resolvedCachedPeerUid)
+            ) {
+                return null
+            }
+            val rightTitle = opened.observedRightTitle
+            if (rightTitle != null) {
+                if (opened.observedPlatformUserId != null) {
+                    val titleUsers = session.identityStore.userIdsForLabel(rightTitle)
+                    if (titleUsers.any { it != opened.observedPlatformUserId } ||
+                        session.identityStore.groupIdsForLabel(rightTitle).isNotEmpty()
+                    ) {
+                        return null
+                    }
+                }
+                if (opened.observedPlatformConversationId != null) {
+                    val titleGroups = session.identityStore.groupIdsForLabel(rightTitle)
+                    if (titleGroups.any { it != opened.observedPlatformConversationId } ||
+                        session.identityStore.userIdsForLabel(rightTitle).isNotEmpty()
+                    ) {
+                        return null
+                    }
+                }
+            }
+            return StickerIdentityGuardContext(
+                peerUid = resolvedPeerUid,
+                cachedPeerUid = resolvedCachedPeerUid,
+                foreignPeerUids = session.identityStore.foreignPeerUids(
+                    targetUserId = opened.observedPlatformUserId,
+                    selfUid = session.authenticatedSelfUid,
+                ),
+                groupId = opened.observedPlatformConversationId,
+                targetType = opened.observedConversationType ?: when {
+                    opened.observedPlatformConversationId != null -> "group"
+                    opened.observedPlatformUserId != null -> "friend"
+                    else -> null
+                },
+            )
+        }
+
+        fun unknownAfterDispatchResult(
+            observation: StickerObservation? = null,
+            detail: String,
+        ) = SendExecutionResult(
+            jobStatus = JobStatus.UNKNOWN_REQUIRES_REVIEW,
+            failureClass = FailureClass.UNKNOWN_OUTCOME,
+            inputMethodUsed = "sticker_click",
+            stickerObservation = observation,
+            summaryDetail = detail,
+            observedPlatformUserId = opened.observedPlatformUserId,
+            observedPlatformHandle = opened.observedPlatformHandle,
+            observedPlatformConversationId = opened.observedPlatformConversationId,
+            observedConversationType = opened.observedConversationType,
+        )
 
         onStageSending?.invoke()
 
@@ -1254,9 +1463,31 @@ class DouyinWebExecutor(
         }
 
         // 先等当前会话的历史消息和图片完成初步水合，避免与发送动作并发渲染造成基线失真
-        waitForMessageListSettled(session, bundle)
+        val historySettled = waitForMessageListSettled(session, bundle)
 
         return try {
+            // 首击前若编辑器已存在未归属本次的文字或嵌入式草稿，立即停止点击并转安全非重发结果。
+            val preDraftProbe = evalObject(
+                session.webView,
+                DouyinJsScripts.buildInspectPendingStickerDraftJs(bundle),
+            )
+            if (preDraftProbe?.boolOrDefault("editorFound", false) != true) {
+                return SendExecutionResult(
+                    jobStatus = JobStatus.FAILED_RETRYABLE,
+                    failureClass = FailureClass.OTHER,
+                    inputMethodUsed = "sticker_click",
+                    summaryDetail = "未找到可见聊天输入框，尚未触发发送",
+                )
+            }
+            if (preDraftProbe.boolOrDefault("hasDraft", true)) {
+                return SendExecutionResult(
+                    jobStatus = JobStatus.FAILED_TERMINAL,
+                    failureClass = FailureClass.OTHER,
+                    inputMethodUsed = "sticker_click",
+                    summaryDetail = "输入框已存在未发送的草稿或图片，已中止本次表情发送",
+                )
+            }
+
             val alreadyOpenRes = evalObject(
                 session.webView,
                 DouyinJsScripts.buildCheckStickerPanelReadyJs(bundle),
@@ -1288,29 +1519,114 @@ class DouyinWebExecutor(
                 }
             }
 
-            // 必须在表情面板就绪后、点击表情前一刻采样发送前媒体基线与编辑器草稿基线，防止历史气泡或旧草稿误判
-            val beforeMediaObj = evalObject(
-                session.webView,
-                DouyinJsScripts.buildSampleOutgoingMediaMultisetJs(bundle, captureBaseline = true),
-            )
-            if (beforeMediaObj == null || !SendConfirmer.hasMediaBaseline(beforeMediaObj)) {
-                return SendExecutionResult(
-                    jobStatus = JobStatus.FAILED_RETRYABLE,
-                    failureClass = FailureClass.OTHER,
-                    inputMethodUsed = "sticker_click",
-                    summaryDetail = "无法读取表情发送前的消息列表，尚未触发发送",
+            var identityCtx = resolveIdentityContext()
+                ?: return OpenConversationResult(false, false, ambiguous = true, reason = "uid_conflict").lookupFailure()
+
+            suspend fun captureBaseline(ctx: StickerIdentityGuardContext): Pair<Map<String, Int>?, SendExecutionResult?> {
+                val beforeMediaObj = evalObject(
+                    session.webView,
+                    DouyinJsScripts.buildStickerBaselineJs(
+                        bundle = bundle,
+                        selfUid = session.authenticatedSelfUid,
+                        peerUid = ctx.peerUid,
+                        groupId = ctx.groupId,
+                        historySettled = historySettled,
+                        targetType = ctx.targetType,
+                        peerConflict = false,
+                        cachedPeerUid = ctx.cachedPeerUid,
+                        foreignPeerUids = ctx.foreignPeerUids,
+                    ),
                 )
+                if (beforeMediaObj?.get("identityMismatch") == true) {
+                    return null to OpenConversationResult(false, false).lookupFailure()
+                }
+                if (beforeMediaObj?.get("editorNotEmpty") == true) {
+                    return null to SendExecutionResult(
+                        jobStatus = JobStatus.FAILED_TERMINAL,
+                        failureClass = FailureClass.OTHER,
+                        inputMethodUsed = "sticker_click",
+                        summaryDetail = "输入框已存在未发送的草稿或图片，已中止本次表情发送",
+                    )
+                }
+                val multiset = SendConfirmer.stickerBaseline(beforeMediaObj)
+                if (multiset == null) {
+                    return null to SendExecutionResult(
+                        jobStatus = JobStatus.FAILED_RETRYABLE,
+                        failureClass = FailureClass.OTHER,
+                        inputMethodUsed = "sticker_click",
+                        summaryDetail = "无法读取表情发送前的消息列表，尚未触发发送",
+                    )
+                }
+                return multiset to null
             }
-            val beforeMultiset = SendConfirmer.toMultiset(beforeMediaObj.stringListOrEmpty("signatures"))
-            val beforeDraftProbe = evalObject(
-                session.webView,
-                DouyinJsScripts.buildInspectPendingStickerDraftJs(bundle),
-            )
-            val editorWasEmptyBeforeClick =
-                beforeDraftProbe?.boolOrDefault("editorFound", false) == true &&
-                    beforeDraftProbe.boolOrDefault("hasDraft", true) == false
+
+            var (beforeMultiset, baselineErr) = captureBaseline(identityCtx)
+            if (baselineErr != null || beforeMultiset == null) return baselineErr!!
+
+            var categoryDispatched = false
+            if (!stickerCategory.isNullOrBlank()) {
+                val switchRes = evalObject(
+                    session.webView,
+                    DouyinJsScripts.buildSwitchStickerCategoryJs(bundle, stickerCategory),
+                )
+                if (switchRes == null) {
+                    return unknownAfterDispatchResult(
+                        observation = StickerObservation.SAMPLE_MISSING,
+                        detail = "表情分类切换求值超时，无法确认是否触发点击，已阻止自动重发",
+                    )
+                }
+                val switched = switchRes["clicked"] == true
+                val anySwitchClick = switchRes["dispatchedAnyClick"] == true
+                if (!switched && !anySwitchClick) {
+                    when (switchRes.stringOrNull("reason")) {
+                        "conversation_changed" -> return OpenConversationResult(false, false).lookupFailure()
+                        "editor_not_empty" -> return SendExecutionResult(
+                            jobStatus = JobStatus.FAILED_TERMINAL,
+                            failureClass = FailureClass.OTHER,
+                            inputMethodUsed = "sticker_click",
+                            summaryDetail = "输入框已存在未发送的草稿或图片，已中止本次表情发送",
+                        )
+                    }
+                } else {
+                    categoryDispatched = true
+                    val panelReadyAfterCat = waitForStickerPanelItems(session, bundle, STICKER_PANEL_TIMEOUT_MS)
+                    if (!panelReadyAfterCat) {
+                        return unknownAfterDispatchResult(
+                            detail = "切换表情分类后未重新检测到可用面板，已阻止自动重发",
+                        )
+                    }
+                    identityCtx = resolveIdentityContext(identityCtx)
+                        ?: return unknownAfterDispatchResult(
+                            detail = "切换表情分类后会话或身份映射发生冲突，已阻止自动重发",
+                        )
+                    val (refreshedMultiset, refreshedErr) = captureBaseline(identityCtx)
+                    if (refreshedErr != null || refreshedMultiset == null) {
+                        return unknownAfterDispatchResult(
+                            detail = "切换表情分类后无法重新核对发送前基线，已阻止自动重发",
+                        )
+                    }
+                    beforeMultiset = refreshedMultiset
+                }
+            }
+
+            // 不可逆点击前复核最新身份映射状态，避免基线生成后才到达的冲突映射漏检。
+            if (resolveIdentityContext(identityCtx) == null) {
+                return if (categoryDispatched) {
+                    unknownAfterDispatchResult(detail = "点击前检测到会话或身份映射冲突，因已有面板交互已阻止自动重发")
+                } else {
+                    OpenConversationResult(false, false, ambiguous = true, reason = "uid_conflict").lookupFailure()
+                }
+            }
 
             onStageConfirming?.invoke()
+
+            if (resolveIdentityContext(identityCtx) == null) {
+                return if (categoryDispatched) {
+                    unknownAfterDispatchResult(detail = "落库后点击前检测到身份映射冲突，因已有面板交互已阻止自动重发")
+                } else {
+                    OpenConversationResult(false, false, ambiguous = true, reason = "uid_conflict").lookupFailure()
+                }
+            }
 
             val clickWallMs = System.currentTimeMillis()
             val clickStickerRes = evalObject(
@@ -1319,24 +1635,73 @@ class DouyinWebExecutor(
                     bundle = bundle,
                     stickerName = stickerName,
                     stickerLabel = stickerLabel,
-                    stickerCategory = stickerCategory,
+                    stickerCategory = null,
                     fallbackIndex = fallbackIndex,
+                    clickWallMs = clickWallMs,
                 ),
             )
-            if (SendConfirmer.classifyIrreversibleClickResult(clickStickerRes) ==
-                ClickDispatchOutcome.ABORT_RETRYABLE
-            ) {
-                return SendExecutionResult(
-                    jobStatus = JobStatus.FAILED_RETRYABLE,
-                    failureClass = FailureClass.OTHER,
-                    inputMethodUsed = "sticker_click",
-                    summaryDetail = "表情面板中未匹配到目标表情",
+            val anyClickDispatched = categoryDispatched || clickStickerRes?.get("dispatchedAnyClick") == true
+            if (clickStickerRes?.get("clicked") == false && !anyClickDispatched) {
+                return when (clickStickerRes.stringOrNull("reason")) {
+                    "conversation_changed" -> OpenConversationResult(false, false).lookupFailure()
+                    "editor_not_empty" -> SendExecutionResult(
+                        jobStatus = JobStatus.FAILED_TERMINAL,
+                        failureClass = FailureClass.OTHER,
+                        inputMethodUsed = "sticker_click",
+                        summaryDetail = "输入框已存在未发送的草稿或图片，已中止本次表情发送",
+                    )
+                    else -> SendExecutionResult(
+                        jobStatus = JobStatus.FAILED_RETRYABLE,
+                        failureClass = FailureClass.OTHER,
+                        inputMethodUsed = "sticker_click",
+                        summaryDetail = "表情面板中未匹配到目标表情",
+                    )
+                }
+            }
+            if (clickStickerRes?.get("clicked") == false && anyClickDispatched) {
+                return unknownAfterDispatchResult(
+                    detail = "已触发面板点击后未能命中目标表情，无法排除派发可能，已阻止自动重发",
                 )
             }
             val clickMethod = clickStickerRes?.stringOrNull("method") ?: "unknown"
             val targetTag = clickStickerRes?.stringOrNull("targetTag").orEmpty().ifBlank { "?" }
 
-            var sendObserved = false
+            suspend fun verifyFinalBeforeSuccess(
+                activeClickWallMs: Long,
+                clickResult: Map<String, Any?>?,
+                expectedGeneration: Int,
+                expectedMultiset: Map<String, Int>,
+            ): StickerConfirmation {
+                if (resolveIdentityContext(identityCtx) == null) {
+                    return StickerConfirmation(ConfirmOutcome.UNKNOWN_REQUIRES_REVIEW, StickerObservation.UNSTABLE)
+                }
+                val finalSample = sampleStickerPoll(session, bundle, activeClickWallMs)
+                if (finalSample.failureMarkerHit) {
+                    return StickerConfirmation(ConfirmOutcome.UNKNOWN_REQUIRES_REVIEW, StickerObservation.FAILURE_SIGNAL)
+                }
+                if (finalSample.sampleMissing) {
+                    return StickerConfirmation(ConfirmOutcome.UNKNOWN_REQUIRES_REVIEW, StickerObservation.SAMPLE_MISSING)
+                }
+                if (finalSample.pending) {
+                    return StickerConfirmation(ConfirmOutcome.UNKNOWN_REQUIRES_REVIEW, StickerObservation.PENDING)
+                }
+                if (finalSample.identityConflict) {
+                    return StickerConfirmation(ConfirmOutcome.UNKNOWN_REQUIRES_REVIEW, StickerObservation.UNSTABLE)
+                }
+                val sameCandidate = finalSample.generation == expectedGeneration &&
+                    finalSample.afterMultiset == expectedMultiset
+                val confirmed = sameCandidate &&
+                    SendConfirmer.isStickerSampleConfirmed(finalSample, beforeMultiset, clickResult)
+                return if (confirmed) {
+                    StickerConfirmation(ConfirmOutcome.SUCCEEDED)
+                } else {
+                    StickerConfirmation(ConfirmOutcome.UNKNOWN_REQUIRES_REVIEW, StickerObservation.UNSTABLE)
+                }
+            }
+
+            var blocksDraftPublish = false
+            var confirmedGeneration = 0
+            var confirmedMultiset: Map<String, Int> = emptyMap()
             var confirmation = SendConfirmer.confirmStickerAfterClick(
                 clickResult = clickStickerRes,
                 beforeMultiset = beforeMultiset,
@@ -1344,49 +1709,71 @@ class DouyinWebExecutor(
                 timeoutMs = SendConfirmer.DEFAULT_CONFIRM_TIMEOUT_MS,
                 pollIntervalMs = SendConfirmer.DEFAULT_POLL_INTERVAL_MS,
                 clockMs = { SystemClock.elapsedRealtime() },
+                onConfirmedCandidate = { gen, multiset ->
+                    confirmedGeneration = gen
+                    confirmedMultiset = multiset
+                },
             ) {
                 val sample = sampleStickerPoll(session, bundle, clickWallMs)
-                if (sample.sendObserved || sample.pending || sample.failureMarkerHit ||
-                    SendConfirmer.diffMediaMultiset(beforeMultiset, sample.afterMultiset) > 0
-                ) {
-                    sendObserved = true
-                }
+                if (sample.blocksDraftPublish) blocksDraftPublish = true
                 sample
             }
             if (confirmation.outcome == ConfirmOutcome.SUCCEEDED) {
-                return SendExecutionResult(
-                    jobStatus = JobStatus.SUCCEEDED,
-                    inputMethodUsed = "sticker_click",
-                    summaryDetail = "表情发送已通过新增非头像媒体签名确认",
-                    observedPlatformUserId = opened.observedPlatformUserId,
-                    observedPlatformHandle = opened.observedPlatformHandle,
-                    observedPlatformConversationId = opened.observedPlatformConversationId,
-                    observedConversationType = opened.observedConversationType,
+                confirmation = verifyFinalBeforeSuccess(
+                    clickWallMs,
+                    clickStickerRes,
+                    confirmedGeneration,
+                    confirmedMultiset,
                 )
+                if (confirmation.outcome == ConfirmOutcome.SUCCEEDED) {
+                    return SendExecutionResult(
+                        jobStatus = JobStatus.SUCCEEDED,
+                        inputMethodUsed = "sticker_click",
+                        summaryDetail = "已连续确认本次新发的表情气泡",
+                        observedPlatformUserId = opened.observedPlatformUserId,
+                        observedPlatformHandle = opened.observedPlatformHandle,
+                        observedPlatformConversationId = opened.observedPlatformConversationId,
+                        observedConversationType = opened.observedConversationType,
+                    )
+                }
+                blocksDraftPublish = true
             }
             val firstClickExplicitlyTrue = clickStickerRes?.get("clicked") == true
 
-            // 有请求、气泡、异常或采样缺失时都不能补点。仅在确认首击只插入表情草稿时才可发布。
-            val canAttemptFallback = firstClickExplicitlyTrue && editorWasEmptyBeforeClick && !sendObserved
+            // 有请求、气泡、异常、冲突或采样缺失时都不能补点。仅在确认首击只插入本次目标表情草稿时才可发布。
+            val canAttemptFallback = firstClickExplicitlyTrue &&
+                !blocksDraftPublish &&
+                confirmation.observation != StickerObservation.FAILURE_SIGNAL
             val editorHasPendingDraft = if (canAttemptFallback) {
                 val draftProbe = evalObject(
                     session.webView,
-                    DouyinJsScripts.buildInspectPendingStickerDraftJs(bundle),
+                    DouyinJsScripts.buildInspectPendingStickerDraftJs(bundle, requireStickerMatch = true),
                 )
                 draftProbe?.boolOrDefault("editorFound", false) == true &&
-                    draftProbe.boolOrDefault("hasEmbedded", false)
+                    draftProbe.boolOrDefault("canPublish", false)
             } else {
                 false
             }
             var skippedFallbackDueToBoundary = false
-            if (canAttemptFallback && editorHasPendingDraft) {
+            if (canAttemptFallback && editorHasPendingDraft && resolveIdentityContext(identityCtx) != null) {
                 if (canDispatchFallbackClick?.invoke() == false) {
                     skippedFallbackDueToBoundary = true
                 } else {
-                    val sendBtnRes = evalObject(session.webView, DouyinJsScripts.buildClickSendButtonJs(bundle))
+                    val publishWallMs = System.currentTimeMillis().coerceAtLeast(clickWallMs + 1L)
+                    val sendBtnRes = evalObject(
+                        session.webView,
+                        DouyinJsScripts.buildClickSendButtonJs(
+                            bundle = bundle,
+                            stickerClickWallMs = clickWallMs,
+                            publishWallMs = publishWallMs,
+                        ),
+                    )
                     if (SendConfirmer.classifyIrreversibleClickResult(sendBtnRes) ==
                         ClickDispatchOutcome.PROCEED_TO_CONFIRM
                     ) {
+                        val activePollWallMs = if (sendBtnRes?.get("clicked") == true) publishWallMs else clickWallMs
+                        confirmedGeneration = 0
+                        confirmedMultiset = emptyMap()
                         confirmation = SendConfirmer.confirmStickerAfterClick(
                             clickResult = sendBtnRes,
                             beforeMultiset = beforeMultiset,
@@ -1394,19 +1781,31 @@ class DouyinWebExecutor(
                             timeoutMs = SendConfirmer.DEFAULT_CONFIRM_TIMEOUT_MS,
                             pollIntervalMs = SendConfirmer.DEFAULT_POLL_INTERVAL_MS,
                             clockMs = { SystemClock.elapsedRealtime() },
+                            onConfirmedCandidate = { gen, multiset ->
+                                confirmedGeneration = gen
+                                confirmedMultiset = multiset
+                            },
                         ) {
-                            sampleStickerPoll(session, bundle, clickWallMs)
+                            sampleStickerPoll(session, bundle, activePollWallMs)
                         }
                         if (confirmation.outcome == ConfirmOutcome.SUCCEEDED) {
-                            return SendExecutionResult(
-                                jobStatus = JobStatus.SUCCEEDED,
-                                inputMethodUsed = "sticker_click",
-                                summaryDetail = "表情通过发布按钮补发后已确认成功",
-                                observedPlatformUserId = opened.observedPlatformUserId,
-                                observedPlatformHandle = opened.observedPlatformHandle,
-                                observedPlatformConversationId = opened.observedPlatformConversationId,
-                                observedConversationType = opened.observedConversationType,
+                            confirmation = verifyFinalBeforeSuccess(
+                                activePollWallMs,
+                                sendBtnRes,
+                                confirmedGeneration,
+                                confirmedMultiset,
                             )
+                            if (confirmation.outcome == ConfirmOutcome.SUCCEEDED) {
+                                return SendExecutionResult(
+                                    jobStatus = JobStatus.SUCCEEDED,
+                                    inputMethodUsed = "sticker_click",
+                                    summaryDetail = "表情通过发布按钮补发后已确认成功",
+                                    observedPlatformUserId = opened.observedPlatformUserId,
+                                    observedPlatformHandle = opened.observedPlatformHandle,
+                                    observedPlatformConversationId = opened.observedPlatformConversationId,
+                                    observedConversationType = opened.observedConversationType,
+                                )
+                            }
                         }
                     }
                 }
@@ -1551,7 +1950,7 @@ class DouyinWebExecutor(
     ): StickerPollSample {
         val sample = evalObject(
             session.webView,
-            DouyinJsScripts.buildSampleOutgoingMediaMultisetJs(bundle, netSinceEpochMs = clickWallMs),
+            DouyinJsScripts.buildStickerPollJs(bundle, clickWallMs),
         )
         return SendConfirmer.stickerPollSample(sample)
     }
@@ -1561,6 +1960,7 @@ class DouyinWebExecutor(
         timeoutMs: Long,
         requireConversations: Boolean = true,
     ): AuthCheckResult {
+        session.authenticatedSelfUid = null
         val bundle = selectorBundleStore.current()
         val startedAt = SystemClock.elapsedRealtime()
         return retryAuthNetworkErrorOnce(
@@ -1731,6 +2131,7 @@ class DouyinWebExecutor(
                         webViewVersion = session.webViewVersion,
                         detail = "登录态有效",
                     )
+                    session.authenticatedSelfUid = result.selfUid
                     recordAuthOutcome("auth_ok", "INFO", result, probe, elapsed, mainErr, httpErr)
                     return result
                 }
@@ -2292,6 +2693,7 @@ class DouyinWebExecutor(
         val observedPlatformConversationId: String? = null,
         val observedConversationType: String? = null,
         val reason: String = "",
+        val observedRightTitle: String? = null,
     ) {
         fun lookupFailure(): SendExecutionResult {
             val (code, detail) = when {
@@ -2603,6 +3005,7 @@ class DouyinWebExecutor(
                             observedPlatformHandle = match.platformHandle,
                             observedConversationType = "friend",
                             reason = "uid_exact",
+                            observedRightTitle = lookupLabel,
                         )
                     }
                     if (ids.size == 1 && normalizedPrimary == normalizedTarget) {
@@ -2634,6 +3037,7 @@ class DouyinWebExecutor(
                             observedPlatformConversationId = expectedConversationId,
                             observedConversationType = "group",
                             reason = "cid_exact",
+                            observedRightTitle = lookupLabel,
                         )
                     }
                     if (ids.size == 1 && normalizedPrimary == normalizedTarget) {
@@ -2679,6 +3083,7 @@ class DouyinWebExecutor(
                                 else -> null
                             },
                             reason = "title_exact",
+                            observedRightTitle = primary,
                         )
                     }
                 }
@@ -2740,7 +3145,7 @@ class DouyinWebExecutor(
         bundle: SelectorBundle,
         minWaitMs: Long = MESSAGE_LIST_MIN_SETTLE_MS,
         maxWaitMs: Long = MESSAGE_LIST_MAX_SETTLE_MS,
-    ) {
+    ): Boolean {
         val startMs = SystemClock.elapsedRealtime()
         val deadline = startMs + maxWaitMs
         var previous: MediaSettleSample? = null
@@ -2776,7 +3181,7 @@ class DouyinWebExecutor(
                         minWaitMs = minWaitMs,
                     )
                 ) {
-                    return
+                    return true
                 }
                 previous = current
             } else {
@@ -2785,7 +3190,7 @@ class DouyinWebExecutor(
             }
 
             if (SystemClock.elapsedRealtime() >= deadline) {
-                return
+                return false
             }
             delay(MESSAGE_LIST_POLL_INTERVAL_MS)
         }

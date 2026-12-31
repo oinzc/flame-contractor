@@ -1,6 +1,8 @@
 package io.github.oinzc.flamecontractor.execution
 
 import android.annotation.SuppressLint
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.test.platform.app.InstrumentationRegistry
@@ -37,6 +39,12 @@ class ChatLookupWebViewTest {
                 settings.javaScriptEnabled = true
                 layout(0, 0, 1080, 1600)
                 webViewClient = object : WebViewClient() {
+                    override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
+                        if (request.url.path !in setOf("/same.png", "/other.png", "/draft.png")) return null
+                        val image = """<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><circle r="8" cx="10" cy="10"/></svg>"""
+                        return WebResourceResponse("image/svg+xml", "UTF-8", image.byteInputStream())
+                    }
+
                     override fun onPageFinished(view: WebView, url: String) { ready.complete(Unit) }
                 }
                 loadDataWithBaseURL(
@@ -294,6 +302,192 @@ class ChatLookupWebViewTest {
         expectedObservation = StickerObservation.NO_GROWTH,
     )
 
+    // 模拟页面在本次点击内创建本地消息，随后给同一 clientId 分配服务端身份。
+    // 不向页面写入真实登录态。标题节点保持不变，以便单独验证同名会话切换。
+    private val stickerIdentityFixture = """
+        <script>
+        Object.defineProperty(window, 'localStorage', {
+          value: {getItem: key => key === 'user_info' ? '{"uid":"101","sec_uid":"fixture-self"}' : null}
+        });
+        const chat = {
+          id:'0:1:101:202', type:1, toParticipantUserId:'202',
+          userInfo:{userId:'101', secUid:'fixture-self'},
+          lastMessage:{clientId:'earlier', serverId:'501', conversationId:'0:1:101:202', flightStatus:4}
+        };
+        const panelTitle = document.getElementById('header');
+        panelTitle['__reactProps' + String.fromCharCode(36) + 'fixture'] = {conversation:chat};
+        oldMedia.dataset.messageId = 'earlier';
+        function createLocal() {
+          chat.lastMessage = {
+            clientId:'current', serverId:'0', conversationId:chat.id, conversationType:chat.type,
+            sender:'101', secSender:'fixture-self', isFromMe:true, source:5, createdAt:new Date(),
+            flightStatus:2, serverStatus:0, visible:true, isRecalled:false
+          };
+        }
+        function acceptLocal() {
+          chat.lastMessage.flightStatus=3;
+          chat.lastMessage.serverId='502';
+        }
+        function showLocal(acceptLater=true) {
+          addBubble();
+          const bubble = oldMedia.nextElementSibling;
+          bubble.dataset.messageId = chat.lastMessage.clientId;
+          oldMedia.remove();
+          if (acceptLater) setTimeout(acceptLocal, 100);
+          window.__flameNetEvents=[{t:Date.now(),path:'/v1/message/send',status:200}];
+        }
+        </script>
+    """
+
+    @Test fun repeatedStickerSurvivesOldRowRemovalWhenClickAndServerIdentityAgree() = runStickerFlow(
+        "createLocal(); showLocal();",
+        JobStatus.SUCCEEDED,
+        expectedPublishClicks = 0,
+        identified = true,
+    )
+
+    @Test fun wrongAccountOrDifferentRecipientBeforeDispatchNeverClicksTheSticker() =
+        fixture(stickerPage("createLocal(); showLocal()")) { session ->
+            val executor = DouyinWebExecutor(context)
+            val wrongAccount = executor.sendStickerInSession(session, target.copy(accountId = "other"), "测试表情")
+            assertEquals(JobStatus.FAILED_TERMINAL, wrongAccount.jobStatus)
+            assertEquals("0", session.webView.eval("window.clicks"))
+            session.identityStore.ingestIdentityJson("""[{"sec_uid":"u1","uid":"202","remark_name":"甲"}]""")
+            assertEquals("fixture-self", executor.checkAuthAndIdentity(session, timeoutMs = 4_000L).selfUid)
+            val switched = executor.sendStickerInSession(
+                session, target, "测试表情",
+                onStageConfirming = { session.webView.eval("chat.id='0:1:101:303'; chat.toParticipantUserId='303'") },
+            )
+            assertEquals(JobStatus.FAILED_TERMINAL, switched.jobStatus)
+            assertEquals("0", session.webView.eval("pickClicks + publishClicks"))
+        }
+
+    private fun checkStickerEvidence(
+        before: String = "",
+        onPick: String = "createLocal(); showLocal(false)",
+        after: String = "acceptLocal()",
+        groupId: String? = null,
+        selfUid: String? = "fixture-self",
+        historySettled: Boolean = true,
+        verify: (StickerPollSample) -> Unit,
+    ) = fixture(stickerPage(onPick)) { session ->
+        val view = session.webView
+        view.eval("$before; true")
+        val peer = if (groupId == null) "202" else null
+        val baseline = view.eval(DouyinJsScripts.buildStickerBaselineJs(bundle, selfUid, peer, groupId, historySettled))
+        assertEquals("m1", JSONObject(baseline).getJSONArray("signatures").getString(0))
+        val stamp = System.currentTimeMillis()
+        val click = view.eval(DouyinJsScripts.buildClickStickerJs(bundle, "测试表情", clickWallMs = stamp))
+        assertTrue(JSONObject(click).getBoolean("clicked"))
+        view.eval("$after; true")
+        assertEquals("null", view.eval(DouyinJsScripts.buildStickerPollJs(bundle, stamp - 1)))
+        val poll = view.eval(DouyinJsScripts.buildStickerPollJs(bundle, stamp))
+        for (data in listOf(baseline, poll)) {
+            assertFalse(listOf("same.png", "fixture-self", "0:1:", "earlier", "current", "501", "502").any { it in data })
+        }
+        val sample = SendConfirmer.stickerPollSample(ExecJson.parseObjectOrNull(poll))
+        assertFalse(sample.sampleMissing)
+        assertTrue(sample.blocksDraftPublish)
+        verify(sample)
+        assertEquals("1", view.eval("pickClicks"))
+        assertEquals("0", view.eval("publishClicks"))
+    }
+
+    @Test fun groupIdentityAndServerAckAreCheckedAgainstTheClickedMessage() {
+        checkStickerEvidence(
+            before = "chat.id='0:2:707'; chat.type=2; chat.shortId='707'; chat.lastMessage.conversationId=chat.id",
+            groupId = "707",
+        ) { assertTrue(it.verifiedReplacement) }
+        checkStickerEvidence(after = "") { assertTrue(it.pending) }
+        checkStickerEvidence(after = "chat.lastMessage.flightStatus=-2") { assertTrue(it.failureMarkerHit) }
+        checkStickerEvidence(after = "acceptLocal(); chat.lastMessage.serverId='501'") { assertFalse(it.verifiedReplacement) }
+    }
+
+    @Test fun historyRedrawsUnboundAndMismatchedMessagesNeverSupplyReplacementEvidence() {
+        checkStickerEvidence(historySettled = false) { assertFalse(it.verifiedReplacement) }
+        // chat 存在但 selfUid 缺失时，基线与点击护栏必须在点击前拦截（零点击）
+        fixture(stickerPage("createLocal(); showLocal(false)")) { session ->
+            val view = session.webView
+            val baseline = JSONObject(view.eval(DouyinJsScripts.buildStickerBaselineJs(bundle, null, "202", null, true)))
+            assertTrue(baseline.getBoolean("identityMismatch"))
+            val click = JSONObject(view.eval(DouyinJsScripts.buildClickStickerJs(bundle, "测试表情", clickWallMs = System.currentTimeMillis())))
+            assertFalse(click.getBoolean("clicked"))
+            assertEquals("0", view.eval("pickClicks"))
+        }
+        checkStickerEvidence(before = "oldMedia.removeAttribute('data-message-id')") { assertFalse(it.verifiedReplacement) }
+        checkStickerEvidence(onPick = "createLocal(); oldMedia.dataset.messageId='current'") {
+            assertFalse(it.verifiedReplacement)
+        }
+        checkStickerEvidence(onPick = "", after = "createLocal(); showLocal(false); acceptLocal()") {
+            assertFalse(it.verifiedReplacement)
+        }
+        for (change in listOf("source=2", "createdAt=new Date(1)", "sender='303'", "toUserId='404'", "isFromMe=false")) {
+            checkStickerEvidence(onPick = "createLocal(); chat.lastMessage.$change; showLocal(false)") {
+                assertFalse(it.verifiedReplacement)
+            }
+        }
+        checkStickerEvidence(after = "acceptLocal(); document.querySelector('[data-message-id] img').src='other.png'") {
+            assertTrue(it.afterMultiset.isEmpty())
+        }
+    }
+
+    @Test fun syncedOrStaleOutgoingMessagesCannotSupplyNetGrowth() {
+        val add = "addBubble(); oldMedia.nextElementSibling.dataset.messageId='current';"
+        for (change in listOf("source=1", "source=3", "createdAt=new Date(1)")) {
+            checkStickerEvidence(
+                onPick = "createLocal(); chat.lastMessage.$change; $add",
+            ) { assertTrue(change, it.afterMultiset.isEmpty()) }
+        }
+        checkStickerEvidence(onPick = "createLocal(); $add", after = "acceptLocal(); chat.lastMessage.serverId='501'") {
+            assertTrue(it.afterMultiset.isEmpty())
+        }
+        checkStickerEvidence(onPick = "createLocal(); $add", after = "acceptLocal(); chat.lastMessage.source=1") {
+            assertEquals(mapOf("m1" to 2), it.afterMultiset)
+        }
+    }
+
+    @Test fun differentSameNameConversationCannotConfirmEvenWithGrowth() = runStickerFlow(
+        """
+            chat.id='0:1:101:303'; chat.toParticipantUserId='303';
+            createLocal(); addBubble(); oldMedia.nextElementSibling.dataset.messageId='other';
+        """,
+        JobStatus.UNKNOWN_REQUIRES_REVIEW,
+        expectedPublishClicks = 0,
+        expectedObservation = StickerObservation.SAMPLE_MISSING,
+        identified = true,
+    )
+
+    @Test fun rotatingMessageIdsCannotConfirmOneStableSignature() = runStickerFlow(
+        """
+            addBubble();
+            var sequence=0, bubble=oldMedia.nextElementSibling;
+            bubble.dataset.messageId='first';
+            setInterval(function() { bubble.dataset.messageId='next'+(++sequence); }, 100);
+        """,
+        JobStatus.UNKNOWN_REQUIRES_REVIEW,
+        expectedPublishClicks = 0,
+        expectedObservation = StickerObservation.UNSTABLE,
+    )
+
+    @Test fun unverifiedReplacementAlsoBlocksPublishingAnEmbeddedDraft() = runStickerFlow(
+        """addBubble(); oldMedia.remove(); draft.innerHTML='<img width="20" height="20" src="same.png">';""",
+        JobStatus.UNKNOWN_REQUIRES_REVIEW,
+        expectedPublishClicks = 0,
+        expectedObservation = StickerObservation.NO_GROWTH,
+        onPublish = "window.__flameNetEvents=[{t:Date.now(),path:'/v1/message/send',status:503}]",
+    )
+
+    @Test fun disappearingBubbleBeforeFirstPollCannotTurnIntoADraftPublish() = runStickerFlow(
+        """
+            addBubble(); oldMedia.nextElementSibling.remove();
+            draft.innerHTML='<img width="20" height="20" src="same.png">';
+        """,
+        JobStatus.UNKNOWN_REQUIRES_REVIEW,
+        expectedPublishClicks = 0,
+        expectedObservation = StickerObservation.NO_CANDIDATE,
+        onPublish = "window.__flameNetEvents=[{t:Date.now(),path:'/v1/message/send',status:503}]",
+    )
+
     @Test fun immediateIncomingRowLeavesNoOutgoingTailCandidate() = runStickerFlow(
         """
             addBubble();
@@ -352,27 +546,213 @@ class ChatLookupWebViewTest {
     )
 
     @Test fun stickerInsertedOnlyAsADraftCanBePublishedOnce() = runStickerFlow(
-        """draft.innerHTML='<img width="20" height="20" src="draft.png">';""",
+        """draft.innerHTML='<img width="20" height="20" src="same.png">';""",
         JobStatus.SUCCEEDED,
         expectedPublishClicks = 1,
     )
 
     @Test fun failedDraftPublishReportsOnlyTheSecondConfirmation() = runStickerFlow(
-        """draft.innerHTML='<img width="20" height="20" src="draft.png">';""",
+        """draft.innerHTML='<img width="20" height="20" src="same.png">';""",
         JobStatus.UNKNOWN_REQUIRES_REVIEW,
         expectedPublishClicks = 1,
         expectedObservation = StickerObservation.FAILURE_SIGNAL,
         onPublish = """window.__flameNetEvents=[{t:Date.now(),path:'/v1/message/send',status:503}];""",
     )
 
-    private fun runStickerFlow(
+    @Test fun expiredConfirmationWindowPreventsDraftPublish() = runStickerFlow(
+        """draft.innerHTML='<img width="20" height="20" src="same.png">';""",
+        JobStatus.UNKNOWN_REQUIRES_REVIEW,
+        expectedPublishClicks = 0,
+        expectedObservation = StickerObservation.NO_CANDIDATE,
+        canDispatchFallbackClick = { false },
+    )
+
+    @Test fun preexistingDraftWrongDraftImageAndCanvasNeverPublish() {
+        // 首击前已有草稿立即停止点击并转终态，零点击
+        fixture(stickerPage("addBubble()", identified = false)) { session ->
+            session.webView.eval("draft.innerText='未发出的草稿'")
+            val res = DouyinWebExecutor(context).sendStickerInSession(session, target, "测试表情")
+            assertEquals(JobStatus.FAILED_TERMINAL, res.jobStatus)
+            assertEquals("0", session.webView.eval("pickClicks + publishClicks"))
+        }
+        // 首击放入无关图片或 canvas 时，补点发布必须拒绝
+        runStickerFlow(
+            """draft.innerHTML='<img width="20" height="20" src="other.png">';""",
+            JobStatus.UNKNOWN_REQUIRES_REVIEW,
+            expectedPublishClicks = 0,
+            expectedObservation = StickerObservation.NO_CANDIDATE,
+        )
+        runStickerFlow(
+            """draft.innerHTML='<canvas width="20" height="20"></canvas>';""",
+            JobStatus.UNKNOWN_REQUIRES_REVIEW,
+            expectedPublishClicks = 0,
+            expectedObservation = StickerObservation.NO_CANDIDATE,
+        )
+    }
+
+    @Test fun serverIdSwitchBackReferenceAndModelFailureAlwaysVetoConfirmation() {
+        // P1-3: 同一 clientId 从正 serverId 502 变为另一正 serverId 503，即使后续稳定也整次锁死
+        checkStickerEvidence(
+            onPick = "createLocal(); showLocal(false)",
+            after = "acceptLocal()",
+        ) { assertTrue(it.verifiedReplacement) }
+
+        fixture(stickerPage("createLocal(); showLocal(false)")) { session ->
+            val view = session.webView
+            val baseline = view.eval(DouyinJsScripts.buildStickerBaselineJs(bundle, "fixture-self", "202", null, true))
+            assertEquals("m1", JSONObject(baseline).getJSONArray("signatures").getString(0))
+            val stamp = System.currentTimeMillis()
+            assertTrue(JSONObject(view.eval(DouyinJsScripts.buildClickStickerJs(bundle, "测试表情", clickWallMs = stamp))).getBoolean("clicked"))
+            view.eval("acceptLocal()")
+            val frame1 = SendConfirmer.stickerPollSample(ExecJson.parseObjectOrNull(view.eval(DouyinJsScripts.buildStickerPollJs(bundle, stamp))))
+            assertTrue(frame1.verifiedReplacement)
+            assertFalse(frame1.identityConflict)
+            // 切换为另一互斥正 serverId 503
+            view.eval("chat.lastMessage.serverId='503'; document.querySelector('[data-message-id]').dataset.messageId='503'")
+            val frame2 = SendConfirmer.stickerPollSample(ExecJson.parseObjectOrNull(view.eval(DouyinJsScripts.buildStickerPollJs(bundle, stamp))))
+            assertFalse(frame2.verifiedReplacement)
+            assertTrue(frame2.identityConflict)
+            assertTrue(frame2.afterMultiset.isEmpty())
+            // 即使再恢复到 502 也保持整次锁定
+            view.eval("chat.lastMessage.serverId='502'; document.querySelector('[data-message-id]').dataset.messageId='502'")
+            val frame3 = SendConfirmer.stickerPollSample(ExecJson.parseObjectOrNull(view.eval(DouyinJsScripts.buildStickerPollJs(bundle, stamp))))
+            assertFalse(frame3.verifiedReplacement)
+            assertTrue(frame3.identityConflict)
+        }
+
+        // 新 P1-2: chat 存在但缺少实时 peerUid（如仅缓存识别）时，无论错友或正友均在点击前拦截（零点击）
+        fixture(stickerPage("createLocal(); addBubble();", identified = true)) { session ->
+            val executor = DouyinWebExecutor(context)
+            session.identityStore.ingestIdentityJson(
+                """[{"sec_uid":"u1","uid":"202","remark_name":"甲"}]""",
+                fromCache = true,
+            )
+            assertEquals("fixture-self", executor.checkAuthAndIdentity(session, timeoutMs = 4_000L).selfUid)
+            // 1) 同名错友 999：零点击，终态
+            session.webView.eval("chat.id='0:1:101:999'; chat.toParticipantUserId='999';")
+            val wrongPeerRes = executor.sendStickerInSession(session, target, "测试表情")
+            assertEquals(JobStatus.FAILED_TERMINAL, wrongPeerRes.jobStatus)
+            assertEquals("0", session.webView.eval("pickClicks + publishClicks"))
+            // 2) 正确好友 202 但无实时 peerUid：同样在点击前拦截，不出现“先点击后必待核对”
+            session.webView.eval("chat.id='0:1:101:202'; chat.toParticipantUserId='202';")
+            val missingLiveRes = executor.sendStickerInSession(session, target, "测试表情")
+            assertEquals(JobStatus.FAILED_TERMINAL, missingLiveRes.jobStatus)
+            assertEquals("0", session.webView.eval("pickClicks + publishClicks"))
+        }
+
+        // 新 P1-2: 缺少 toParticipantUserId 但 chat.id 完整匹配实时身份时允许 exact 确认；
+        // 微任务异步创建 lastMessage：1->2 净增成功，1->1 替换保持待核对，source=1 跨端同步与 Date(NaN) 均拒绝
+        runStickerFlow(
+            onPick = """
+                Promise.resolve().then(function () {
+                  createLocal();
+                  addBubble();
+                  oldMedia.nextElementSibling.dataset.messageId = 'current';
+                  setTimeout(acceptLocal, 80);
+                });
+            """,
+            expected = JobStatus.SUCCEEDED,
+            expectedPublishClicks = 0,
+            identified = true,
+        )
+        runStickerFlow(
+            onPick = """
+                Promise.resolve().then(function () {
+                  createLocal();
+                  showLocal(true);
+                });
+            """,
+            expected = JobStatus.UNKNOWN_REQUIRES_REVIEW,
+            expectedPublishClicks = 0,
+            expectedObservation = StickerObservation.NO_GROWTH,
+            identified = true,
+        )
+        checkStickerEvidence(
+            before = "delete chat.toParticipantUserId;",
+            onPick = "createLocal(); showLocal(false);",
+            after = "acceptLocal();",
+        ) { assertTrue(it.verifiedReplacement) }
+        checkStickerEvidence(
+            onPick = "createLocal(); addBubble(); oldMedia.nextElementSibling.dataset.messageId='current';",
+            after = "acceptLocal(); chat.lastMessage.createdAt = new Date(NaN);",
+        ) {
+            assertTrue(it.identityConflict)
+            assertTrue(it.afterMultiset.isEmpty())
+        }
+        checkStickerEvidence(
+            onPick = "createLocal(); addBubble(); oldMedia.nextElementSibling.dataset.messageId='current';",
+            after = "acceptLocal(); chat.lastMessage.serverStatus=1;",
+        ) {
+            assertTrue(it.failureMarkerHit)
+            assertFalse(it.verifiedReplacement)
+            assertTrue(it.afterMultiset.isEmpty())
+        }
+    }
+
+    @Test fun stickerCategoryNeverClicksStickerItemsAndBlocksRetryAfterTabClick() =
+        fixture(stickerPage("addBubble()", identified = false)) { session ->
+            val executor = DouyinWebExecutor(context)
+            // 分类名与表情项同名但无真实分类标签控件时，只点一次表情，不双点
+            val sameNameRes = executor.sendStickerInSession(
+                session, target, stickerName = "测试表情", stickerCategory = "测试表情",
+            )
+            assertEquals(JobStatus.SUCCEEDED, sameNameRes.jobStatus)
+            assertEquals("1", session.webView.eval("pickClicks"))
+
+            // 存在真实分类 tab，但目标表情缺失时，因已点击面板控件，绝不返回 FAILED_RETRYABLE
+            session.webView.eval("""
+                pickClicks = 0;
+                document.querySelector('.componentsemojiemojiPanel').insertAdjacentHTML(
+                  'afterbegin',
+                  '<div role="tablist"><button role="tab" id="catTab" onclick="window.tabClicks=(window.tabClicks||0)+1">收藏</button></div>'
+                );
+            """)
+            val missAfterTab = executor.sendStickerInSession(
+                session, target, stickerName = "不存在的表情", stickerCategory = "收藏",
+            )
+            assertEquals(JobStatus.UNKNOWN_REQUIRES_REVIEW, missAfterTab.jobStatus)
+            assertEquals("1", session.webView.eval("window.tabClicks"))
+            assertEquals("0", session.webView.eval("pickClicks"))
+        }
+
+    @Test fun multiRowRecyclingPureDraftReplacementAndQueryParamUrlsSucceedSafely() {
+        // P1-6: 纯草稿首击 -> 补点发布绑定本地消息 -> 同款旧行回收确认成功
+        runStickerFlow(
+            onPick = """draft.innerHTML='<img width="20" height="20" src="same.png">';""",
+            expected = JobStatus.SUCCEEDED,
+            expectedPublishClicks = 1,
+            onPublish = "createLocal(); showLocal();",
+            identified = true,
+        )
+
+        // P2: 仅 CDN 查询参数不同时仍可规范化比对成功
+        checkStickerEvidence(
+            onPick = "createLocal(); showLocal(false); document.querySelector('[data-message-id] img').src='same.png?sig=v2';",
+            after = "acceptLocal()",
+        ) { assertTrue(it.verifiedReplacement) }
+
+        // P2-8: 引用回复子树中的 isFromMe 与 data-message-id 不得误认为本人消息
+        checkStickerEvidence(
+            onPick = """
+                createLocal();
+                var inbound = document.createElement('div');
+                inbound.className = 'messageMessageBoxmessageBox';
+                inbound.dataset.messageId = 'inbound-row';
+                inbound.innerHTML = '<div class="contentBox"><div class="quoteReply" data-message-id="current"><div class="contentBox isFromMe"><img width="20" height="20" src="same.png"></div></div><span>入站回复</span></div>';
+                oldMedia.after(inbound);
+            """,
+            after = "acceptLocal()",
+        ) {
+            assertFalse(it.verifiedReplacement)
+            assertTrue(it.afterMultiset.isEmpty())
+        }
+    }
+
+    private fun stickerPage(
         onPick: String,
-        expected: JobStatus,
-        expectedPublishClicks: Int,
-        expectedObservation: StickerObservation? = null,
         onPublish: String = "addBubble()",
-    ) = fixture(
-        header + """
+        identified: Boolean = true,
+    ) = header + """
             <div class="conversationConversationListwrapper">${row("甲")}</div>
             <div class="messageMessageBoxmessageBox" id="oldMedia">
                 <span class="sendFailed">历史失败</span>
@@ -381,6 +761,7 @@ class ChatLookupWebViewTest {
             <div data-slate-editor="true" contenteditable="true" id="draft" style="min-height:30px"></div>
             <div class="componentsemojiemojiPanel">
               <button class="emojiEmojiItememojiItem" id="pick">
+                <img width="20" height="20" src="same.png">
                 <span class="emojiEmojiItememojiItemDesc">测试表情</span>
               </button>
             </div>
@@ -395,14 +776,31 @@ class ChatLookupWebViewTest {
               }
               pick.onclick=function() { pickClicks++; $onPick };
             </script>
-        """,
-    ) { session ->
-        val result = DouyinWebExecutor(context).sendStickerInSession(session, target, "测试表情")
+        """ + if (identified) stickerIdentityFixture else ""
+
+    private fun runStickerFlow(
+        onPick: String,
+        expected: JobStatus,
+        expectedPublishClicks: Int,
+        expectedObservation: StickerObservation? = null,
+        onPublish: String = "addBubble()",
+        identified: Boolean = false,
+        canDispatchFallbackClick: (() -> Boolean)? = null,
+    ) = fixture(stickerPage(onPick, onPublish, identified)) { session ->
+        val executor = DouyinWebExecutor(context)
+        if (identified) {
+            session.identityStore.ingestIdentityJson("""[{"sec_uid":"u1","uid":"202","remark_name":"甲"}]""")
+            assertEquals("fixture-self", executor.checkAuthAndIdentity(session, timeoutMs = 4_000L).selfUid)
+            assertEquals("true", session.webView.eval("pick.querySelector('img').naturalWidth > 0"))
+        }
+        val result = executor.sendStickerInSession(
+            session, target, "测试表情", canDispatchFallbackClick = canDispatchFallbackClick,
+        )
+        assertEquals("1", session.webView.eval("pickClicks"))
+        assertEquals(expectedPublishClicks.toString(), session.webView.eval("publishClicks"))
         assertEquals(result.summaryDetail, expected, result.jobStatus)
         assertEquals(expectedObservation, result.stickerObservation)
         assertEquals(if (expected == JobStatus.SUCCEEDED) null else "unknown_outcome", result.attemptErrorCode("130"))
-        assertEquals("1", session.webView.eval("pickClicks"))
-        assertEquals(expectedPublishClicks.toString(), session.webView.eval("publishClicks"))
     }
 
     @Test fun searchRetriesOneResetAndOnlyOpensAnExactFullTitle() = fixture(

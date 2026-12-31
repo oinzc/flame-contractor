@@ -162,8 +162,32 @@ object DouyinJsScripts {
     """
 
     private const val SEND_CONFIRM_HELPERS_JS = """
+        function __flameIsInQuoteSubtree(el, stopAt) {
+          var quoteSel = '[class*="quote" i],[class*="reply" i],[class*="refer" i],[class*="replied" i],[class*="refmsg" i],[data-quote],[data-reply],blockquote';
+          for (var cur = el; cur && cur !== stopAt; cur = cur.parentElement) {
+            if (cur.nodeType === 1 && cur.matches && cur.matches(quoteSel)) return true;
+          }
+          return false;
+        }
         function __flameOwnContent(box, contentSelector) {
-          var contents = box.querySelectorAll(contentSelector);
+          if (!box) return null;
+          var boxCls = String(box.className || '');
+          if (box.getAttribute && box.getAttribute('data-is-from-me') === 'false') return null;
+          if (/isFromOther|isOther|incoming/i.test(boxCls) && boxCls.indexOf('isFromMe') === -1) return null;
+          var allContents = box.querySelectorAll(contentSelector);
+          var contents = [];
+          for (var t = 0; t < allContents.length; t++) {
+            var cand = allContents[t];
+            if (__flameIsInQuoteSubtree(cand, box)) continue;
+            var nested = false;
+            for (var p = cand.parentElement; p && p !== box; p = p.parentElement) {
+              if (p.matches && p.matches(contentSelector)) {
+                nested = true;
+                break;
+              }
+            }
+            if (!nested) contents.push(cand);
+          }
           var ownContent = null;
           for (var c = 0; c < contents.length; c++) {
             if (String(contents[c].className || '').indexOf('isFromMe') !== -1) {
@@ -197,8 +221,30 @@ object DouyinJsScripts {
             return el && __flameFirstNonEmptyLine(el.innerText || el.textContent);
           }
           function messageId(row) {
-            var msg = row.closest('[data-message-id]') || row.querySelector('[data-message-id]');
-            return msg && msg.getAttribute('data-message-id');
+            if (!row) return null;
+            var directId = row.getAttribute && row.getAttribute('data-message-id');
+            if (directId) return directId;
+            var ancestor = row.closest && row.closest('[data-message-id]');
+            if (ancestor) return ancestor.getAttribute('data-message-id');
+            var inner = row.querySelectorAll ? row.querySelectorAll('[data-message-id]') : [];
+            var found = null;
+            for (var i = 0; i < inner.length; i++) {
+              var node = inner[i];
+              if (__flameIsInQuoteSubtree(node, row)) continue;
+              var insideNestedBox = false;
+              for (var p = node.parentElement; p && p !== row; p = p.parentElement) {
+                if (p.matches && p.matches(boxSelector)) {
+                  insideNestedBox = true;
+                  break;
+                }
+              }
+              if (insideNestedBox) continue;
+              var val = node.getAttribute('data-message-id');
+              if (!val) continue;
+              if (found && found !== val) return null;
+              found = val;
+            }
+            return found;
           }
           var initial = header();
           var title = titleOf(initial);
@@ -217,6 +263,8 @@ object DouyinJsScripts {
           return {
             failures: new WeakSet(failures),
             rememberRows: rememberRows,
+            messageId: messageId,
+            knownId: function (id) { return ids.has(id); },
             sameChat: function () {
               var current = header();
               return headers.has(current) && titleOf(current) === title;
@@ -229,20 +277,30 @@ object DouyinJsScripts {
         }
         function __flameSendNetwork(since, includeUploads) {
           var state = { ok: false, pending: false, failed: false };
-          var events = window.__flameNetEvents;
-          if (!since || !Array.isArray(events)) return state;
-          for (var n = 0; n < events.length; n++) {
-            var ev = events[n];
-            if (!ev || typeof ev.t !== 'number' || ev.t < since) continue;
-            var host = String(ev.host || '').toLowerCase();
-            var path = String(ev.path || '').toLowerCase();
-            var send = path.indexOf('/message/send') !== -1;
-            var upload = includeUploads && ev.method !== 'GET' && (path.indexOf('/upload') !== -1 ||
-              host.indexOf('tos-') !== -1 || (host + path).indexOf('imagex') !== -1);
-            if (!send && !upload) continue;
-            if (typeof ev.status !== 'number' || ev.status === 0) state.pending = true;
-            else if (ev.status < 200 || ev.status >= 300) state.failed = true;
-            else if (send) state.ok = true;
+          if (!since) return state;
+          var sources = [];
+          if (Array.isArray(window.__flameNetEvents)) sources.push(window.__flameNetEvents);
+          if (Array.isArray(window.__flameSendEvents)) sources.push(window.__flameSendEvents);
+          var seen = typeof Set !== 'undefined' ? new Set() : null;
+          for (var s = 0; s < sources.length; s++) {
+            var events = sources[s];
+            for (var n = 0; n < events.length; n++) {
+              var ev = events[n];
+              if (!ev || typeof ev.t !== 'number' || ev.t < since) continue;
+              if (seen) {
+                if (seen.has(ev)) continue;
+                seen.add(ev);
+              }
+              var host = String(ev.host || '').toLowerCase();
+              var path = String(ev.path || '').toLowerCase();
+              var send = path.indexOf('/message/send') !== -1;
+              var upload = includeUploads && ev.method !== 'GET' && (path.indexOf('/upload') !== -1 ||
+                host.indexOf('tos-') !== -1 || (host + path).indexOf('imagex') !== -1);
+              if (!send && !upload) continue;
+              if (typeof ev.status !== 'number' || ev.status === 0) state.pending = true;
+              else if (ev.status < 200 || ev.status >= 300) state.failed = true;
+              else if (send) state.ok = true;
+            }
           }
           return state;
         }
@@ -566,11 +624,20 @@ object DouyinJsScripts {
                   return null;
                 }
 
+                function parseJsonPreservingLargeIds(txt) {
+                  if (typeof txt !== 'string' || !txt) return null;
+                  var safe = txt.replace(/"(?:\\.|[^"\\])*"|([:\[,]\s*)(-?\d{16,})(?=\s*[,}\]])/g, function (m, pre, num) {
+                    return num ? (pre + '"' + num + '"') : m;
+                  });
+                  return JSON.parse(safe);
+                }
+
                 function pickStr(obj, keys) {
                   for (var i = 0; i < keys.length; i++) {
                     var val = obj[keys[i]];
                     if (typeof val === 'string' && val.trim()) return val.trim();
-                    if (typeof val === 'number' && isFinite(val)) return String(val);
+                    if (typeof val === 'bigint') return val.toString();
+                    if (typeof val === 'number' && Number.isSafeInteger(val)) return String(val);
                   }
                   return null;
                 }
@@ -679,10 +746,34 @@ object DouyinJsScripts {
                 }
 
                 var NET_EVENTS_LIMIT = 40;
+                var SEND_EVENTS_LIMIT = 512;
                 var netEvents = window.__flameNetEvents;
                 if (!Array.isArray(netEvents)) {
                   netEvents = [];
                   window.__flameNetEvents = netEvents;
+                }
+                var sendEvents = window.__flameSendEvents;
+                if (!Array.isArray(sendEvents)) {
+                  sendEvents = [];
+                  window.__flameSendEvents = sendEvents;
+                }
+
+                function isSendOrUploadEntry(entry) {
+                  if (!entry) return false;
+                  var host = String(entry.host || '').toLowerCase();
+                  var path = String(entry.path || '').toLowerCase();
+                  if (path.indexOf('/message/send') !== -1) return true;
+                  return entry.method !== 'GET' && (path.indexOf('/upload') !== -1 ||
+                    host.indexOf('tos-') !== -1 || (host + path).indexOf('imagex') !== -1);
+                }
+
+                function notifyStickerNet(entry) {
+                  try {
+                    var sticker = window.__flameMediaBefore && window.__flameMediaBefore.sticker;
+                    if (sticker && typeof sticker.onNetEvent === 'function') {
+                      sticker.onNetEvent(entry);
+                    }
+                  } catch (_) {}
                 }
 
                 function sanitizeNetTarget(rawUrl) {
@@ -726,7 +817,22 @@ object DouyinJsScripts {
                   if (netEvents.length > NET_EVENTS_LIMIT) {
                     netEvents.splice(0, netEvents.length - NET_EVENTS_LIMIT);
                   }
+                  if (isSendOrUploadEntry(entry)) {
+                    sendEvents.push(entry);
+                    if (sendEvents.length > SEND_EVENTS_LIMIT) {
+                      sendEvents.splice(0, sendEvents.length - SEND_EVENTS_LIMIT);
+                    }
+                    notifyStickerNet(entry);
+                  }
                   return entry;
+                }
+
+                function recordNetStatus(entry, status) {
+                  if (!entry) return;
+                  entry.status = status;
+                  if (isSendOrUploadEntry(entry)) {
+                    notifyStickerNet(entry);
+                  }
                 }
 
                 if (typeof window.fetch === 'function') {
@@ -756,9 +862,9 @@ object DouyinJsScripts {
                     if (netEntry) {
                       try {
                         promise.then(function (resp) {
-                          try { netEntry.status = (resp && typeof resp.status === 'number') ? resp.status : -2; } catch (_) {}
+                          try { recordNetStatus(netEntry, (resp && typeof resp.status === 'number') ? resp.status : -2); } catch (_) {}
                         }).catch(function () {
-                          try { netEntry.status = -1; } catch (_) {}
+                          try { recordNetStatus(netEntry, -1); } catch (_) {}
                         });
                       } catch (_) {}
                     }
@@ -769,8 +875,8 @@ object DouyinJsScripts {
                             if (!resp || typeof resp.clone !== 'function') return;
                             var cloned = resp.clone();
                             if (idMatch) {
-                              cloned.json().then(function (data) {
-                                emitIdentityPayload(data);
+                              cloned.text().then(function (txt) {
+                                emitIdentityPayload(parseJsonPreservingLargeIds(txt));
                               }).catch(function () {});
                             } else if (protoMatch) {
                               cloned.arrayBuffer().then(function (buf) {
@@ -814,13 +920,13 @@ object DouyinJsScripts {
                       var netEntry = recordNetStart('xhr', this.__flameMethod || 'GET', rawUrl);
                       if (netEntry) {
                         this.addEventListener('load', function () {
-                          try { netEntry.status = typeof this.status === 'number' ? this.status : -2; } catch (_) {}
+                          try { recordNetStatus(netEntry, typeof this.status === 'number' ? this.status : -2); } catch (_) {}
                         });
                         this.addEventListener('error', function () {
-                          try { netEntry.status = -1; } catch (_) {}
+                          try { recordNetStatus(netEntry, -1); } catch (_) {}
                         });
                         this.addEventListener('abort', function () {
-                          try { netEntry.status = -3; } catch (_) {}
+                          try { recordNetStatus(netEntry, -3); } catch (_) {}
                         });
                       }
                       if ((idMatch || protoMatch || qrCodeMatch || qrStatusMatch) && !this.__flameBridgeHooked) {
@@ -841,10 +947,10 @@ object DouyinJsScripts {
                         this.addEventListener('load', function () {
                           try {
                             if (idMatch) {
-                              if (this.responseType === 'json' && this.response) {
+                              if ((!this.responseType || this.responseType === 'text') && typeof this.responseText === 'string' && this.responseText) {
+                                emitIdentityPayload(parseJsonPreservingLargeIds(this.responseText));
+                              } else if (this.responseType === 'json' && this.response) {
                                 emitIdentityPayload(this.response);
-                              } else if (typeof this.responseText === 'string' && this.responseText) {
-                                emitIdentityPayload(JSON.parse(this.responseText));
                               }
                             } else if (protoMatch) {
                               if (this.response instanceof ArrayBuffer) {
@@ -930,8 +1036,9 @@ object DouyinJsScripts {
                 try { json = JSON.stringify(safePayload); } catch (_) {}
                 try {
                   const bridge = window[BRIDGE_NAME];
-                  if (bridge && typeof bridge.onIdentityRecords === 'function' && safePayload.users.length > 0) {
-                    bridge.onIdentityRecords(JSON.stringify(safePayload.users));
+                  // IndexedDB 为本地缓存来源，绝不调用实时通道 onIdentityRecords。
+                  if (bridge && typeof bridge.onCachedIdentityRecords === 'function' && safePayload.users.length > 0) {
+                    bridge.onCachedIdentityRecords(JSON.stringify(safePayload.users));
                   }
                   if (bridge && typeof bridge.onGroupRecords === 'function' && safePayload.groups.length > 0) {
                     bridge.onGroupRecords(JSON.stringify(safePayload.groups));
@@ -952,8 +1059,8 @@ object DouyinJsScripts {
                 for (let i = 0; i < keys.length; i++) {
                   const val = v[keys[i]];
                   if (typeof val === 'string' && val.trim()) return val.trim();
-                  if (typeof val === 'number' && isFinite(val)) return String(val);
                   if (typeof val === 'bigint') return val.toString();
+                  if (typeof val === 'number' && Number.isSafeInteger(val)) return String(val);
                   if (val && typeof val === 'object' && typeof val.toString === 'function') {
                     try {
                       const s = String(val.toString()).trim();
@@ -999,7 +1106,10 @@ object DouyinJsScripts {
                 const trimmed = raw.trim();
                 if (trimmed.length < 2 || trimmed.length > 16384 || trimmed.charAt(0) !== '{') return null;
                 try {
-                  const parsed = JSON.parse(trimmed);
+                  const safe = trimmed.replace(/"(?:\\.|[^"\\])*"|([:\[,]\s*)(-?\d{16,})(?=\s*[,}\]])/g, function (m, pre, num) {
+                    return num ? (pre + '"' + num + '"') : m;
+                  });
+                  const parsed = JSON.parse(safe);
                   return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
                 } catch (_) {
                   return null;
@@ -1237,8 +1347,8 @@ object DouyinJsScripts {
                     const seenGroups = Object.create(null);
                     chunks.forEach(function (chunk) {
                       (chunk.users || []).forEach(function (u) {
-                        const uk = (u.sec_uid || u.uid || '') + '|' + (u.remark_name || '') + '|' + (u.nickname || '');
-                        if (uk && !seenUsers[uk]) {
+                        const uk = (u.sec_uid || '') + '|' + (u.uid || '') + '|' + (u.remark_name || '') + '|' + (u.nickname || '');
+                        if ((u.sec_uid || u.uid) && !seenUsers[uk]) {
                           seenUsers[uk] = true;
                           mergedUsers.push(u);
                         }
@@ -1398,7 +1508,10 @@ object DouyinJsScripts {
               try {
                 var rawUser = localStorage.getItem('user_info');
                 if (rawUser) {
-                  var parsed = JSON.parse(rawUser);
+                  var safeRawUser = rawUser.replace(/"(?:\\.|[^"\\])*"|([:\[,]\s*)(-?\d{16,})(?=\s*[,}\]])/g, function (m, pre, num) {
+                    return num ? (pre + '"' + num + '"') : m;
+                  });
+                  var parsed = JSON.parse(safeRawUser);
                   if (parsed && typeof parsed === 'object') {
                     hasLocalStorageUserInfo = true;
                     var uidCandidates = [
@@ -1418,7 +1531,7 @@ object DouyinJsScripts {
                         selfUid = candidate.trim();
                         break;
                       }
-                      if (typeof candidate === 'number' && isFinite(candidate)) {
+                      if (typeof candidate === 'number' && Number.isSafeInteger(candidate)) {
                         selfUid = String(candidate);
                         break;
                       }
@@ -3125,10 +3238,12 @@ object DouyinJsScripts {
               }
               var raw = String(hit.el.innerText || hit.el.textContent || '');
               var stripped = raw.replace(/[\s\u200B\u200C\u200D\uFEFF]+/g, '');
+              var hasEmbedded = !!hit.el.querySelector('img, [data-slate-void="true"], canvas, video, iframe, audio');
               return {
                 editorFound: true,
                 editorVisible: true,
-                empty: stripped.length === 0,
+                empty: stripped.length === 0 && !hasEmbedded,
+                hasEmbedded: hasEmbedded,
                 strippedLength: stripped.length
               };
             })();
@@ -3136,22 +3251,29 @@ object DouyinJsScripts {
     }
 
     /** 仅当可见编辑器存在且确实包含待发送文本或嵌入式表情节点（img / slate-void）时返回 hasDraft=true。 */
-    fun buildInspectPendingStickerDraftJs(bundle: SelectorBundle): String {
+    fun buildInspectPendingStickerDraftJs(
+        bundle: SelectorBundle,
+        requireStickerMatch: Boolean = false,
+    ): String {
         val selectorsLit = jsStringArrayLiteral(editorSelectors(bundle))
         return """
             (function () {
               $DOM_HELPERS_JS
               var hit = __flameFirstVisible($selectorsLit);
               if (!hit || !hit.el) {
-                return { editorFound: false, hasDraft: false };
+                return { editorFound: false, hasDraft: false, hasEmbedded: false, canPublish: false };
               }
               var raw = String(hit.el.innerText || hit.el.textContent || '');
               var stripped = raw.replace(/[\s\u200B\u200C\u200D\uFEFF]+/g, '');
-              var hasEmbedded = !!hit.el.querySelector('img, [data-slate-void="true"], canvas');
+              var hasEmbedded = !!hit.el.querySelector('img, [data-slate-void="true"], canvas, video, iframe, audio');
+              var canPublish = $requireStickerMatch
+                ? !!(window.__flameMediaBefore && window.__flameMediaBefore.sticker && window.__flameMediaBefore.sticker.canPublish())
+                : false;
               return {
                 editorFound: true,
                 hasDraft: stripped.length > 0 || hasEmbedded,
-                hasEmbedded: hasEmbedded && stripped.length === 0
+                hasEmbedded: hasEmbedded && stripped.length === 0,
+                canPublish: canPublish
               };
             })();
         """.trimIndent()
@@ -3169,7 +3291,8 @@ object DouyinJsScripts {
               }
               var editor = hit.el;
               var existing = String(editor.innerText || editor.textContent || '').replace(/[\s\u200B\u200C\u200D\uFEFF]+/g, '');
-              if (existing.length > 0) {
+              var hasEmbedded = !!editor.querySelector('img, [data-slate-void="true"], canvas, video, iframe, audio');
+              if (existing.length > 0 || hasEmbedded) {
                 return { ok: false, reason: 'editor_not_empty' };
               }
 
@@ -3256,9 +3379,27 @@ object DouyinJsScripts {
         mediaBefore.rememberRows();
     """
 
-    fun buildClickSendButtonJs(bundle: SelectorBundle, expectedText: String? = null): String {
+    fun buildClickSendButtonJs(
+        bundle: SelectorBundle,
+        expectedText: String? = null,
+        stickerClickWallMs: Long = 0L,
+        publishWallMs: Long = 0L,
+    ): String {
         val sendButtonsLit = jsStringArrayLiteral(bundle.sendButtons)
-        val clickGuard = if (expectedText == null) MEDIA_CLICK_GUARD_JS else {
+        val effectivePublishWallMs = if (publishWallMs > 0L) publishWallMs else stickerClickWallMs
+        val clickGuard = if (expectedText == null) {
+            """
+                var mediaBefore = window.__flameMediaBefore;
+                if (!mediaBefore || !mediaBefore.sameChat()) {
+                  return { clicked: false, dispatchedAnyClick: false, reason: 'conversation_changed' };
+                }
+                if (!mediaBefore.sticker || !mediaBefore.sticker.matchesFirstClick($stickerClickWallMs) ||
+                    !mediaBefore.sticker.canPublish()) {
+                  return { clicked: false, dispatchedAnyClick: false, reason: 'sticker_activity' };
+                }
+                mediaBefore.sticker.beginPublish($effectivePublishWallMs);
+            """.trimIndent()
+        } else {
             val editorSelectorsLit = jsStringArrayLiteral(editorSelectors(bundle))
             val expectedLit = jsStringLiteral(stripBlankAndZeroWidth(expectedText))
             """
@@ -3266,28 +3407,35 @@ object DouyinJsScripts {
                 var editor = __flameFirstVisible($editorSelectorsLit);
                 if (!before || !before.sameChat() || !editor || !before.editor.has(editor.el) ||
                     !__flameIsEffectivelyVisible(editor.el) ||
+                    !!editor.el.querySelector('img, [data-slate-void="true"], canvas, video, iframe, audio') ||
                     String(editor.el.innerText || '').replace(/[\s\u200B\u200C\u200D\uFEFF]+/g, '') !== $expectedLit) {
-                  return { clicked: false, reason: 'text_changed' };
+                  return { clicked: false, dispatchedAnyClick: false, reason: 'text_changed' };
                 }
                 // 落库期间可能补入历史消息，点击前一并标记为已有行。
                 before.rememberRows();
                 before.clickedAt = Date.now();
             """.trimIndent()
         }
+        val postDispatch = if (expectedText == null) {
+            "mediaBefore.sticker.captureLocal();"
+        } else {
+            ""
+        }
         return """
             (function () {
               $DOM_HELPERS_JS
               var sendHit = __flameFirstVisible($sendButtonsLit);
               if (!sendHit || !__flameIsEffectivelyVisible(sendHit.el)) {
-                return { clicked: false, reason: 'send_button_not_visible' };
+                return { clicked: false, dispatchedAnyClick: false, reason: 'send_button_not_visible' };
               }
               var btn = sendHit.el;
               if (btn.disabled || btn.getAttribute('aria-disabled') === 'true') {
-                return { clicked: false, reason: 'send_button_disabled' };
+                return { clicked: false, dispatchedAnyClick: false, reason: 'send_button_disabled' };
               }
               $clickGuard
               __flameDispatchClick(btn);
-              return { clicked: true, selector: sendHit.selector };
+              $postDispatch
+              return { clicked: true, dispatchedAnyClick: true, selector: sendHit.selector };
             })();
         """.trimIndent()
     }
@@ -3358,6 +3506,45 @@ object DouyinJsScripts {
         bundle: SelectorBundle,
         netSinceEpochMs: Long = 0L,
         captureBaseline: Boolean = false,
+    ): String = buildMediaSampleJs(bundle, netSinceEpochMs, captureBaseline)
+
+    internal fun buildStickerBaselineJs(
+        bundle: SelectorBundle,
+        selfUid: String?,
+        peerUid: String?,
+        groupId: String?,
+        historySettled: Boolean = true,
+        targetType: String? = when {
+            groupId != null -> "group"
+            peerUid != null -> "friend"
+            else -> null
+        },
+        peerConflict: Boolean = false,
+        cachedPeerUid: String? = null,
+        foreignPeerUids: Collection<String> = emptyList(),
+    ): String = buildMediaSampleJs(
+        bundle, 0L, captureBaseline = true,
+        stickerSetup = stickerEvidenceJs(
+            bundle = bundle,
+            selfUid = selfUid,
+            peerUid = peerUid,
+            groupId = groupId,
+            historySettled = historySettled,
+            targetType = targetType,
+            peerConflict = peerConflict,
+            cachedPeerUid = cachedPeerUid,
+            foreignPeerUids = foreignPeerUids,
+        ),
+    )
+
+    internal fun buildStickerPollJs(bundle: SelectorBundle, clickWallMs: Long): String =
+        buildMediaSampleJs(bundle, clickWallMs, captureBaseline = false, stickerSetup = "")
+
+    private fun buildMediaSampleJs(
+        bundle: SelectorBundle,
+        netSinceEpochMs: Long,
+        captureBaseline: Boolean,
+        stickerSetup: String? = null,
     ): String {
         val failureMarkersLit = jsStringArrayLiteral(bundle.sendFailureMarkers)
         val boxesLit = jsStringLiteral(bundle.mediaMessageBoxes)
@@ -3406,10 +3593,13 @@ object DouyinJsScripts {
               var netSince = $netSinceEpochMs;
               var boxes = document.querySelectorAll($boxesLit);
               if ($captureBaseline) {
+                if (window.__flameMediaBefore && window.__flameMediaBefore.sticker) window.__flameMediaBefore.sticker.dispose();
                 window.__flameMediaBefore = __flameCaptureRows($boxesLit, ${jsStringLiteral(bundle.rightTitle)}, failures, modalVisible);
                 if (!window.__flameMediaBefore) return null;
               }
               var before = window.__flameMediaBefore;
+              if (${stickerSetup != null} && netSince > 0 &&
+                  (!before || !before.sticker || !before.sticker.matchesClick(netSince))) return null;
               if (netSince > 0 && (!before || !before.sameChat())) return null;
               var visible = Array.from(boxes).filter(__flameIsEffectivelyVisible);
               var tail = visible[visible.length - 1];
@@ -3438,6 +3628,7 @@ object DouyinJsScripts {
                 var settledLocalNonAvatar = [];
                 var tempPreviewNonAvatar = [];
                 for (var k = 0; k < imgs.length; k++) {
+                  if (__flameIsInQuoteSubtree(imgs[k], ownContent)) continue;
                   var rawSrc = String(imgs[k].getAttribute('src') || imgs[k].currentSrc || imgs[k].src || '').trim();
                   if (!rawSrc) {
                     pendingImgCount++;
@@ -3469,7 +3660,7 @@ object DouyinJsScripts {
                 record(tempPreviewSignatures, tempPreviewNonAvatar, box);
               }
               var network = __flameSendNetwork(netSince, true);
-              return {
+              var result = {
                 failureMarkerHit: netSince > 0 ? __flameNewFailure(before, failures) : failures.length > 0,
                 modalVisible: modalVisible,
                 hasSendingIndicator: hasSendingIndicator,
@@ -3485,6 +3676,8 @@ object DouyinJsScripts {
                 uploadOrSendFailed: network.failed,
                 sanitizedImgSummary: sanitizedImgSummary
               };
+              ${stickerSetup.orEmpty()}
+              return ${stickerSetup != null} ? before.sticker.sample(result, tail, netSince) : result;
             })();
         """.trimIndent()
     }
@@ -3518,12 +3711,73 @@ object DouyinJsScripts {
         """.trimIndent()
     }
 
+    private const val STICKER_CATEGORY_HELPER_JS = """
+        function __flameFindStickerCategoryControl(panel, category, itemSelector, itemNameSelector) {
+          if (!panel || !category) return null;
+          var catSelector = '[role="tab"], [role="tablist"] button, [role="tablist"] [role="button"], [data-tab], [data-category], [class*="tab" i], [class*="category" i]';
+          var candidates = panel.querySelectorAll(catSelector);
+          var matches = [];
+          for (var i = 0; i < candidates.length; i++) {
+            var node = candidates[i];
+            if (!__flameIsEffectivelyVisible(node)) continue;
+            if (node.getAttribute && node.getAttribute('role') === 'tablist') continue;
+            if (node.matches && (node.matches(itemSelector) || node.matches(itemNameSelector))) continue;
+            if (node.closest && (node.closest(itemSelector) || node.closest(itemNameSelector))) continue;
+            if (node.querySelector && (node.querySelector(itemSelector) || node.querySelector(itemNameSelector))) continue;
+            var text = String(node.innerText || node.textContent || '').trim();
+            var aria = String((node.getAttribute && node.getAttribute('aria-label')) || '').trim();
+            var title = String((node.getAttribute && node.getAttribute('title')) || '').trim();
+            if (text === category || aria === category || title === category) {
+              matches.push(node);
+            }
+          }
+          var leafMatches = matches.filter(function (el) {
+            return !matches.some(function (other) { return other !== el && el.contains(other); });
+          });
+          return leafMatches.length === 1 ? leafMatches[0] : null;
+        }
+    """
+
+    internal fun buildSwitchStickerCategoryJs(
+        bundle: SelectorBundle,
+        stickerCategory: String,
+    ): String {
+        val panelsLit = jsStringArrayLiteral(bundle.stickerPanels)
+        val itemLit = jsStringLiteral(bundle.stickerItem)
+        val itemNameLit = jsStringLiteral(bundle.stickerItemName)
+        val categoryLit = jsStringLiteral(stickerCategory.trim())
+        return """
+            (function () {
+              $DOM_HELPERS_JS
+              $STICKER_CATEGORY_HELPER_JS
+              var mediaBefore = window.__flameMediaBefore;
+              if (!mediaBefore || !mediaBefore.sameChat() || !mediaBefore.sticker || !mediaBefore.sticker.canBegin()) {
+                var guardReason = (mediaBefore && mediaBefore.sticker && typeof mediaBefore.sticker.canBeginReason === 'function')
+                  ? mediaBefore.sticker.canBeginReason()
+                  : 'conversation_changed';
+                return { clicked: false, dispatchedAnyClick: false, reason: guardReason || 'conversation_changed' };
+              }
+              var panelHit = __flameFirstVisible($panelsLit);
+              if (!panelHit || !panelHit.el) {
+                return { clicked: false, dispatchedAnyClick: false, reason: 'panel_not_found' };
+              }
+              var tab = __flameFindStickerCategoryControl(panelHit.el, $categoryLit, $itemLit, $itemNameLit);
+              if (!tab) {
+                return { clicked: false, dispatchedAnyClick: false, reason: 'category_not_found' };
+              }
+              __flameDispatchClick(tab);
+              return { clicked: true, dispatchedAnyClick: true };
+            })();
+        """.trimIndent()
+    }
+
     fun buildClickStickerJs(
         bundle: SelectorBundle,
         stickerName: String,
         stickerLabel: String? = null,
         stickerCategory: String? = null,
         fallbackIndex: Int? = null,
+        clickWallMs: Long,
     ): String {
         val targetDisplay = stickerLabel?.takeIf { it.isNotBlank() } ?: stickerName
         val panelsLit = jsStringArrayLiteral(bundle.stickerPanels)
@@ -3535,24 +3789,47 @@ object DouyinJsScripts {
         return """
             (function () {
               $DOM_HELPERS_JS
+              $STICKER_CATEGORY_HELPER_JS
+              var dispatchedAnyClick = false;
+              var mediaBefore = window.__flameMediaBefore;
+              if (!mediaBefore || !mediaBefore.sameChat()) {
+                return { clicked: false, dispatchedAnyClick: false, reason: 'conversation_changed' };
+              }
+              if (!mediaBefore.sticker || $clickWallMs <= 0 || !mediaBefore.sticker.canBegin()) {
+                var guardReason = (mediaBefore.sticker && typeof mediaBefore.sticker.canBeginReason === 'function')
+                  ? mediaBefore.sticker.canBeginReason()
+                  : 'conversation_changed';
+                return { clicked: false, dispatchedAnyClick: false, reason: guardReason || 'conversation_changed' };
+              }
               var panelHit = __flameFirstVisible($panelsLit);
               if (!panelHit || !panelHit.el) {
-                return { clicked: false, reason: 'panel_not_found' };
+                return { clicked: false, dispatchedAnyClick: false, reason: 'panel_not_found' };
               }
               var panel = panelHit.el;
               var category = $categoryLit;
               if (category) {
-                var catCandidates = panel.querySelectorAll('button, [role="tab"], div, span');
-                for (var c = 0; c < catCandidates.length; c++) {
-                  var node = catCandidates[c];
-                  if (String(node.textContent || '').trim() === category && __flameIsVisible(node)) {
-                    __flameDispatchClick(node);
-                    break;
+                var catControl = __flameFindStickerCategoryControl(panel, category, $itemLit, $itemNameLit);
+                if (catControl) {
+                  __flameDispatchClick(catControl);
+                  dispatchedAnyClick = true;
+                  var refreshedPanel = __flameFirstVisible($panelsLit);
+                  if (!refreshedPanel || !refreshedPanel.el) {
+                    return { clicked: false, dispatchedAnyClick: true, reason: 'panel_not_found' };
+                  }
+                  panel = refreshedPanel.el;
+                  if (!mediaBefore.sameChat() || !mediaBefore.sticker.canBegin()) {
+                    return { clicked: false, dispatchedAnyClick: true, reason: 'conversation_changed' };
                   }
                 }
               }
 
-              $MEDIA_CLICK_GUARD_JS
+              mediaBefore.rememberRows();
+              function dispatchSticker(target, item) {
+                mediaBefore.sticker.begin(item, $clickWallMs);
+                dispatchedAnyClick = true;
+                __flameDispatchClick(target);
+                mediaBefore.sticker.captureLocal();
+              }
               var targetName = $targetLit;
               var items = panel.querySelectorAll($itemLit);
               for (var i = 0; i < items.length; i++) {
@@ -3562,9 +3839,10 @@ object DouyinJsScripts {
                 var descText = desc ? String(desc.innerText || desc.textContent || '').trim() : '';
                 if (descText === targetName || descText === '[' + targetName + ']') {
                   var clickTarget = __flameResolveClickTarget(item, true);
-                  __flameDispatchClick(clickTarget);
+                  dispatchSticker(clickTarget, item);
                   return {
                     clicked: true,
+                    dispatchedAnyClick: true,
                     method: 'item_name',
                     targetTag: String((clickTarget && clickTarget.tagName) || '')
                   };
@@ -3575,14 +3853,16 @@ object DouyinJsScripts {
               for (var a = 0; a < attrNodes.length; a++) {
                 var an = attrNodes[a];
                 if (!__flameIsVisible(an)) continue;
+                if (an.closest && an.closest('[role="tab"], [role="tablist"]')) continue;
                 var aria = String(an.getAttribute('aria-label') || '').trim();
                 var title = String(an.getAttribute('title') || '').trim();
                 var alt = String(an.getAttribute('alt') || '').trim();
                 if (aria === targetName || title === targetName || alt === targetName) {
                   var attrTarget = __flameResolveClickTarget(an, true);
-                  __flameDispatchClick(attrTarget);
+                  dispatchSticker(attrTarget, an.closest($itemLit) || an);
                   return {
                     clicked: true,
+                    dispatchedAnyClick: true,
                     method: 'attr_match',
                     targetTag: String((attrTarget && attrTarget.tagName) || '')
                   };
@@ -3591,19 +3871,23 @@ object DouyinJsScripts {
 
               var fallbackIdx = $fallbackLit;
               if (fallbackIdx !== null) {
-                var slots = panel.querySelectorAll('[role="button"], img, [aria-label], [title]');
+                var slots = Array.from(panel.querySelectorAll('[role="button"], img, [aria-label], [title]')).filter(function (s) {
+                  return __flameIsVisible(s) && !(s.closest && s.closest('[role="tab"], [role="tablist"]'));
+                });
                 if (fallbackIdx >= 0 && fallbackIdx < slots.length) {
-                  var slotTarget = __flameResolveClickTarget(slots[fallbackIdx], true);
-                  __flameDispatchClick(slotTarget);
+                  var slotNode = slots[fallbackIdx];
+                  var slotTarget = __flameResolveClickTarget(slotNode, true);
+                  dispatchSticker(slotTarget, (slotNode.closest && slotNode.closest($itemLit)) || slotNode);
                   return {
                     clicked: true,
+                    dispatchedAnyClick: true,
                     method: 'fallback_index',
                     targetTag: String((slotTarget && slotTarget.tagName) || '')
                   };
                 }
               }
 
-              return { clicked: false, reason: 'sticker_not_found' };
+              return { clicked: false, dispatchedAnyClick: dispatchedAnyClick, reason: 'sticker_not_found' };
             })();
         """.trimIndent()
     }
@@ -3613,6 +3897,10 @@ object DouyinJsScripts {
         return """
             (function () {
               $DOM_HELPERS_JS
+              if (window.__flameMediaBefore && window.__flameMediaBefore.sticker) {
+                window.__flameMediaBefore.sticker.dispose();
+                delete window.__flameMediaBefore;
+              }
               var escOpts = { key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true, cancelable: true };
               try {
                 (document.activeElement || document.body || document).dispatchEvent(new KeyboardEvent('keydown', escOpts));

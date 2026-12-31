@@ -70,10 +70,73 @@ class DouyinJsScriptsTest {
 
         assertTrue(script.contains("stores.forEach"))
         assertTrue(script.contains("ev.target.result"))
+        assertTrue(script.contains("onCachedIdentityRecords"))
+        assertFalse(script.contains("bridge.onIdentityRecords"))
         assertTrue(script.contains("onGroupRecords"))
         assertTrue(script.contains("inspectNodeForGroup"))
+        assertTrue(script.contains("(u.sec_uid || '') + '|' + (u.uid || '')"))
         assertFalse(script.contains("var allReq"))
         assertFalse(Regex("""for\s*\(\s*var\b""").containsMatchIn(script))
+    }
+
+    @Test
+    fun stickerCategoryAndEvidenceScriptsEnforceGuardsUrlNormalizationAndSendEventLatch() {
+        val bundle = SelectorBundle.defaults()
+        val docStartJs = DouyinJsScripts.buildIdentityCaptureDocumentStartJs()
+        assertTrue(docStartJs.contains("__flameSendEvents"))
+        assertTrue(docStartJs.contains("parseJsonPreservingLargeIds"))
+        assertTrue(docStartJs.contains("Number.isSafeInteger"))
+        assertTrue(docStartJs.contains("sticker.onNetEvent"))
+        assertTrue(
+            docStartJs.contains("(!this.responseType || this.responseType === 'text') && typeof this.responseText === 'string' && this.responseText"),
+        )
+        assertTrue(docStartJs.contains("else if (this.responseType === 'json' && this.response)"))
+
+        val switchJs = DouyinJsScripts.buildSwitchStickerCategoryJs(bundle, "收藏")
+        assertTrue(switchJs.contains("__flameFindStickerCategoryControl"))
+        assertTrue(switchJs.contains("mediaBefore.sameChat()"))
+        assertTrue(switchJs.contains("mediaBefore.sticker.canBegin()"))
+        assertTrue(switchJs.contains("dispatchedAnyClick"))
+
+        val clickJs = DouyinJsScripts.buildClickStickerJs(
+            bundle = bundle,
+            stickerName = "比心",
+            stickerCategory = "收藏",
+            fallbackIndex = 0,
+            clickWallMs = 1234L,
+        )
+        assertTrue(clickJs.indexOf("mediaBefore.sameChat()") < clickJs.indexOf("var catControl = __flameFindStickerCategoryControl(panel"))
+        assertFalse(clickJs.contains("dispatchSticker(slotTarget, null)"))
+
+        val baselineJs = DouyinJsScripts.buildStickerBaselineJs(
+            bundle = bundle,
+            selfUid = "101",
+            peerUid = "202",
+            groupId = null,
+            historySettled = true,
+            targetType = "friend",
+            peerConflict = false,
+            cachedPeerUid = "202",
+            foreignPeerUids = listOf("999"),
+        )
+        assertTrue(baselineJs.contains("isCurrentFiber"))
+        assertTrue(baselineJs.contains("normalizeImageUrl"))
+        assertTrue(baselineJs.contains("lockedServerId"))
+        assertTrue(baselineJs.contains("beginPublish"))
+        assertTrue(baselineJs.contains("__flameIsInQuoteSubtree"))
+        assertTrue(baselineJs.contains("verifiedModelGrowth"))
+        assertTrue(baselineJs.contains("modelPresent"))
+        assertTrue(baselineJs.contains("Number.isNaN"))
+        assertTrue(baselineJs.contains("foreignPeerSet"))
+
+        val publishJs = DouyinJsScripts.buildClickSendButtonJs(
+            bundle = bundle,
+            stickerClickWallMs = 1000L,
+            publishWallMs = 2000L,
+        )
+        assertTrue(publishJs.contains("matchesFirstClick(1000)"))
+        assertTrue(publishJs.contains("beginPublish(2000)"))
+        assertTrue(publishJs.contains("captureLocal()"))
     }
 
     @Test
@@ -651,6 +714,7 @@ class DouyinJsScriptsTest {
         val script = DouyinJsScripts.buildClickStickerJs(
             bundle = bundle,
             stickerName = "比心",
+            clickWallMs = 1234L,
         )
 
         assertTrue(script.contains("__flameResolveClickTarget"))
