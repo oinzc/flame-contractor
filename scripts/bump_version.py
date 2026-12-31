@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
 import json
 from pathlib import Path
 import re
@@ -394,6 +395,28 @@ def _website_versions(
     return versions, text
 
 
+_WORKER = "website/worker/release.ts"
+_PUBLISHED_AT = {
+    _WORKER: re.compile(r"""(?m)^(export const BASELINE_PUBLISHED_AT\s*=\s*['"])([^'"]+)['"]"""),
+    "website/src/release.ts": re.compile(
+        r"""(?m)^([ \t]+publishedAt:\s*['"])([^'"]+)['"]"""
+    ),
+}
+_UTC_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
+
+
+def _website_date(rel: str, text: str, replacement: str | None = None) -> tuple[str, str]:
+    span = (0, len(text))
+    if rel != _WORKER:
+        header = re.search(r"(?ms)^export const DEFAULT_RELEASE\b[^\r\n]*=\s*\{(.*?)^[ \t]+assets:", text)
+        if header is None:
+            raise ValueError(f"{rel} 中缺少 DEFAULT_RELEASE 的发布时间")
+        span = header.span(1)
+    old, updated = _replace_single_in_span(text, span, _PUBLISHED_AT[rel], rel + " 发布时间", replacement)
+    datetime.strptime(old, _UTC_FORMAT)
+    return old, updated
+
+
 def read_repo_versions(repo_root: Path) -> dict[str, str]:
     """读取仓库客户端、服务端与官网的版本声明。"""
     versions: dict[str, str] = {}
@@ -415,6 +438,9 @@ def read_repo_versions(repo_root: Path) -> dict[str, str]:
 def check_repo_versions(repo_root: Path, tag: str | None = None) -> str:
     """校验全仓库版本声明完全一致；如提供 Git tag，一并校验与 tag 对齐。"""
     versions = read_repo_versions(repo_root)
+    dates = {_website_date(rel, _read_utf8_exact(repo_root / rel))[0] for rel in _PUBLISHED_AT}
+    if len(dates) != 1:
+        raise ValueError("官网 Worker 与首屏的回退发布时间不一致")
     for key, val in versions.items():
         try:
             validate_semver(val)
@@ -443,11 +469,19 @@ def bump_repo_versions(repo_root: Path, new_version: str) -> list[Path]:
     """验证全部目标文件后同步至指定版本号。"""
     validate_semver(new_version)
     planned_writes: list[tuple[Path, bytes]] = []
+    published_at = None
 
     for target in _REGEX_TARGETS:
         path = repo_root / target.rel_path
         text = _read_utf8_exact(path)
-        _, updated = target.process(text, new_version)
+        previous, updated = target.process(text, new_version)
+        if target.rel_path == _WORKER:
+            # 仅切换版本时生成一次 UTC 回退时间。重复 --set 时保留原值。
+            now = datetime.now(timezone.utc).strftime(_UTC_FORMAT)
+            previous_date, updated = _website_date(
+                _WORKER, updated, now if previous[_WORKER] != new_version else None
+            )
+            published_at = now if previous[_WORKER] != new_version else previous_date
         planned_writes.append((path, updated.encode("utf-8")))
 
     for rel_path, json_paths in _JSON_TARGETS:
@@ -460,11 +494,15 @@ def bump_repo_versions(repo_root: Path, new_version: str) -> list[Path]:
         path = repo_root / rel_path
         text = _read_utf8_exact(path)
         _, updated = _website_versions(text, rel_path, new_version)
+        if rel_path in _PUBLISHED_AT:
+            _, updated = _website_date(rel_path, updated, published_at)
         planned_writes.append((path, updated.encode("utf-8")))
 
     # 所有解析与新内容生成全部成功后才落盘，避免部分写入污染工作区。
     written: list[Path] = []
     for path, content_bytes in planned_writes:
+        if path.read_bytes() == content_bytes:
+            continue
         path.write_bytes(content_bytes)
         written.append(path)
     return written
