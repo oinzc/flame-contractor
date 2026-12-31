@@ -3,8 +3,7 @@ package io.github.oinzc.flamecontractor.ui.today
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
-import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -13,7 +12,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -38,15 +36,11 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.GenericShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.outlined.ArrowForward
 import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
-import androidx.compose.material.icons.filled.LocalFireDepartment
 import androidx.compose.material.icons.outlined.Build
-import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.GroupAdd
 import androidx.compose.material.icons.outlined.KeyboardArrowDown
@@ -64,21 +58,24 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Matrix
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
-import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -86,11 +83,13 @@ import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
-import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.oinzc.flamecontractor.core.theme.HomeHeatmapStyle
@@ -132,6 +131,7 @@ import java.time.Instant
 import java.time.LocalDate
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
+import kotlin.math.roundToInt
 
 internal enum class SimpleGuidedAction {
     LOGIN,
@@ -455,11 +455,11 @@ internal fun resolveSimplePrimaryCtaLabel(
     is SimpleActionState.Queued -> "取消排队"
     is SimpleActionState.Executing -> "正在续火（${actionState.progressText}）"
     is SimpleActionState.NeedsUnknownReview -> "去核对结果（${actionState.unknownCount} 位）"
-    is SimpleActionState.ReadyToSend -> "立即续火（还差 ${actionState.pendingCount} 位）"
+    is SimpleActionState.ReadyToSend -> "滑动续火 · 还差 ${actionState.pendingCount} 位"
     is SimpleActionState.AllCompletedToday -> if (actionState.allSucceeded) {
-        "今日已续完 · 点此重发"
+        "今日已续完 · 滑动重发"
     } else {
-        "今日已处理 · 点此重发"
+        "今日已处理 · 滑动重发"
     }
 
     is SimpleActionState.Guided -> when (actionState.action) {
@@ -620,7 +620,7 @@ internal fun resolveSimpleLayoutMetrics(
             singleRowDotSizeDp = 9,
             multiRowDotSizeDp = 8,
             dotGapDp = 7,
-            primaryButtonMinHeightDp = 56,
+            primaryButtonMinHeightDp = 64,
             primaryButtonMaxWidthDp = null,
         )
 
@@ -632,7 +632,7 @@ internal fun resolveSimpleLayoutMetrics(
             singleRowDotSizeDp = 11,
             multiRowDotSizeDp = 10,
             dotGapDp = 9,
-            primaryButtonMinHeightDp = 58,
+            primaryButtonMinHeightDp = 72,
             primaryButtonMaxWidthDp = 400,
         )
 
@@ -644,7 +644,7 @@ internal fun resolveSimpleLayoutMetrics(
             singleRowDotSizeDp = 12,
             multiRowDotSizeDp = 11,
             dotGapDp = 9,
-            primaryButtonMinHeightDp = 58,
+            primaryButtonMinHeightDp = 56,
             primaryButtonMaxWidthDp = null,
         )
 
@@ -656,7 +656,7 @@ internal fun resolveSimpleLayoutMetrics(
             singleRowDotSizeDp = 8,
             multiRowDotSizeDp = 8,
             dotGapDp = 6,
-            primaryButtonMinHeightDp = 50,
+            primaryButtonMinHeightDp = 48,
             primaryButtonMaxWidthDp = null,
         )
     }
@@ -776,8 +776,9 @@ fun SimpleTodayScreen(
     }
 
     val homeBackdrop = rememberLayerLiquidBackdrop()
+    val sendWave = key(activeAccountId, state.businessDate) { rememberSendWave() }
 
-    Box(modifier = modifier.fillMaxSize()) {
+    Box(modifier = modifier.fillMaxSize().sendWaveSurface(sendWave)) {
         // 保持纯净中性画布（与顶栏零断层，且确保深色模式 12 列空灰热力格均匀高对比）
         Box(
             modifier = Modifier
@@ -786,7 +787,13 @@ fun SimpleTodayScreen(
                 .background(palette.canvas),
         )
 
-        CompositionLocalProvider(LocalLiquidGlassBackdrop provides homeBackdrop) {
+        CompositionLocalProvider(
+            LocalLiquidGlassBackdrop provides homeBackdrop,
+            LocalSendWave provides sendWave,
+            LocalSimpleCompletion provides rememberSimpleCompletion(
+                state, showDots = homeHeatmapStyle != HomeHeatmapStyle.MINIMAL_TOP_ONLY,
+            ),
+        ) {
             Scaffold(
                 modifier = Modifier.fillMaxSize(),
                 containerColor = Color.Transparent,
@@ -847,7 +854,6 @@ fun SimpleTodayScreen(
                 }
                 val ctaMinWidth = if (isShortLandscape) 196.dp else 220.dp
                 val ctaMaxWidth = if (isShortLandscape) 256.dp else 284.dp
-                val ctaHeightDp = if (isShortLandscape) 44 else 48
 
                 // 横屏（手机 914×411dp & 平板）：Apple StandBy 无框居中单轴双栏（与竖屏视觉同源）
                 Box(
@@ -921,7 +927,7 @@ fun SimpleTodayScreen(
                                         SimpleBottomPrimaryButton(
                                             actionState = actionState,
                                             state = state,
-                                            minHeightDp = ctaHeightDp,
+                                            minHeightDp = metrics.primaryButtonMinHeightDp,
                                             fillWidth = false,
                                             onClick = handlePrimaryClick,
                                             modifier = Modifier.widthIn(min = ctaMinWidth, max = ctaMaxWidth),
@@ -1025,7 +1031,7 @@ fun SimpleTodayScreen(
                                     SimpleBottomPrimaryButton(
                                         actionState = actionState,
                                         state = state,
-                                        minHeightDp = ctaHeightDp,
+                                        minHeightDp = metrics.primaryButtonMinHeightDp,
                                         fillWidth = false,
                                         onClick = handlePrimaryClick,
                                         modifier = Modifier.widthIn(min = ctaMinWidth, max = ctaMaxWidth),
@@ -1171,7 +1177,7 @@ fun SimpleTodayScreen(
                             SimpleBottomPrimaryButton(
                                 actionState = actionState,
                                 state = state,
-                                minHeightDp = if (isTabletPortrait) 54 else 50,
+                                minHeightDp = metrics.primaryButtonMinHeightDp,
                                 onClick = handlePrimaryClick,
                                 modifier = buttonModifier,
                             )
@@ -1779,6 +1785,96 @@ private fun SimpleUnreadFeedbackPill(
 }
 
 @Composable
+internal fun SimpleProgressCount(
+    numerator: Int,
+    denominator: Int,
+    numberSize: TextUnit,
+    totalSize: TextUnit,
+) {
+    val style = MaterialTheme.typography.displaySmall.copy(
+        fontSize = numberSize,
+        lineHeight = numberSize * 0.94f,
+        fontWeight = FontWeight.Bold,
+        letterSpacing = (-2.8).sp,
+        fontFeatureSettings = "tnum",
+    )
+    // 用静态数字确定基线和列宽，避免斜杠与总数跟着进位或上下滚动。
+    val measurer = rememberTextMeasurer(cacheSize = 10)
+    val glyphs = remember(measurer, style) {
+        (0..9).map { measurer.measure(it.toString(), style, maxLines = 1) }
+    }
+    val digit = glyphs.first()
+    val columns = maxOf(numerator.toString().length, denominator.toString().length)
+    val density = LocalDensity.current
+    val ink = FlameThemeTokens.palette.ink
+    val reduced = rememberReducedMotion()
+    val phase = remember { Animatable(1f) }
+    var roll by remember { mutableStateOf(numerator to numerator) }
+    LaunchedEffect(numerator, reduced) {
+        val previous = roll.second
+        if (reduced || previous == numerator) {
+            roll = numerator to numerator
+        } else {
+            // 一次进位只用一个时间轴，避免十位、个位各自追赶时短暂拼出错误数字。
+            phase.snapTo(0f)
+            roll = previous to numerator
+            phase.animateTo(1f, tween(130, easing = FlameMotionSpec.easeOut))
+        }
+    }
+    Row(modifier = Modifier.sendWaveReadout(LocalSendWave.current)) {
+        Spacer(
+            modifier = Modifier
+                .alignBy { digit.firstBaseline.roundToInt() }
+                .width(with(density) { (digit.size.width * columns).toDp() })
+                .height(with(density) { digit.size.height.toDp() })
+                .semantics { contentDescription = numerator.toString() }
+                .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
+                .drawWithCache {
+                    val (before, after) = roll
+                    val from = before.toString().padStart(columns).takeLast(columns)
+                    val to = after.toString().padStart(columns).takeLast(columns)
+                    val travel = size.height * if (after >= before) 0.76f else -0.76f
+                    // 只淡出正在进出窗口的字形，避免滚动边缘出现截断的笔画。
+                    val fade = Brush.verticalGradient(
+                        0f to Color.Transparent, 0.16f to Color.Black,
+                        0.84f to Color.Black, 1f to Color.Transparent,
+                    )
+                    onDrawBehind {
+                        val t = phase.value
+                        for (i in to.indices) {
+                            val x = (i * digit.size.width).toFloat()
+                            val rolling = from[i] != to[i] && t < 1f
+                            if (rolling && from[i].isDigit()) {
+                                drawText(glyphs[from[i].digitToInt()], ink, Offset(x, -travel * t), alpha = 1f - t)
+                            }
+                            if (to[i].isDigit()) {
+                                val offset = if (rolling) 1f - t else 0f
+                                drawText(glyphs[to[i].digitToInt()], ink, Offset(x, travel * offset), alpha = 1f - offset)
+                            }
+                        }
+                        drawRect(fade, blendMode = BlendMode.DstIn)
+                    }
+                },
+        )
+        Spacer(modifier = Modifier.width(3.dp))
+        Text(
+            text = "/ $denominator",
+            style = MaterialTheme.typography.headlineMedium.copy(
+                fontSize = totalSize,
+                lineHeight = totalSize * 1.02f,
+                fontWeight = FontWeight.Normal,
+                letterSpacing = (-0.8).sp,
+                fontFeatureSettings = "tnum",
+            ),
+            color = if (FlameThemeTokens.isDark) Color(0xFF5E6778) else Color(0xFF9AA3B3),
+            maxLines = 1,
+            softWrap = false,
+            modifier = Modifier.alignByBaseline(),
+        )
+    }
+}
+
+@Composable
 private fun SimpleHeroEditorialSection(
     state: TodayUiState,
     actionState: SimpleActionState,
@@ -1800,7 +1896,6 @@ private fun SimpleHeroEditorialSection(
     onOpenSchedule: () -> Unit,
 ) {
     val palette = FlameThemeTokens.palette
-    val isDark = FlameThemeTokens.isDark
     val reducedMotion = rememberReducedMotion()
     val fontScale = LocalDensity.current.fontScale
     val largeFont = fontScale > 1.25f
@@ -1853,7 +1948,6 @@ private fun SimpleHeroEditorialSection(
             FlameFormFactor.COMPACT_HEIGHT_LANDSCAPE -> 26.sp
         }
     }
-    val denomColor = if (isDark) Color(0xFF5E6778) else Color(0xFF9AA3B3)
 
     val showNumericHero = state.enabledTargetCount > 0 && when (actionState) {
         is SimpleActionState.Submitting,
@@ -1891,38 +1985,12 @@ private fun SimpleHeroEditorialSection(
                 horizontalAlignment = horizontalAlign,
             ) {
                 if (numeric) {
-                    // 首页大数字固定反映今日已完成 / 已启用好友数，与进度微格口径严格一致
-                    val numerator = state.succeededTodayCount
-                    val denominator = state.enabledTargetCount
-
-                    Row(
-                        verticalAlignment = Alignment.Bottom,
-                        horizontalArrangement = if (leftAligned) Arrangement.Start else Arrangement.Center,
-                    ) {
-                        io.github.oinzc.flamecontractor.ui.theme.liquidglass.LiquidGlassRollingCounter(
-                            text = numerator.toString(),
-                            style = MaterialTheme.typography.displaySmall.copy(
-                                fontSize = heroNumberSize,
-                                lineHeight = heroNumberSize * 0.94f,
-                                fontWeight = FontWeight.Bold,
-                                letterSpacing = (-2.8).sp,
-                                fontFeatureSettings = "tnum",
-                            ),
-                            color = palette.ink,
-                            modifier = Modifier.alignByBaseline(),
-                        )
-                        Spacer(modifier = Modifier.width(3.dp))
-                        Text(
-                            text = "/ $denominator",
-                            style = MaterialTheme.typography.headlineMedium.copy(
-                                fontSize = heroDenomSize,
-                                lineHeight = heroDenomSize * 1.02f,
-                                fontWeight = FontWeight.Normal,
-                                letterSpacing = (-0.8).sp,
-                                fontFeatureSettings = "tnum",
-                            ),
-                            color = denomColor,
-                            modifier = Modifier.alignByBaseline(),
+                    key(state.account?.id, state.businessDate) {
+                        SimpleProgressCount(
+                            numerator = state.succeededTodayCount,
+                            denominator = state.enabledTargetCount,
+                            numberSize = heroNumberSize,
+                            totalSize = heroDenomSize,
                         )
                     }
 
@@ -1984,24 +2052,10 @@ private fun SimpleHeroEditorialSection(
             state.enabledTargetCount >= 2 &&
             (homeHeatmapStyle != HomeHeatmapStyle.MINIMAL_TOP_ONLY || state.progressUnknownTodayCount > 0)
         if (showMicroSquares) {
-            val dotModel = remember(
-                state.enabledTargetCount,
-                state.progressLocalSucceededTodayCount,
-                state.progressOfficialLitOnlyTodayCount,
-                state.progressUnknownTodayCount,
-                actionState,
-            ) {
-                buildSimpleProgressDots(
-                    totalCount = state.enabledTargetCount,
-                    succeededCount = state.progressLocalSucceededTodayCount + state.progressOfficialLitOnlyTodayCount,
-                    unknownCount = state.progressUnknownTodayCount,
-                    allCompleted = actionState is SimpleActionState.AllCompletedToday,
-                    officialLitOnlyCount = state.progressOfficialLitOnlyTodayCount,
-                )
-            }
             Spacer(modifier = Modifier.height(if (isShortLandscape) 6.dp else 10.dp))
             SimpleProgressDotStrip(
-                model = dotModel,
+                state = state,
+                allCompleted = actionState is SimpleActionState.AllCompletedToday,
                 isTablet = isTablet,
                 leftAligned = leftAligned,
                 onClick = onOpenTargets,
@@ -2243,8 +2297,9 @@ private fun resolveSimpleInlineAlert(
 }
 
 @Composable
-private fun SimpleProgressDotStrip(
-    model: SimpleProgressDotStripModel,
+internal fun SimpleProgressDotStrip(
+    state: TodayUiState,
+    allCompleted: Boolean,
     isTablet: Boolean,
     leftAligned: Boolean,
     onClick: () -> Unit,
@@ -2254,7 +2309,24 @@ private fun SimpleProgressDotStrip(
     val heatmap = FlameThemeTokens.heatmapColors
     val haptics = LocalHapticFeedback.current
     val interaction = remember { MutableInteractionSource() }
+    val model = remember(
+        state.enabledTargetCount,
+        state.progressLocalSucceededTodayCount,
+        state.progressOfficialLitOnlyTodayCount,
+        state.progressUnknownTodayCount,
+        allCompleted,
+    ) {
+        buildSimpleProgressDots(
+            totalCount = state.enabledTargetCount,
+            succeededCount = state.progressLocalSucceededTodayCount + state.progressOfficialLitOnlyTodayCount,
+            unknownCount = state.progressUnknownTodayCount,
+            allCompleted = allCompleted,
+            officialLitOnlyCount = state.progressOfficialLitOnlyTodayCount,
+        )
+    }
     val rows = remember(model.dots) { layoutSimpleProgressDotRows(model.dots) }
+    val sweep = LocalSimpleCompletion.current?.sweep
+    val dark = FlameThemeTokens.isDark
     val tileSize = if (isTablet) 8.dp else 7.dp
     val tileGap = if (isTablet) 6.dp else 5.dp
     val tileShape = RoundedCornerShape(2.dp)
@@ -2283,12 +2355,15 @@ private fun SimpleProgressDotStrip(
         horizontalAlignment = horizontalAlign,
         verticalArrangement = Arrangement.spacedBy(tileGap),
     ) {
+        var rowStart = 0
         rows.forEach { rowDots ->
+            val firstIndex = rowStart
+            rowStart += rowDots.size
             Row(
                 horizontalArrangement = Arrangement.spacedBy(tileGap, horizontalAlign),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                rowDots.forEach { kind ->
+                rowDots.forEachIndexed { column, kind ->
                     val dotColor = when (kind) {
                         SimpleProgressDotKind.DONE_EMBER -> heatmap.scale[3]
                         SimpleProgressDotKind.DONE_OFFICIAL -> heatmap.officialDot
@@ -2299,6 +2374,7 @@ private fun SimpleProgressDotStrip(
                     Box(
                         modifier = Modifier
                             .size(tileSize)
+                            .simpleDotHighlight(sweep, firstIndex + column, dotColor, dark)
                             .clip(tileShape)
                             .background(dotColor),
                     )
@@ -2450,42 +2526,6 @@ private fun SimpleForceResendGlassPill(
     }
 }
 
-// One outline and one click target. Only the neck between the two end caps
-// changes during the press, so the label and the surrounding layout stay put.
-private fun actionDropShape(apart: Float) = GenericShape { size, direction ->
-    val w = size.width
-    val h = size.height
-    val r = h / 2f
-    val dropX = w - r
-    val distance = (1.16f * h * apart).coerceAtMost((w - h).coerceAtLeast(0f))
-    val bodyX = dropX - distance
-    if (distance > h) {
-        addRoundRect(androidx.compose.ui.geometry.RoundRect(Rect(0f, 0f, bodyX + r, h), androidx.compose.ui.geometry.CornerRadius(r)))
-        addOval(Rect(w - h, 0f, w, h))
-    } else {
-        val middle = (bodyX + dropX) / 2f
-        val t = distance / h.coerceAtLeast(1f)
-        val notch = r * t * t * t
-        val handle = distance * 0.29f
-        moveTo(r, 0f)
-        lineTo(bodyX, 0f)
-        cubicTo(bodyX + handle, 0f, middle, notch, middle, notch)
-        cubicTo(middle, notch, dropX - handle, 0f, dropX, 0f)
-        arcTo(Rect(w - h, 0f, w, h), -90f, 180f, false)
-        cubicTo(dropX - handle, h, middle, h - notch, middle, h - notch)
-        cubicTo(middle, h - notch, bodyX + handle, h, bodyX, h)
-        lineTo(r, h)
-        arcTo(Rect(0f, 0f, h, h), 90f, 180f, false)
-        close()
-    }
-    if (direction == LayoutDirection.Rtl) {
-        transform(Matrix().apply {
-            translate(w, 0f)
-            scale(-1f, 1f)
-        })
-    }
-}
-
 @Composable
 internal fun SimpleBottomPrimaryButton(
     actionState: SimpleActionState,
@@ -2495,292 +2535,99 @@ internal fun SimpleBottomPrimaryButton(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val palette = FlameThemeTokens.palette
-    val semantics = FlameThemeTokens.semanticColors
-    val heatmap = FlameThemeTokens.heatmapColors
-    val isDark = FlameThemeTokens.isDark
-    val reducedMotion = rememberReducedMotion()
-    val haptics = LocalHapticFeedback.current
-    val interaction = remember { MutableInteractionSource() }
-    val enabled = actionState !is SimpleActionState.Executing && actionState !is SimpleActionState.Submitting
-    val animDuration = if (reducedMotion) 0 else 180
-
-    val backdrop = LocalLiquidGlassBackdrop.current ?: rememberAmbientFlameBackdrop(
-        isDark = isDark,
-        baseColor = palette.canvas,
-        accentColor = heatmap.accent,
-    )
-    val interactiveHighlight = rememberLiquidInteractiveHighlight(
-        reducedMotion = reducedMotion,
-        glowColor = if (isDark && actionState is SimpleActionState.ReadyToSend) heatmap.accent else Color.White,
-    )
-
-    val isSolidPrimary = actionState is SimpleActionState.ReadyToSend ||
-        (actionState is SimpleActionState.Guided && actionState.action != SimpleGuidedAction.OPEN_DIAGNOSTICS)
-    val isDanger = actionState is SimpleActionState.NeedsUnknownReview ||
-        (actionState is SimpleActionState.Guided && actionState.action == SimpleGuidedAction.OPEN_DIAGNOSTICS)
-
-    val quietGlassBg = if (isDark) Color(0x96222731) else Color(0xC9FFFFFF)
-    val quietFallbackBg = if (isDark) Color(0xE0212630) else Color(0xF0FFFFFF)
-    val quietFg = if (isDark) Color(0xFFEDF1F7) else Color(0xFF141820)
-
-    val targetContainer = when {
-        isDanger -> Color(0xDFDC2626)
-        actionState is SimpleActionState.Executing -> heatmap.softBg.copy(alpha = if (isDark) 0.86f else 0.90f)
-        isSolidPrimary -> palette.monoCtaContainer.copy(alpha = if (isDark) 0.90f else 0.88f)
-        else -> quietGlassBg
-    }
-    val targetFallbackContainer = when {
-        isDanger -> Color(0xFFDC2626)
-        actionState is SimpleActionState.Executing -> heatmap.softBg
-        isSolidPrimary -> palette.monoCtaContainer
-        else -> quietFallbackBg
-    }
-    val targetContent = when (actionState) {
-        is SimpleActionState.Submitting -> palette.inkSecondary
-        is SimpleActionState.Queued -> palette.ink
-        is SimpleActionState.Executing -> heatmap.accent
-        is SimpleActionState.NeedsUnknownReview -> Color.White
-        is SimpleActionState.AllCompletedToday -> quietFg
-        is SimpleActionState.ReadyToSend -> palette.monoCtaContent
+    val label = resolveSimplePrimaryCtaLabel(actionState, state)
+    // 只有发送动作需要滑动。核对、取消排队和设置引导仍然轻点直达。
+    val icon = when (actionState) {
+        is SimpleActionState.ReadyToSend,
+        is SimpleActionState.AllCompletedToday,
+        is SimpleActionState.Submitting,
+        is SimpleActionState.Executing,
+        -> {
+            key(state.account?.id, state.businessDate) {
+                SimpleSendSlider(
+                    action = actionState,
+                    label = label,
+                    enabled = !state.isLoading && !state.isResolvingAction && !state.showForceAllConfirmDialog,
+                    onConfirm = onClick,
+                    modifier = modifier,
+                    height = minHeightDp.coerceAtLeast(48).dp,
+                )
+            }
+            return
+        }
+        is SimpleActionState.Queued -> Icons.Outlined.Schedule
+        is SimpleActionState.NeedsUnknownReview -> Icons.Outlined.ErrorOutline
         is SimpleActionState.Guided -> when (actionState.action) {
-            SimpleGuidedAction.OPEN_DIAGNOSTICS -> Color.White
-            else -> palette.monoCtaContent
+            SimpleGuidedAction.LOGIN -> Icons.Outlined.QrCodeScanner
+            SimpleGuidedAction.SELECT_TARGETS -> Icons.Outlined.GroupAdd
+            SimpleGuidedAction.RECOVER_COOLDOWN -> Icons.Outlined.WarningAmber
+            SimpleGuidedAction.OPEN_DIAGNOSTICS -> Icons.Outlined.Build
+            SimpleGuidedAction.OPEN_SCHEDULE -> Icons.Outlined.Schedule
         }
     }
 
-    val containerColor by animateColorAsState(
-        targetValue = targetContainer,
-        animationSpec = tween(durationMillis = animDuration, easing = FlameMotionSpec.easeOut),
-        label = "simple_cta_bg",
+    val palette = FlameThemeTokens.palette
+    val isDark = FlameThemeTokens.isDark
+    val haptics = LocalHapticFeedback.current
+    val backdrop = LocalLiquidGlassBackdrop.current ?: rememberAmbientFlameBackdrop(
+        isDark = isDark,
+        baseColor = palette.canvas,
+        accentColor = FlameThemeTokens.heatmapColors.accent,
     )
-    val fallbackContainerColor by animateColorAsState(
-        targetValue = targetFallbackContainer,
-        animationSpec = tween(durationMillis = animDuration, easing = FlameMotionSpec.easeOut),
-        label = "simple_cta_fallback_bg",
-    )
-    val contentColor by animateColorAsState(
-        targetValue = targetContent,
-        animationSpec = tween(durationMillis = animDuration, easing = FlameMotionSpec.easeOut),
-        label = "simple_cta_fg",
-    )
-
-    val accentBorder = when {
-        isDanger -> Color(0x88FCA5A5)
-        actionState is SimpleActionState.Executing -> heatmap.accent.copy(alpha = 0.40f)
-        actionState is SimpleActionState.ReadyToSend -> heatmap.accent.copy(alpha = if (isDark) 0.34f else 0.28f)
-        else -> null
+    val highlight = rememberLiquidInteractiveHighlight(reducedMotion = rememberReducedMotion())
+    val danger = actionState is SimpleActionState.NeedsUnknownReview ||
+        (actionState is SimpleActionState.Guided && actionState.action == SimpleGuidedAction.OPEN_DIAGNOSTICS)
+    val quiet = actionState is SimpleActionState.Queued
+    val background = when {
+        danger -> Color(0xFFDC2626)
+        quiet -> palette.surface
+        else -> palette.monoCtaContainer
     }
-
-    val label = remember(actionState, state.account?.status, state.enabledTargetCount) {
-        resolveSimplePrimaryCtaLabel(actionState = actionState, state = state)
+    val foreground = when {
+        danger -> Color.White
+        quiet -> palette.ink
+        else -> palette.monoCtaContent
     }
-
-    val pressed by interaction.collectIsPressedAsState()
-    val layoutDirection = LocalLayoutDirection.current
-    val withDrop = isSolidPrimary || actionState is SimpleActionState.AllCompletedToday
-    val apart by animateFloatAsState(
-        targetValue = if (withDrop && !pressed) 1f else 0f,
-        animationSpec = tween(if (reducedMotion) 0 else if (pressed) 115 else 240, easing = FlameMotionSpec.easeOut),
-        label = "simple_cta_drop",
-    )
-    // 箭头和占位移除时，标签会立即居中，裁剪轮廓也必须在同一帧合拢。
-    val capsuleShape = if (withDrop && apart > 0f) {
-        remember(apart) { actionDropShape(apart) }
-    } else {
-        CircleShape
-    }
-    Box(
+    Row(
         modifier = modifier
             .then(if (fillWidth) Modifier.fillMaxWidth() else Modifier)
             .heightIn(min = minHeightDp.dp)
             .drawLiquidBackdrop(
                 backdrop = backdrop,
-                shape = { capsuleShape },
+                shape = { CircleShape },
                 effects = {
                     vibrancy()
                     blur(12.dp.toPx())
-                    lens(
-                        refractionHeight = 13.dp.toPx(),
-                        refractionAmount = 22.dp.toPx(),
-                        depthEffect = true,
-                        chromaticAberration = true,
-                        chromaticStrength = 0.85f,
-                    )
+                    lens(13.dp.toPx(), 22.dp.toPx(), depthEffect = true, chromaticAberration = true)
                 },
-                highlight = {
-                    LiquidGlassDefaults.highlight(
-                        isDark = isDark || isDanger || (isSolidPrimary && !isDark),
-                        intensity = 0.96f,
-                    )
-                },
-                shadow = {
-                    LiquidGlassDefaults.shadow(
-                        isDark = isDark,
-                        elevationDp = if (isSolidPrimary || isDanger) 18.dp else 12.dp,
-                    )
-                },
+                highlight = { LiquidGlassDefaults.highlight(isDark = isDark || !quiet, intensity = 0.96f) },
+                shadow = { LiquidGlassDefaults.shadow(isDark, elevationDp = 12.dp) },
                 innerShadow = { LiquidGlassDefaults.innerShadow(isDark) },
-                layerBlock = if (enabled) interactiveHighlight.createJellyLayerBlock(maxBoostDp = 3.8f) else null,
-                onDrawSurface = {
-                    drawRect(containerColor)
-                    // 顶部柔和镜面高光带，提升液态通透感且保持字色锐利
-                    drawRect(
-                        brush = Brush.verticalGradient(
-                            colors = listOf(
-                                Color.White.copy(alpha = if (isSolidPrimary && !isDark) 0.16f else 0.20f),
-                                Color.Transparent,
-                            ),
-                            endY = size.height * 0.52f,
-                        ),
-                    )
-                },
-                onDrawFallbackSurface = {
-                    drawRect(fallbackContainerColor)
-                    drawRect(
-                        brush = Brush.verticalGradient(
-                            colors = listOf(
-                                Color.White.copy(alpha = if (isSolidPrimary && !isDark) 0.12f else 0.18f),
-                                Color.Transparent,
-                            ),
-                            endY = size.height * 0.48f,
-                        ),
-                    )
-                },
+                layerBlock = highlight.createJellyLayerBlock(maxBoostDp = 3.8f),
+                onDrawSurface = { drawRect(background.copy(alpha = 0.90f)) },
+                onDrawFallbackSurface = { drawRect(background) },
             )
-            .liquidGlassRimOverlay(
-                shape = capsuleShape,
-                isDark = isDark || (isSolidPrimary && !isDark),
-                accentBorder = accentBorder,
-            )
-            .then(if (enabled) interactiveHighlight.drawModifier else Modifier)
-            .then(if (enabled) interactiveHighlight.gestureModifier else Modifier)
-            .clickable(
-                enabled = enabled,
-                interactionSource = interaction,
-                indication = null,
-                role = Role.Button,
-                onClick = {
-                    haptics.performFlameLightTick()
-                    onClick()
-                },
-            ),
-        contentAlignment = Alignment.Center,
+            .liquidGlassRimOverlay(shape = CircleShape, isDark = isDark || !quiet)
+            .then(highlight.drawModifier)
+            .then(highlight.gestureModifier)
+            .clickable(role = Role.Button, onClick = {
+                haptics.performFlameLightTick()
+                onClick()
+            })
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.Center,
     ) {
-        if (withDrop) {
-            Icon(
-                imageVector = Icons.AutoMirrored.Outlined.ArrowForward,
-                contentDescription = null,
-                tint = contentColor,
-                modifier = Modifier
-                    .align(Alignment.CenterEnd)
-                    .size(minHeightDp.dp)
-                    .padding((minHeightDp * 0.29f).dp)
-                    .graphicsLayer {
-                        alpha = apart
-                        translationX = (if (layoutDirection == LayoutDirection.Ltr) -1 else 1) *
-                            (1f - apart) * 12.dp.toPx()
-                    },
-            )
-        }
-        Row(
-            modifier = Modifier
-                .padding(end = if (withDrop) (minHeightDp * 1.16f).dp else 0.dp)
-                .padding(horizontal = if (fillWidth) 14.dp else 9.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.Center,
-        ) {
-            when (actionState) {
-                is SimpleActionState.Submitting -> {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(15.dp),
-                        strokeWidth = 2.dp,
-                        color = contentColor,
-                        trackColor = contentColor.copy(alpha = 0.22f),
-                    )
-                    Spacer(modifier = Modifier.width(7.dp))
-                }
-
-                is SimpleActionState.Queued -> {
-                    Icon(
-                        imageVector = Icons.Outlined.Schedule,
-                        contentDescription = null,
-                        tint = palette.inkSecondary,
-                        modifier = Modifier.size(16.dp),
-                    )
-                    Spacer(modifier = Modifier.width(7.dp))
-                }
-
-                is SimpleActionState.Executing -> {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(16.dp),
-                        strokeWidth = 2.dp,
-                        color = contentColor,
-                        trackColor = contentColor.copy(alpha = 0.22f),
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                }
-
-                is SimpleActionState.ReadyToSend -> {
-                    Icon(
-                        imageVector = Icons.Filled.LocalFireDepartment,
-                        contentDescription = null,
-                        tint = heatmap.accent,
-                        modifier = Modifier.size(17.dp),
-                    )
-                    Spacer(modifier = Modifier.width(7.dp))
-                }
-
-                is SimpleActionState.AllCompletedToday -> {
-                    Icon(
-                        imageVector = Icons.Outlined.Check,
-                        contentDescription = null,
-                        tint = semantics.healthy,
-                        modifier = Modifier.size(17.dp),
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                }
-
-                is SimpleActionState.NeedsUnknownReview -> {
-                    Icon(
-                        imageVector = Icons.Outlined.ErrorOutline,
-                        contentDescription = null,
-                        tint = contentColor,
-                        modifier = Modifier.size(17.dp),
-                    )
-                    Spacer(modifier = Modifier.width(7.dp))
-                }
-
-                is SimpleActionState.Guided -> {
-                    val guidedIcon = when (actionState.action) {
-                        SimpleGuidedAction.LOGIN -> Icons.Outlined.QrCodeScanner
-                        SimpleGuidedAction.SELECT_TARGETS -> Icons.Outlined.GroupAdd
-                        SimpleGuidedAction.RECOVER_COOLDOWN -> Icons.Outlined.WarningAmber
-                        SimpleGuidedAction.OPEN_DIAGNOSTICS -> Icons.Outlined.Build
-                        SimpleGuidedAction.OPEN_SCHEDULE -> Icons.Outlined.Schedule
-                    }
-                    Icon(
-                        imageVector = guidedIcon,
-                        contentDescription = null,
-                        tint = contentColor,
-                        modifier = Modifier.size(17.dp),
-                    )
-                    Spacer(modifier = Modifier.width(7.dp))
-                }
-            }
-
-            Text(
-                text = label,
-                style = MaterialTheme.typography.titleSmall.copy(
-                    fontSize = 14.5.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    letterSpacing = (-0.15).sp,
-                ),
-                color = contentColor,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
+        Icon(icon, contentDescription = null, tint = foreground, modifier = Modifier.size(17.dp))
+        Spacer(Modifier.width(7.dp))
+        Text(
+            text = label,
+            style = MaterialTheme.typography.titleSmall,
+            fontWeight = FontWeight.SemiBold,
+            color = foreground,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
     }
 }
 

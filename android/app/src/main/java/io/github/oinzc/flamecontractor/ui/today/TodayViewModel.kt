@@ -806,7 +806,7 @@ class TodayViewModel(
         val liveBusinessDate = currentBusinessDate(account.timezone)
         if (snapshot.businessDate != liveBusinessDate) {
             refreshBusinessDate()
-            _effects.tryEmit(TodayUiEffect.ShowSnackbar("已跨入新的一天，正在刷新今日进度，请再点一次"))
+            _effects.tryEmit(TodayUiEffect.ShowSnackbar("日期已变更，等今日进度刷新后请重新操作"))
             return
         }
 
@@ -874,20 +874,20 @@ class TodayViewModel(
         val liveBusinessDate = currentBusinessDate(account.timezone)
         if (snapshot.businessDate != liveBusinessDate) {
             refreshBusinessDate()
-            _effects.tryEmit(TodayUiEffect.ShowSnackbar("已跨入新的一天，正在刷新今日进度，请再点一次"))
+            _effects.tryEmit(TodayUiEffect.ShowSnackbar("日期已变更，等今日进度刷新后请重新操作"))
             return
         }
 
         if (snapshot.pendingTargetCount == 0) {
             val detailMessage = when {
                 snapshot.officialLitOnlyTodayCount > 0 && snapshot.localSucceededTodayCount > 0 ->
-                    "今日已有 ${snapshot.localSucceededTodayCount} 位本机确认发火、${snapshot.officialLitOnlyTodayCount} 位抖音今日已点亮，无需补发。若仍需按绑定模板对全部启用好友再发一次，请点击下方续火按钮。"
+                    "今日已有 ${snapshot.localSucceededTodayCount} 位本机确认发火、${snapshot.officialLitOnlyTodayCount} 位抖音今日已点亮，无需补发。如需向全部启用好友重发，请在首页使用「滑动重发」或标准模式的「续火」。"
 
                 snapshot.officialLitOnlyTodayCount > 0 ->
-                    "扫描确认抖音今日已点亮 ${snapshot.officialLitOnlyTodayCount} 位启用好友，无需补发。若仍需按绑定模板对全部启用好友再发一次，请点击下方续火按钮。"
+                    "扫描确认抖音今日已点亮 ${snapshot.officialLitOnlyTodayCount} 位启用好友，无需补发。如需向全部启用好友重发，请在首页使用「滑动重发」或标准模式的「续火」。"
 
                 else ->
-                    "今日所有启用好友已完成发送或已处理完毕，无需补发。若仍需按绑定模板对全部启用好友再发一次，请点击下方续火按钮。"
+                    "今日所有启用好友已完成发送或已处理完毕，无需补发。如需向全部启用好友重发，请在首页使用「滑动重发」或标准模式的「续火」。"
             }
             controlFlow.update {
                 it.copy(

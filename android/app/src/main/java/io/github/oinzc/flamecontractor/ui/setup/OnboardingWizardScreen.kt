@@ -1947,7 +1947,7 @@ private fun OnboardingChooseModeStepBody(
     val semantics = FlameThemeTokens.semanticColors
 
     OnboardingWhyBox(
-        whyText = "应用已统一为轻量清晰的极简首页：默认展示当前账号近 12 周 Git 风格活跃热力图、今日进度圆点与一键续火按钮；底部可直达好友、模板与完整续火记录。",
+        whyText = "极简首页会显示当前账号近 12 周的活跃热力图和今日进度。把底部滑块拖到尽头再松手就能续火，松手前可以滑回来取消。下方可直达好友、模板与续火记录。",
     )
 
     OnboardingGlassCard(
