@@ -139,21 +139,14 @@ internal fun SimpleSendSlider(
     val wave = LocalSendWave.current
     val haptic = LocalHapticFeedback.current
     val latestConfirm by rememberUpdatedState(onConfirm)
-    val running = action is SimpleActionState.Executing
-    val busy = running || action is SimpleActionState.Submitting
-    val done = action is SimpleActionState.AllCompletedToday && action.allSucceeded
-    var wasRunning by remember { mutableStateOf(false) }
+    val busy = action is SimpleActionState.Executing || action is SimpleActionState.Submitting
+    val success = action is SimpleActionState.AllCompletedToday && action.allSucceeded &&
+        !reduced && LocalSimpleCompletion.current?.showCheck == true
     var latched by remember(action, enabled) { mutableStateOf(false) }
     var drag by remember(action, enabled) { mutableStateOf<Float?>(null) }
     var touched by remember { mutableStateOf(false) }
     var focused by remember { mutableStateOf(false) }
 
-    // 滑动只提交意图。实际运行结束且今日全部成功时才显示对勾，打开重发确认框不算成功。
-    val success = wasRunning && done && !reduced
-    LaunchedEffect(running, done, reduced) {
-        if (success) delay(650)
-        wasRunning = running
-    }
     // 预检可能只给出提示而不入队，不能让滑块永久卡在终点。
     LaunchedEffect(latched) {
         if (latched) {

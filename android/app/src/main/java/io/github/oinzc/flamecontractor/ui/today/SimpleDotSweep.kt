@@ -13,6 +13,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithCache
@@ -21,6 +22,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -34,9 +36,12 @@ import io.github.oinzc.flamecontractor.scheduler.DailySchedulePlanner
 import io.github.oinzc.flamecontractor.ui.components.readSystemReducedMotion
 import io.github.oinzc.flamecontractor.ui.components.rememberReducedMotion
 import java.time.Instant
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
 
 // 只跟踪本次前台实际见过的批次。运行快照、回执和 Room 今日计数会分开到达。
 internal class SimpleCompletionTracker(private val visibleSinceMs: Long) {
@@ -83,7 +88,7 @@ internal class SimpleCompletionTracker(private val visibleSinceMs: Long) {
         val total = state.enabledTargetCount
         if (!account.enabled || account.status != AccountStatus.HEALTHY || execution.isBusy ||
             state.executionState.running || state.hasBlockingTodayJob || state.pendingTargetCount != 0 ||
-            total < 2 || run.progressTotal > total || state.localSucceededTodayCount != total ||
+            total < 1 || run.progressTotal > total || state.localSucceededTodayCount != total ||
             state.progressLocalSucceededTodayCount != total || state.succeededTodayCount != total ||
             state.officialLitOnlyTodayCount != 0 || state.progressOfficialLitOnlyTodayCount != 0
         ) return null
@@ -108,14 +113,48 @@ internal class SimpleDotSweep(count: Int) {
     }
 }
 
+internal val LocalSimpleCompletion = staticCompositionLocalOf<SimpleCompletionFeedback?> { null }
+
+// 页面只消费一次成功回执。对勾和方块共用这次确认，各自保留原来的时长。
+internal class SimpleCompletionFeedback {
+    var showCheck by mutableStateOf(false)
+        private set
+    var sweep by mutableStateOf<SimpleDotSweep?>(null)
+        private set
+
+    suspend fun play(dotCount: Int, onSweepEnd: () -> Unit) = coroutineScope {
+        launch {
+            showCheck = true
+            try {
+                delay(650)
+            } finally {
+                showCheck = false
+            }
+        }
+        // 单好友或隐藏方块时仅显示对勾，不新增收尾触感。
+        if (dotCount < 2) return@coroutineScope
+        val animation = SimpleDotSweep(dotCount)
+        sweep = animation
+        try {
+            animate(0f, animation.durationMs.toFloat(), animationSpec = tween(animation.durationMs, easing = LinearEasing)) { ms, _ ->
+                animation.elapsedMs = ms
+            }
+            withFrameNanos { }
+            onSweepEnd()
+        } finally {
+            sweep = null
+        }
+    }
+}
+
 @Composable
-internal fun rememberSimpleDotSweep(state: TodayUiState, count: Int): SimpleDotSweep? {
-    if (count < 2 || rememberReducedMotion()) return null
+internal fun rememberSimpleCompletion(state: TodayUiState, showDots: Boolean): SimpleCompletionFeedback? {
+    if (state.enabledTargetCount < 1 || rememberReducedMotion() || !LocalWindowInfo.current.isWindowFocused) return null
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val view = LocalView.current
     val latest by rememberUpdatedState(state)
-    val current = remember(state.account?.id, state.account?.timezone, state.businessDate, state.enabledTargetCount) {
-        mutableStateOf<SimpleDotSweep?>(null)
+    val current = remember(state.account?.id, state.account?.timezone, state.businessDate, state.enabledTargetCount, showDots) {
+        SimpleCompletionFeedback()
     }
     LaunchedEffect(current, lifecycle, view) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
@@ -127,27 +166,19 @@ internal fun rememberSimpleDotSweep(state: TodayUiState, count: Int): SimpleDotS
                 .collectLatest { request ->
                     if (request == null || request == played) return@collectLatest
                     played = request
-                    val sweep = SimpleDotSweep(count)
-                    current.value = sweep
-                    try {
-                        animate(0f, sweep.durationMs.toFloat(), animationSpec = tween(sweep.durationMs, easing = LinearEasing)) { ms, _ ->
-                            sweep.elapsedMs = ms
-                        }
+                    current.play(if (showDots) latest.enabledTargetCount else 0) {
                         // 最后一格恢复成功色后再轻触一次。中断、退后台和移除动画都不补震。
-                        withFrameNanos { }
                         if (view.isHapticFeedbackEnabled && view.hasWindowFocus() && !readSystemReducedMotion(view.context) &&
                             tracker.confirmedRequest(latest, System.currentTimeMillis()) == request
                         ) {
                             // TEXT_HANDLE_MOVE 在部分系统会被忽略。只请求一次系统轻点，不绕过触感设置。
                             view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                         }
-                    } finally {
-                        current.value = null
                     }
                 }
         }
     }
-    return current.value
+    return current
 }
 
 // 仅在绘制阶段读同一个时钟，保留原有格子、底色和点击区域。柔光在格子裁剪层之外绘制。

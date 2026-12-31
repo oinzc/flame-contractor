@@ -3,7 +3,7 @@ package io.github.oinzc.flamecontractor.ui.today
 import android.view.HapticFeedbackConstants
 import android.view.View
 import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.mutableStateOf
@@ -13,9 +13,16 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toPixelMap
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.ui.platform.WindowInfo
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
@@ -61,13 +68,18 @@ class SimpleDotSweepComposeTest {
     )
     private val state = mutableStateOf(done)
     private val reduced = mutableStateOf(false)
+    private val focused = mutableStateOf(true)
+    private val window = object : WindowInfo {
+        override val isWindowFocused get() = focused.value
+    }
     private val ticks = mutableListOf<Int>()
     private val strip get() = compose.onNodeWithContentDescription("查看续火好友列表")
+    private val slider get() = compose.onNodeWithTag("send")
     private lateinit var owner: Owner
     private lateinit var host: View
     private var clicks = 0
 
-    private fun render(dark: Boolean = false, rtl: Boolean = false) {
+    private fun render(dark: Boolean = false, rtl: Boolean = false, showDots: Boolean = true) {
         owner = compose.runOnUiThread { Owner().apply { lifecycle.currentState = Lifecycle.State.RESUMED } }
         compose.setContent {
             val view = LocalView.current
@@ -86,18 +98,30 @@ class SimpleDotSweepComposeTest {
                 CompositionLocalProvider(
                     LocalLifecycleOwner provides owner,
                     LocalView provides recorder,
+                    LocalWindowInfo provides window,
                     LocalFlameReducedMotion provides reduced.value,
                     LocalLayoutDirection provides if (rtl) LayoutDirection.Rtl else LayoutDirection.Ltr,
                 ) {
-                    Box(Modifier.background(if (dark) Color.Black else Color.White)) {
-                        val ui = state.value
-                        SimpleProgressDotStrip(
-                            state = ui,
-                            allCompleted = resolveSimpleActionState(ui) is SimpleActionState.AllCompletedToday,
-                            isTablet = false,
-                            leftAligned = false,
-                            onClick = { clicks++ },
-                        )
+                    val ui = state.value
+                    val action = resolveSimpleActionState(ui)
+                    CompositionLocalProvider(LocalSimpleCompletion provides rememberSimpleCompletion(ui, showDots)) {
+                        Column(Modifier.background(if (dark) Color.Black else Color.White)) {
+                            if (showDots && ui.enabledTargetCount >= 2) {
+                                SimpleProgressDotStrip(
+                                    state = ui,
+                                    allCompleted = action is SimpleActionState.AllCompletedToday,
+                                    isTablet = false,
+                                    leftAligned = false,
+                                    onClick = { clicks++ },
+                                )
+                            }
+                            SimpleBottomPrimaryButton(
+                                actionState = action,
+                                state = ui,
+                                onClick = {},
+                                modifier = Modifier.testTag("send"),
+                            )
+                        }
                     }
                 }
             }
@@ -106,11 +130,15 @@ class SimpleDotSweepComposeTest {
         compose.mainClock.autoAdvance = false
     }
 
-    private fun running(id: String) = done.copy(
-        accountExecution = done.accountExecution.copy(
+    private fun running(
+        id: String,
+        kind: ExecutionCommandKind = ExecutionCommandKind.MANUAL_FORCE_BATCH,
+        base: TodayUiState = done,
+    ) = base.copy(
+        accountExecution = base.accountExecution.copy(
             active = ActiveRunSummary(
-                id, account.id, ExecutionCommandKind.MANUAL_FORCE_BATCH,
-                progressCurrent = 16, progressTotal = 16, startedAtEpochMs = System.currentTimeMillis(),
+                id, account.id, kind, progressCurrent = base.enabledTargetCount,
+                progressTotal = base.enabledTargetCount, startedAtEpochMs = System.currentTimeMillis(),
             ),
         ),
     )
@@ -125,6 +153,32 @@ class SimpleDotSweepComposeTest {
     private fun show(next: TodayUiState, ms: Long = 48) {
         compose.runOnIdle { state.value = next }
         compose.mainClock.advanceTimeBy(ms)
+    }
+
+    // 对勾出现时，终点滑块从白色变成成功色。连同无障碍文案一起检查实际输出。
+    private fun assertCheck(expected: Boolean, rtl: Boolean = false) {
+        val map = slider.captureToImage().toPixelMap()
+        val x = if (rtl) map.height / 2 else map.width - map.height / 2
+        val color = map[x, map.height / 4]
+        assertEquals("终点颜色 $color", expected, color.green - color.red > 0.25f)
+        if (expected) {
+            slider.assertTextEquals("今日已续完").assertIsNotEnabled()
+        } else {
+            slider.assertTextEquals("今日已续完 · 滑动重发").assertIsEnabled()
+        }
+    }
+
+    @Test
+    fun previousFullCountCannotConfirmAFailedResend() {
+        render()
+        val original = pixels()
+        show(running("repeat"), 320)
+        val failed = receipt("repeat").copy(successCount = 15, failedCount = 1)
+        show(done.copy(accountExecution = done.accountExecution.copy(lastReceipt = failed)), 192)
+        assertEquals(original, pixels())
+        assertCheck(false)
+        compose.mainClock.advanceTimeBy(800)
+        assertTrue(ticks.isEmpty())
     }
 
     // 按实际布局像素取样，不读取动效内部状态。16 格均分为两行，每行 8 格。
@@ -162,6 +216,7 @@ class SimpleDotSweepComposeTest {
         assertPeak(if (rtl) 5..7 else 0..2)
         show(result.copy(maxLocalStreakDays = 7), 208)
         assertPeak(if (rtl) 13..15 else 8..10)
+        assertCheck(true, rtl)
         compose.mainClock.advanceTimeBy(176)
         assertPeak(if (rtl) 8..10 else 13..15)
         compose.mainClock.advanceTimeBy(112)
@@ -170,6 +225,7 @@ class SimpleDotSweepComposeTest {
         assertEquals(original, pixels())
         assertEquals(listOf(HapticFeedbackConstants.CLOCK_TICK), ticks)
         show(result, 800)
+        assertCheck(false, rtl)
         show(result.copy(showForceAllConfirmDialog = true))
         show(result, 800)
         assertEquals(1, ticks.size)
@@ -189,28 +245,102 @@ class SimpleDotSweepComposeTest {
         state.value = finished("history")
         render()
         val original = pixels()
+        assertCheck(false)
         show(done.copy(showForceAllConfirmDialog = true))
-        show(done, 800)
-        for (id in listOf("missing", "failed", "partial", "unknown", "skipped", "cancelled")) {
-            show(running(id))
+        show(done, 160)
+        assertCheck(false)
+        for (id in listOf("missing", "failed", "partial", "unknown", "skipped", "cancelled", "wrong", "scan")) {
+            val kind = if (id == "scan") ExecutionCommandKind.MANUAL_SCAN else ExecutionCommandKind.MANUAL_FORCE_BATCH
+            show(running(id, kind), 320)
             val r = receipt(id)
             val result = when (id) {
-                "failed" -> r.copy(failedCount = 1)
+                "failed" -> r.copy(successCount = 0, failedCount = 16)
                 "partial" -> r.copy(successCount = 15)
-                "unknown" -> r.copy(unknownReviewCount = 1)
-                "skipped" -> r.copy(skippedCount = 1)
+                "unknown" -> r.copy(successCount = 15, unknownReviewCount = 1)
+                "skipped" -> r.copy(successCount = 15, skippedCount = 1)
                 "cancelled" -> r.copy(phase = ExecutionRequestPhase.CANCELLED)
+                "wrong" -> r.copy(requestId = "other")
+                "scan" -> r.copy(kind = kind)
                 else -> null
             }
             show(done.copy(accountExecution = done.accountExecution.copy(lastReceipt = result)), 160)
             assertEquals(id, original, pixels())
+            assertCheck(false)
             compose.mainClock.advanceTimeBy(800)
         }
         show(running("official"))
         show(finished("official").copy(
             localSucceededTodayCount = 0, officialLitOnlyTodayCount = 16,
             progressLocalSucceededTodayCount = 0, progressOfficialLitOnlyTodayCount = 16,
-        ), 800)
+        ), 160)
+        assertCheck(false)
+        compose.mainClock.advanceTimeBy(800)
+        assertTrue(ticks.isEmpty())
+    }
+
+    @Test
+    fun matchingLateReceiptStartsBothEffectsOnce() {
+        render()
+        val original = pixels()
+        show(running("late"), 320)
+        show(done, 192)
+        assertCheck(false)
+        assertEquals(original, pixels())
+        show(finished("other"), 192)
+        assertCheck(false)
+        assertEquals(original, pixels())
+        val result = finished("late")
+        show(result, 224)
+        assertCheck(true)
+        assertTrue(pixels() != original)
+        assertTrue(ticks.isEmpty())
+        compose.mainClock.advanceTimeBy(800)
+        assertCheck(false)
+        assertEquals(original, pixels())
+        show(result.copy(maxLocalStreakDays = 2), 224)
+        assertCheck(false)
+        assertEquals(original, pixels())
+        assertEquals(listOf(HapticFeedbackConstants.CLOCK_TICK), ticks)
+    }
+
+    @Test
+    fun hiddenStripKeepsOnlyTheCheck() = checkWithoutDots(count = 16, showDots = false)
+
+    @Test
+    fun singleFriendKeepsOnlyTheCheck() = checkWithoutDots(count = 1, showDots = true)
+
+    private fun checkWithoutDots(count: Int, showDots: Boolean) {
+        val full = done.copy(
+            enabledTargetCount = count, boundEnabledTargetCount = count, localSucceededTodayCount = count,
+            progressLocalSucceededTodayCount = count, succeededTodayCount = count,
+        )
+        state.value = full
+        render(showDots = showDots)
+        show(running("hidden", base = full), 320)
+        val result = receipt("hidden").copy(successCount = count)
+        show(full.copy(accountExecution = full.accountExecution.copy(lastReceipt = result)), 224)
+        strip.assertDoesNotExist()
+        assertCheck(true)
+        compose.mainClock.advanceTimeBy(800)
+        assertCheck(false)
+        assertTrue(ticks.isEmpty())
+    }
+
+    @Test
+    fun losingWindowFocusCancelsBothEffectsWithoutReplayingOnReturn() {
+        render()
+        val original = pixels()
+        show(running("focus"))
+        show(finished("focus"), 224)
+        assertCheck(true)
+        assertTrue(pixels() != original)
+        compose.runOnIdle { focused.value = false }
+        compose.mainClock.advanceTimeBy(80)
+        compose.runOnIdle { focused.value = true }
+        compose.mainClock.advanceTimeBy(224)
+        assertCheck(false)
+        assertEquals(original, pixels())
+        compose.mainClock.advanceTimeBy(800)
         assertTrue(ticks.isEmpty())
     }
 
@@ -235,6 +365,7 @@ class SimpleDotSweepComposeTest {
             compose.runOnIdle { owner.lifecycle.currentState = Lifecycle.State.RESUMED }
             compose.mainClock.advanceTimeBy(144)
             assertEquals(original, pixels())
+            assertCheck(false)
             compose.mainClock.advanceTimeBy(800)
         }
         assertTrue(ticks.isEmpty())
@@ -250,6 +381,7 @@ class SimpleDotSweepComposeTest {
         val original = pixels()
         show(running("reduced"))
         show(finished("reduced"), 144)
+        assertCheck(false)
         assertEquals(original, pixels())
         compose.mainClock.advanceTimeBy(800)
         val wasEnabled = compose.runOnIdle { host.isHapticFeedbackEnabled }

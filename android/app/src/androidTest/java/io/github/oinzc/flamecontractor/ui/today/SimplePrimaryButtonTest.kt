@@ -376,7 +376,8 @@ class SimplePrimaryButtonTest {
         slider.assertIsNotEnabled().assertTextEquals("正在续火（0 / 19）").slide()
         compose.runOnIdle { action.value = completed }
         compose.mainClock.advanceTimeBy(120)
-        slider.assertIsNotEnabled().assertTextEquals("今日已续完")
+        // 只有今日累计，没有实际批次的回执，不应显示成功对勾或锁住重发。
+        slider.assertIsEnabled().assertTextEquals("今日已续完 · 滑动重发")
         compose.mainClock.advanceTimeBy(1200)
         slider.assertIsEnabled().assertTextEquals("今日已续完 · 滑动重发")
         compose.runOnIdle { assertEquals(1, activations) }

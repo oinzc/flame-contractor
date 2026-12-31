@@ -66,6 +66,35 @@ class SimpleDotSweepTest {
     }
 
     @Test
+    fun singleFriendCanConfirmOnlyAfterTheMatchingReceiptArrives() {
+        val single = done.copy(
+            enabledTargetCount = 1, boundEnabledTargetCount = 1, localSucceededTodayCount = 1,
+            progressLocalSucceededTodayCount = 1, succeededTodayCount = 1,
+        )
+        val active = run.copy(progressCurrent = 0, progressTotal = 1)
+        val result = receipt.copy(successCount = 1)
+        val tracker = SimpleCompletionTracker(now - 6_000)
+        assertNull(tracker.confirmedRequest(single.copy(accountExecution = AccountExecutionSnapshot("a", active = active)), now - 500))
+        assertNull(tracker.confirmedRequest(single.copy(accountExecution = AccountExecutionSnapshot("a")), now))
+        val other = result.copy(requestId = "other")
+        assertNull(tracker.confirmedRequest(single.copy(accountExecution = AccountExecutionSnapshot("a", lastReceipt = other)), now))
+        val late = AccountExecutionSnapshot("a", lastReceipt = other, recentReceipts = mapOf(active.requestId to result))
+        assertEquals(active.requestId, tracker.confirmedRequest(single.copy(accountExecution = late), now))
+    }
+
+    @Test
+    fun aNewRunSupersedesAnOlderUnconfirmedReceipt() {
+        val tracker = SimpleCompletionTracker(now - 6_000)
+        assertNull(tracker.confirmedRequest(running, now - 500))
+        val next = run.copy(requestId = "next")
+        assertNull(tracker.confirmedRequest(running.copy(accountExecution = running.accountExecution.copy(active = next)), now - 400))
+        assertNull(tracker.confirmedRequest(done, now))
+        val failed = receipt.copy(requestId = next.requestId, successCount = 2, failedCount = 1)
+        assertNull(tracker.confirmedRequest(done.copy(accountExecution = done.accountExecution.copy(lastReceipt = failed)), now))
+        assertNull(tracker.confirmedRequest(done, now))
+    }
+
+    @Test
     fun oldSuccessSubmittingQueueAndGenericRunningDoNotArmCompletion() {
         val task = QueuedTaskInfo(run.requestId, account.id, run.kind)
         for (initial in listOf(

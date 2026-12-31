@@ -790,6 +790,9 @@ fun SimpleTodayScreen(
         CompositionLocalProvider(
             LocalLiquidGlassBackdrop provides homeBackdrop,
             LocalSendWave provides sendWave,
+            LocalSimpleCompletion provides rememberSimpleCompletion(
+                state, showDots = homeHeatmapStyle != HomeHeatmapStyle.MINIMAL_TOP_ONLY,
+            ),
         ) {
             Scaffold(
                 modifier = Modifier.fillMaxSize(),
@@ -2322,7 +2325,7 @@ internal fun SimpleProgressDotStrip(
         )
     }
     val rows = remember(model.dots) { layoutSimpleProgressDotRows(model.dots) }
-    val sweep = rememberSimpleDotSweep(state, model.dots.size)
+    val sweep = LocalSimpleCompletion.current?.sweep
     val dark = FlameThemeTokens.isDark
     val tileSize = if (isTablet) 8.dp else 7.dp
     val tileGap = if (isTablet) 6.dp else 5.dp
