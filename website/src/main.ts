@@ -100,30 +100,30 @@ function getStageAsset(stage: HeroStage): { src: string; caption: string } {
   if (stage === 'android-phone') {
     return {
       src: '/assets/android-app.webp',
-      caption: `Android 独立客户端 ${latestRelease.tag} 四屏实拍（默认极简模式 / 标准工作台 / 好友对账 / 30 日审计）`,
+      caption: 'Android 手机四屏示例（v0.9.10 实拍）。新版极简首页已改为右滑续火。',
     }
   }
   if (stage === 'android-tablet') {
     return {
       src: '/assets/android-tablet.webp',
-      caption: `Android 平板横屏双栏自适应实拍（Xiaomi Pad 5 Pro · ${latestRelease.tag}）`,
+      caption: 'Android 平板双栏示例（Xiaomi Pad 5 Pro · v0.9.10 实拍）。新版极简首页已改为右滑续火。',
     }
   }
   if (stage === 'android-widgets') {
     return {
       src: '/assets/android-widgets.webp',
-      caption: `Android 5 款多尺寸原生桌面小组件 ${latestRelease.tag} 三套壁纸实机渲染`,
+      caption: 'Android 5 款桌面小组件在三套壁纸上的效果（v0.9.10 实拍）',
     }
   }
   const isLight = root.dataset.theme === 'light'
   return isLight
     ? {
         src: '/assets/dashboard.webp',
-        caption: `Windows / Web 控制台 ${latestRelease.tag}（浅色主台 · 单账号工作台与待复核保护）`,
+        caption: 'Windows / Web 控制台示例（浅色模式 · 单账号工作台与待核对提醒）',
       }
     : {
         src: '/assets/accounts.webp',
-        caption: `Windows / Web 控制台 ${latestRelease.tag}（深色碳黑 · 闹钟式调度、.zip 备份与免代理反馈）`,
+        caption: 'Windows / Web 控制台示例（深色模式 · 定时续火、.zip 备份与问题反馈）',
       }
 }
 
