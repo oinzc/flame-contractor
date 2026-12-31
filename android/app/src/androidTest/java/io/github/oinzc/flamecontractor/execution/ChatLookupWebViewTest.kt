@@ -664,7 +664,8 @@ class ChatLookupWebViewTest {
             """,
             expected = JobStatus.UNKNOWN_REQUIRES_REVIEW,
             expectedPublishClicks = 0,
-            expectedObservation = StickerObservation.NO_GROWTH,
+            // showLocal 同时模拟了发送接口返回 200。只记下回执，不能靠它确认这次替换。
+            expectedObservation = StickerObservation.SEND_HTTP_2XX,
             identified = true,
         )
         checkStickerEvidence(
