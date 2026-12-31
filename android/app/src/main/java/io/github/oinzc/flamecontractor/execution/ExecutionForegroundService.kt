@@ -2324,7 +2324,7 @@ class ExecutionForegroundService : Service() {
         }
 
         checkRunOpen(run, session)
-        val execResult = try {
+        val sendResult = try {
             when {
                 resolved.image != null -> {
                     templateImageStore.acquireInFlightPin(resolved.image.imagePath).use {
@@ -2411,6 +2411,7 @@ class ExecutionForegroundService : Service() {
             )
         }
         val doneMs = System.currentTimeMillis()
+        val execResult = ExecutionServiceStoreOps.checkStickerConfirmationDate(sendResult, expectedLocalDate, zoneId, doneMs)
         val finalStatus = when (execResult.jobStatus) {
             JobStatus.FAILED_RETRYABLE -> SendGuard.classifyRetryableFailure(allocated.nextRetryAttemptCount)
             else -> execResult.jobStatus
@@ -3306,6 +3307,23 @@ internal data class AllocatedSendAttempt(
  * 与服务持久化相关的纯接口逻辑抽离，便于在纯 JVM 单元测试下用内存 DAO 验证唯一约束与状态收敛。
  */
 internal object ExecutionServiceStoreOps {
+
+    // 成功事务按 confirmedAt 更新当天记录。点击后跨日不能把昨天的表情计入今天，也不能重试。
+    fun checkStickerConfirmationDate(
+        result: SendExecutionResult,
+        businessDate: LocalDate,
+        zoneId: ZoneId,
+        confirmedAt: Long,
+    ): SendExecutionResult {
+        if (result.inputMethodUsed != "sticker_click" || result.jobStatus != JobStatus.SUCCEEDED ||
+            Instant.ofEpochMilli(confirmedAt).atZone(zoneId).toLocalDate() == businessDate
+        ) return result
+        return result.copy(
+            jobStatus = JobStatus.UNKNOWN_REQUIRES_REVIEW,
+            failureClass = FailureClass.UNKNOWN_OUTCOME,
+            summaryDetail = "表情发送确认已跨日，已阻止重复点击，请核对聊天记录",
+        )
+    }
 
     suspend fun runWithScanRecovery(
         scanEntity: ScanRunEntity,

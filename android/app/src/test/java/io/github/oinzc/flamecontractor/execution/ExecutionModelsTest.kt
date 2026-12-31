@@ -10,6 +10,8 @@ import io.github.oinzc.flamecontractor.data.db.SendJobEntity
 import io.github.oinzc.flamecontractor.data.db.StickerObservation
 import io.github.oinzc.flamecontractor.domain.BatchTargetOutcome
 import io.github.oinzc.flamecontractor.domain.SendGuard
+import java.time.LocalDate
+import java.time.ZoneId
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.flow.toList
@@ -23,6 +25,42 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ExecutionModelsTest {
+
+    @Test
+    fun stickerSuccessCannotCreditAnotherBusinessDay() {
+        val date = LocalDate.of(2026, 12, 31)
+        val zone = ZoneId.of("Asia/Shanghai")
+        val midnight = date.plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli()
+        fun check(result: SendExecutionResult, at: Long) =
+            ExecutionServiceStoreOps.checkStickerConfirmationDate(result, date, zone, at)
+        val sent = SendExecutionResult(JobStatus.SUCCEEDED, inputMethodUsed = "sticker_click")
+        assertEquals(sent, check(sent, midnight - 1))
+        val reviewed = check(sent, midnight)
+        assertEquals(JobStatus.UNKNOWN_REQUIRES_REVIEW, reviewed.jobStatus)
+        assertEquals(FailureClass.UNKNOWN_OUTCOME, reviewed.failureClass)
+        assertEquals("unknown_outcome", reviewed.attemptErrorCode("130"))
+        val failed = reviewed.copy(stickerObservation = StickerObservation.FAILURE_SIGNAL)
+        assertEquals(failed, check(failed, midnight))
+        val text = sent.copy(inputMethodUsed = "js_execCommand")
+        assertEquals(text, check(text, midnight))
+    }
+
+    @Test
+    fun stickerPeerMustHaveAnUnambiguousLiveUid() {
+        val store = DouyinWebExecutor.IdentityStore()
+        assertEquals("202", store.stickerPeerUid("202"))
+        assertNull(store.stickerPeerUid("peer"))
+        val pair = """[{"sec_uid":"peer","uid":"202"}]"""
+        store.ingestIdentityJson(pair, fromCache = true)
+        assertNull(store.stickerPeerUid("peer"))
+        store.ingestIdentityJson(pair)
+        assertEquals("202", store.stickerPeerUid("peer"))
+        store.ingestIdentityJson("""[{"sec_uid":"peer","uid":"303"}]""")
+        store.ingestIdentityJson(pair)
+        assertNull(store.stickerPeerUid("peer"))
+        store.clear()
+        assertNull(store.stickerPeerUid("peer"))
+    }
 
     @Test
     fun stickerObservationsOnlySupplementTheAttemptAndBatchCodes() {

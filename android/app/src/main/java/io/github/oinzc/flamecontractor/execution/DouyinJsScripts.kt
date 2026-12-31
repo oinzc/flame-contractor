@@ -217,6 +217,8 @@ object DouyinJsScripts {
           return {
             failures: new WeakSet(failures),
             rememberRows: rememberRows,
+            messageId: messageId,
+            knownId: function (id) { return ids.has(id); },
             sameChat: function () {
               var current = header();
               return headers.has(current) && titleOf(current) === title;
@@ -3256,9 +3258,21 @@ object DouyinJsScripts {
         mediaBefore.rememberRows();
     """
 
-    fun buildClickSendButtonJs(bundle: SelectorBundle, expectedText: String? = null): String {
+    fun buildClickSendButtonJs(
+        bundle: SelectorBundle,
+        expectedText: String? = null,
+        stickerClickWallMs: Long = 0L,
+    ): String {
         val sendButtonsLit = jsStringArrayLiteral(bundle.sendButtons)
-        val clickGuard = if (expectedText == null) MEDIA_CLICK_GUARD_JS else {
+        val clickGuard = if (expectedText == null) {
+            """
+                $MEDIA_CLICK_GUARD_JS
+                if (!mediaBefore.sticker || !mediaBefore.sticker.matchesClick($stickerClickWallMs) ||
+                    !mediaBefore.sticker.canPublish()) {
+                  return { clicked: false, reason: 'sticker_activity' };
+                }
+            """.trimIndent()
+        } else {
             val editorSelectorsLit = jsStringArrayLiteral(editorSelectors(bundle))
             val expectedLit = jsStringLiteral(stripBlankAndZeroWidth(expectedText))
             """
@@ -3358,6 +3372,27 @@ object DouyinJsScripts {
         bundle: SelectorBundle,
         netSinceEpochMs: Long = 0L,
         captureBaseline: Boolean = false,
+    ): String = buildMediaSampleJs(bundle, netSinceEpochMs, captureBaseline)
+
+    internal fun buildStickerBaselineJs(
+        bundle: SelectorBundle,
+        selfUid: String?,
+        peerUid: String?,
+        groupId: String?,
+        historySettled: Boolean = true,
+    ): String = buildMediaSampleJs(
+        bundle, 0L, captureBaseline = true,
+        stickerSetup = stickerEvidenceJs(bundle, selfUid, peerUid, groupId, historySettled),
+    )
+
+    internal fun buildStickerPollJs(bundle: SelectorBundle, clickWallMs: Long): String =
+        buildMediaSampleJs(bundle, clickWallMs, captureBaseline = false, stickerSetup = "")
+
+    private fun buildMediaSampleJs(
+        bundle: SelectorBundle,
+        netSinceEpochMs: Long,
+        captureBaseline: Boolean,
+        stickerSetup: String? = null,
     ): String {
         val failureMarkersLit = jsStringArrayLiteral(bundle.sendFailureMarkers)
         val boxesLit = jsStringLiteral(bundle.mediaMessageBoxes)
@@ -3406,10 +3441,13 @@ object DouyinJsScripts {
               var netSince = $netSinceEpochMs;
               var boxes = document.querySelectorAll($boxesLit);
               if ($captureBaseline) {
+                if (window.__flameMediaBefore && window.__flameMediaBefore.sticker) window.__flameMediaBefore.sticker.dispose();
                 window.__flameMediaBefore = __flameCaptureRows($boxesLit, ${jsStringLiteral(bundle.rightTitle)}, failures, modalVisible);
                 if (!window.__flameMediaBefore) return null;
               }
               var before = window.__flameMediaBefore;
+              if (${stickerSetup != null} && netSince > 0 &&
+                  (!before || !before.sticker || !before.sticker.matchesClick(netSince))) return null;
               if (netSince > 0 && (!before || !before.sameChat())) return null;
               var visible = Array.from(boxes).filter(__flameIsEffectivelyVisible);
               var tail = visible[visible.length - 1];
@@ -3469,7 +3507,7 @@ object DouyinJsScripts {
                 record(tempPreviewSignatures, tempPreviewNonAvatar, box);
               }
               var network = __flameSendNetwork(netSince, true);
-              return {
+              var result = {
                 failureMarkerHit: netSince > 0 ? __flameNewFailure(before, failures) : failures.length > 0,
                 modalVisible: modalVisible,
                 hasSendingIndicator: hasSendingIndicator,
@@ -3485,6 +3523,8 @@ object DouyinJsScripts {
                 uploadOrSendFailed: network.failed,
                 sanitizedImgSummary: sanitizedImgSummary
               };
+              ${stickerSetup.orEmpty()}
+              return ${stickerSetup != null} ? before.sticker.sample(result, tail, netSince) : result;
             })();
         """.trimIndent()
     }
@@ -3524,6 +3564,7 @@ object DouyinJsScripts {
         stickerLabel: String? = null,
         stickerCategory: String? = null,
         fallbackIndex: Int? = null,
+        clickWallMs: Long,
     ): String {
         val targetDisplay = stickerLabel?.takeIf { it.isNotBlank() } ?: stickerName
         val panelsLit = jsStringArrayLiteral(bundle.stickerPanels)
@@ -3553,6 +3594,14 @@ object DouyinJsScripts {
               }
 
               $MEDIA_CLICK_GUARD_JS
+              if (!mediaBefore.sticker || $clickWallMs <= 0 || !mediaBefore.sticker.canBegin()) {
+                return { clicked: false, reason: 'conversation_changed' };
+              }
+              function dispatchSticker(target, item) {
+                mediaBefore.sticker.begin(item, $clickWallMs);
+                __flameDispatchClick(target);
+                mediaBefore.sticker.captureLocal();
+              }
               var targetName = $targetLit;
               var items = panel.querySelectorAll($itemLit);
               for (var i = 0; i < items.length; i++) {
@@ -3562,7 +3611,7 @@ object DouyinJsScripts {
                 var descText = desc ? String(desc.innerText || desc.textContent || '').trim() : '';
                 if (descText === targetName || descText === '[' + targetName + ']') {
                   var clickTarget = __flameResolveClickTarget(item, true);
-                  __flameDispatchClick(clickTarget);
+                  dispatchSticker(clickTarget, item);
                   return {
                     clicked: true,
                     method: 'item_name',
@@ -3580,7 +3629,7 @@ object DouyinJsScripts {
                 var alt = String(an.getAttribute('alt') || '').trim();
                 if (aria === targetName || title === targetName || alt === targetName) {
                   var attrTarget = __flameResolveClickTarget(an, true);
-                  __flameDispatchClick(attrTarget);
+                  dispatchSticker(attrTarget, an.closest($itemLit) || an);
                   return {
                     clicked: true,
                     method: 'attr_match',
@@ -3594,7 +3643,7 @@ object DouyinJsScripts {
                 var slots = panel.querySelectorAll('[role="button"], img, [aria-label], [title]');
                 if (fallbackIdx >= 0 && fallbackIdx < slots.length) {
                   var slotTarget = __flameResolveClickTarget(slots[fallbackIdx], true);
-                  __flameDispatchClick(slotTarget);
+                  dispatchSticker(slotTarget, null);
                   return {
                     clicked: true,
                     method: 'fallback_index',
@@ -3613,6 +3662,10 @@ object DouyinJsScripts {
         return """
             (function () {
               $DOM_HELPERS_JS
+              if (window.__flameMediaBefore && window.__flameMediaBefore.sticker) {
+                window.__flameMediaBefore.sticker.dispose();
+                delete window.__flameMediaBefore;
+              }
               var escOpts = { key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true, cancelable: true };
               try {
                 (document.activeElement || document.body || document).dispatchEvent(new KeyboardEvent('keydown', escOpts));

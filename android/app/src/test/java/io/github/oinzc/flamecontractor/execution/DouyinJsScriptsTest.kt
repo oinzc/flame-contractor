@@ -651,6 +651,7 @@ class DouyinJsScriptsTest {
         val script = DouyinJsScripts.buildClickStickerJs(
             bundle = bundle,
             stickerName = "比心",
+            clickWallMs = 1234L,
         )
 
         assertTrue(script.contains("__flameResolveClickTarget"))

@@ -28,7 +28,14 @@ data class StickerPollSample(
     val pending: Boolean = false,
     val sendObserved: Boolean = false,
     val sampleMissing: Boolean = false,
-)
+    // 只在本次点击内递增的候选序号。原始消息身份留在页面内。
+    val generation: Int = 0,
+    val verifiedReplacement: Boolean = false,
+    val messageActivity: Boolean = false,
+) {
+    val blocksDraftPublish: Boolean
+        get() = sendObserved || pending || failureMarkerHit || sampleMissing || messageActivity || afterMultiset.isNotEmpty()
+}
 
 data class StickerConfirmation(
     val outcome: ConfirmOutcome,
@@ -61,15 +68,17 @@ class TextConfirmTracker {
 /** 表情或图片只能由同一个稳定的新增气泡确认，加载、消失或切换候选都重新观察。 */
 internal class MediaConfirmTracker {
     private var lastCandidate: Map<String, Int>? = null
+    private var lastGeneration = 0
     private var stablePolls = 0
 
-    fun confirmed(candidate: Map<String, Int>?): Boolean {
+    fun confirmed(candidate: Map<String, Int>?, generation: Int = 0): Boolean {
         stablePolls = when {
             candidate.isNullOrEmpty() -> 0
-            lastCandidate != candidate -> 1
+            lastCandidate != candidate || lastGeneration != generation -> 1
             else -> stablePolls + 1
         }
         lastCandidate = candidate
+        lastGeneration = generation
         return stablePolls >= SendConfirmer.REQUIRED_STABLE_POLLS
     }
 }
@@ -143,27 +152,31 @@ object SendConfirmer {
         val deadline = clockMs() + timeoutMs
         val tracker = MediaConfirmTracker()
         var sawMissingSample = false
-        var sawGrowth = false
+        var sawCandidate = false
         var sawSendResponse = false
         while (true) {
             val sample = pollSample()
             if (sample.failureMarkerHit) {
                 return StickerConfirmation(ConfirmOutcome.UNKNOWN_REQUIRES_REVIEW, StickerObservation.FAILURE_SIGNAL)
             }
-            val matches = !sample.pending && diffMediaMultiset(beforeMultiset, sample.afterMultiset) > 0
-            if (tracker.confirmed(sample.afterMultiset.takeIf { matches })) {
+            // 同款旧行恰好移出时，须由页面将本次点击的本地消息和已确认的末行绑定。
+            val after = sample.afterMultiset
+            val replaced = sample.verifiedReplacement && sample.generation > 0 && clickResult?.get("clicked") == true &&
+                after.size == 1 && after.all { (signature, count) -> count == 1 && beforeMultiset[signature] == 1 }
+            val matches = !sample.pending && !sample.sampleMissing && (replaced || diffMediaMultiset(beforeMultiset, after) > 0)
+            val now = clockMs()
+            if (tracker.confirmed(after.takeIf { matches }, sample.generation) && now <= deadline) {
                 return StickerConfirmation(ConfirmOutcome.SUCCEEDED)
             }
-            val timedOut = clockMs() >= deadline
             // 只复用本轮采样。会话校验中断与求值缺失不可区分，回执也不能替代连续气泡证据。
             sawMissingSample = sawMissingSample || sample.sampleMissing
-            sawGrowth = sawGrowth || matches
+            sawCandidate = sawCandidate || matches
             sawSendResponse = sawSendResponse || sample.sendObserved
-            if (timedOut) {
+            if (now >= deadline) {
                 val observation = when {
                     sawMissingSample -> StickerObservation.SAMPLE_MISSING
                     sample.pending -> StickerObservation.PENDING
-                    sawGrowth -> StickerObservation.UNSTABLE
+                    sawCandidate -> StickerObservation.UNSTABLE
                     sawSendResponse -> StickerObservation.SEND_HTTP_2XX
                     sample.afterMultiset.isNotEmpty() -> StickerObservation.NO_GROWTH
                     else -> StickerObservation.NO_CANDIDATE
@@ -188,16 +201,37 @@ object SendConfirmer {
         return values is List<*> && values.all { it is String }
     }
 
-    internal fun stickerPollSample(sample: Map<String, Any?>?): StickerPollSample {
-        if (sample == null || !hasMediaBaseline(sample)) {
-            return StickerPollSample(false, emptyMap(), pending = true, sampleMissing = true)
+    internal fun stickerBaseline(sample: Map<String, Any?>?): Map<String, Int>? =
+        decodeStickerSample(sample, baseline = true).takeUnless { it.sampleMissing }?.afterMultiset
+
+    internal fun stickerPollSample(sample: Map<String, Any?>?): StickerPollSample =
+        decodeStickerSample(sample, baseline = false)
+
+    private fun decodeStickerSample(sample: Map<String, Any?>?, baseline: Boolean): StickerPollSample {
+        val failed = sample?.get("failureMarkerHit") == true || sample?.get("uploadOrSendFailed") == true
+        val signatures = sample?.get("signatures") as? List<*>
+        val previews = sample?.get("tempPreviewSignatures") as? List<*>
+        val rawGeneration = sample?.get("stickerGeneration") as? Number
+        val generation = rawGeneration?.toInt()?.takeIf { it.toDouble() == rawGeneration.toDouble() }
+        if (sample == null || signatures == null || signatures.any { it !is String || it.isBlank() } ||
+            generation == null || generation < 0 || (baseline && generation != 0) ||
+            (!baseline && signatures.isNotEmpty() && generation == 0) ||
+            previews == null || sample["failureMarkerHit"] !is Boolean || sample["hasSendingIndicator"] !is Boolean ||
+            sample["uploadOrSendInFlight"] !is Boolean || sample["uploadOrSendFailed"] !is Boolean ||
+            sample["imSendSucceeded"] !is Boolean || sample["verifiedReplacement"] !is Boolean ||
+            sample["messageActivity"] !is Boolean
+        ) {
+            return StickerPollSample(failed, emptyMap(), pending = true, sampleMissing = true)
         }
         return StickerPollSample(
-            failureMarkerHit = sample.boolOrDefault("failureMarkerHit") || sample.boolOrDefault("uploadOrSendFailed"),
+            failureMarkerHit = failed,
             afterMultiset = toMultiset(sample.stringListOrEmpty("signatures")),
             pending = sample.boolOrDefault("hasSendingIndicator") || sample.boolOrDefault("uploadOrSendInFlight") ||
-                sample.stringListOrEmpty("tempPreviewSignatures").isNotEmpty(),
+                previews.isNotEmpty(),
             sendObserved = sample.boolOrDefault("imSendSucceeded"),
+            generation = generation,
+            verifiedReplacement = sample.boolOrDefault("verifiedReplacement"),
+            messageActivity = sample.boolOrDefault("messageActivity"),
         )
     }
 
@@ -213,7 +247,7 @@ object SendConfirmer {
 
     /**
      * 计算发送前后 `isFromMe` 非头像媒体签名多重集的新增条数差集，
-     * 即使虚拟列表回收旧节点导致图片总数不变也能精准识别新增气泡。
+     * 同款替换的差值为零，不能从数量推断是否为本次新消息。
      */
     fun diffMediaMultiset(
         before: Map<String, Int>,
